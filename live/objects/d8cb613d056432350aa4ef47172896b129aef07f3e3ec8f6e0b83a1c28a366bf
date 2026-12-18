@@ -1,0 +1,172 @@
+// Usage statistics: what one daily ping may hold. Shared by the app (usage-stats.mjs), which builds pings, and the
+// collector (cloud/stats-collector.mjs), which checks every ping against this again and drops anything else.
+// Pure: no DOM, no Node APIs.
+//
+// The rules this file enforces:
+//   - Counts and on/off facts only. Never a message, answer, file, folder, project name, key, email or account id.
+//   - No id of any kind: not an install id, not an account id, not a device id. A ping can't be linked to another
+//     ping, to an account or to a person. Active users are counted from flags the app works out on its own
+//     ("this is my first ping this week"), the way privacy-first products count users without tracking them.
+//   - Only the names listed here. A count the collector doesn't know is dropped, so a new feature has to be added
+//     here (and to the Privacy Policy's list if it is a new kind of thing) before it is counted.
+
+const STATS_VERSION = 1;
+
+// Things people do, counted per day. Value: a short description for the dashboard and the app's "what's sent" view.
+const COUNTS = {
+  // Turns (one message and its answer), from the chat engine's own turn record.
+  "turn": "Turns (a message and its answer)",
+  "turn.chat": "Turns in Chat",
+  "turn.code": "Turns in Code",
+  "turn.research": "Research turns",
+  "turn.agents": "Turns with agents",
+  "turn.local": "Turns answered by a model on the computer",
+  "turn.cloud": "Turns answered by an online model",
+  "turn.relay": "Turns with Relay on",
+  "turn.relay_worker": "Relay turns a smaller model carried",
+  "turn.images": "Turns with images attached",
+  "turn.error": "Turns that ended in an error",
+  "turn.aborted": "Turns stopped by the person",
+  "review.pass": "Relay checks that passed",
+  "review.fail": "Relay checks that found a problem",
+  "tests.run": "Test runs by agents",
+  "tests.pass": "Test runs that passed",
+  "tools.calls": "Tool calls",
+  "files.written": "Files written by agents",
+  "tokens.k": "Thousands of tokens used",
+  "cost.cents": "Online model cost, cents at list price",
+  // Features, counted when used.
+  "thread.new": "New chats and threads",
+  "upload": "Files attached",
+  "edit": "Messages edited",
+  "retry": "Answers retried",
+  "fork": "Chats branched",
+  "compact": "Chats compacted",
+  "version.switch": "Answer versions switched",
+  "model.switch": "Model changed in a chat",
+  "relay.switch": "Relay changed in a chat",
+  "thinking.switch": "Thinking level changed",
+  "permission.change": "Permissions changed",
+  "chat_project.new": "Chat projects created",
+  "project.new": "Code projects added",
+  "search.chats": "Chat searches",
+  "artifact.export": "Artifacts exported",
+  "artifact.restore": "Artifact versions restored",
+  "task.new": "Tasks created",
+  "job.new": "Scheduled jobs created",
+  "job.run": "Scheduled jobs run by hand",
+  "channel.telegram": "Telegram connected",
+  "provider.add": "Model providers connected",
+  "provider.remove": "Model providers removed",
+  "local_model.download": "Models downloaded to the computer",
+  "repo.signin": "Git host sign-ins",
+  "repo.clone": "Repositories cloned",
+  "mcp.add": "Tool servers added",
+  "skill.create": "Skills created",
+  "skill.import": "Skills imported",
+  "capability.install": "Capabilities installed",
+  "agents.install": "Agents engine installed",
+  "worker_host.connect": "Remote computers connected",
+  "link.sync": "Settings synced by hand",
+  "device.approve": "Devices approved",
+  "memory.edit": "Memory edited",
+};
+
+// Count families with a value after the dot. The value must be one of these (providers) or look like a public model
+// id (models). The app only sends model ids it finds in Orbit's public model catalog; a model on the computer is
+// always just "local".
+const PROVIDER_KINDS = ["anthropic", "openai", "google", "openrouter", "groq", "mistral", "xai", "deepseek", "huggingface",
+  "together", "fireworks", "cerebras", "moonshot", "qwen", "zai", "minimax", "cohere", "vercel", "ollama", "lmstudio", "chatgpt",
+  "custom", "local", "other"];
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const FAMILIES = {
+  "provider.": (v) => PROVIDER_KINDS.includes(v),
+  "model.": (v) => MODEL_ID.test(v),
+};
+
+// Facts about the setup, true for the whole day. Value: allowed values (array) or "bool".
+const SETUP = {
+  signedIn: "bool",
+  plan: ["free", "link", "other"],
+  relay: ["auto", "off", "guided", "other"],
+  encrypted: "bool",
+  learn: "bool",
+  errorReports: "bool",
+  localModel: "bool",
+  autoUpdate: "bool",
+  providers: PROVIDER_KINDS, // the kinds connected (a list, each at most once)
+};
+
+const OS = ["darwin", "win32", "linux"];
+const ARCH = ["arm64", "x64", "ia32", "other"];
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH = /^\d{4}-\d{2}$/;
+const VERSION = /^[0-9a-zA-Z.+() -]{1,40}$/;
+const MAX_KEYS = 80;
+const MAX_COUNT = 1_000_000;
+
+const isCountKey = (k) => typeof k === "string" && (Object.hasOwn(COUNTS, k)
+  || Object.entries(FAMILIES).some(([p, ok]) => k.startsWith(p) && ok(k.slice(p.length))));
+
+const cleanCounts = (counts) => {
+  const out = {};
+  if (!counts || typeof counts !== "object") return out;
+  for (const [k, v] of Object.entries(counts).slice(0, 400)) {
+    const n = Math.floor(Number(v));
+    if (!isCountKey(k) || !Number.isFinite(n) || n <= 0) continue;
+    out[k] = Math.min(n, MAX_COUNT);
+    if (Object.keys(out).length >= MAX_KEYS) break;
+  }
+  return out;
+};
+
+const cleanSetup = (setup) => {
+  const out = {};
+  if (!setup || typeof setup !== "object") return out;
+  for (const [k, rule] of Object.entries(SETUP)) {
+    const v = setup[k];
+    if (v === undefined || v === null) continue;
+    if (rule === "bool") { if (typeof v === "boolean") out[k] = v; continue; }
+    if (k === "providers") { if (Array.isArray(v)) out[k] = [...new Set(v.filter((x) => rule.includes(x)))].sort(); continue; }
+    out[k] = rule.includes(v) ? v : "other";
+  }
+  return out;
+};
+
+// One ping as it may be stored: only these fields, each checked. Returns null for anything that isn't a ping.
+// `today` is the collector's own date (YYYY-MM-DD); a ping must be for a day in the last 30 days.
+function cleanPing(p, today) {
+  if (!p || typeof p !== "object" || p.v !== STATS_VERSION || !DAY.test(String(p.day))) return null;
+  const age = (Date.parse(today) - Date.parse(p.day)) / 864e5;
+  if (!(age >= 0 && age <= 30)) return null;
+  return {
+    v: STATS_VERSION,
+    day: p.day,
+    app: typeof p.app === "string" && VERSION.test(p.app) ? p.app : null,
+    shell: typeof p.shell === "string" && VERSION.test(p.shell) ? p.shell : null,
+    os: OS.includes(p.os) ? p.os : "other",
+    osMajor: Number.isInteger(p.osMajor) && p.osMajor >= 0 && p.osMajor < 1000 ? p.osMajor : null,
+    arch: ARCH.includes(p.arch) ? p.arch : "other",
+    newInstall: p.newInstall === true,
+    firstOfWeek: p.firstOfWeek === true,
+    firstOfMonth: p.firstOfMonth === true,
+    installMonth: typeof p.installMonth === "string" && MONTH.test(p.installMonth) ? p.installMonth : null,
+    setup: cleanSetup(p.setup),
+    counts: cleanCounts(p.counts),
+  };
+}
+
+// ISO week ("2026-W51") and month ("2026-12") of a YYYY-MM-DD day, both in UTC.
+function weekOf(day) {
+  const d = new Date(`${day}T00:00:00Z`);
+  const dow = (d.getUTCDay() + 6) % 7; // Monday 0
+  d.setUTCDate(d.getUTCDate() - dow + 3); // Thursday of this week
+  const year = d.getUTCFullYear();
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const week = 1 + Math.round(((d - jan4) / 864e5 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7);
+  return `${year}-W${String(week).padStart(2, "0")}`;
+}
+const monthOf = (day) => String(day).slice(0, 7);
+
+export { ARCH, cleanPing, COUNTS, isCountKey, monthOf, OS, PROVIDER_KINDS, SETUP, STATS_VERSION, weekOf };

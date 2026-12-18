@@ -1,0 +1,136 @@
+// Settings > Privacy and data > Encryption: keep Orbit's data folder in an encrypted container (vault.mjs).
+import { $, api, esc, fail, toast } from "./util.js";
+import { COUNTS } from "./usage-stats-schema.js";
+
+async function paintVault(root) {
+  const box = $("#vault-box", root);
+  if (!box) return;
+  let v;
+  try { v = await api("/api/privacy/vault"); } catch { box.innerHTML = '<p class="muted">Couldn’t check encryption.</p>'; return; }
+  if (!box.isConnected) return;
+  if (!v.supported) { box.innerHTML = '<p class="muted">Encryption isn’t available on this computer yet.</p>'; return; }
+  const mac = v.kind === "apfs";
+  const want = v.pending ?? v.on;
+  const note = v.pending != null
+    ? `<b>Orbit will ${v.pending ? "encrypt" : "decrypt"} your data the next time it opens.</b> Quit Orbit (${mac ? "⌘Q" : "close it"}) and open it again.`
+    : v.on
+      ? `On. ${mac ? "The key is in your Mac’s Keychain." : "Tied to your Windows sign-in."} Agents can still look at your other chats. Code history set to “Shared” is kept by the Pi app, so it isn’t covered.`
+      : `Chats, Code history, what agents remember, sign-ins and uploads. ${mac ? "The key stays in your Mac’s Keychain, so backups and cloud copies can’t be read." : "Uses Windows file encryption, tied to your sign-in."}`;
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Encrypt my data on this ${mac ? "Mac" : "computer"}</b><span>${note}</span>${v.error ? `<span class="warn">${esc(v.error)}</span>` : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-vault" aria-label="Encrypt my data" ${want ? "checked" : ""}></div></div>`;
+  $("#set-vault", box).onchange = async (e) => {
+    try { await api("/api/privacy/vault", { on: e.target.checked }); } catch (error) { fail(error); }
+    paintVault(root);
+  };
+}
+
+const vaultCardHtml = (card) => card("Encryption", "", '<div id="vault-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Learning: the outcome log (outcomes.mjs). Counts and verdicts only, kept here.
+async function paintLearn(root) {
+  const box = $("#learn-box", root);
+  if (!box) return;
+  let m, o;
+  try { [m, o] = await Promise.all([api("/api/memory"), api("/api/outcomes")]); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const on = m.settings?.learn !== false;
+  const count = o.turns ? `${o.turns.toLocaleString()} turn${o.turns === 1 ? "" : "s"} recorded so far.` : "Nothing recorded yet.";
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Learn from how turns go</b><span>Orbit keeps a small note of each turn: which model did it, tokens and cost, whether checks and tests passed, and whether you asked again. Never your messages, answers, code or file names. It stays on this computer and is how Orbit learns which model should do what.</span></div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-learn" aria-label="Learn from how turns go" ${on ? "checked" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>Project lessons (being tested)</b><span>After work in a project, Orbit notes what it learned there (how to run the tests, conventions, mistakes to avoid) and reads those notes next time. Kept on this computer.</span></div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-playbooks" aria-label="Project lessons" ${m.settings?.playbooks === true ? "checked" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>Practice checks on this computer (being tested)</b><span>When Relay’s checker reviews a turn, the model on this computer quietly reviews the same work afterwards. Only whether the two agreed is kept. This tells Orbit when a local check could replace the online one. Uses this computer’s processor, not your plan.</span></div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-lverify" aria-label="Practice checks on this computer" ${m.settings?.localVerifier === true ? "checked" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>What’s recorded</b><span>${esc(count)}</span></div>
+    <div class="set-control"><button class="btn sm" id="learn-export" ${o.turns ? "" : "disabled"}>Download</button> <button class="btn sm" id="learn-clear" ${o.turns ? "" : "disabled"}>Clear</button></div></div>`;
+  $("#set-learn", box).onchange = async (e) => {
+    try { await api("/api/memory/settings", { learn: e.target.checked }); toast(e.target.checked ? "Orbit will learn from how turns go" : "Orbit stopped recording turns"); } catch (error) { fail(error); }
+    paintLearn(root);
+  };
+  $("#set-playbooks", box).onchange = async (e) => {
+    try { await api("/api/memory/settings", { playbooks: e.target.checked }); toast(e.target.checked ? "Project lessons are on" : "Project lessons are off"); } catch (error) { fail(error); }
+  };
+  $("#set-lverify", box).onchange = async (e) => {
+    try { await api("/api/memory/settings", { localVerifier: e.target.checked }); toast(e.target.checked ? "Practice checks are on" : "Practice checks are off"); } catch (error) { fail(error); }
+  };
+  $("#learn-export", box).onclick = async () => {
+    try {
+      const { records } = await api("/api/outcomes/export");
+      const url = URL.createObjectURL(new Blob([records.map((r) => JSON.stringify(r)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-outcomes.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+  const clear = $("#learn-clear", box);
+  clear.onclick = async () => {
+    if (clear.dataset.armed !== "1") { clear.dataset.armed = "1"; clear.textContent = "Click again to clear"; return; }
+    try { await api("/api/outcomes/clear", {}); toast("Cleared"); } catch (error) { fail(error); }
+    paintLearn(root);
+  };
+}
+
+const learnCardHtml = (card) => card("Learning", "", '<div id="learn-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Error reports (error-reports.mjs): what is sent, where, and a switch to stop it.
+async function paintErrors(root) {
+  const box = $("#errors-box", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/errors/settings"); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const where = st.destination ? `Orbit’s own server (${esc(st.destination)})` : "nowhere (this build has no error server)";
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Send error reports</b><span>When something goes wrong, Orbit sends ${where} the error’s code, its type, a scrubbed message and stack trace, Orbit’s version, your OS and processor type, and a random id for this install. Never your messages, answers, files, folder names, keys or account. Kept 90 days. Each error you see shows a reference you can quote to support.</span>${st.forcedOff ? '<span class="warn">Turned off by ORBIT_ERROR_REPORTS=off.</span>' : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-errors" aria-label="Send error reports" ${st.enabled ? "checked" : ""} ${st.forcedOff ? "disabled" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>See what’s sent</b><span>Every report this computer sent, exactly as sent.</span></div>
+    <div class="set-control"><button class="btn sm" id="errors-export">Download</button></div></div>`;
+  $("#set-errors", box).onchange = async (e) => {
+    try { await api("/api/errors/settings", { on: e.target.checked }); toast(e.target.checked ? "Error reports are on" : "Error reports are off"); } catch (error) { fail(error); }
+    paintErrors(root);
+  };
+  $("#errors-export", box).onclick = async () => {
+    try {
+      const { reports } = await api("/api/errors/sent");
+      if (!reports.length) { toast("Nothing has been sent yet"); return; }
+      const url = URL.createObjectURL(new Blob([reports.map((r) => JSON.stringify(r)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-error-reports.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+}
+
+const errorsCardHtml = (card) => card("Error reports", "", '<div id="errors-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Usage statistics (usage-stats.mjs): one anonymous ping a day, what's in it, a switch.
+async function paintStats(root) {
+  const box = $("#stats-box", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/stats/settings"); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const where = st.destination ? `Orbit’s own server (${esc(st.destination)})` : "nowhere (this build has no stats server)";
+  const today = Object.entries(st.today ?? {}).sort((a, b) => b[1] - a[1]);
+  const label = (k) => COUNTS[k] ?? (k.startsWith("provider.") ? `Turns with ${k.slice(9)}` : k.startsWith("model.") ? `Turns with ${k.slice(6)}` : k);
+  const list = today.length ? `<ul class="stats-today">${today.slice(0, 40).map(([k, n]) => `<li>${esc(label(k))}: <b>${n.toLocaleString()}</b></li>`).join("")}</ul>` : "Nothing counted yet today.";
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Share anonymous usage statistics</b><span>Once a day Orbit sends ${where} counts of what was used that day (like how many chats, which features, which kinds of model), Orbit’s version, your OS and processor type, and whether this is a new install. There is no id in it, so it can’t be tied to you, your account or your other days. Never your messages, answers, files, folder names or keys. It helps decide what to fix and build next.</span>${st.forcedOff ? '<span class="warn">Turned off by ORBIT_USAGE_STATS=off.</span>' : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-stats" aria-label="Share anonymous usage statistics" ${st.enabled ? "checked" : ""} ${st.forcedOff ? "disabled" : ""}></div></div>
+    ${st.enabled ? `<div class="set-row"><div class="set-text"><b>Counted so far today</b><span>${list}</span></div></div>` : ""}
+    <div class="set-row"><div class="set-text"><b>See what’s sent</b><span>Every ping this computer sent, exactly as sent.</span></div>
+    <div class="set-control"><button class="btn sm" id="stats-export">Download</button></div></div>`;
+  $("#set-stats", box).onchange = async (e) => {
+    try { await api("/api/stats/settings", { on: e.target.checked }); toast(e.target.checked ? "Usage statistics are on" : "Usage statistics are off. Today’s counts were deleted."); } catch (error) { fail(error); }
+    paintStats(root);
+  };
+  $("#stats-export", box).onclick = async () => {
+    try {
+      const { pings } = await api("/api/stats/sent");
+      if (!pings.length) { toast("Nothing has been sent yet"); return; }
+      const url = URL.createObjectURL(new Blob([pings.map((r) => JSON.stringify(r)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-usage-stats.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+}
+
+const statsCardHtml = (card) => card("Usage statistics", "", '<div id="stats-box"><p class="muted">Checking…</p></div>');
+
+export { paintErrors, paintLearn, paintStats, paintVault, errorsCardHtml, learnCardHtml, statsCardHtml, vaultCardHtml };

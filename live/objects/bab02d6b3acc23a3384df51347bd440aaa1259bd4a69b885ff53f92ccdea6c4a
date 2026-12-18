@@ -1,0 +1,300 @@
+// Themes, settings dialog, command palette, new thread.
+import { IS_MAC, $, $$, ago, api, esc, fail, keys, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { initMermaid, mermaidCache, rerenderRich } from "./markdown.js";
+import { S, loadProviders, engineAvailability, home, kindIcon, modelCatalog, modelLabel, modelShort, projectName, refresh, threadHref } from "./state.js";
+import { pickLocalModel, pickModel } from "./pickers.js";
+import { HERMES_GROUPS, HERMES_NAV } from "./hermes-controls.js";
+import { parseRoute, route, topbar } from "./router.js";
+import { newTaskDialog } from "./tasks.js";
+import { addProjectDialog, modal } from "./overlays.js";
+import { routingSettingsHtml, wireRoutingSettings } from "./meters.js";
+import { connectedListHtml, mountConnect, openWelcome, wireConnectedList } from "./connect.js";
+import { toolsPaneHtml, wireToolsPane } from "./tools-settings.js";
+import { agentsPaneHtml, wireAgentsPane } from "./agents-settings.js";
+import { errorsCardHtml, learnCardHtml, paintErrors, paintLearn, paintStats, paintVault, statsCardHtml, vaultCardHtml } from "./privacy-settings.js";
+import { accountCardHtml, paintAccount } from "./account-settings.js";
+import { permissionsPaneHtml, wirePermissionsPane } from "./permissions-settings.js";
+import { cloneRepoDialog, reposPaneHtml, wireReposPane } from "./repos-settings.js";
+
+// ---------- themes ----------
+// Each theme is a set of CSS tokens in app.css ([data-theme=…]); swatches are [sidebar, background, accent].
+const THEMES = [
+  { id: "arc", name: "Quant Arc", note: "Night-sky navy with the arc gradient", sw: ["#090d15", "#070a11", "#4d7fff"] },
+  { id: "system", name: "System", note: "Light or dark with your OS", sw: ["#efefeb", "#131416", "#3b5bdb"] },
+  { id: "light", name: "Light", note: "Clean and bright", sw: ["#efefeb", "#f7f7f5", "#3b5bdb"] },
+  { id: "dark", name: "Dark", note: "Neutral graphite", sw: ["#16171a", "#131416", "#7b93ff"] },
+  { id: "forest", name: "Forest", note: "Deep green chrome, calm dark canvas", sw: ["#0e3b2d", "#1a1d21", "#4cc38a"] },
+  { id: "midnight", name: "Midnight", note: "Ink navy", sw: ["#0b1220", "#0f1524", "#7aa2ff"] },
+  { id: "aubergine", name: "Aubergine", note: "Plum chrome, dark canvas", sw: ["#3f0e40", "#1a1d21", "#e2a0d8"] },
+  { id: "sand", name: "Sand", note: "Warm paper light", sw: ["#ece3d2", "#f7f2e8", "#a35a2a"] },
+];
+const DEFAULT_THEME = "arc";
+function currentTheme() { try { return localStorage.getItem("pi.theme") || DEFAULT_THEME; } catch { return DEFAULT_THEME; } }
+function applyTheme(id, { save = true } = {}) {
+  if (save) api("/api/prefs", { theme: id }).catch(() => {});
+  if (id === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = id;
+  try { localStorage.setItem("pi.theme", id); } catch { /* storage unavailable */ }
+  if (window.mermaid) { initMermaid(); mermaidCache.clear(); rerenderRich(); }
+}
+const themeCards = (active) => `<div class="themes">${THEMES.map((th) => `<button class="theme-card ${th.id === active ? "on" : ""}" data-theme-id="${th.id}">
+  <span class="tc-preview"><span style="background:${th.sw[0]}"></span><span style="background:${th.sw[1]}"><i style="background:${th.sw[2]}"></i></span></span>
+  <span class="tc-name">${esc(th.name)}</span><span class="tc-note">${esc(th.note)}</span></button>`).join("")}</div>`;
+function wireThemeCards(root) {
+  $$("[data-theme-id]", root).forEach((b) => (b.onclick = () => {
+    applyTheme(b.dataset.themeId);
+    $$("[data-theme-id]", root).forEach((x) => x.classList.toggle("on", x === b));
+  }));
+}
+// Settings, in tabs a person would look for. Technical controls live under Advanced.
+
+// Every keyboard shortcut, in one place: the help sheet (press ?) and Settings show this list.
+const SHORTCUTS = [
+  [["⌘", "K"], "Search and jump anywhere"],
+  [["⌘", "⇧", "O"], "New chat"],
+  [["⌘", "1"], "Go to Chat"], [["⌘", "2"], "Go to Code"], [["⌘", "3"], "Go to Agents"],
+  [["⌘", "⇧", "S"], "See all sessions"],
+  [["⌘", ","], "Settings"],
+  [["/"], "Jump to the message box"],
+  [["?"], "Show these shortcuts"],
+  [["Esc"], "Close a menu, or stop Orbit while it works"],
+  [["↵"], "Send. While it works: add to what it is doing"],
+  [["⌘", "↵"], "Stop and send now"], [["⌥", "↵"], "Send after it finishes"],
+  [["Double-click"], "Rename a chat or project in the sidebar"],
+  [["Drag"], "Move a chat onto a project, or reorder projects"],
+  [["Right-click"], "More options for a chat or project (hold ⌥ for technical ones)"],
+];
+const shortcutRows = (k) => SHORTCUTS.map(([combo, what]) => `<span>${combo.map((c) => (c.length > 2 ? `<kbd>${c}</kbd>` : k(c))).join(" ")}</span><span>${what}</span>`).join("");
+function shortcutsDialog() {
+  const k = (c) => `<kbd>${IS_MAC ? c : c.replace("⌘", "Ctrl").replace("⌥", "Alt").replace("⇧", "Shift")}</kbd>`;
+  modal({ title: "Keyboard shortcuts", body: `<div class="kv set-keys">${shortcutRows(k)}</div>` });
+}
+// ---------- Settings: a full page (#/settings/<section>) ----------
+// Laid out like shadcn's settings example: sections on the left, each section a header plus cards.
+const SETTINGS_TABS = [
+  ["profile", "Profile", "user"], ["general", "General", "sliders"], ["models", "Models and accounts", "cpu"], ["repos", "Repositories", "branch"],
+  ["tools", "Skills and tools", "tool"], ["permissions", "Permissions", "lock"], ["agents", "Agents", "agents"], ["appearance", "Appearance", "palette"], ["keyboard", "Keyboard", "keyboard"],
+  ["privacy", "Privacy and data", "shield"], ["advanced", "Advanced", "lab"],
+];
+const AVATAR_COLORS = ["#4d7fff", "#7c5cff", "#e0559a", "#f08a24", "#1f9d6b", "#0ea5b7", "#64748b"];
+const initials = (name) => (String(name || "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 2) || "?").toUpperCase();
+const avatar = (p, size = 56) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:${esc(p.color || AVATAR_COLORS[0])}">${esc(initials(p.name))}</span>`;
+let profileCache = null;
+async function loadProfile() { try { profileCache = (await api("/api/prefs")).profile || {}; } catch { profileCache = profileCache || {}; } return profileCache; }
+const profileName = () => profileCache?.name || "";
+
+// Kept as a function for old callers: it now opens the page.
+function settingsDialog(tab) {
+  location.hash = `#/settings/${typeof tab === "string" ? tab : "profile"}`;
+}
+
+function SettingsView(r) {
+  const tab = SETTINGS_TABS.some(([id]) => id === r.tab) ? r.tab : "profile";
+  const theme = currentTheme();
+  const rich = store.get("richFormatting", true);
+  const card = (title, note, body, footer = "") => `<section class="s-card">${title ? `<header><h3>${title}</h3>${note ? `<p>${note}</p>` : ""}</header>` : ""}<div class="s-card-b">${body}</div>${footer ? `<footer>${footer}</footer>` : ""}</section>`;
+  const row = (label, note, control) => `<div class="set-row"><div class="set-text"><b>${label}</b>${note ? `<span>${note}</span>` : ""}</div><div class="set-control">${control}</div></div>`;
+  const chatModel = S.draft.localModel || S.localDefault;
+  const codeModel = S.draft.model || (S.defaultModel ? `${S.defaultModel.provider}/${S.defaultModel.model}` : null);
+  const k = (key) => `<kbd>${keys(key).replace("+", "")}</kbd>`;
+  const localCount = modelCatalog("chat").filter((m) => m.group === "local").length;
+  const p = profileCache || {};
+  const head = (title, sub) => `<div class="s-head"><h2>${title}</h2><p>${sub}</p></div>`;
+  const panes = {
+    profile: head("Profile", "How Orbit knows you, and the devices you use it on.")
+      + card("", "", `<div class="s-profile">${avatar(p, 64)}<div class="s-profile-f">
+          <label class="s-label" for="set-name">Your name</label>
+          <input id="set-name" value="${esc(p.name || "")}" placeholder="What should Orbit call you?" autocomplete="off" maxlength="60">
+          <span class="s-hint">Orbit uses it to greet you.</span>
+          <span class="s-label" style="margin-top:12px">Color</span>
+          <div class="s-swatches">${AVATAR_COLORS.map((c) => `<button class="sw ${c === (p.color || AVATAR_COLORS[0]) ? "on" : ""}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`).join("")}</div>
+        </div></div>`, `<span class="s-hint grow" id="set-profile-status"></span><button class="btn sm primary" id="set-profile-save">Save</button>`)
+      + accountCardHtml(card),
+    general: head("General", "What Orbit uses when you start something new.")
+      + card("New chats and code", "", row("Model for new chats", "You can still change it in any chat.", `<button class="btn sm" id="set-chat-model">${icon("cpu", 14)}${esc(chatModel ? modelShort(chatModel) : "Choose")}</button>`)
+        + row("Model for new code work", "Used when you start work in Code.", `<button class="btn sm" id="set-code-model">${icon("cpu", 14)}${esc(codeModel ? modelLabel(codeModel) : "Choose")}</button>`))
+      + card("Answers", "", row("Avoid long dashes", "Rewrites the long dash (—) as a comma or colon. Code is never changed.", '<input type="checkbox" class="switch" id="set-nodash">')
+        + row("Richer answers", "Math, diagrams, callouts, highlights and colored text.", `<input type="checkbox" class="switch" id="set-rich" ${rich ? "checked" : ""}>`))
+      + card("Save tokens", "", row("Relay", "A faster, cheaper model from the same family does the work, and the model you picked checks it before you see it. About a third fewer tokens, same quality. To turn it off for one chat, click Relay under its message box.", '<input type="checkbox" class="switch" id="set-relay">')
+        + row("Local reader (being tested)", "When an online model gets a very long result (a web page, a PDF, a tool's output), the model on this computer reads it first and passes on the parts that matter. The full result stays saved so nothing is lost.", '<input type="checkbox" class="switch" id="set-reader">'))
+      + card("Notifications", "", row("Tell me when Orbit needs me", "A notification when Orbit waits for your answer or approval.", `<button class="btn sm" id="set-notify">${"Notification" in window && Notification.permission === "granted" ? "On ✓" : "Turn on"}</button>`)),
+    models: head("Models and accounts", "Where Orbit's thinking comes from. Add as many as you like.")
+      + card("Connected", "Accounts, keys and endpoints Orbit can use.", `<div id="set-providers">${connectedListHtml(S.providers, S.providerStatus?.local)}</div>`,
+        `<span class="s-hint grow" id="set-prov-hint"></span><button class="btn sm primary" id="set-add-provider">${icon("plus", 14)}Add a model</button>`)
+      + `<div id="set-connect-card" class="s-card hidden"><header><h3>Add a model</h3><p>Pick the easiest way for you.</p></header><div class="s-card-b" id="set-connect"></div></div>`
+      + card("", "", row("Usage", "How much of each plan is used. Also shown at the bottom of the sidebar.", '<button class="btn sm" id="set-usage">Show usage</button>')
+        + row("Welcome tour", "Go through the first-run setup again.", '<button class="btn sm" id="set-welcome">Start</button>')),
+    repos: reposPaneHtml(card, head),
+    appearance: head("Appearance", "Pick how Orbit looks.") + card("Theme", "", themeCards(theme)),
+    tools: toolsPaneHtml(card, head),
+    permissions: permissionsPaneHtml(card, head),
+    agents: agentsPaneHtml(card, head),
+    keyboard: head("Keyboard", "Shortcuts for getting around quickly. Press ? anywhere to see them.") + card("", "", `<div class="kv set-keys">${shortcutRows(k)}</div>`),
+    privacy: head("Privacy and data", "Your chats and files stay on this Mac unless you use an online model.")
+      + card("", "", row("Memory", "What Orbit remembers about you, and whether chats can look at past chats.", '<a class="btn sm" href="#/memory">Open Memory</a>')
+        + row("Where Code history is kept", "Choose Shared if you also use the Pi app in a terminal and want to see the same history there.", `<span class="seg" id="set-storage"><button data-k="lab" class="${S.settings.storage === "lab" ? "on" : ""}">Inside Orbit</button><button data-k="pi" class="${S.settings.storage === "pi" ? "on" : ""}">Shared</button></span>`))
+      + vaultCardHtml(card)
+      + learnCardHtml(card)
+      + statsCardHtml(card)
+      + errorsCardHtml(card),
+    advanced: head("Advanced", "For tuning how Orbit works. The defaults are fine for most people.")
+      + card("Cheapest seller", "", `<div id="routing-box">${routingSettingsHtml()}</div>`)
+      + card("", "", row("Lab", "Charts of how many tokens Orbit saves you.", '<a class="btn sm" href="#/lab">Open the Lab</a>')),
+  };
+  const sectionLabel = SETTINGS_TABS.find(([id]) => id === tab)[1];
+  topbar(`<div class="crumbs"><span>Settings</span><span class="sep">/</span><span class="title">${sectionLabel}</span></div>`);
+  $("#view").innerHTML = `<div class="page s-page"><div class="s-title"><h1>Settings</h1><p>Your profile, how Orbit looks, and how it works.</p></div>
+    <div class="s-layout"><nav class="s-nav" aria-label="Settings sections">${SETTINGS_TABS.map(([id, label, ic]) => `<a href="#/settings/${id}" class="${id === tab ? "on" : ""}" ${id === tab ? 'aria-current="page"' : ""}>${icon(ic, 16)}<span>${label}</span></a>`).join("")}</nav>
+    <div class="s-body">${panes[tab]}</div></div></div>`;
+  const root = $("#view");
+  // Profile
+  let color = p.color || AVATAR_COLORS[0];
+  $$(".sw", root).forEach((b) => (b.onclick = () => { color = b.dataset.color; $$(".sw", root).forEach((x) => x.classList.toggle("on", x === b)); $(".s-profile .avatar", root).style.background = color; }));
+  const nameInput = $("#set-name", root);
+  if (nameInput) {
+    nameInput.oninput = () => { $(".s-profile .avatar", root).textContent = initials(nameInput.value); };
+    const save = async () => {
+      try { const prefs = await api("/api/prefs", { profile: { name: nameInput.value, color } }); profileCache = prefs.profile || {}; toast("Profile saved"); paintSidebarProfile(); SettingsView(r); }
+      catch (error) { fail(error); }
+    };
+    $("#set-profile-save", root).onclick = save;
+    nameInput.onkeydown = (e) => { if (e.key === "Enter") save(); };
+  }
+  // General
+  const nd = $("#set-nodash", root);
+  if (nd) { api("/api/memory").then((m) => { nd.checked = m.settings?.noEmDash !== false; }).catch(() => {}); nd.onchange = (e) => api("/api/memory/settings", { noEmDash: e.target.checked }).catch(fail); }
+  const rl = $("#set-relay", root);
+  if (rl) { api("/api/memory").then((m) => { rl.checked = m.settings?.relay !== false; }).catch(() => {}); rl.onchange = (e) => api("/api/memory/settings", { relay: e.target.checked }).then(() => toast(e.target.checked ? "Relay is on" : "Relay is off")).catch(fail); }
+  const rd = $("#set-reader", root);
+  if (rd) { api("/api/memory").then((m) => { rd.checked = m.settings?.localReader === true; }).catch(() => {}); rd.onchange = (e) => api("/api/memory/settings", { localReader: e.target.checked }).then(() => toast(e.target.checked ? "Local reader is on" : "Local reader is off")).catch(fail); }
+  const rc = $("#set-rich", root); if (rc) rc.onchange = (e) => store.set("richFormatting", e.target.checked);
+  const cm = $("#set-chat-model", root);
+  if (cm) cm.onclick = (e) => { const btn = e.currentTarget; pickLocalModel(btn, S.draft.localModel, (value) => { S.draft.localModel = value; store.set("localModel", value); btn.innerHTML = `${icon("cpu", 14)}${esc(modelShort(value))}`; }); };
+  const km = $("#set-code-model", root);
+  if (km) km.onclick = (e) => { const btn = e.currentTarget; pickModel(btn, S.draft.model, (value) => { S.draft.model = value; store.set("model", value); const shown = value || codeModel; btn.innerHTML = `${icon("cpu", 14)}${esc(shown ? modelLabel(shown) : "Choose")}`; }); };
+  const nt = $("#set-notify", root); if (nt) nt.onclick = async (e) => { if ("Notification" in window) { const r2 = await Notification.requestPermission(); e.target.textContent = r2 === "granted" ? "On ✓" : "Blocked by the browser"; } };
+  // Models and accounts
+  const provBox = $("#set-providers", root);
+  if (provBox) {
+    const repaint = () => {
+      if (!provBox.isConnected) return;
+      provBox.innerHTML = connectedListHtml(S.providers, S.providerStatus?.local);
+      wireConnectedList(provBox, repaint);
+      const n = S.providers.length, online = S.providers.reduce((sum, p) => sum + p.models, 0), here = S.providerStatus?.local?.models ?? localCount;
+      $("#set-prov-hint", root).textContent = n || here ? `${online} online model${online === 1 ? "" : "s"} and ${here} on this computer.` : "Nothing connected yet.";
+    };
+    repaint();
+    loadProviders().then(repaint);
+    let mounted = false;
+    $("#set-add-provider", root).onclick = () => {
+      const c = $("#set-connect-card", root);
+      c.classList.remove("hidden");
+      if (!mounted) { mounted = true; mountConnect($("#set-connect", root), { onAdded: () => { c.classList.add("hidden"); mounted = false; SettingsView(r); } }); }
+      c.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    if (r.sub === "add") $("#set-add-provider", root).click();
+    $("#set-welcome", root).onclick = () => openWelcome();
+  }
+  const us = $("#set-usage", root); if (us) us.onclick = () => $("#usage-widget > *")?.click();
+  if ($(".themes", root)) wireThemeCards($(".themes", root));
+  if ($("#routing-box", root)) wireRoutingSettings(root);
+  if (tab === "repos") wireReposPane(root, { route: r });
+  if (tab === "tools") wireToolsPane(root);
+  if (tab === "permissions") wirePermissionsPane(root);
+  if (tab === "agents") wireAgentsPane(root, { card, row });
+  paintVault(root);
+  paintLearn(root);
+  paintStats(root);
+  paintErrors(root);
+  if (tab === "profile") paintAccount(root, card);
+  $$("#set-storage button", root).forEach((b) => (b.onclick = () => { $$("#set-storage button", root).forEach((x) => x.classList.toggle("on", x === b)); S.settings.storage = b.dataset.k; store.set("storage", b.dataset.k); }));
+  return {};
+}
+
+// The little profile chip at the bottom of the sidebar opens your profile.
+function paintSidebarProfile() {
+  const btn = $("#btn-settings"); if (!btn) return;
+  const p = profileCache || {};
+  btn.innerHTML = p.name ? `${avatar(p, 20)}<span class="ellipsis">${esc(p.name)}</span>` : `${icon("settings", 16)}<span>Settings</span>`;
+  btn.title = p.name ? "Profile and settings (⌘,)" : "Settings (⌘,)";
+}
+loadProfile().then(paintSidebarProfile);
+window.addEventListener("orbit:profile", () => loadProfile().then(paintSidebarProfile));
+
+function palette() {
+  const overlay = document.createElement("div");
+  overlay.className = "overlay";
+  overlay.innerHTML = `<div class="modal palette"><input placeholder="Search chats, folders, tasks, or actions…"><div class="res"></div></div>`;
+  document.body.append(overlay);
+  const input = $("input", overlay), res = $(".res", overlay);
+  let index = 0, items = [];
+  const actions = [
+    { icon: icon("compose", 16), label: "New chat", run: () => newThread() },
+    { icon: icon("tasks", 16), label: "Work on a copy of a folder", run: () => newTaskDialog(S.draft.project) },
+    { icon: icon("folder", 16), label: "Add a project folder", run: () => addProjectDialog() },
+    { icon: icon("home", 16), label: "Go to Chat", run: () => (location.hash = "#/") },
+    { icon: icon("code", 16), label: "Go to Code", run: () => (location.hash = "#/code") },
+    { icon: icon("tasks", 16), label: "Sessions", run: () => (location.hash = "#/tasks") },
+    { icon: icon("agents", 16), label: "Agents overview", run: () => (location.hash = "#/agents") },
+    { icon: icon("agents", 16), label: "Agent teams", run: () => (location.hash = "#/agents/teams") },
+    { icon: icon("agents", 16), label: "Agent activity", run: () => (location.hash = "#/agents/activity") },
+    ...HERMES_NAV.flatMap(([, ids]) => ids).map((id) => HERMES_GROUPS.find((g) => g.id === id)).filter(Boolean)
+      .map((g) => ({ icon: icon(g.icon, 16), label: `Agent developer controls: ${g.name}`, run: () => (location.hash = `#/agents/manage/${g.id}`) })),
+    { icon: icon("key", 16), label: "Add a model or account", run: () => (location.hash = "#/settings/models/add") },
+    { icon: icon("branch", 16), label: "Clone a repository", run: () => cloneRepoDialog() },
+    { icon: icon("branch", 16), label: "Link GitHub, GitLab or another code host", run: () => (location.hash = "#/settings/repos/add") },
+    { icon: icon("user", 16), label: "Welcome tour", run: () => openWelcome() },
+    { icon: icon("settings", 16), label: "Settings", run: () => settingsDialog() },
+    ...SETTINGS_TABS.map(([id, label, ic]) => ({ icon: icon(ic, 16), label: `Settings: ${label}`, run: () => settingsDialog(id) })),
+    { icon: icon("lab", 16), label: "Lab (token efficiency)", run: () => (location.hash = "#/lab") },
+    ...THEMES.map((th) => ({ icon: icon("palette", 16), label: `Theme: ${th.name}`, run: () => applyTheme(th.id) })),
+  ];
+  const paint = () => {
+    const q = input.value.trim().toLowerCase();
+    const m = (s) => !q || String(s).toLowerCase().includes(q);
+    const groups = [
+      ["Actions", actions.filter((a) => m(a.label))],
+      ["Projects", S.data.projects.filter((p) => m(p.name + " " + p.path)).slice(0, 8).map((p) => ({ icon: kindIcon(p), label: p.name, detail: `${home(p.path)}${p.hidden ? " · hidden" : ""}`, run: async () => { if (p.hidden) { await api("/api/projects", { path: p.path, hidden: false }); refresh(); } location.hash = `#/p/${encodeURIComponent(p.path)}`; } }))],
+      ["Chats", S.data.threads.filter((t) => m(t.title + " " + (t.preview || ""))).slice(0, q ? 20 : 8).map((t) => ({ icon: icon("message", 16), label: t.title, detail: `${projectName(t.project)} · ${ago(t.mtime)}`, run: () => (location.hash = threadHref(t)) }))],
+      ["Tasks", S.data.tasks.filter((t) => m(t.prompt)).slice(0, 6).map((t) => ({ icon: icon("tasks", 16), label: t.prompt.split("\n")[0], detail: t.status, run: () => (location.hash = `#/task/${encodeURIComponent(t.id)}`) }))],
+    ].filter(([, list]) => list.length);
+    items = groups.flatMap(([, list]) => list);
+    index = Math.min(index, Math.max(0, items.length - 1));
+    let n = 0;
+    res.innerHTML = groups.map(([g, list]) => `<div class="grp">${g}</div>${list.map((it) => `<div class="it ${n === index ? "on" : ""}" data-i="${n++}"><span class="ic">${it.icon}</span><span class="ellipsis">${esc(it.label)}</span>${it.detail ? `<span class="d">${esc(it.detail)}</span>` : ""}</div>`).join("")}`).join("") || '<div class="empty">No matches.</div>';
+    $$(".it", res).forEach((el) => (el.onclick = () => pick(Number(el.dataset.i))));
+  };
+  const close = () => overlay.remove();
+  const pick = (i) => { const it = items[i]; close(); it?.run(); };
+  input.addEventListener("input", () => { index = 0; paint(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { index = (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % Math.max(1, items.length); paint(); $(".it.on", res)?.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+    if (e.key === "Enter") { e.preventDefault(); pick(index); }
+    if (e.key === "Escape") close();
+  });
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+  paint();
+  input.focus();
+}
+
+function newThread() {
+  if (S.section === "chat") {
+    S.draft.chatProject = null;
+    if (location.hash === "#/" || location.hash === "" || location.hash === "#") { S.view?.composer?.focus(); return; }
+    location.hash = "#/";
+    return;
+  }
+  if (S.section === "agents") {
+    S.draft.chatProject = null;
+    location.hash = "#/"; return;
+  }
+  if (S.draft.engine === "hermes") { S.draft.engine = "pi"; store.set("engine", "pi"); }
+  if (location.hash === "#/code") { route(); S.view?.composer?.focus(); return; }
+  const r = parseRoute();
+  if (r.name === "project") { S.view?.composer?.focus(); return; }
+  if (r.name === "thread" && S.thread) { S.draft.engine = S.thread.engine || "pi"; store.set("engine", S.draft.engine); }
+  if (r.name === "thread" && S.thread?.project) S.draft.project = S.thread.project === S.general ? null : S.thread.project;
+  location.hash = "#/code";
+}
+
+export { SettingsView, applyTheme, currentTheme, newThread, palette, profileName, settingsDialog, shortcutsDialog };
