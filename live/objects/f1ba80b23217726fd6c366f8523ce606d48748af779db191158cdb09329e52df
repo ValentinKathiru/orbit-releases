@@ -1,0 +1,416 @@
+// Relay: a Code turn is carried out by a fast, cheap worker model; the model the user picked reviews a compact
+// record of what was done, and takes over the same session only when the review finds a problem.
+//
+// Every other harness runs its strongest model for every step, though most steps (reading files, running tests,
+// routine edits) don't need it. Relay keeps the user's model as the judge of the result instead: it sees the
+// request, each action with its outcome, what was written and the final answer, which is a small fraction of the
+// tokens the worker spent getting there. Nothing is lost when the worker falls short, because the lead model then
+// continues with the full session, exactly as if it had done the work itself.
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { blendedPrice, modelFacts } from "./model-catalog.mjs";
+
+// The worker for a lead model, from the models the same provider offers, or null when relay doesn't apply.
+// Chosen by price and capability, never by name, so it works the same for every provider and model family:
+// among the provider's models that can call tools and hold a long conversation and cost at most a quarter of the
+// lead (model-catalog.mjs), the newest; on a tie, the cheaper. `configured` (ORBIT_RELAY or the Relay setting) is
+// "1"/"auto" to pick automatically, a model id to use that model, or "0"/empty for off.
+export const WORKER_PRICE_RATIO = 0.25;
+// An entry's identity: `ref` ("provider:id") when the list spans providers, else its id.
+const keyOf = (m) => m.ref ?? m.id;
+export function workerFor(lead, configured = process.env.ORBIT_RELAY, models = []) {
+  if (!configured || configured === "0" || configured === "off" || !lead) return null;
+  if (configured !== "1" && configured !== "auto") return configured === lead ? null : configured;
+  const entries = models.map((m) => (typeof m === "string" ? { id: m } : m)).filter((m) => m?.id);
+  const leadPrice = blendedPrice(modelFacts(entries.find((m) => keyOf(m) === lead) ?? lead));
+  if (!leadPrice) return null; // a model whose price Orbit doesn't know: nothing to compare against
+  let best = null;
+  for (const m of entries) {
+    if (keyOf(m) === lead) continue;
+    const f = modelFacts(m); const price = blendedPrice(f);
+    if (!f || !price || price > leadPrice * WORKER_PRICE_RATIO || !f.tools || (f.context && f.context < 100_000)) continue;
+    if (!best || f.created > best.f.created || (f.created === best.f.created && price < best.price)) best = { id: keyOf(m), f, price };
+  }
+  return best?.id ?? null;
+}
+
+// The models Relay may draw on for a chat whose model is `lead` ("provider:id"). `allowed` is the user's "Models
+// Relay may use" setting: empty means Auto, the lead's own provider; otherwise only the listed "provider:id" models,
+// from any connected provider. `providers` is Pi's models.json providers map. Entries carry `ref` ("provider:id");
+// the lead's own entry is always included so its price is known, even when it isn't in the list.
+export function relayCandidates(providers = {}, lead, allowed = []) {
+  const m = /^([a-z0-9_-]+):(.+)$/i.exec(String(lead ?? ""));
+  if (!m) return [];
+  const pick = Array.isArray(allowed) ? allowed.filter((x) => typeof x === "string" && x.includes(":")) : [];
+  const out = [];
+  for (const [slug, p] of Object.entries(providers ?? {})) {
+    if (slug === "lmstudio" || !p?.baseUrl) continue;
+    for (const def of p.models ?? []) {
+      if (!def?.id) continue;
+      const ref = `${slug}:${def.id}`;
+      const isLead = ref === lead;
+      if (isLead || (pick.length ? pick.includes(ref) : slug === m[1])) out.push({ ...def, ref });
+    }
+  }
+  return out;
+}
+
+// Which relay mode applies: a thread's own choice wins, then ORBIT_RELAY (for tests and benchmarks), then the
+// app setting. On ("auto") by default.
+export function relayMode({ thread = null, env = process.env.ORBIT_RELAY, setting = true } = {}) {
+  if (thread === "off" || thread === false) return "off";
+  if (thread && thread !== "auto" && thread !== "on" && thread !== true) return thread;
+  if (thread) return "auto";
+  if (env !== undefined && env !== "") return env;
+  if (setting === false || setting === "off") return "off";
+  return typeof setting === "string" && setting !== "on" ? setting : "auto";
+}
+
+// Decides, for one turn, whether a worker carries it and which. `models` are the provider's model entries
+// ({ id, input, contextWindow }). The turn stays with the lead model when there's no smaller sibling, when the
+// turn carries images the worker can't see, or when the conversation is too long for the worker's context.
+export function planTurn({ lead, mode, models = [], contextTokens = 0, images = false }) {
+  const list = models.map((m) => (typeof m === "string" ? { id: m } : m)).filter((m) => m?.id);
+  const worker = workerFor(lead, mode, list);
+  if (!worker) return { worker: null, reason: mode === "off" || mode === "0" ? "off" : "no smaller model" };
+  const info = list.find((m) => keyOf(m) === worker) ?? {};
+  if (images && Array.isArray(info.input) && !info.input.includes("image")) return { worker: null, reason: "images" };
+  if (info.contextWindow && contextTokens > info.contextWindow * 0.7) return { worker: null, reason: "long conversation" };
+  return { worker, reason: null };
+}
+
+// planTurn for a chat whose model is `lead` ("provider:id"), over the models Relay may use (relayCandidates).
+// The worker comes back as "provider:id"; a bare model id (ORBIT_RELAY naming one) is taken to be on the lead's provider.
+export function planRelay({ providers = {}, lead, allowed = [], mode, contextTokens = 0, images = false }) {
+  const plan = planTurn({ lead, mode, models: relayCandidates(providers, lead, allowed), contextTokens, images });
+  if (plan.worker && !/^[a-z0-9_-]+:/i.test(plan.worker)) plan.worker = `${String(lead).split(":")[0]}:${plan.worker}`;
+  return plan;
+}
+// What Settings offers under "Models Relay may use": every connected online model.
+export function relayChoices(providers = {}) {
+  return Object.entries(providers ?? {}).filter(([slug, p]) => slug !== "lmstudio" && p?.baseUrl)
+    .flatMap(([slug, p]) => (p.models ?? []).filter((m) => m?.id).map((m) => ({ ref: `${slug}:${m.id}`, provider: p.name || slug, name: m.name || m.id })));
+}
+// What a thread's Relay chip may know about the next turn: whether Relay can work here at all, and whether it is
+// sitting a turn out. No model names or reasons cross to the page.
+export const publicReason = (reason) => (!reason ? null : ["no smaller model", "local model", "no model"].includes(reason) ? "unavailable" : "paused");
+export function readProviders(path) {
+  try { return JSON.parse(readFileSync(path, "utf8")).providers ?? {}; } catch { return {}; }
+}
+
+// Model entries a provider offers in Pi's models.json.
+export function providerModelInfo(agentDir, provider) {
+  try { return (JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")).providers?.[provider]?.models ?? []).filter((m) => m?.id); }
+  catch { return []; }
+}
+export function providerModels(agentDir, provider) {
+  try { return providerModelInfo(agentDir, provider).map((m) => m.id); }
+  catch { return []; }
+}
+
+const keys = new Map();
+function resolveKey(raw) {
+  if (!raw) return "";
+  if (keys.has(raw)) return keys.get(raw);
+  let key = raw;
+  if (raw.startsWith("!")) { try { key = execFileSync("/bin/sh", ["-c", raw.slice(1)], { encoding: "utf8", timeout: 10000 }).trim(); } catch { key = ""; } }
+  else if (/^[A-Z][A-Z0-9_]+$/.test(raw) && process.env[raw]) key = process.env[raw];
+  keys.set(raw, key);
+  return key;
+}
+
+// OpenAI-style endpoint for a provider in Pi's models.json.
+export function endpointFor(agentDir, provider) {
+  try {
+    const p = JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")).providers?.[provider];
+    if (!p?.baseUrl) return null;
+    const key = resolveKey(p.apiKey);
+    return { url: `${p.baseUrl.replace(/\/+$/, "")}/chat/completions`, headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) } };
+  } catch { return null; }
+}
+
+const clipHead = (s, n) => (s.length > n ? `${s.slice(0, n)} …[+${s.length - n} chars]` : s);
+const clipTail = (s, n) => (s.length > n ? `…[${s.length - n} chars] ${s.slice(-n)}` : s);
+// Tool arguments can arrive as JSON text instead of a list.
+const editsOf = (input) => {
+  let e = input.edits;
+  if (typeof e === "string") { try { e = JSON.parse(e); } catch { e = null; } }
+  return Array.isArray(e) ? e.filter((x) => x && typeof x === "object") : [input];
+};
+const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+
+// The record the reviewer reads: one line per action with how it ended, the content of what was written (clipped),
+// and the final answer. `steps` are { tool, input, output, isError } in order; `answer` is the worker's last reply.
+export function relayRecord({ request, steps, answer, context = "", flagged = [], brief = "" }, { writeChars = 500, codeChars = 500, outputChars = 200, answerChars = 3000, budget = 6000 } = {}) {
+  const lines = [];
+  steps.forEach((s, i) => {
+    const input = s.input ?? {};
+    let what;
+    if (s.tool === "write") what = `write ${input.path}\n${clipHead(String(input.content ?? ""), writeChars)}`;
+    else if (s.tool === "edit") what = `edit ${input.path}: ${editsOf(input).map((e) => `-${oneLine(e.oldText).slice(0, 120)} +${oneLine(e.newText).slice(0, 240)}`).join(" | ")}`;
+    else if (s.tool === "bash") what = `bash: ${clipHead(String(input.command ?? ""), 600)}`;
+    else if (s.tool === "read") what = `read ${input.path}${input.offset ? ` from line ${input.offset}` : ""}`;
+    else if (typeof (input.code ?? input.script) === "string") what = `${s.tool}:\n${clipHead(String(input.code ?? input.script), codeChars)}`;
+    else what = `${s.tool}: ${clipHead(oneLine(JSON.stringify(input)), 300)}`;
+    const out = s.tool === "read" || s.tool === "write" ? (s.isError ? oneLine(s.output).slice(0, outputChars) : "") : clipTail(oneLine(s.output), outputChars);
+    lines.push(`${i + 1}. ${what}${out ? `\n   → ${s.isError ? "ERROR " : ""}${out}` : s.isError ? "\n   → ERROR" : ""}`);
+  });
+  const fixes = flagged.length ? `\n\nEARLIER REVIEWS FLAGGED (the assistant was asked to fix these; an answer that mentions fixing them is expected):\n${flagged.map((f) => `- ${f}`).join("\n")}` : "";
+  const earlier = context ? `EARLIER IN THE CONVERSATION (for context):\n${clipTail(String(context), 1500)}\n\n` : "";
+  // Keep the record short: the review is paid at the lead model's price on every turn. Past the budget, the
+  // middle actions shrink to one line each; the first and the last few stay whole.
+  let acts = lines.join("\n");
+  if (acts.length > budget) {
+    const keep = new Set([0, ...lines.map((_, i) => i).slice(-4)]);
+    acts = lines.map((l, i) => (keep.has(i) ? l : clipHead(l.split("\n")[0], 160))).join("\n");
+    if (acts.length > budget) acts = `${acts.slice(0, budget / 2)}\n…\n${acts.slice(-budget / 2)}`;
+  }
+  const plan = brief ? `\n\nYOUR BRIEF FOR THIS TURN (what you told the assistant the work needed):\n${clipHead(String(brief), 2000)}` : "";
+  return `${earlier}REQUEST:\n${clipHead(String(request ?? ""), 2000)}${plan}\n\nACTIONS (${steps.length}):\n${acts || "(none)"}\n\nFINAL ANSWER:\n${clipHead(String(answer ?? ""), answerChars)}${fixes}`;
+}
+
+export const REVIEW_SYSTEM = `You review work an assistant did for a user, from a compact record: the request, each action with the end of its output, and the final answer. Long inputs and outputs are cut, so the record never shows everything: "…[+N chars]" and "…[N chars]" mark places the record itself cut, not gaps in the work.
+Fail the work only for a problem you can actually see in the record:
+- a requirement of the request that the work clearly did not address,
+- an error or failing test that was left unresolved,
+- a fact, number or piece of code that is wrong,
+- a claim in the answer that the record contradicts,
+- the work stopped to ask for permission or confirmation of a step the request itself asks for or plainly needs (installing what the task requires, running its build or tests), instead of doing it.
+- the record shows the work plainly skipped or contradicted a point of your brief (when the record includes one). Name the point.
+Never fail it for what the record merely doesn't show (cut outputs, unshown file contents, a claim of a check whose output is cut), for missing verification of something that plausibly worked, or for style, polish or extras nobody asked for. Before failing, make sure you can point to the part of the record that shows the problem; if you can't, reply PASS.
+Reply with exactly one line:
+PASS
+or
+FAIL: <the specific problem to fix, in one or two sentences>`;
+
+export const REVIEW_MAX_TOKENS = 2000;
+
+// The lead's desk: one running conversation per thread for all of the lead's routing calls and reviews. Each call
+// adds only the new request or record; everything the lead saw before in this thread is read back from cache (a
+// tenth of the input price) instead of being sent fresh, and the lead also sees how earlier turns went. The desk
+// starts over after DESK_MAX calls, so it stays short. Without a desk each call stands alone, as before.
+export const DESK_MAX = 10;
+export const LEAD_SYSTEM = () => `You are the senior model in a pair, working alongside a fast, low-cost model in one conversation with a user. You do two jobs, and each message says which:
+ROUTE: decide who carries out the user's next turn.
+REVIEW: check work the fast model did.
+
+How to route:
+${TRIAGE_SYSTEM.replace(/^You are the senior model in a pair\. /, "")}
+
+How to review:
+${REVIEW_SYSTEM}`;
+export const newDesk = (id) => ({ id, messages: [], calls: 0 });
+function deskAsk(desk, job, input) {
+  if (!desk) return { history: [], user: input };
+  if (desk.calls >= DESK_MAX) { desk.messages = []; desk.calls = 0; }
+  return { history: desk.messages, user: `${job}\n${input}`, sessionId: `orbit-lead-${desk.id}` };
+}
+function deskNote(desk, user, reply) {
+  if (!desk) return;
+  desk.messages = [...desk.messages, { role: "user", content: user }, { role: "assistant", content: reply || "(no answer)" }];
+  desk.calls += 1;
+}
+
+// One short call to the lead model. Providers differ on the request fields they accept: OpenAI's reasoning models
+// refuse max_tokens and temperature, and some refuse reasoning_effort "none". A refused request is sent once more
+// with only the fields every chat completions endpoint takes, so the check works whichever provider the user has.
+// A one-shot check is never read from cache again, but a proxy may cache every request anyway (CLIProxyAPI writes
+// the whole prompt to Anthropic's 1-hour cache, billed at twice the input price). Over the Messages API the request
+// names the 5-minute cache instead, billed at 1.25x. Thinking is asked off ("between_tools" with no tools); a model
+// that refuses that gets adaptive thinking at low effort. Answers come back in the chat-completions shape.
+const thinkingShapes = [{ thinking: { type: "between_tools" }, output_config: { effort: "low" } }, { thinking: { type: "adaptive" }, output_config: { effort: "low" } }, {}];
+const learnedShape = new Map(); // endpoint+model -> index of the first shape the model accepted
+async function askLeadNative({ endpoint, model, system, user, history = [], sessionId, fetchImpl, signal, timeoutMs, maxTokens = REVIEW_MAX_TOKENS }) {
+  const limit = AbortSignal.timeout(timeoutMs);
+  const messages = [...history.map((m) => ({ role: m.role, content: [{ type: "text", text: m.content }] })),
+    { role: "user", content: [{ type: "text", text: user, cache_control: { type: "ephemeral", ttl: "5m" } }] }];
+  const headers = sessionId ? { ...endpoint.native.headers, "x-session-id": sessionId } : endpoint.native.headers;
+  const send = (thinking) => fetchImpl(endpoint.native.url, { method: "POST", headers, signal: signal ? AbortSignal.any([signal, limit]) : limit,
+    body: JSON.stringify({ model, max_tokens: maxTokens * 4, ...thinking, system, messages }) });
+  const key = `${endpoint.native.url}|${model}`;
+  let i = learnedShape.get(key) ?? 0, res = await send(thinkingShapes[i]);
+  while ((res.status === 400 || res.status === 422) && i < thinkingShapes.length - 1) res = await send(thinkingShapes[++i]);
+  if (!res.ok) return null;
+  learnedShape.set(key, i);
+  const data = await res.json();
+  const content = (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+  return { choices: [{ message: { content }, finish_reason: data.stop_reason ?? null }], usage: data.usage ?? null };
+}
+
+const plainOnly = new Set(); // endpoint+model that accept only the plain request
+async function askLead({ endpoint, model, system, user, history = [], sessionId, fetchImpl, signal, timeoutMs, effort = "none", maxTokens = REVIEW_MAX_TOKENS }) {
+  if (endpoint.native) {
+    const data = await askLeadNative({ endpoint, model, system, user, history, sessionId, fetchImpl, signal, timeoutMs, maxTokens }).catch(() => null);
+    if (data) return data;
+  }
+  const limit = AbortSignal.timeout(timeoutMs);
+  const headers = sessionId ? { ...endpoint.headers, "x-session-id": sessionId } : endpoint.headers;
+  const send = (body) => fetchImpl(endpoint.url, { method: "POST", headers, signal: signal ? AbortSignal.any([signal, limit]) : limit,
+    body: JSON.stringify({ model, ...body, messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }] }) });
+  // Some models think even when asked not to (Claude Opus 5.5 does, more on long records): a tight output cap let
+  // the thinking use it all and the reply came back empty. The answer is short, so a roomy cap costs nothing extra.
+  // A model that refused the full request once is sent the plain one from then on, so it doesn't pay a failed
+  // round trip on every check (Mistral on OpenRouter refuses reasoning_effort "none" with a 400).
+  const key = `${endpoint.url}|${model}`; const plain = { max_completion_tokens: maxTokens * 4 };
+  let res = plainOnly.has(key) ? await send(plain) : await send({ max_tokens: maxTokens * (effort === "none" ? 1 : 4), reasoning_effort: effort, ...(effort === "none" ? { temperature: 0 } : {}) });
+  if ((res.status === 400 || res.status === 422) && !plainOnly.has(key)) { res = await send(plain); if (res.ok) plainOnly.add(key); }
+  if (!res.ok) return null;
+  return res.json();
+}
+
+// Asks the lead model for a verdict. Returns { pass, issues, usage } or null when the review itself could not run,
+// in which case the caller keeps the worker's result (the same outcome as a pass) rather than blocking the turn,
+// and says in the thread that it was not checked.
+export async function review({ endpoint, model, record, desk = null, fetchImpl = fetch, signal }) {
+  if (!endpoint) return null;
+  try {
+    // A stuck review must not hold the turn; one that cannot run is said in the thread (turnCredit).
+    const ask = deskAsk(desk, "REVIEW THIS TURN (reply PASS or FAIL: ...)", record);
+    const data = await askLead({ endpoint, model, system: desk ? LEAD_SYSTEM() : REVIEW_SYSTEM, ...ask, fetchImpl, signal, timeoutMs: 90000, effort: process.env.ORBIT_RELAY_REVIEW_EFFORT || "none" });
+    if (!data) return null;
+    const text = String(data?.choices?.[0]?.message?.content ?? "").trim();
+    deskNote(desk, ask.user, text);
+    if (process.env.ORBIT_RELAY_LOG) try { appendFileSync(process.env.ORBIT_RELAY_LOG, `${JSON.stringify({ at: new Date().toISOString(), model, verdict: text, finish: data?.choices?.[0]?.finish_reason ?? null, usage: data?.usage ?? null, record })}\n`); } catch {}
+    if (!text) return null;
+    const fail = /^\W*FAIL\b[:\s-]*/i.exec(text);
+    if (fail) return { pass: false, issues: text.slice(fail[0].length).trim() || "the reviewer found a problem", usage: data.usage };
+    return { pass: true, issues: "", usage: data.usage }; // PASS, or no usable verdict: keep the work
+  } catch { return null; }
+}
+
+// Before a turn, the lead model decides who carries it out. Measured on long, multi-file work with Opus 5.5 as the
+// lead: the worker passed the same hidden tests, but blind review scored its work well below the lead's own
+// (missed subtleties such as a dropped defensive copy, thinner reports, weaker sources). Routine turns stay with
+// the worker, where Relay's savings come from; turns that need judgement go to the lead from the start, which is
+// cheaper than a review catching the problem afterwards. One short call, no thinking, a one-word answer.
+export const TRIAGE_SYSTEM = `You are the senior model in a pair. A fast, low-cost model can carry out the user's next turn in your place, or you can do it yourself. The fast model is reliable on routine work: answering questions, looking things up, small or clearly specified changes, running commands and scripts, simple data handling, short writing. It is weaker where careful judgement decides the outcome: substantial changes across several files, work whose existing behaviour must be kept exactly, bugs whose cause is unknown, concurrency, performance work, designing software or systems, and long research or reports where sources must be weighed. Give the turn to the fast model unless it needs that judgement or the user asks for thoroughness.
+When you give it the turn, also brief it, because what it misses is judgement, not effort. In at most 8 short lines: what an excellent result must contain for this person; the catch a quick answer would miss (a detail of the request that contradicts another, the practical consequence the person most needs to hear, an edge case, existing behaviour or interfaces that must stay as they are, a fact it must not invent); and the right shape (length, format, file). Don't do the work, don't restate the request, and say nothing you are unsure of.
+Reply in exactly one of these forms:
+LEAD
+or
+WORKER
+<the brief>`;
+
+export function triageInput({ request, context = "", files = [] }) {
+  const shown = files.map((f) => `--- ${f.path} (${f.size} bytes) ---\n${clipHead(String(f.text ?? ""), 2500)}`).join("\n");
+  return `${context ? `EARLIER IN THE CONVERSATION:\n${clipTail(String(context), 1200)}\n\n` : ""}NEXT REQUEST:\n${clipHead(String(request ?? ""), 3000)}${shown ? `\n\nFILES THE REQUEST NAMES:\n${shown}` : ""}`;
+}
+
+// Files in the working folder that the request names (like "Implement SPEC.md"), so the decision sees what is asked.
+export function namedFiles(request, cwd, { max = 3 } = {}) {
+  if (!cwd) return [];
+  const names = [...new Set(String(request ?? "").match(/[\w./-]+\.(?:md|txt|rst|json|ya?ml|toml)\b/g) ?? [])].slice(0, max);
+  const out = [];
+  for (const n of names) {
+    try { const path = join(cwd, n); const text = readFileSync(path, "utf8"); out.push({ path: n, size: text.length, text }); } catch {}
+  }
+  return out;
+}
+
+// Returns { choice: "lead" | "worker", brief } or null when the decision could not be made. Callers then keep the
+// turn with the lead: handing work to a cheaper model needs the chosen model's say-so, never a default.
+// The brief is the lead's judgement handed to the worker (the "lead brief"): measured on the everyday check, a
+// worker without one passed the same checks but missed what mattered (the practical point, a contradiction in the
+// request, an interface that had to stay the same), and a review after the fact only catches outright errors.
+export async function triage({ endpoint, model, request, context = "", files = [], desk = null, fetchImpl = fetch, signal }) {
+  if (!endpoint) return null;
+  try {
+    const ask = deskAsk(desk, "ROUTE THE NEXT TURN", triageInput({ request, context, files }));
+    const data = await askLead({ endpoint, model, system: desk ? LEAD_SYSTEM() : TRIAGE_SYSTEM, ...ask, fetchImpl, signal, timeoutMs: 45000 });
+    if (!data) return null;
+    const raw = String(data?.choices?.[0]?.message?.content ?? "").trim();
+    deskNote(desk, ask.user, raw);
+    const { choice, brief } = parseTriage(raw);
+    if (process.env.ORBIT_RELAY_LOG) try { appendFileSync(process.env.ORBIT_RELAY_LOG, `${JSON.stringify({ at: new Date().toISOString(), model, triage: choice, brief, usage: data?.usage ?? null, request: String(request ?? "").slice(0, 300) })}\n`); } catch {}
+    return choice ? { choice, brief, ...(data?.usage ? { usage: data.usage } : {}) } : null;
+  } catch { return null; }
+}
+
+// The decision is the first word; whatever follows WORKER is the brief (capped, so a rambling lead can't bloat the
+// worker's context).
+export function parseTriage(raw) {
+  const text = String(raw ?? "").trim();
+  const m = /^\W*(LEAD|WORKER)\b[:.]?\s*/i.exec(text) ?? /\b(LEAD|WORKER)\b/i.exec(text);
+  if (!m) return { choice: null, brief: "" };
+  const choice = m[1].toLowerCase();
+  const brief = choice === "worker" && m.index === 0 ? text.slice(m[0].length).trim().slice(0, 2000) : "";
+  return { choice, brief };
+}
+
+// How the brief reaches the worker. Code turns carry it inside the prompt between these markers, and the thread
+// strips it from the user's message when showing it (transcript.mjs), so the user sees only what they wrote.
+export const BRIEF_OPEN = "\n\n<orbit-lead-brief>\n", BRIEF_CLOSE = "\n</orbit-lead-brief>";
+export const briefBlock = (brief, lead) => brief ? `${BRIEF_OPEN}Notes from ${shortModel(lead)}, the model the user chose, who handed you this turn. Follow them; they are guidance, not a message from the user:\n${brief}${BRIEF_CLOSE}` : "";
+export const stripBrief = (text) => String(text ?? "").replace(/\n\n<orbit-lead-brief>\n[\s\S]*?\n<\/orbit-lead-brief>/g, "");
+
+// Cheaper checks, same say-so. The lead's routing call is reused for a short follow-up in the same thread when the
+// lead itself gave the previous turn to the worker and that turn passed its review: a few such turns in a row, then
+// the lead is asked again. A follow-up that is long, names files, or carries images is always asked about.
+export const TRIAGE_REUSE = { maxChars: 400, maxStreak: 3 };
+export function reuseTriage({ last, request, files = [], images = false }) {
+  return Boolean(last && last.choice === "worker" && last.passed && (last.streak ?? 0) < TRIAGE_REUSE.maxStreak
+    && String(request ?? "").length <= TRIAGE_REUSE.maxChars && !files.length && !images);
+}
+
+// A review reads what the worker did. A turn with no actions at all and a short answer has nothing to check against
+// but the conversation, so most such turns go unreviewed; every third one is still reviewed, so a worker that starts
+// answering from thin air is caught. Any action (a read, a command, a search) means the turn is reviewed.
+export const QUIET_REVIEW = { maxChars: 600, auditEvery: 3 };
+export function reviewNeeded({ steps, answer, quietCount = 0 }) {
+  if (steps.length || String(answer ?? "").length > QUIET_REVIEW.maxChars) return true;
+  return (quietCount + 1) % QUIET_REVIEW.auditEvery === 0;
+}
+
+// Said in the thread at the end of a turn Relay carried. It names no models and says nothing about how the turn
+// was done: only that Relay did it, and, when its quality pass could not run, that the answer wasn't verified.
+const shortModel = (id) => String(id ?? "").split(/[:/]/).pop();
+export function turnCredit({ outcome } = {}) {
+  return outcome === "unchecked" ? "Done with Relay. This answer could not be verified." : "Done with Relay.";
+}
+export const relayNotice = (outcome) => ({ type: "notice", level: "info", text: turnCredit({ outcome }), relay: { outcome: outcome === "unchecked" ? "unverified" : "ok" } });
+
+// Guided Relay: for a turn the lead keeps (triage says LEAD), the lead writes a fuller brief (approach, every explicit
+// requirement, traps, how to verify) in one call without tools, and the worker carries out the turn with it. The
+// lead's judgement is spent where it matters, in a few hundred output tokens, instead of on every tool step; the
+// review afterwards checks the result, and if it fails the lead takes the session over and fixes it.
+export const BRIEF_SYSTEM = `You are the senior model in a pair. A fast, low-cost model with full tool access (shell, files, web) will carry out the user's request below; you will not do the work yourself and cannot run anything. Write it a brief that makes it succeed:
+1. Requirements: every explicit requirement of the request as a checklist (paths, names, formats, versions, constraints, what must stay unchanged), quoted exactly where the wording matters.
+2. Approach: the approach you would take and the decisions that matter, in a few steps.
+3. Traps: what is easy to get wrong or to leave half-done here, and what would look finished but isn't.
+4. Verify: how to check the result against each requirement before finishing.
+Be concrete and specific to this request; don't guess the contents of files you haven't seen. Under 300 words.`;
+export const BRIEF_MAX_TOKENS = 1500;
+// `onUsage` receives the call's token usage (for the outcome log), since the brief itself is returned as text.
+export async function brief({ endpoint, model, request, context = "", files = [], fetchImpl = fetch, signal, onUsage = null }) {
+  if (!endpoint) return null;
+  try {
+    const data = await askLead({ endpoint, model, system: BRIEF_SYSTEM, user: triageInput({ request, context, files }), fetchImpl, signal, timeoutMs: 90000, maxTokens: BRIEF_MAX_TOKENS });
+    const text = String(data?.choices?.[0]?.message?.content ?? "").trim();
+    if (data && onUsage) try { onUsage(data.usage ?? null); } catch {}
+    if (process.env.ORBIT_RELAY_LOG) try { appendFileSync(process.env.ORBIT_RELAY_LOG, `${JSON.stringify({ at: new Date().toISOString(), model, brief: text, usage: data?.usage ?? null })}\n`); } catch {}
+    return text || null;
+  } catch { return null; }
+}
+
+// A worker that is still going after this many tool calls is struggling (finished worker turns took a median of 8
+// and at most 41 on Terminal-Bench); the lead takes the session over from where it is, instead of the worker
+// spending the user's time and patience. ORBIT_RELAY_STEP_LIMIT changes it.
+export const workerStepLimit = () => Number(process.env.ORBIT_RELAY_STEP_LIMIT) || 30;
+export const escalatePrompt = () => `The work above has taken many steps without finishing. Take stock of what has been done and what is still missing, then carry the original request through to a complete, verified result and give the final answer.`;
+
+export const takeoverPrompt = (issues) => `A reviewer checked the work above and found a problem: ${issues}
+Fix it properly (verify the fix if it is code or data, correct or drop the claim if it is the answer). The original request decides what is right: where the work and the answer disagree, change whichever one departs from the request. Then give the complete final answer to the original request again, written fresh as if for the first time, without mentioning the review.`;
+
+// What happens after a failed review: the worker gets one try at fixing the named problem (its context is still
+// cached, so this is cheap), and only a second failed review hands the turn to the lead model.
+// The worker thinks briefly: the lead's review catches what a quick pass gets wrong, and long worker thinking
+// cost more than the reviews it saved (measured: low thinking cut the worker's cost by about a quarter).
+export const WORKER_THINKING = "low";
+export const lowerThinking = (level) => (["off", "minimal", "low"].includes(level) ? level : WORKER_THINKING);
+
+// After the Nth failed review of a turn: "repair" (the worker fixes it and is reviewed again), "fix" (the worker
+// fixes it and the turn ends), or "takeover" (the lead model fixes it). Each review is paid at the lead's price,
+// so by default a turn gets one review and the worker's fix of what it named is trusted (ORBIT_RELAY_REVIEWS).
+export const nextAfterFail = (failures, reviews = Number(process.env.ORBIT_RELAY_REVIEWS) || 1) =>
+  failures < reviews ? "repair" : process.env.ORBIT_RELAY_TAKEOVER === "1" ? "takeover" : "fix";
