@@ -1,0 +1,41 @@
+// Announcements from Orbit's team, shown as a banner at the top of the window within about a minute of being sent
+// (server: /api/notices → account service /v1/notices). Each can be closed; a closed one stays closed. Critical ones
+// come back after a reload so a known-bad version can't be missed.
+import { esc, store } from "./util.js";
+import { icon } from "./icons.js";
+
+const EVERY = 60_000;
+let box = null;
+const closed = () => new Set(store.get("closedNotices") ?? []);
+
+function paint(list) {
+  const shut = closed();
+  const show = list.filter((n) => !shut.has(n.id));
+  if (!show.length) { box?.remove(); box = null; return; }
+  if (!box) { box = document.createElement("div"); box.className = "anns"; box.setAttribute("role", "status"); document.body.append(box); }
+  box.innerHTML = show.slice(0, 3).map((n) => `<div class="ann ${esc(n.level || "info")}" data-id="${esc(n.id)}">
+      ${icon(n.level === "info" ? "info" : "alert", 15)}<span class="ann-text">${esc(n.text)}</span>
+      ${n.link ? `<a class="btn sm" href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.linkText || "Learn more")}</a>` : ""}
+      <button class="ann-x" title="Close" aria-label="Close">${icon("x", 14)}</button></div>`).join("");
+  box.querySelectorAll(".ann-x").forEach((b) => (b.onclick = () => {
+    const n = b.closest(".ann"), id = n.dataset.id, level = n.classList.contains("critical");
+    if (!level) store.set("closedNotices", [...closed(), id].slice(-50));
+    n.remove();
+    if (!box.children.length) { box.remove(); box = null; }
+  }));
+}
+
+async function check() {
+  try {
+    const r = await fetch("/api/notices", { headers: { accept: "application/json" } });
+    if (r.ok) paint((await r.json()).notices ?? []);
+  } catch { /* offline: try again next time */ }
+}
+
+function startNotices() {
+  check();
+  setInterval(check, EVERY);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+}
+
+export { startNotices };

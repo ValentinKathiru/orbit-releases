@@ -1,0 +1,44 @@
+// Announcements from Orbit's team (an outage, a bad version, news), shown in the app within about a minute.
+// The account service lists them at GET /v1/notices; this asks at most once every 45 seconds and keeps only the
+// ones meant for this app's version and platform. Nothing about the person is sent.
+const EVERY = 45_000;
+
+// "0.11.1" vs "0.11.0": -1, 0 or 1.
+export function compareVersions(a, b) {
+  const pa = String(a).split(/[.-]/).map((x) => Number(x) || 0), pb = String(b).split(/[.-]/).map((x) => Number(x) || 0);
+  for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) < (pb[i] ?? 0) ? -1 : 1;
+  return 0;
+}
+// versions: null (all), "0.11.0" (exactly), "<0.11.1", "<=0.11.0", ">=0.12.0", ">0.11.0".
+export function versionMatches(rule, version) {
+  if (!rule) return true;
+  if (!version) return false; // a version-specific notice never shows on a build that doesn't know its version
+  const m = /^(<=|>=|<|>|=)?\s*(\d+(?:\.\d+){0,2})$/.exec(String(rule).trim());
+  if (!m) return false;
+  const c = compareVersions(version, m[2]);
+  return { "<": c < 0, "<=": c <= 0, ">": c > 0, ">=": c >= 0, "=": c === 0 }[m[1] || "="];
+}
+export function platformName(platform = process.platform, desktop = process.env.ORBIT_DESKTOP) {
+  if (!desktop) return "web";
+  return platform === "darwin" ? "mac" : platform === "win32" ? "windows" : "linux";
+}
+
+export function createNotices({ url, version = process.env.ORBIT_SHELL_VERSION || null, platform = platformName(), fetchImpl = fetch, now = () => Date.now() } = {}) {
+  let cache = { at: 0, notices: [] }, pending = null;
+  const keep = (list) => (Array.isArray(list) ? list : []).filter((n) => n && typeof n.text === "string"
+    && versionMatches(n.versions, version) && (!n.platforms?.length || n.platforms.includes(platform)));
+  return async function notices() {
+    if (!url) return { notices: [] };
+    if (now() - cache.at < EVERY) return { notices: cache.notices };
+    pending ??= (async () => {
+      try {
+        const r = await fetchImpl(`${url}/v1/notices`, { signal: AbortSignal.timeout(8000) });
+        if (r.ok) cache = { at: now(), notices: keep((await r.json()).notices) };
+        else cache = { ...cache, at: now() }; // an older service without notices: ask again later
+      } catch { cache = { ...cache, at: now() - EVERY / 2 }; } // offline: keep what we had, retry sooner
+      finally { pending = null; }
+    })();
+    await pending;
+    return { notices: cache.notices };
+  };
+}
