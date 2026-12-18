@@ -1,0 +1,186 @@
+// Global UI state (S), polling the server, models and engines, model names.
+import { $, api, store } from "./util.js";
+import { icon } from "./icons.js";
+import { renderSidebar } from "./sidebar.js";
+
+// ================= state =================
+const S = {
+  data: { projects: [], threads: [], tasks: [] }, home: "", general: "", defaultModel: null,
+  models: [], skills: [], providers: [], engines: [{ id: "local", name: "Local", available: true }, { id: "pi", name: "Pi", available: true }], engineError: null, hermes: null, hermesEventSeq: 0,
+  section: store.get("section", "chat"), localDefault: null, chatProjects: [],
+  route: null, view: null, thread: null,
+  expanded: new Set(store.get("expanded", [])),
+  inspectorOpen: store.get("inspector", true), inspectorTab: store.get("inspectorTab", "session"),
+  openGroups: new Set(), closedGroups: new Set(), openTurns: new Set(), closedTurns: new Set(),
+  draft: { project: store.get("draftProject", null), model: store.get("model", null), thinking: store.get("thinking", null),
+    engine: store.get("engine", "pi"), hermes: store.get("hermesModel", { provider: "", model: "", thinking: null }), mode: "chat",
+    localModel: store.get("localModel", null), localThinking: store.get("localThinking", null), localContext: store.get("localContext", null), chatProject: null },
+  settings: { storage: store.get("storage", "lab") },
+  lastData: "",
+};
+
+function showUpdateBar() {
+  if ($("#update-bar")) return;
+  const bar = document.createElement("div");
+  bar.id = "update-bar"; bar.className = "update-bar"; bar.setAttribute("role", "status");
+  bar.innerHTML = `${icon("refresh", 15)}<span>Orbit was updated.</span><button class="btn sm primary" id="update-reload">Reload</button><button class="icon-btn" id="update-later" title="Later">${icon("x", 14)}</button>`;
+  document.body.append(bar);
+  $("#update-reload", bar).onclick = () => location.reload();
+  $("#update-later", bar).onclick = () => bar.remove();
+}
+// The server is older than Orbit's code on disk (or predates this check): new features need a restart.
+function showRestartBar() {
+  if ($("#restart-bar") || S.restartDismissed) return;
+  const bar = document.createElement("div");
+  bar.id = "restart-bar"; bar.className = "update-bar"; bar.setAttribute("role", "status");
+  bar.innerHTML = `${icon("refresh", 15)}<span>Orbit was updated. Quit Orbit (⌘Q) and open it again to finish.</span><button class="icon-btn" id="restart-later" title="Later">${icon("x", 14)}</button>`;
+  document.body.append(bar);
+  $("#restart-later", bar).onclick = () => { S.restartDismissed = true; bar.remove(); };
+}
+async function refresh() {
+  try {
+    const data = await api("/api/overview");
+    const signature = JSON.stringify(data);
+    S.home = data.home; S.general = data.generalWorkspace; S.defaultModel = data.defaultModel;
+    // Orbit's files changed since this window loaded: offer a reload so the window isn't running old code.
+    if (data.build) { S.build ??= data.build; if (data.build !== S.build) showUpdateBar(); }
+    if (data.restartNeeded !== false) showRestartBar(); else $("#restart-bar")?.remove();
+    if (signature === S.lastData) return;
+    S.lastData = signature;
+    S.data = data;
+    renderSidebar();
+    S.view?.update?.();
+    updateBadge();
+  } catch (error) { /* server restarting; next tick retries */ }
+}
+function updateBadge() {
+  const approvals = S.data.threads.reduce((n, t) => n + (t.pendingApprovals || 0), 0);
+  const review = S.data.tasks.filter((t) => t.status === "review" && !t.archived).length;
+  const runningTasks = S.data.tasks.filter((t) => t.status === "running").length;
+  // Threads running outside this page (terminal sessions) count too, so the indicator reflects real work.
+  const runningThreads = S.data.threads.filter((t) => threadStatus(t) === "working").length;
+  const running = runningTasks + runningThreads;
+  const n = approvals + review + (S.router?.alerts?.length ?? 0);
+  document.title = n ? `(${n}) Orbit` : running ? `● Orbit` : "Orbit";
+  const el = $("#nav-tasks");
+  // The Tasks badge counts background tasks only; running chats/threads show their own dot in the list.
+  el.textContent = review ? review : runningTasks ? `${runningTasks} running` : "";
+  el.className = `count ${review ? "hot" : ""}`;
+  el.title = review ? `${review} task${review === 1 ? "" : "s"} waiting for your review` : runningTasks ? "Sessions running" : "";
+}
+const projectOf = (path) => S.data.projects.find((p) => p.path === path);
+const projectName = (path) => (path === S.general ? "No folder" : projectOf(path)?.name ?? (path ? path.split("/").filter(Boolean).pop() : "No folder"));
+const kindOf = (p) => (p?.kind === "business" || p?.kind === "workspace" ? "business" : "engineering");
+const kindIcon = (p, size = 16) => icon(kindOf(p) === "business" ? "briefcase" : "code", size);
+function threadStatus(t) {
+  if (t.pendingApprovals) return "attention";
+  if (t.status === "working" || t.status === "starting" || t.status === "running") return "working";
+  // A process that is alive but waiting for you (UI "ready", or an idle terminal session) is open, not running.
+  if (t.status === "ready" || t.status === "idle") return "idle";
+  return "saved";
+}
+const threadHref = (t) => (t.file ? `#/t/${encodeURIComponent(t.file)}` : `#/l/${t.liveId}`);
+
+async function loadModels() {
+  try {
+    const { models, defaultModel, localDefault } = await api("/api/models");
+    S.models = models; S.defaultModel = defaultModel; S.localDefault = localDefault ?? null;
+    S.view?.composer?.paint?.();
+  } catch { /* models are optional */ }
+  try { S.skills = await api("/api/skills"); } catch { /* optional */ }
+  await loadProviders();
+}
+// Connected accounts and endpoints (Settings > Models and accounts), for naming model groups.
+async function loadProviders() {
+  try { const r = await api("/api/providers"); S.providers = r.providers ?? []; S.providerStatus = r; } catch { /* older server */ }
+  return S.providerStatus ?? null;
+}
+const PROVIDER_FALLBACK = { openrouter: "OpenRouter", anthropic: "Anthropic", openai: "OpenAI", google: "Google" };
+const providerLabel = (slug) => S.providers.find((p) => p.slug === slug)?.label ?? PROVIDER_FALLBACK[slug] ?? slug;
+
+async function loadEngines() {
+  try {
+    const { engines } = await api("/api/engines");
+    if (!Array.isArray(engines)) throw new Error("Engine availability could not be read.");
+    S.engines = engines; S.engineError = null;
+  } catch (error) { S.engineError = error.message; }
+  S.view?.composer?.paint?.();
+}
+// What each engine is called in the app. The internal names (Local, Pi, the agent) stay out of sight.
+const ENGINE_NAMES = { local: "Chat assistant", pi: "Coding agent", hermes: "Agent" };
+const engineName = (engine) => ENGINE_NAMES[engine] || S.engines.find((e) => e.id === engine)?.name || engine;
+const engineAvailability = (engine) => S.engines.find((e) => e.id === engine) || { id: engine, available: false, reason: S.engineError || "Engine is not configured." };
+// People-friendly names for the local models (file names like "rvn-q4_k_m-mtp.gguf" mean nothing to a reader).
+const FRIENDLY_MODELS = [
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*mtp/i, "Qwen 27B Uncensored"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*multilingual/i, "Qwen 27B Uncensored (no speed-up)"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor)/i, "Qwen 27B Uncensored (older copy)"],
+  [/qwen\/qwen3\.8-27b|^qwen3\.8-27b$/i, "Qwen 27B (standard)"],
+];
+// "claude-opus-4-5-20251101" -> { family: "opus", name: "Claude Opus 4.5", version: [4, 5] }. Not a Claude id -> null.
+function claudeInfo(id) {
+  const last = String(id || "").split(/[/:]/).pop();
+  let m = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[-.](\d))?(?:-\d{8})?$/i.exec(last), family, major, minor;
+  if (m) [family, major, minor] = [m[1], m[2], m[3]];
+  else if ((m = /^claude-(\d+)-(\d)-(fable|opus|sonnet|haiku)(?:-\d{8})?$/i.exec(last))) [family, major, minor] = [m[3], m[1], m[2]];
+  else return null;
+  family = family.toLowerCase(); major = Number(major); minor = minor === undefined ? 0 : Number(minor);
+  return { family, version: [major, minor], name: `Claude ${family[0].toUpperCase()}${family.slice(1)} ${minor ? `${major}.${minor}` : major}` };
+}
+const CLAUDE_NOTES = { fable: "Most capable, for the hardest work", opus: "Top quality for long, complex tasks", sonnet: "Balanced speed and quality", haiku: "Fastest, and lightest on your limits" };
+// Readable name for a local model file: "qwen3.5-9b-gguf/Qwen3.5-9B-Q4_K_M.gguf" -> "Qwen 3.5 9B".
+function localName(id) {
+  const file = String(id || "").split("/").pop().replace(/\.gguf$/i, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "");
+  const m = /^([a-z]+)[-_ ]?(\d+(?:\.\d+)?)[-_ ](\d+(?:\.\d+)?)b\b(.*)$/i.exec(file);
+  if (!m) return file;
+  const brand = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+  const rest = m[4].replace(/[-_]+/g, " ").trim();
+  return `${brand} ${m[2]} ${m[3]}B${rest ? ` ${rest.replace(/\b\w/g, (c) => c.toUpperCase())}` : ""}`;
+}
+const modelShort = (id) => {
+  const s = String(id || "");
+  const claude = claudeInfo(s);
+  if (claude) return claude.name;
+  for (const [re, name] of FRIENDLY_MODELS) if (re.test(s)) return name;
+  if (/\.gguf$/i.test(s) || /^lmstudio\//.test(s) || /gguf/i.test(s)) return localName(s.replace(/^lmstudio\//, ""));
+  return s.split(/[/:]/).pop();
+};
+// A Chat model written "<provider>:<id>" runs in the cloud through one of your accounts; anything else runs on this Mac.
+const isCloudModel = (id) => /^[a-z0-9_-]+:/i.test(String(id || "")) && !/^lmstudio:/i.test(String(id || ""));
+
+// Every model Orbit can use, for one picker in Chat and Code. scope "chat" values are what the Chat engine takes
+// (local id, or "<provider>:<id>"); scope "code" values are what the coding agent takes ("<provider>/<id>").
+// Only the newest version of each Claude family is listed up front; the rest are "older".
+// Context sizes arrive as numbers (Chat) or text like "200K" / "1M" (the coding agent's list).
+function parseCtx(value) {
+  if (typeof value === "number") return value || null;
+  const m = /^([\d.]+)\s*([KM])?$/i.exec(String(value ?? "").trim());
+  return m ? Math.round(Number(m[1]) * (m[2]?.toUpperCase() === "M" ? 1e6 : m[2] ? 1e3 : 1)) : null;
+}
+const fmtCtx = (n) => (!n ? "" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1e3)}K`);
+function modelCatalog(scope) {
+  const local = S.models.filter((m) => m.engine === "local").map((m) => ({ value: scope === "chat" ? m.id : `lmstudio/${m.id}`, name: modelShort(m.id), note: "Runs on this Mac. Private and free.", group: "local", raw: m.id, loaded: m.loaded, ctx: parseCtx(m.contextWindow ?? m.context) }));
+  const cloudRaw = S.models.filter((m) => m.engine === "pi" && m.provider !== "lmstudio");
+  const newest = {};
+  for (const m of cloudRaw) { const c = claudeInfo(m.id); if (!c) continue; const best = newest[c.family]; if (!best || c.version[0] > best[0] || (c.version[0] === best[0] && c.version[1] > best[1])) newest[c.family] = c.version; }
+  const order = ["fable", "opus", "sonnet", "haiku"];
+  const cloud = cloudRaw.map((m) => {
+    const c = claudeInfo(m.id);
+    const current = c ? newest[c.family]?.join(".") === c.version.join(".") : true;
+    return { value: scope === "chat" ? `${m.provider}:${m.id}` : `${m.provider}/${m.id}`, name: modelShort(m.id), note: c ? CLAUDE_NOTES[c.family] : providerLabel(m.provider), group: m.provider, raw: m.id, older: !current, ctx: parseCtx(m.contextWindow ?? m.context),
+      rank: c ? order.indexOf(c.family) * 1000 - c.version[0] * 10 - c.version[1] : 9999, pos: cloudRaw.indexOf(m) };
+  }).sort((a, b) => a.rank - b.rank || a.pos - b.pos);
+  return [...local, ...cloud];
+}
+
+
+
+function home(path) { return S.home && path && path.startsWith(S.home) ? "~" + path.slice(S.home.length) : path || ""; }
+function relPath(path, cwd) {
+  if (!path) return "";
+  if (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\"))) return path.slice(cwd.length + 1);
+  return home(path);
+}
+const modelLabel = (id) => (id ? modelShort(String(id).replace(/^lmstudio\//, "").replace(/^~/, "")) : "Default model");
+
+export { S, loadProviders, providerLabel, claudeInfo, engineAvailability, engineName, home, isCloudModel, modelCatalog, fmtCtx, parseCtx, kindIcon, kindOf, loadEngines, loadModels, modelLabel, modelShort, projectName, projectOf, refresh, relPath, threadHref, threadStatus, updateBadge };

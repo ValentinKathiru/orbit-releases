@@ -1,0 +1,172 @@
+// Research mode's source rules: pure code, no model calls, no network.
+//
+// Research mode exists to give answers backed by really good sources. These helpers decide which queries are
+// usable, which pages are worth reading first (primary and authoritative ones), and which pages that came back
+// are junk (binary bytes, empty pages, pages about something else). Regular chats do not use them: there the
+// model picks its own sources.
+
+import { terms } from "./focus.mjs";
+
+// ---------- planning ----------
+
+// The planner prompt. The question rides inside tags in the user turn, with the task stated next to it: small
+// models given a system-only instruction tend to answer the question itself instead (measured: Haiku 5.5 did so
+// 3 times out of 3, and its prose then became the search queries).
+export function planMessages(question, date) {
+  return [
+    { role: "system", content: "You turn a research request into web search queries for a search tool. You never answer the request yourself." },
+    { role: "user", content: `Today is ${date}. A search tool will run the queries you write. Write 3 or 4 short keyword search queries that together cover this request from different angles. First work out what the finished answer is for, and aim every query at what that answer needs. When it is learning or reference material (a study guide, an explainer, a cheat sheet, a course outline), aim at the authoritative teaching sources for the topic: standard textbooks, university lecture notes and course pages, well-known reference articles, and the topic's key ideas and formulas. When it is about a debate, a market, a product or recent events, aim at primary and authoritative sources (research papers, official statistics and reports, standards bodies, original documentation) and include the latest facts and figures and critical or opposing evidence. Only aim at filings or regulators when the request is about a company or a rule.\n\n<request>\n${question}\n</request>\n\nReply with only a JSON array of strings, like ["query one", "query two"].` },
+  ];
+}
+
+// The follow-up prompt: the lead model reads what was found and names what to chase next. It may give search
+// queries or exact URLs of primary sources it knows of (a paper, a dataset, an official page).
+export function chaseMessages(question, date, digest, round) {
+  return [
+    { role: "system", content: "You direct web research toward primary and authoritative sources. You never answer the request yourself." },
+    { role: "user", content: `Today is ${date}. Research request:\n<request>\n${question}\n</request>\n\nSources read so far (with how authoritative each one is):\n${digest || "(none could be read)"}\n\nThis is follow-up round ${round}. Name up to 4 things to look up next, only where they clearly improve the answer:\n- primary sources behind important claims that so far rest on blogs, vendors or summaries (the original paper, dataset, filing or official page);\n- key topics, landmark papers or recent developments the request needs and the sources miss;\n- evidence that could contradict what the sources say, when the request turns on a claim that could be disputed.\nSkip anything the finished answer would not use: a study guide needs its core material taught well, not market statistics or papers on side topics.\nGive each as {"query": "specific keyword search"} or {"url": "https://exact address of a primary source you are sure exists"}. Stay on the request's own topic. Name papers, authors, institutions and years in queries.\n\nReply with only a JSON array of those objects, or [] if the sources already cover the request well.` },
+  ];
+}
+
+const PROSE = /^(i |i'm |i can|i'll |here |sure|certainly|as an ai)|##|\*\*/i;
+// Search queries from a planner reply, or [] when the reply is not a usable list. Prose is never cut into
+// queries: a reply that is not a JSON array of short strings is rejected, so the caller can ask again.
+export function parseQueries(text, { max = 4 } = {}) {
+  const m = String(text ?? "").match(/\[[\s\S]*\]/);
+  if (!m) return [];
+  let list;
+  try { list = JSON.parse(m[0]); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const out = list.map((q) => (typeof q === "string" ? q : q?.query)).filter((q) => typeof q === "string")
+    .map((q) => q.replace(/\s+/g, " ").trim()).filter((q) => q.length > 2 && q.split(" ").length <= 16 && !PROSE.test(q));
+  return [...new Set(out)].slice(0, max);
+}
+
+// Follow-up items: { query } or { url }. Plain strings count as queries. [] for anything unusable.
+export function parseChase(text, { max = 4 } = {}) {
+  const m = String(text ?? "").match(/\[[\s\S]*\]/);
+  if (!m) return [];
+  let list;
+  try { list = JSON.parse(m[0]); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    const url = typeof item?.url === "string" ? item.url.trim() : "";
+    if (/^https?:\/\/[^\s]+\.[^\s]+$/.test(url)) { out.push({ url }); continue; }
+    const [q] = parseQueries(JSON.stringify([typeof item === "string" ? item : item?.query]));
+    if (q) out.push({ query: q });
+  }
+  return out.slice(0, max);
+}
+
+// ---------- how authoritative a source is ----------
+
+// 3: primary or authoritative (papers, official and academic sites); 2: reference works and serious press;
+// 1: everything else; 0: content farms, social sites, course and lead-generation pages.
+const PRIMARY = [
+  /(^|\.)(gov|mil|edu|int)(\.[a-z]{2})?$/, /(^|\.)(ac|edu|gov|gouv|gob|go)\.[a-z]{2}$/,
+  /(^|\.)(arxiv\.org|ssrn\.com|nber\.org|doi\.org|jstor\.org|ncbi\.nlm\.nih\.gov|pubmed\.gov|semanticscholar\.org|openreview\.net|aclanthology\.org|biorxiv\.org|medrxiv\.org|repec\.org|ideas\.repec\.org|scholar\.archive\.org)$/,
+  /(^|\.)(sciencedirect\.com|springer\.com|link\.springer\.com|wiley\.com|tandfonline\.com|oup\.com|academic\.oup\.com|cambridge\.org|nature\.com|science\.org|cell\.com|thelancet\.com|nejm\.org|bmj\.com|jamanetwork\.com|plos\.org|pnas\.org|ieee\.org|acm\.org|aeaweb\.org|informs\.org|sagepub\.com|mdpi\.com|frontiersin\.org|annualreviews\.org|econometricsociety\.org|cfainstitute\.org)$/,
+  /(^|\.)(bis\.org|imf\.org|worldbank\.org|oecd\.org|ecb\.europa\.eu|europa\.eu|un\.org|who\.int|federalreserve\.gov|newyorkfed\.org|bankofengland\.co\.uk|esma\.europa\.eu|iosco\.org|fsb\.org|w3\.org|ietf\.org|iso\.org|nist\.gov|python\.org|nodejs\.org|mozilla\.org)$/,
+];
+const REFERENCE = /(^|\.)(wikipedia\.org|britannica\.com|reuters\.com|apnews\.com|bloomberg\.com|ft\.com|wsj\.com|economist\.com|nytimes\.com|washingtonpost\.com|theguardian\.com|bbc\.co\.uk|bbc\.com|cnbc\.com|forbes\.com|risk\.net|investopedia\.com|nasdaq\.com|morningstar\.com|github\.com|stackoverflow\.com)$/;
+const LOW = /(^|\.)(medium\.com|quora\.com|reddit\.com|pinterest\.[a-z.]+|facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|linkedin\.com|youtube\.com|zoominfo\.com|study\.com|coursehero\.com|chegg\.com|scribd\.com|slideshare\.net|udemy\.com|ludwig\.guru|answers\.com|ehow\.com|wikihow\.com|brainly\.[a-z.]+|studocu\.com|issuu\.com)$/;
+
+export const hostOf = (url) => { try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; } };
+
+export function sourceTier(url) {
+  const host = hostOf(url);
+  if (!host) return 0;
+  if (LOW.test(host)) return 0;
+  if (PRIMARY.some((re) => re.test(host))) return 3;
+  if (REFERENCE.test(host)) return 2;
+  return 1;
+}
+export const TIER_LABEL = ["low quality", "secondary", "reference or major press", "primary or authoritative"];
+
+// A page address worth reading in place of the one found: arXiv's PDF links have an HTML abstract page that
+// reads cleanly when no PDF reader is available.
+// NBER's working-paper PDFs refuse automated downloads; the paper's page carries the abstract.
+export const abstractPage = (url) => url
+  .replace(/^(https?:\/\/(?:www\.)?arxiv\.org)\/pdf\/([^?#]+?)(?:\.pdf)?([?#].*)?$/i, "$1/abs/$2")
+  .replace(/^(https?:\/\/(?:www\.)?nber\.org)\/system\/files\/working_papers\/(w\d+)\/\2\.pdf$/i, "$1/papers/$2");
+// Addresses that serve a PDF even without .pdf in them.
+export const looksLikePdf = (url) => /\.pdf([?#]|$)/i.test(url) || /^https?:\/\/(www\.)?arxiv\.org\/pdf\//i.test(url);
+
+// Which result URLs to read: round-robin across the queries (so one query cannot fill every slot), best tier
+// first, low-quality hosts only when nothing better came back, and no more than two pages from one host.
+export function pickSources(lists, { limit = 8, seen = new Set(), hostCount = new Map() } = {}) {
+  const key = (u) => u.replace(/^https?:\/\/(www\.)?/, "").replace(/[#?].*$/, "").replace(/\/$/, "");
+  const ranked = lists.map((list) => [...new Set(list)].map((url, i) => ({ url, i, tier: sourceTier(url) }))
+    .sort((a, b) => b.tier - a.tier || a.i - b.i));
+  const picks = [];
+  for (const minTier of [1, 0]) {
+    for (let i = 0; picks.length < limit && ranked.some((l) => l.length > i); i += 1) for (const list of ranked) {
+      const c = list[i];
+      if (!c || c.tier < minTier || picks.length >= limit) continue;
+      const k = key(c.url), host = hostOf(c.url);
+      if (seen.has(k) || (hostCount.get(host) ?? 0) >= 2) continue;
+      seen.add(k); hostCount.set(host, (hostCount.get(host) ?? 0) + 1); picks.push(c.url);
+    }
+    if (picks.length >= Math.min(4, limit)) break;
+  }
+  return picks;
+}
+
+// ---------- is a page worth keeping ----------
+
+// Raw PDF bytes, binary data or a near-empty page: nothing a model can read.
+export function readable(text) {
+  const t = String(text ?? "");
+  if (/^\s*%PDF-/.test(t)) return { ok: false, why: "raw PDF bytes" };
+  const sample = t.slice(0, 6000);
+  const bad = (sample.match(/[�\u0000-\u0008\u000E-\u001F]/g) ?? []).length;
+  if (sample.length && bad / sample.length > 0.02) return { ok: false, why: "binary content" };
+  const words = (t.match(/[\p{L}]{3,}/gu) ?? []).length;
+  if (words < 80) return { ok: false, why: "too little text" };
+  return { ok: true };
+}
+
+// Words in a request that say "research this" rather than what it is about.
+const GENERIC = new Set(("research researching about overview explain explained tell information info latest current recent " +
+  "everything summary summarize report give find look deep dive guide introduction intro basics things know learn please " +
+  "topic topics regarding concerning want need like").split(" "));
+export const topicTerms = (question) => [...new Set(terms(question))].filter((t) => !GENERIC.has(t) && !/^\d+$/.test(t));
+
+// Whether a page is about the request: it must mention its topic words (a word counts when a page word starts
+// with its stem, so "quant" matches "quantitative" and "finance" matches "financial"). Up to three topic words must
+// all appear, and at least once close together (a 10-K that says "quantitative" in one place and "finance" in
+// another is not about quant finance); with more topic words, 60% of them must appear.
+const stem = (t) => (t.length > 5 ? t.replace(/(e|es|s|ing|ed)$/, "") : t);
+export function onTopic(text, question) {
+  const topic = topicTerms(question);
+  if (!topic.length) return true;
+  const seq = terms(String(text).slice(0, 80000));
+  const matches = (w, t) => w === t || (t.length >= 4 && w.startsWith(stem(t)));
+  const where = topic.map((t) => seq.flatMap((w, i) => (matches(w, t) ? [i] : [])));
+  const hits = where.filter((list) => list.length).length;
+  if (topic.length > 3) return hits >= Math.ceil(topic.length * 0.6);
+  if (hits < topic.length) return false;
+  if (topic.length === 1) return true;
+  // some pair of topic words within 4 words of each other
+  for (let a = 0; a < where.length; a += 1) for (let b = a + 1; b < where.length; b += 1) {
+    const B = new Set(where[b]);
+    if (where[a].some((i) => [1, 2, 3, 4].some((d) => B.has(i + d) || B.has(i - d)))) return true;
+  }
+  return false;
+}
+
+// The writing step's instructions. The notes add current, checked facts to what the model already knows; they are
+// not the limit of what it may say. Standard material (definitions, formulas, textbook methods) is written from the
+// model's own knowledge even when no source states it, and citations go where a source actually backs a claim.
+// The shape follows the request: a question gets a direct answer first; a deliverable (a study guide, a page, a
+// document) is built for its use, with its sources in a compact list rather than a report's structure.
+export function researchInstructions() {
+  return `Write the answer now, using the research notes above together with your own knowledge.
+- Shape it for what the request is for. A question gets a direct answer in 2-4 sentences first, then the details in well-organised sections. A deliverable (a study guide, explainer, page, document, slides, a chart) is built for its use: organised the way its reader will use it, not as a research report, with no "short answer" or "limitations of the sources" sections unless the request asks for them.
+- The notes are not the limit of what you may say. Cover everything the request needs, writing standard material (definitions, formulas, methods, worked examples) from your own knowledge even when no source states it. Use the notes for current facts and figures, for anything you are unsure of, and to check what you write.
+- Cite with the source number in square brackets, like [3] or [2][5], where a source actually backs a claim, above all for figures, dates, recent facts and anything disputed. Only cite sources listed in the notes; never invent sources or URLs. Prefer the primary and authoritative sources, and say when a claim rests on a weak source alone.
+- Where it matters for the request, say where sources disagree, what is uncertain, and how recent the data is.
+- End with a "Sources" section listing each cited source as: [n] Title: URL
+- Deliver it in the form the request asks for. When it asks for a file, page or document, make that file with your tools exactly as you would in a normal chat, with the citations and sources inside it, and reply with a short summary instead of pasting the file's contents. The save tool confirms the file was written, so there is no need to read it back or check it.`;
+}

@@ -1,0 +1,84 @@
+// Local reader: the model on this computer reads big tool outputs, and the cloud model gets only what matters.
+//
+// After Minions (Narayan et al., ICML 2025): a small on-device model working on short chunks of a long input, each
+// with one narrow job ("copy what matters for this task"), let a frontier cloud model keep 97.9% of its quality at
+// 5.7x lower cloud cost. In an agent the long inputs are tool outputs: build logs, test runs, web pages, PDFs, tool
+// server results. Cloud models are billed for every token of them, on every later call of the turn.
+//
+// What the cloud model gets instead: the start and the end of the output as they are (where commands print their
+// summary and their errors), the lines the local model judged relevant from the middle, copied verbatim, and the
+// path of the full output saved on this computer, so it can read on when it needs more. Nothing is lost; at worst
+// it costs one more read. Source code the model reads in order to edit it is never condensed: an edit needs the
+// exact text.
+//
+// Needs a local model (Orbit's own engine or LM Studio). Off until it passes the quality check: Settings
+// `localReader`, or ORBIT_LOCAL_READER=1.
+
+export const READER = {
+  minChars: 16000,   // smaller outputs go to the cloud model as they are
+  chunkChars: 8000,  // one local job per chunk
+  maxChunks: 12,     // beyond this the middle is left out (and the saved file holds it)
+  head: 1500, tail: 2500,
+  maxKept: 7000,     // total characters of extracts
+};
+
+// Tools whose output is the exact text the model works on (code it will edit, file lists): never condensed.
+export const EXACT_TOOLS = new Set(["read", "edit", "write", "ls", "find", "grep", "write_file", "edit_file"]);
+
+export function shouldCondense({ tool, text, cloud }) {
+  return Boolean(cloud) && !EXACT_TOOLS.has(tool) && String(text ?? "").length >= READER.minChars;
+}
+
+// The middle of an output in chunks, cut at line ends where possible.
+export function chunks(text, { size = READER.chunkChars, max = READER.maxChunks } = {}) {
+  const out = [];
+  let i = 0;
+  while (i < text.length && out.length < max) {
+    let end = Math.min(text.length, i + size);
+    if (end < text.length) { const nl = text.lastIndexOf("\n", end); if (nl > i + size / 2) end = nl + 1; }
+    out.push(text.slice(i, end));
+    i = end;
+  }
+  return { parts: out, cut: text.length - i };
+}
+
+export const READER_SYSTEM = `You help an AI assistant by reading part of a long tool output for it. Copy out, word for word, every line in this part that the assistant needs for its task: errors and warnings with the lines around them that explain them, failing test names and their messages, numbers, names, versions, paths, dates, figures, conclusions, and anything else it would need to decide its next step or to answer. Keep the original order and wording. Do not summarise, explain or add anything. If nothing in this part matters for the task, reply with exactly NONE.`;
+
+export function readerInput({ task, tool, input, part, index, total }) {
+  const call = typeof input === "object" && input ? JSON.stringify(input).slice(0, 300) : String(input ?? "").slice(0, 300);
+  return `THE ASSISTANT'S TASK:\n${String(task ?? "").slice(0, 1500)}\n\nTOOL: ${tool} ${call}\n\nPART ${index + 1} OF ${total} OF THE OUTPUT:\n${part}`;
+}
+
+// A local reply that copies nothing, or invents text that isn't in the part, is dropped: extracts must be lines of
+// the output itself. A line counts when it appears in the part (ignoring surrounding spaces).
+export function keepVerbatim(reply, part) {
+  const text = String(reply ?? "").trim();
+  if (!text || /^NONE\.?$/i.test(text)) return "";
+  const lines = text.replace(/^```\w*\n?|```$/g, "").split("\n");
+  return lines.filter((l) => !l.trim() || part.includes(l.trim())).join("\n").trim();
+}
+
+// The condensed output. `extracts` are the kept lines per middle chunk (strings, "" when nothing mattered).
+export function compose({ text, extracts, cut = 0, savedAt }) {
+  const head = text.slice(0, READER.head), tail = text.slice(-READER.tail);
+  let kept = extracts.filter(Boolean).join("\n…\n");
+  if (kept.length > READER.maxKept) kept = `${kept.slice(0, READER.maxKept)}\n…`;
+  const note = `[Output of ${text.length.toLocaleString("en-US")} characters, condensed by the local model on this computer: the start and the end as they are, and the lines from the middle that matter for this task, copied word for word. The full output is saved at ${savedAt}: read it (with an offset) if you need anything else.${cut ? ` The last part of the middle, ${cut.toLocaleString("en-US")} characters, was not read here.` : ""}]`;
+  return `${note}\n\n${head}\n…\n${kept ? `${kept}\n…\n` : "(nothing else in the middle mattered for this task)\n…\n"}${tail}`;
+}
+
+// The whole step. `ask(system, user)` calls the local model and returns its text. Returns { text, stats } or null
+// to keep the original (any failure, or when condensing would not save much).
+export async function condense({ text, task, tool, input, savedAt, ask }) {
+  const middle = text.slice(READER.head, Math.max(READER.head, text.length - READER.tail));
+  const { parts, cut } = chunks(middle);
+  const extracts = [];
+  for (const [i, part] of parts.entries()) {
+    const reply = await ask(READER_SYSTEM, readerInput({ task, tool, input, part, index: i, total: parts.length }));
+    if (reply === null || reply === undefined) return null; // the local model failed: keep everything
+    extracts.push(keepVerbatim(reply, part));
+  }
+  const out = compose({ text, extracts, cut, savedAt });
+  if (out.length > text.length * 0.7) return null;
+  return { text: out, stats: { chunks: parts.length, inChars: text.length, outChars: out.length } };
+}

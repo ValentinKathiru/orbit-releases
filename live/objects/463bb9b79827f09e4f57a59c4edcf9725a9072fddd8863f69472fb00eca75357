@@ -1,0 +1,69 @@
+// Keep the parts of a long text that matter for a question.
+//
+// Research reads up to a dozen web pages. Sending each page's first N characters to the model spends most of the
+// prompt on navigation, cookie banners and unrelated sections, and misses facts further down. Instead, split each
+// page into blocks, score every block by the question's terms (weighted by how rare each term is across all the
+// pages, BM25-style), and keep the page's lead plus its best blocks, in their original order, up to a budget.
+// Pure code: no model calls.
+
+const STOP = new Set(("a an and are as at be by for from has have how i in is it its of on or that the their this to was were what when where which who why will with " +
+  "you your about into over than then them they these those can could should would does did do not no yes more most new also any all one two").split(" "));
+
+export const terms = (text) => (String(text).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}.+#-]*/gu) ?? [])
+  .map((t) => t.replace(/[.-]+$/, "")).filter((t) => t.length > 1 && !STOP.has(t));
+
+// Paragraph-ish blocks: blank-line separated, long ones split at sentence ends near ~700 chars.
+export function blocks(text, max = 700) {
+  const out = [];
+  for (const para of String(text).split(/\n\s*\n/)) {
+    const p = para.trim();
+    if (!p) continue;
+    if (p.length <= max) { out.push(p); continue; }
+    let rest = p;
+    while (rest.length > max) {
+      const cut = rest.slice(0, max).search(/[.!?]\s[^.!?]*$/);
+      const at = cut > max * 0.4 ? cut + 1 : max;
+      out.push(rest.slice(0, at).trim()); rest = rest.slice(at).trim();
+    }
+    if (rest) out.push(rest);
+  }
+  return out;
+}
+
+// pages: array of strings. query: the question plus any search queries. Returns one focused string per page.
+export function focusPages(pages, query, { budget = 3000, lead = Math.min(400, Math.round(budget * 0.15)) } = {}) {
+  const q = [...new Set(terms(query))];
+  // Repeated blocks (menus, footers, cookie notices) carry nothing: keep each distinct block once per page.
+  const split = pages.map((p) => [...new Set(blocks(p))]);
+  const all = split.flat();
+  const df = new Map();
+  for (const b of all) for (const t of new Set(terms(b))) df.set(t, (df.get(t) ?? 0) + 1);
+  const N = Math.max(all.length, 1);
+  const idf = (t) => Math.log(1 + (N - (df.get(t) ?? 0) + 0.5) / ((df.get(t) ?? 0) + 0.5));
+  const avg = all.reduce((a, b) => a + b.length, 0) / N || 1;
+  const score = (b) => {
+    const tf = new Map(); for (const t of terms(b)) tf.set(t, (tf.get(t) ?? 0) + 1);
+    let s = 0;
+    for (const t of q) { const f = tf.get(t) ?? 0; if (f) s += idf(t) * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * b.length / avg)); }
+    // numbers, dates and versions are usually the facts a research answer needs
+    if (/\d/.test(b)) s *= 1.15;
+    return s;
+  };
+  return pages.map((page, i) => {
+    const bs = split[i];
+    if (String(page).length <= budget) return String(page).trim();
+    const keep = new Set(); let used = 0;
+    // the lead (title, summary) gives the source its context
+    // (skipping menu-like fragments: a lead is made of real sentences)
+    for (let k = 0; k < bs.length && used < lead; k++) if (bs[k].length >= 60 && /[a-z]{3,}[^|]*[.!?:]/i.test(bs[k]) && used + bs[k].length <= lead * 1.5) { keep.add(k); used += bs[k].length + 2; }
+    const ranked = bs.map((b, k) => [k, score(b)]).filter(([k, s]) => !keep.has(k) && s > 0).sort((a, b) => b[1] - a[1]);
+    for (const [k] of ranked) {
+      if (used + bs[k].length > budget) continue;
+      keep.add(k); used += bs[k].length + 2;
+      if (used >= budget * 0.95) break;
+    }
+    let prev = -1; const parts = [];
+    for (const k of [...keep].sort((a, b) => a - b)) { if (prev >= 0 && k !== prev + 1) parts.push("[…]"); parts.push(bs[k]); prev = k; }
+    return parts.join("\n\n");
+  });
+}

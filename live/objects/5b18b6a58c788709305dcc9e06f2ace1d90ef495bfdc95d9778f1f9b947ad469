@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Compact data profiling and SQL. Stdlib only (xlsx via `uv run --with openpyxl`).
+
+  data.py profile <file>                      shape, per-column stats, first 5 rows
+  data.py query <file|db|postgres://> "SQL"   [--limit 50] [--write --approve]
+
+csv/tsv/json/jsonl/xlsx are loaded into in-memory sqlite table `t`.
+"""
+import argparse
+import csv
+import gzip
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from collections import Counter
+
+NULLS = {"", "null", "none", "na", "n/a", "nan", "nil", "-"}
+DISTINCT_CAP = 1000
+COUNTER_CAP = 20000
+MAX_COLS = 40
+CELL = 40
+READ_ONLY_START = {"select", "with", "explain", "pragma", "values", "show", "table"}
+INT_RE = re.compile(r"^[+-]?\d+$")
+FLOAT_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$")
+LEADZERO_RE = re.compile(r"^[+-]?0\d+$")  # zip codes, ids: keep as text
+BOOLS = {"true", "false", "yes", "no", "t", "f"}
+
+csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
+
+
+def die(msg, code=2):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def kind(path):
+    p = path.lower()
+    if p.endswith(".gz"):
+        p = p[:-3]
+    for ext in ("csv", "tsv", "jsonl", "ndjson", "json", "xlsx", "xlsm", "db", "sqlite", "sqlite3"):
+        if p.endswith("." + ext):
+            return {"ndjson": "jsonl", "xlsm": "xlsx", "sqlite": "db", "sqlite3": "db"}.get(ext, ext)
+    return None
+
+
+def opener(path):
+    if path.lower().endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace", newline="")
+    return open(path, "r", encoding="utf-8-sig", errors="replace", newline="")
+
+
+# ---------- row sources: each yields (columns, row_iterator) ----------
+
+def csv_rows(path, k):
+    f = opener(path)
+    if k == "tsv":
+        delim = "\t"
+    else:
+        sample = f.read(16384)
+        f.seek(0)
+        try:
+            delim = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        except csv.Error:
+            delim = ","
+    reader = csv.reader(f, delimiter=delim)
+    header = next(reader, None)
+    if header is None:
+        return [], iter(())
+    cols = dedupe(header)
+
+    def gen():
+        n = len(cols)
+        for row in reader:
+            if not row:
+                continue
+            if len(row) < n:
+                row = row + [""] * (n - len(row))
+            yield row[:n]
+        f.close()
+    return cols, gen()
+
+
+def json_rows(path, k):
+    def records():
+        with opener(path) as f:
+            if k == "jsonl":
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        yield json.loads(line)
+            else:
+                data = json.load(f)  # stdlib cannot stream a JSON array
+                if isinstance(data, dict):
+                    lists = [v for v in data.values() if isinstance(v, list)]
+                    data = lists[0] if len(lists) == 1 else [data]
+                if not isinstance(data, list):
+                    data = [data]
+                yield from data
+
+    # Two passes: first collects the key union (streaming), second yields rows.
+    cols, seen = [], set()
+    for rec in records():
+        for key in (rec.keys() if isinstance(rec, dict) else ["value"]):
+            if key not in seen:
+                seen.add(key)
+                cols.append(key)
+
+    def gen():
+        for rec in records():
+            if not isinstance(rec, dict):
+                rec = {"value": rec}
+            yield [cellify(rec.get(c)) for c in cols]
+    return dedupe(cols), gen()
+
+
+def xlsx_rows(path):
+    try:
+        import openpyxl  # noqa
+    except ImportError:
+        if os.environ.get("DATA_PY_XLSX") or not shutil.which("uv"):
+            die("xlsx needs openpyxl: install uv, or export the sheet to CSV first")
+        env = dict(os.environ, DATA_PY_XLSX="1")
+        r = subprocess.run(["uv", "run", "--quiet", "--no-project", "--with", "openpyxl", "python3", *sys.argv], env=env)
+        sys.exit(r.returncode)
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    ws = wb.worksheets[0]
+    it = ws.iter_rows(values_only=True)
+    header = next(it, None) or []
+    cols = dedupe(["" if h is None else str(h) for h in header])
+
+    def gen():
+        n = len(cols)
+        for row in it:
+            vals = [cellify(v) for v in row[:n]]
+            if any(v is not None and v != "" for v in vals):
+                yield vals + [None] * (n - len(vals))
+    return cols, gen()
+
+
+def cellify(v):
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return v
+
+
+def dedupe(names):
+    out, used = [], set()
+    for i, n in enumerate(names):
+        n = str(n).strip() or f"c{i + 1}"
+        base, j = n, 2
+        while n.lower() in used:
+            n, j = f"{base}_{j}", j + 1
+        used.add(n.lower())
+        out.append(n)
+    return out
+
+
+def source(path):
+    if not os.path.exists(path):
+        die(f"no such file: {path}")
+    k = kind(path)
+    if k in ("csv", "tsv"):
+        return k, *csv_rows(path, k)
+    if k in ("json", "jsonl"):
+        return k, *json_rows(path, k)
+    if k == "xlsx":
+        return k, *xlsx_rows(path)
+    die(f"unsupported file type: {path} (csv, tsv, json, jsonl, xlsx, .gz variants; use query for .db)")
+
+
+# ---------- profile ----------
+
+class Col:
+    __slots__ = ("nulls", "types", "distinct", "overflow", "lo", "hi", "total", "nnum", "counts")
+
+    def __init__(self):
+        self.nulls = 0
+        self.types = Counter()
+        self.distinct = set()
+        self.overflow = False
+        self.lo = self.hi = None
+        self.total = 0.0
+        self.nnum = 0
+        self.counts = Counter()
+
+    def add(self, v):
+        if v is None or (isinstance(v, str) and v.strip().lower() in NULLS):
+            self.nulls += 1
+            return
+        t, num = classify(v)
+        self.types[t] += 1
+        key = v if isinstance(v, str) else str(v)
+        if not self.overflow:
+            self.distinct.add(key)
+            if len(self.distinct) > DISTINCT_CAP:
+                self.overflow = True
+                self.distinct = set()
+        if num is not None:
+            self.nnum += 1
+            self.total += num
+            self.lo = num if self.lo is None or num < self.lo else self.lo
+            self.hi = num if self.hi is None or num > self.hi else self.hi
+        elif t in ("date", "str", "bool"):
+            if key in self.counts or len(self.counts) < COUNTER_CAP:
+                self.counts[key] += 1
+            if t == "date":
+                self.lo = key if self.lo is None or key < self.lo else self.lo
+                self.hi = key if self.hi is None or key > self.hi else self.hi
+
+    def kind(self):
+        if not self.types:
+            return "empty"
+        ts = set(self.types)
+        if ts <= {"int"}:
+            return "int"
+        if ts <= {"int", "float"}:
+            return "float"
+        if len(ts) == 1:
+            return ts.pop()
+        top, n = self.types.most_common(1)[0]
+        return f"mixed({top} {100 * n // sum(self.types.values())}%)"
+
+
+def classify(v):
+    if isinstance(v, bool):
+        return "bool", None
+    if isinstance(v, int):
+        return "int", float(v)
+    if isinstance(v, float):
+        return "float", v
+    s = str(v).strip()
+    if LEADZERO_RE.match(s):
+        return "str", None
+    if INT_RE.match(s):
+        return "int", float(s)
+    if FLOAT_RE.match(s):
+        return "float", float(s)
+    if s.lower() in BOOLS:
+        return "bool", None
+    if DATE_RE.match(s):
+        return "date", None
+    return "str", None
+
+
+def clip(s, n=CELL):
+    s = "" if s is None else str(s).replace("\n", " ").replace("\t", " ")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def fmt_num(x):
+    if x is None:
+        return "-"
+    if float(x).is_integer() and abs(x) < 1e12:
+        return str(int(x))
+    return f"{x:.6g}"
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def profile(path):
+    k, cols, rows = source(path)
+    stats = [Col() for _ in cols]
+    head, n = [], 0
+    for row in rows:
+        n += 1
+        if len(head) < 5:
+            head.append(row)
+        for c, v in zip(stats, row):
+            c.add(v)
+    out = [f"{os.path.basename(path)}: {n:,} rows × {len(cols)} cols ({k}, {human(os.path.getsize(path))})"]
+    shown = list(zip(cols, stats))[:MAX_COLS]
+    w = min(24, max([len(c) for c, _ in shown] + [4]))
+    out.append(f"{'col':<{w}} {'type':<8} {'null':>6} {'distinct':>8}  stats")
+    for name, c in shown:
+        d = f"{DISTINCT_CAP}+" if c.overflow else str(len(c.distinct))
+        t = c.kind()
+        if c.nnum and t in ("int", "float") or t.startswith("mixed(int") or t.startswith("mixed(float"):
+            s = f"min {fmt_num(c.lo)} max {fmt_num(c.hi)} mean {fmt_num(c.total / c.nnum) if c.nnum else '-'}"
+        elif t == "date":
+            s = f"{c.lo} … {c.hi}"
+        elif c.counts:
+            s = "top: " + ", ".join(f"{clip(v, 24)}({m})" for v, m in c.counts.most_common(3))
+        else:
+            s = ""
+        out.append(f"{clip(name, w):<{w}} {t:<8} {c.nulls:>6} {d:>8}  {s}")
+    if len(cols) > MAX_COLS:
+        out.append(f"(+{len(cols) - MAX_COLS} more columns: {', '.join(clip(c, 20) for c in cols[MAX_COLS:MAX_COLS + 15])}…)")
+    out.append("first rows:")
+    for r in [cols] + head:
+        out.append(clip("\t".join(clip(v, 24) for v in r[:MAX_COLS]), 240))
+    print("\n".join(out))
+
+
+# ---------- query ----------
+
+def strip_comments(sql):
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
+    return re.sub(r"--[^\n]*", " ", sql).strip()
+
+
+def is_read_only(sql):
+    body = strip_comments(sql).lstrip("( \n\t")
+    first = re.match(r"[A-Za-z]+", body)
+    if not first or first.group(0).lower() not in READ_ONLY_START:
+        return False
+    # Catch data-modifying CTEs like WITH x AS (...) DELETE ...
+    return not re.search(r"\b(insert|update|delete|drop|alter|create|replace|attach|detach|truncate|grant|revoke|vacuum)\b",
+                         re.sub(r"'(?:[^']|'')*'|\"[^\"]*\"", "''", body), re.I)
+
+
+def to_sql_value(v):
+    if not isinstance(v, str):
+        return v
+    s = v.strip()
+    if s == "":
+        return None
+    if LEADZERO_RE.match(s):
+        return v
+    if INT_RE.match(s):
+        return int(s)
+    if FLOAT_RE.match(s):
+        return float(s)
+    return v
+
+
+def load_file(path):
+    _, cols, rows = source(path)
+    con = sqlite3.connect(":memory:")
+    q = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+    con.execute(f"CREATE TABLE t ({q})")
+    ins = f"INSERT INTO t VALUES ({', '.join('?' * len(cols))})"
+    batch = []
+    for row in rows:
+        batch.append([to_sql_value(v) for v in row])
+        if len(batch) >= 5000:
+            con.executemany(ins, batch)
+            batch = []
+    if batch:
+        con.executemany(ins, batch)
+    return con
+
+
+def print_table(header, rows_iter, limit):
+    print("\t".join(clip(h, 60) for h in header))
+    shown = more = 0
+    for row in rows_iter:
+        if shown < limit:
+            print("\t".join("NULL" if v is None else clip(v, 200) for v in row))
+            shown += 1
+        else:
+            more += 1
+    if more:
+        print(f"({more:,} more rows; refine the query or raise --limit)")
+    elif shown == 0:
+        print("(0 rows)")
+
+
+def query_sqlite(con, sql, limit, write):
+    try:
+        cur = con.execute(sql)
+    except sqlite3.Error as e:
+        die(f"sql error: {e}")
+    if cur.description is None:
+        con.commit()
+        print(f"ok ({cur.rowcount} rows affected)")
+        return
+    print_table([d[0] for d in cur.description], cur, limit)
+
+
+def query_pg(dsn, sql, limit, write):
+    if not shutil.which("psql"):
+        die("psql not found on PATH")
+    env = dict(os.environ)
+    if not write:
+        env["PGOPTIONS"] = (env.get("PGOPTIONS", "") + " -c default_transaction_read_only=on").strip()
+    r = subprocess.run(["psql", "-X", "-A", "-F", "\t", "-P", "footer=off", "-v", "ON_ERROR_STOP=1",
+                        "-d", dsn, "-c", sql], capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        die("psql error: " + clip(r.stderr.strip(), 600), r.returncode)
+    lines = r.stdout.rstrip("\n").split("\n") if r.stdout.strip() else []
+    if not lines:
+        print("(0 rows)")
+        return
+    print_table(lines[0].split("\t"), (l.split("\t") for l in lines[1:]), limit)
+
+
+def query(target, sql, limit, write, approve):
+    if write and not approve:
+        die("refused: --write also needs --approve (confirm the exact statement with the user first)")
+    write = write and approve
+    if not write and not is_read_only(sql):
+        die("refused: only SELECT/WITH/EXPLAIN/PRAGMA are allowed; pass --write --approve for changes")
+    if re.match(r"^postgres(ql)?://", target):
+        return query_pg(target, sql, limit, write)
+    k = kind(target)
+    if k == "db" or (k is None and os.path.exists(target)):
+        if not os.path.exists(target):
+            die(f"no such file: {target}")
+        uri = f"file:{os.path.abspath(target)}?mode={'rw' if write else 'ro'}"
+        return query_sqlite(sqlite3.connect(uri, uri=True), sql, limit, write)
+    return query_sqlite(load_file(target), sql, limit, write)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Compact data profiling and SQL")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("profile")
+    p.add_argument("file")
+    q = sub.add_parser("query")
+    q.add_argument("target")
+    q.add_argument("sql")
+    q.add_argument("--limit", type=int, default=50)
+    q.add_argument("--write", action="store_true")
+    q.add_argument("--approve", action="store_true")
+    a = ap.parse_args()
+    try:
+        if a.cmd == "profile":
+            profile(a.file)
+        else:
+            query(a.target, a.sql, a.limit, a.write, a.approve)
+    except (json.JSONDecodeError, csv.Error, UnicodeError) as e:
+        die(f"parse error: {e}")
+    except BrokenPipeError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

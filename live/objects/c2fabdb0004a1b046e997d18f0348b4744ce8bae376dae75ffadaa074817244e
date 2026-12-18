@@ -1,0 +1,58 @@
+// Files a person attaches to a message. They travel to the model as "[Attached file: <path>]" lines, which the
+// model reads with its document tools; the transcript, the editor and the side panel show them as file cards.
+import { esc } from "./util.js";
+import { icon } from "./icons.js";
+
+const ATTACH_LINE = /^\[Attached file: (.+)\]\s*$/;
+const ATTACH_DEFAULT = "Please look at the attached file(s).";
+const attachLine = (path) => `[Attached file: ${path}]`;
+const nameOf = (path) => String(path).split(/[\\/]/).pop();
+
+// { text, files: [{ path, name }] }: the words the person typed, and the files they attached.
+function splitAttachments(text) {
+  const files = []; const kept = [];
+  for (const line of String(text ?? "").split("\n")) {
+    const hit = line.match(ATTACH_LINE);
+    if (hit) files.push({ path: hit[1].trim(), name: nameOf(hit[1].trim()) }); else kept.push(line);
+  }
+  let rest = kept.join("\n").trim();
+  if (files.length && rest === ATTACH_DEFAULT) rest = "";
+  return { text: rest, files };
+}
+const joinAttachments = (text, files) => (files.length ? `${text.trim() || ATTACH_DEFAULT}\n\n${files.map((f) => attachLine(f.path)).join("\n")}` : text);
+
+// Every file attached anywhere in a thread, oldest first.
+function threadAttachments(t) {
+  const seen = new Map();
+  for (const m of t?.messages || []) {
+    if (m.role !== "user") continue;
+    const text = (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+    for (const f of splitAttachments(text).files) seen.set(f.path.toLowerCase(), { ...f, shared: true });
+  }
+  return [...seen.values()];
+}
+
+// What kind of file it is, in words, and the colour family of its badge.
+function fileType(name) {
+  const e = (String(name).match(/\.([^.]+)$/)?.[1] || "").toLowerCase();
+  if (e === "pdf") return { label: "PDF document", tone: "red", ext: "PDF" };
+  if (/^(docx?|odt|rtf|pages)$/.test(e)) return { label: "Document", tone: "blue", ext: e.toUpperCase() };
+  if (/^(xlsx?|ods|csv|tsv|numbers)$/.test(e)) return { label: "Spreadsheet", tone: "green", ext: e.toUpperCase() };
+  if (/^(pptx?|odp|key)$/.test(e)) return { label: "Slides", tone: "orange", ext: e.toUpperCase() };
+  if (/^(png|jpe?g|gif|webp|bmp|svg|heic)$/.test(e)) return { label: "Image", tone: "purple", ext: e.toUpperCase() };
+  if (/^html?$/.test(e)) return { label: "Web page", tone: "teal", ext: "HTML" };
+  if (/^(md|txt)$/.test(e)) return { label: e === "md" ? "Markdown" : "Text", tone: "gray", ext: e.toUpperCase() };
+  if (/^(zip|tar|gz|7z)$/.test(e)) return { label: "Archive", tone: "gray", ext: e.toUpperCase() };
+  return { label: e ? "File" : "File", tone: "gray", ext: e ? e.toUpperCase().slice(0, 4) : "FILE" };
+}
+const fileSize = (bytes) => (bytes == null ? "" : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+// One file card. `sub` replaces the kind line ("Uploading…", "533 KB"); `extra` is trailing HTML (a remove button).
+function fileCard(f, { open = true, sub = null, extra = "", cls = "" } = {}) {
+  const k = fileType(f.name);
+  const tag = open && f.path ? "button" : "div";
+  const attrs = open && f.path ? ` type="button" data-open-artifact="${esc(f.path)}" title="Open ${esc(f.name)}"` : ` title="${esc(f.path || f.name)}"`;
+  return `<${tag} class="fcard ${cls}"${attrs}><span class="fcard-badge tone-${k.tone}">${k.tone === "purple" ? icon("image", 16) : `<span>${esc(k.ext)}</span>`}</span><span class="fcard-txt"><b class="ellipsis">${esc(f.name)}</b><span class="ellipsis">${sub ?? esc(k.label)}</span></span>${extra}</${tag}>`;
+}
+
+export { ATTACH_DEFAULT, attachLine, fileCard, fileSize, fileType, joinAttachments, splitAttachments, threadAttachments };

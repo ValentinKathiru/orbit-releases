@@ -1,0 +1,254 @@
+// Agents section (Hermes): overview, teams, activity, manage.
+import { $, ago, api, emptyState, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, engineAvailability, loadEngines, modelLabel, refresh } from "./state.js";
+import { hermesControls } from "./hermes-controls.js";
+import { route, topbar } from "./router.js";
+import { answerHermesRequest, wipeApprovalFields } from "./thread.js";
+import { host } from "./tool-steps.js";
+import { syncApprovalCards } from "./timeline.js";
+import { modal } from "./overlays.js";
+
+// ================= home =================
+// ================= agents =================
+// One home for the agent. Overview: readiness and what needs you. Teams: worker teams and the
+// always-on host. Activity: runs, delegation trees, tasks, and jobs. Manage: every capability.
+const AGENT_TABS = [["overview", "Overview"], ["teams", "Teams"], ["activity", "Activity"], ["manage", "Agent settings"]];
+function AgentsView(r) {
+  const tab = r.tab || "overview";
+  topbar(`<div class="crumbs"><span class="title">${esc(AGENT_TABS.find(([id]) => id === tab)?.[1] === "Overview" ? "Agents" : `Agents / ${AGENT_TABS.find(([id]) => id === tab)?.[1] || ""}`)}</span></div>`);
+  if (tab === "teams") return AgentTeams(r);
+  if (tab === "activity") return AgentActivity(r);
+  if (tab === "manage") return AgentManage(r);
+  return AgentOverview();
+}
+
+// Start a the agent conversation from the home composer. A chosen profile brings its own model.
+function startHermesDraft(profile = "") {
+  if (!profile) { S.draft.chatProject = null; location.hash = "#/"; return; } // Orbit's own Chat: memory, tools, helpers
+  S.draft.engine = "hermes"; S.draft.mode = "chat";
+  if (profile) S.draft.hermes = { provider: "", model: "", thinking: null, profile };
+  store.set("engine", "hermes"); store.set("hermesModel", S.draft.hermes);
+  location.hash = "#/code";
+}
+
+function AgentTeams(r) {
+  $("#view").innerHTML = '<div id="workers-workspace" class="workers-workspace"><div class="empty" role="status"><span class="spin"></span>Loading teams…</div></div>';
+  const root = $("#workers-workspace"); let active = true, workspace = null;
+  import("/workers.js").then(({ createWorkersWorkspace, workersUiRequests }) => {
+    if (!active) return;
+    workspace = createWorkersWorkspace({ root, api, initial: { ...store.get("workersSelection", {}), ...(r.sub ? { teamId: r.sub } : {}) },
+      onSelection: (selection) => store.set("workersSelection", selection),
+      onOpen: (href) => { location.hash = href; }, onAdvanced: () => { location.hash = "#/agents/activity"; }, openDialog: modal,
+      renderRequests: (requests, box, respond) => {
+        const pending = new Map(workersUiRequests(requests).map((request) => [String(request.id), { ...request, id: String(request.id) }]));
+        syncApprovalCards(pending, box, true);
+        box.onclick = (event) => { const button = event.target.closest("[data-ap]"); if (!button || button.type === "submit") return; const request = pending.get(button.dataset.ap), card = button.closest("[data-ap-card]"); if (request) answerHermesRequest(request, button.dataset.answer, button, card, (answer) => respond(request, answer)); };
+        box.onsubmit = (event) => { const form = event.target.closest("[data-ap-form]"); if (!form) return; event.preventDefault(); const request = pending.get(form.dataset.apForm), button = $('[data-answer="submit"]', form), card = form.closest("[data-ap-card]"); if (request) answerHermesRequest(request, "submit", button, card, (answer) => respond(request, answer)); };
+      },
+      clearRequests: (box) => { wipeApprovalFields(box); box.innerHTML = ""; },
+    });
+  }).catch((error) => { if (active) { root.innerHTML = `<div class="empty" role="alert">Teams could not load. ${esc(error.message)}<p><button type="button" class="btn sm" id="workers-retry">Try again</button></p></div>`; $("#workers-retry", root).onclick = route; } });
+  return { update() {}, unmount() { active = false; workspace?.dispose(); } };
+}
+
+function AgentActivity(r) {
+  $("#view").innerHTML = '<div id="agents-workspace" class="agents-workspace"><div class="empty" role="status"><span class="spin"></span>Loading activity…</div></div>';
+  const root = $("#agents-workspace");
+  let active = true, workspace = null;
+  import("/agents.js").then(({ createAgentsWorkspace }) => {
+    if (!active) return;
+    workspace = createAgentsWorkspace({ root, api, initial: { ...store.get("agentsSelection", {}), ...(r.sub ? { runId: r.sub } : {}) },
+      onSelection: ({ ownerId, runId }) => store.set("agentsSelection", { ownerId, runId }),
+      onOpen: (href) => { location.hash = href; },
+      onNewThread: (profile) => startHermesDraft(profile),
+      onControls: () => { location.hash = "#/agents/manage/profiles"; },
+    });
+  }).catch((error) => {
+    if (!active) return;
+    root.innerHTML = `<div class="empty" role="alert">Activity could not load. ${esc(error.message)}<p><button class="btn sm" id="agents-retry">Try again</button></p></div>`;
+    $("#agents-retry", root).onclick = route;
+  });
+  return { update() {}, unmount() { active = false; workspace?.dispose(); } };
+}
+
+function AgentManage(r) {
+  // Without the Hermes engine, agent settings are Orbit's own (Settings > Agents).
+  if (!engineAvailability("hermes").available) { location.replace("#/settings/agents"); return { update() {}, unmount() {} }; }
+  $("#view").innerHTML = '<div class="agents-manage" id="agents-manage"></div>';
+  const mount = $("#agents-manage");
+  hermesControls(r.sub || "", "", { mount });
+  // Leaving the page disconnects the mount; the request poll stops itself. Clear secrets first.
+  return { update() {}, unmount() { wipeApprovalFields(mount); } };
+}
+
+// setup.runtime_check reports failure as { ok: false, error }, which api() raises; normalize both.
+const hermesRuntimeCheck = () => api("/api/hermes/rpc", { method: "setup.runtime_check", params: {} }).then((value) => ({ ...value, ok: value?.ok !== false }), (error) => ({ ok: false, error: error.message }))
+  .then((check) => check.ok ? check : { ...check, problem: /not connected to any (AI )?provider/i.test(check.error || "") ? "no model provider is connected. Connect one under Models & accounts." : check.error || "the provider check failed." });
+
+// Cached for the composer's model menu. Only providers with credentials are listed.
+async function hermesModelChoices(force = false) {
+  if (!force && S.hermesModels && Date.now() - S.hermesModels.at < 60000) return S.hermesModels;
+  const data = await api("/api/hermes/rpc", { method: "model.options", params: { explicit_only: true } });
+  S.hermesModels = { at: Date.now(), providers: (data.providers || []).filter((p) => p.authenticated), model: data.model || "", provider: data.provider || "" };
+  return S.hermesModels;
+}
+
+function AgentOverview() {
+  $("#view").innerHTML = '<div class="page agents-home" id="agents-home"><div class="empty" role="status"><span class="spin"></span>Checking your agents…</div></div>';
+  const root = $("#agents-home");
+  let alive = true, data = null, check = null, scheduler = null, last = "";
+  const paint = () => { if (!alive || !root.isConnected || !data) return; const html = agentOverviewHtml(data, check, scheduler); if (html !== last) { root.innerHTML = html; last = html; } };
+  const settled = (result) => result.status === "fulfilled" ? result.value : { error: result.reason?.message || "Unavailable" };
+  const load = async ({ refresh = false } = {}) => {
+    const [engines, agents, workers, hosts, install, orbitJobs] = await Promise.allSettled([api("/api/engines"), api("/api/agents"), api("/api/workers"), api("/api/worker-hosts"), api("/api/hermes/install"), api("/api/jobs")]);
+    data = { engines: settled(engines), agents: settled(agents), workers: settled(workers), hosts: settled(hosts), install: settled(install), orbitJobs: settled(orbitJobs).jobs ?? [] };
+    if (data.install?.job?.state === "running" && !installTimer) pollInstall();
+    paint();
+    if (!data.engines.engines?.find((e) => e.id === "hermes")?.available) { check = { ok: false, skipped: true }; paint(); return; }
+    const [runtime, models, cron] = await Promise.allSettled([
+      hermesRuntimeCheck(),
+      hermesModelChoices(refresh),
+      api(`/api/hermes/scheduler${refresh ? "?refresh=1" : ""}`),
+    ]);
+    check = runtime.status === "fulfilled" ? runtime.value : { ok: false, error: runtime.reason?.message };
+    if (models.status === "fulfilled") check = { ...check, models: models.value };
+    scheduler = cron.status === "fulfilled" ? cron.value : { state: "unknown", reason: cron.reason?.message };
+    paint();
+  };
+  load();
+  let installTimer = null;
+  const pollInstall = async () => {
+    try { data = { ...data, install: await api("/api/hermes/install") }; } catch (error) { data = { ...data, install: { job: { state: "failed", error: error.message } } }; }
+    paint();
+    if (data.install?.job?.state === "running") installTimer = setTimeout(pollInstall, 1500);
+    else if (data.install?.job?.state === "done") { installTimer = null; loadEngines(); load({ refresh: true }); }
+  };
+  root.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-ov]");
+    if (!button) return;
+    if (button.dataset.ov === "install") {
+      button.disabled = true;
+      try { data = { ...data, install: await api("/api/hermes/install", {}) }; paint(); pollInstall(); }
+      catch (error) {
+        // An Orbit started before this update has no installer yet.
+        fail(/not found/i.test(error.message) ? new Error("Orbit needs a restart first. Quit Orbit (⌘Q), open it again, then press Install.") : error);
+        button.disabled = false;
+      }
+      return;
+    }
+    if (button.dataset.ov === "claude") {
+      button.disabled = true;
+      try { const r = await api("/api/hermes/use-provider", {}); toast(`Agents now use ${r.name || "your account"}`); check = null; await load({ refresh: true }); }
+      catch (error) { fail(/not found/i.test(error.message) ? new Error("Orbit needs a restart first. Quit Orbit (⌘Q) and open it again.") : error); button.disabled = false; }
+      return;
+    }
+    if (button.dataset.ov === "chat") startHermesDraft();
+    if (button.dataset.ov === "refresh") { button.disabled = true; check = null; scheduler = null; load({ refresh: true }).finally(() => { button.disabled = false; }); }
+  });
+  const timer = setInterval(() => { if (!document.hidden && data) api("/api/agents").then((agents) => { data.agents = agents; paint(); }).catch(() => {}); }, 15000);
+  return { update() {}, unmount() { alive = false; clearInterval(timer); clearTimeout(installTimer); } };
+}
+
+// The install step: a button, then live progress, then done. No commands.
+function installStepHtml(install, hermes) {
+  const job = install?.job;
+  if (job?.state === "running") {
+    const at = job.steps.findIndex((st) => st.id === job.step);
+    return `<div class="install-progress"><div class="install-bar"><span style="width:${Math.round(((at + 0.5) / job.steps.length) * 100)}%"></span></div>
+      <p class="small"><span class="spin"></span> ${esc(job.steps[at]?.label || "Working")}… <span class="muted">Step ${at + 1} of ${job.steps.length}. This takes a few minutes; you can keep using Orbit.</span></p></div>`;
+  }
+  const failed = job?.state === "failed" ? `<p class="small attention-text">The install stopped: ${esc(job.error || "unknown error")}</p>` : "";
+  const blocked = install && install.uv === false ? '<p class="small muted">Orbit needs the free tool <a href="https://docs.astral.sh/uv/" target="_blank" rel="noopener">uv</a> to install agents. Install it, then come back.</p>' : "";
+  const again = hermes.reason && !/not installed/i.test(hermes.reason) ? "Reinstall" : "Install";
+  return `${failed}${blocked}<button type="button" class="btn sm accent" data-ov="install" ${install && install.uv === false ? "disabled" : ""}>${icon("download", 14)}${job?.state === "failed" ? "Try again" : again}</button>`;
+}
+
+// Jobs on Orbit's own engine: they need no install, so they show whether or not Hermes is set up.
+function orbitJobsHtml(jobs = []) {
+  const label = { scheduled: "On", paused: "Paused", running: "Running now", waiting_for_approval: "Needs you", done: "Done", failed: "Failed" };
+  const rows = jobs.map((j) => {
+    const href = j.threadId ? `#/t/${encodeURIComponent(`local:${j.threadId}`)}` : "#/settings/agents";
+    const next = j.enabled && j.nextRun ? `next ${new Date(j.nextRun).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "";
+    return `<a class="li" href="${esc(href)}"><div class="grow"><div class="main-t">${esc(j.name)}</div><div class="meta">${esc([label[j.status] ?? j.status, j.schedule?.text ?? "once", next].filter(Boolean).join(" · "))}</div></div></a>`;
+  });
+  return `<h2 style="margin-top:26px">Jobs</h2><p class="muted small">Work Orbit does on its own, once or on a schedule. <a href="#/settings/agents">Add or change jobs</a></p>
+    <div class="list">${rows.join("") || '<div class="empty">No jobs yet.</div>'}</div>`;
+}
+
+// Agents on Orbit's own engine: nothing to install. What runs on its own, what needs you, and how to start.
+function orbitOverviewHtml(data) {
+  const jobs = data.orbitJobs ?? [];
+  const running = jobs.filter((j) => j.status === "running").length, waiting = jobs.filter((j) => j.status === "waiting_for_approval").length;
+  const scheduled = jobs.filter((j) => j.schedule && j.enabled).length;
+  const stat = (value, label, href, tone = "") => `<a class="ov-stat ${tone}" href="${href}"><span class="ov-stat-value">${value}</span><span>${label}</span></a>`;
+  return `<div class="ov-head"><div><h1>Agents</h1><p class="sub">Orbit works on its own: jobs in the background or on a schedule, helpers that split a big job, and conversations from your phone.</p></div><div class="row"><button type="button" class="btn sm accent" data-ov="chat">${icon("compose", 14)}New agent chat</button></div></div>
+    <div class="ov-stats">${stat(running, "Running", "#/settings/agents", running ? "accent" : "")}${stat(waiting, "Needs you", "#/settings/agents", waiting ? "warn" : "")}${stat(scheduled, "Scheduled jobs", "#/settings/agents")}</div>
+    ${orbitJobsHtml(jobs)}
+    <h2 style="margin-top:26px">Do more with agents</h2>
+    <div class="ov-actions">
+      <button type="button" class="ov-action" data-ov="chat"><span class="st-ico">${icon("message", 18)}</span><b>Agent chat</b><small>Orbit with memory, tools and skills. Ask it to use helpers for big jobs.</small></button>
+      <a class="ov-action" href="#/settings/agents"><span class="st-ico">${icon("clock", 18)}</span><b>Schedule a job</b><small>Recurring reports, checks, and digests that run on their own.</small></a>
+      <a class="ov-action" href="#/settings/agents"><span class="st-ico">${icon("globe", 18)}</span><b>Talk from your phone</b><small>Reach Orbit from Telegram.</small></a>
+      <a class="ov-action" href="#/settings/tools"><span class="st-ico">${icon("agents", 18)}</span><b>Helpers</b><small>Orbit splits big jobs across helper threads that work at the same time. Turn it on or off here.</small></a>
+    </div>`;
+}
+
+function agentOverviewHtml(data, check, scheduler) {
+  const hermes = data.engines.engines?.find((e) => e.id === "hermes") || { available: false, reason: data.engines.error || "The agent is not configured." };
+  const agents = data.agents.error ? null : data.agents, workers = data.workers.error ? null : data.workers;
+  const runs = agents?.runs || [], jobs = agents?.jobs || [], tasks = agents?.tasks || [], roster = agents?.roster || [];
+  const teams = workers?.teams || [];
+  const hostList = data.hosts.hosts || [], host = hostList.find((h) => h.id === data.hosts.selectedHostId);
+  const alwaysOn = workers?.capabilities?.alwaysOn === true;
+  const running = runs.filter((run) => ["working", "running", "streaming", "starting"].includes(String(run.status).toLowerCase()));
+  const attention = runs.filter((run) => run.pendingApprovals || ["review", "waiting", "blocked", "attention", "needs_approval", "failed", "error"].includes(String(run.status).toLowerCase()));
+  const activeJobs = jobs.filter((job) => job.enabled !== false && !["paused", "disabled"].includes(String(job.status).toLowerCase()));
+  const modelName = check?.models?.model ? modelLabel(check.models.model) : "";
+  const rawProvider = check?.models?.provider || check?.models?.providers?.[0]?.name || "";
+  const providerName = rawProvider === "claude-accounts" || rawProvider === "orbit-account" ? "your connected account" : rawProvider;
+  const checking = hermes.available && !check;
+  const steps = [
+    { title: "Install agents", ok: hermes.available, done: "Installed.",
+      todo: `About five minutes. Orbit downloads the agent and keeps it separate from anything else on your Mac.`, action: installStepHtml(data.install, hermes), always: true },
+    { title: "Choose a model", ok: check?.ok === true, pending: checking, done: modelName ? `${esc(modelName)}${providerName ? ` · ${esc(providerName)}` : ""}` : "Connected",
+      todo: !hermes.available ? "After installing, pick the model agents use: one of your accounts or your own key." : check?.problem && !/no model provider/.test(check.problem) ? `Agents can’t run yet: ${esc(check.problem)}` : "Agents need a model to work. Connect one of your accounts or an API key.", action: hermes.available ? `${S.models.some((m) => m.engine === "pi" && m.provider !== "lmstudio") ? `<button type="button" class="btn sm accent" data-ov="claude">${icon("cloud", 14)}Use my connected account</button> <a class="btn sm" href="#/agents/manage/providers">Other options</a>` : '<a class="btn sm accent" href="#/settings/models">Connect an account</a>'}` : "" },
+    { title: "Keep working when Orbit is closed", optional: true, ok: alwaysOn, done: `${esc(host?.name || host?.sshTarget || "Server")} keeps agents running.`,
+      todo: host ? `${esc(host.name || host.sshTarget)} is selected but not checked yet.` : "Agents run on this Mac and stop when Orbit closes. Connect an always-on server to keep them going.", action: '<a class="btn sm" href="#/agents/teams">Connect a server</a>' },
+    { title: "Run scheduled jobs", optional: true, ok: scheduler?.running === true, pending: hermes.available && !scheduler, done: "Scheduled jobs run on time.",
+      todo: scheduler?.state === "degraded" ? "The scheduler is running but not healthy. Restart Orbit." : `Scheduled jobs only run while the agent scheduler is on. ${activeJobs.length ? `${activeJobs.length} job${activeJobs.length === 1 ? " is" : "s are"} waiting.` : ""}`,
+      action: `<details class="ov-help"><summary>How to turn it on</summary><p>On this Mac, in a terminal in the Orbit folder (it stops when you close the terminal):</p><div class="codewrap"><pre class="mono">npm run hermes -- gateway run</pre><button type="button" class="btn sm" data-copy="npm run hermes -- gateway run" data-label="Copy">Copy</button></div><p>For jobs that run around the clock, run it on an always-on server.</p></details>` },
+  ];
+  if (!hermes.available) return orbitOverviewHtml(data);
+  const required = steps.filter((step) => !step.optional), ready = required.every((step) => step.ok);
+  // Optional steps only show once agents work, so the first screen asks for one thing at a time.
+  if (!ready) steps.splice(required.length);
+  const stepHtml = (step) => `<li class="ov-step ${step.ok ? "ok" : step.pending ? "pending" : step.optional ? "optional" : "todo"}"><span class="ov-step-mark">${step.ok ? icon("check", 14) : step.pending ? '<span class="spin"></span>' : step.optional ? "–" : "!"}</span><div class="ov-step-body"><div class="ov-step-title"><b>${step.title}</b>${step.optional ? '<span class="pill">optional</span>' : ""}</div><p>${step.ok ? step.done : step.pending ? "Checking…" : step.todo}</p>${!step.ok && !step.pending && step.action ? `<div class="ov-step-action">${step.action}</div>` : ""}</div></li>`;
+  const stat = (value, label, href, tone = "") => `<a class="ov-stat ${tone}" href="${href}"><span class="ov-stat-value">${value}</span><span>${label}</span></a>`;
+  const runRow = (run) => {
+    const href = typeof run.conversationHref === "string" && /^#\/(?:t|l|task)\/\S+$/.test(run.conversationHref) ? run.conversationHref : `#/agents/activity/${encodeURIComponent(run.id)}`;
+    return `<a class="li" href="${esc(href)}"><div class="grow"><div class="main-t">${esc(run.title || run.name || "Untitled run")}</div><div class="meta">${esc([run.profile, run.model ? modelLabel(run.model) : "", run.updatedAt ? ago(Date.parse(run.updatedAt)) : ""].filter(Boolean).join(" · "))}</div></div><div class="right"><span class="pill">${esc(String(run.status || "saved").replace(/_/g, " "))}</span></div></a>`;
+  };
+  const list = (items, empty) => items.length ? `<div class="list">${items.join("")}</div>` : `<div class="list"><div class="empty">${empty}</div></div>`;
+  const recent = [...runs].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)).slice(0, 6);
+  const issues = ["agents", "workers", "hosts"].filter((key) => data[key].error);
+  return `<div class="ov-head"><div><h1>Agents</h1><p class="sub">Agents work on their own: give one a job, let a team handle a project, or repeat a job on a schedule.</p></div><div class="row"><button type="button" class="btn sm" data-ov="refresh">Refresh</button>${hermes.available ? `<button type="button" class="btn sm accent" data-ov="chat">${icon("compose", 14)}New agent chat</button>` : ""}</div></div>
+    ${issues.length ? `<p class="hermes-callout warn">Some sources could not be read (${issues.join(", ")}). Counts cover what responded.</p>` : ""}
+    <section class="ov-setup ${ready ? "ready" : ""}"><div class="ov-setup-head"><h2>${ready ? "Ready to work" : hermes.available ? "One more step" : "Set up agents"}</h2><span class="muted small">${required.filter((step) => step.ok).length} of ${required.length} done</span></div><ol class="ov-steps">${steps.map(stepHtml).join("")}</ol></section>
+    ${hermes.available ? `<div class="ov-stats">${stat(running.length, "Running", "#/agents/activity", running.length ? "accent" : "")}${stat(attention.length, "Needs you", "#/agents/activity", attention.length ? "warn" : "")}${stat(activeJobs.length, "Scheduled jobs", "#/settings/agents")}${stat(teams.length, teams.length === 1 ? "Team" : "Teams", "#/agents/teams")}${stat(roster.length, roster.length === 1 ? "Profile" : "Profiles", "#/agents/manage/profiles")}</div>
+    <div class="home-cols"><div><h2>Needs you</h2>${list(attention.slice(0, 6).map(runRow), "Nothing waiting on you.")}</div><div><h2>Recent runs</h2>${list(recent.map(runRow), "Nothing yet. Start an agent chat or a team to see work here.")}</div></div>` : ""}
+    ${orbitJobsHtml(data.orbitJobs)}
+    <h2 style="margin-top:26px">Do more with agents</h2>
+    <div class="ov-actions">
+      <button type="button" class="ov-action" data-ov="chat" ${hermes.available ? "" : "disabled"}><span class="st-ico">${icon("message", 18)}</span><b>Agent chat</b><small>One agent with tools, memory and skills, in any folder.</small></button>
+      <a class="ov-action" href="#/agents/teams"><span class="st-ico">${icon("agents", 18)}</span><b>Build a team</b><small>A coordinator and workers with lasting roles on one project.</small></a>
+      <a class="ov-action" href="#/settings/agents"><span class="st-ico">${icon("clock", 18)}</span><b>Schedule a job</b><small>Recurring reports, checks, and digests that run on their own.</small></a>
+      <a class="ov-action" href="#/agents/manage/channels"><span class="st-ico">${icon("globe", 18)}</span><b>Talk from your phone</b><small>Reach agents from Telegram, Slack, Discord and more.</small></a>
+    </div>
+    ${tasks.length ? `<p class="muted small" style="margin-top:18px">${tasks.length} agent task${tasks.length === 1 ? "" : "s"} on the board · <a href="#/agents/activity">see Activity</a></p>` : ""}`;
+}
+
+// Code home: one clear action (the composer), a few suggestions, what needs you (only when something does), and
+// recent work. Less on screen than before; everything else lives in the sidebar.
+
+export { AGENT_TABS, AgentsView, hermesModelChoices, hermesRuntimeCheck };

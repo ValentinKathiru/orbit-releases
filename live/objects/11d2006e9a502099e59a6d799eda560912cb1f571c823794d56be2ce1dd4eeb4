@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Compact web search via DuckDuckGo's HTML endpoint. Stdlib only; read-only; no cookies.
+
+usage: search.py "query" [--n 8] [--site example.com]
+"""
+import argparse
+import html
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENDPOINT = "https://html.duckduckgo.com/html/"
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) pi-browser-tools/0.2"
+
+RESULT_RE = re.compile(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]*>', re.I)
+HREF_RE = re.compile(r'href="([^"]*)"', re.I)
+SNIPPET_RE = re.compile(r'<(?:a|div|td)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|td)>', re.I | re.S)
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def clean(fragment):
+    return re.sub(r"\s+", " ", html.unescape(TAG_RE.sub("", fragment))).strip()
+
+
+def real_url(href):
+    href = html.unescape(href)
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urllib.parse.urlparse(href)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg")
+        if target:
+            return target[0]
+    return href
+
+
+def parse(page):
+    results = []
+    starts = [m for m in RESULT_RE.finditer(page)]
+    for i, m in enumerate(starts):
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(page)
+        close = page.find("</a>", m.end())
+        if close < 0:
+            continue
+        href = HREF_RE.search(m.group(0))
+        if not href:
+            continue
+        url = real_url(href.group(1))
+        # Skip DDG ad redirects (y.js) and anything non-http.
+        if not url.startswith("http") or "duckduckgo.com/y.js" in url:
+            continue
+        title = clean(page[m.end():close])
+        sm = SNIPPET_RE.search(page, close, end)
+        snippet = clean(sm.group(1)) if sm else ""
+        results.append((title, url, snippet))
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Compact DuckDuckGo search")
+    ap.add_argument("query")
+    ap.add_argument("--n", type=int, default=8)
+    ap.add_argument("--site")
+    a = ap.parse_args()
+    q = a.query + (f" site:{a.site}" if a.site else "")
+    data = urllib.parse.urlencode({"q": q, "kl": "us-en"}).encode()
+    req = urllib.request.Request(ENDPOINT, data=data, headers={
+        "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            page = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        print(f"search failed: HTTP {e.code} from duckduckgo (rate-limited? retry later)", file=sys.stderr)
+        return 2
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        print(f"search failed: {getattr(e, 'reason', e)}", file=sys.stderr)
+        return 2
+    results = parse(page)
+    if not results:
+        if "anomaly" in page.lower() or "captcha" in page.lower():
+            print("search failed: duckduckgo returned a bot challenge; retry later", file=sys.stderr)
+            return 3
+        print(f"no results for: {q}", file=sys.stderr)
+        return 1
+    seen, out = set(), []
+    for title, url, snippet in results:
+        if url in seen:
+            continue
+        seen.add(url)
+        if len(snippet) > 200:
+            snippet = snippet[:199].rstrip() + "…"
+        out.append(f"{len(out) + 1}. {title} — {url}" + (f"\n   {snippet}" if snippet else ""))
+        if len(out) >= a.n:
+            break
+    print("\n".join(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

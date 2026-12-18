@@ -1,0 +1,119 @@
+// The Orbit account: Settings > Profile (sign in, this device, other devices, recovery code) and the sign-in screen
+// shown at start when an account is required. Server side: link/client.mjs, routes /api/link/*.
+import { $, $$, api, ago, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+
+const since = (t) => { const a = ago(t); return a === "now" ? "just now" : /^\d+[mhd]$/.test(a) ? `${a} ago` : `on ${a}`; };
+let cached = null;
+const load = async () => { cached = await api("/api/link"); return cached; };
+
+// Email, then the 6-digit code. Used by the Settings card and by the start screen.
+function signInForm(box, { onDone, compact = false }) {
+  let email = "";
+  const step1 = () => {
+    box.innerHTML = `<form class="acct-form" id="acct-f1"><label class="s-label" for="acct-email">Email</label>
+      <div class="acct-row"><input id="acct-email" type="email" autocomplete="email" placeholder="you@example.com" required value="${esc(email)}"><button class="btn sm primary" type="submit">Send code</button></div>
+      ${compact ? "" : '<span class="s-hint">We email you a 6-digit code. No password.</span>'}</form>`;
+    const f = $("#acct-f1", box);
+    $("#acct-email", box).focus();
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      email = $("#acct-email", box).value.trim();
+      const b = $("button", f); b.disabled = true;
+      try { await api("/api/link/signin", { email }); step2(); } catch (error) { fail(error); b.disabled = false; }
+    };
+  };
+  const step2 = () => {
+    box.innerHTML = `<form class="acct-form" id="acct-f2"><label class="s-label" for="acct-code">Code sent to ${esc(email)}</label>
+      <div class="acct-row"><input id="acct-code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123456" required><button class="btn sm primary" type="submit">Sign in</button></div>
+      <span class="s-hint"><a href="#" id="acct-back">Use a different email</a> · <a href="#" id="acct-resend">Send a new code</a></span></form>`;
+    const f = $("#acct-f2", box);
+    $("#acct-code", box).focus();
+    $("#acct-back", box).onclick = (e) => { e.preventDefault(); step1(); };
+    $("#acct-resend", box).onclick = async (e) => { e.preventDefault(); try { await api("/api/link/signin", { email }); toast("New code sent"); } catch (error) { fail(error); } };
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const b = $("button", f); b.disabled = true;
+      try { cached = await api("/api/link/verify", { email, code: $("#acct-code", box).value }); onDone?.(cached); } catch (error) { fail(error); b.disabled = false; }
+    };
+  };
+  step1();
+}
+
+// Resolves once the person has dismissed it (or right away when there is no code to show).
+function showRecoveryCode(after) {
+  return api("/api/link/recovery-code").catch(() => ({})).then(({ code }) => new Promise((resolve) => {
+    if (!code) { after?.(); return resolve(); }
+    const m = modal({ title: "Save your recovery code", confirm: "I’ve saved it",
+      body: `<p>If you ever lose access to all your devices, this code is the only way to get your synced settings back. Orbit can’t see it or reset it.</p>
+        <div class="acct-code-big" id="acct-rc">${esc(code)}</div><p class="muted">Write it down or keep it in a password manager.</p>
+        <button class="btn sm" id="acct-copy">${icon("copy", 14)}Copy</button>`,
+      onConfirm: async () => { await api("/api/link/recovery-code/seen", {}); },
+      onClose: () => { after?.(); resolve(); } });
+    $("#acct-copy", m.el).onclick = () => navigator.clipboard?.writeText(code).then(() => toast("Copied"));
+  }));
+}
+
+const statusWord = { trusted: "Approved", pending: "Waiting for approval" };
+const deviceRow = (d, canApprove) => `<div class="acct-dev" data-dev="${esc(d.id)}">
+  <span class="s-signin-ico">${icon(d.platform === "Windows" || d.platform === "Linux" ? "cpu" : "user", 16)}</span>
+  <div class="grow"><b>${esc(d.name)}${d.me ? ' <span class="pill">This device</span>' : ""}</b>
+    <span>${d.status === "pending" ? `Waiting for approval · code <code>${esc(d.code)}</code>` : statusWord[d.status] ?? esc(d.status)}${d.lastSeen && !d.me ? ` · seen ${since(d.lastSeen)}` : ""}</span></div>
+  ${d.status === "pending" && canApprove ? '<button class="btn sm primary" data-approve>Approve</button>' : ""}
+  ${!d.me ? '<button class="btn sm" data-remove>Remove</button>' : ""}</div>`;
+
+const accountCardHtml = (card) => card("Orbit account", "Your settings follow you to every device you sign in on. They’re encrypted so only your devices can read them.", '<div id="acct-box"><p class="muted">Checking…</p></div>')
+  + '<div id="acct-devices"></div>';
+
+async function paintAccount(root, card) {
+  const box = $("#acct-box", root), devBox = $("#acct-devices", root);
+  if (!box) return;
+  let s;
+  try { s = await load(); } catch { box.innerHTML = '<p class="muted">Couldn’t check your account.</p>'; return; }
+  if (!box.isConnected) return;
+  const repaint = () => paintAccount(root, card);
+  if (!s.configured) { box.innerHTML = '<div class="s-signin"><span class="s-signin-ico">' + icon("cloud", 18) + '</span><div class="grow"><b>Not signed in</b><span>Orbit accounts aren’t switched on in this build yet. Everything stays on this computer.</span></div></div>'; devBox.innerHTML = ""; return; }
+  if (!s.signedIn) { box.innerHTML = ""; signInForm(box, { onDone: () => showRecoveryCode(repaint) }); devBox.innerHTML = ""; return; }
+
+  const plan = s.plan === "link" ? "Link" : "Free";
+  const syncLine = s.device.status !== "trusted" ? "" : s.sync.error ? `<span class="warn">Settings sync: ${esc(s.sync.error)}</span>` : s.sync.lastSync ? `<span>Settings synced ${since(s.sync.lastSync)}</span>` : "<span>Settings sync starting…</span>";
+  box.innerHTML = `<div class="s-signin"><span class="s-signin-ico">${icon("cloud", 18)}</span><div class="grow"><b>${esc(s.email)} <span class="pill">${plan}</span></b>${syncLine}</div>
+    <button class="btn sm" id="acct-sync">Sync now</button><button class="btn sm" id="acct-out">Sign out</button></div>
+    ${s.device.status === "pending" ? `<div class="acct-wait"><b>Approve this ${esc(s.device.name)} from another of your devices</b>
+      <span>On a computer that’s already signed in, open Settings › Profile and approve the device showing this code:</span>
+      <div class="acct-code-big">${esc(s.device.code)}</div>
+      <details><summary>No other device at hand? Use your recovery code</summary><form class="acct-row" id="acct-rec"><input id="acct-rec-code" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off"><button class="btn sm" type="submit">Use code</button></form></details></div>` : ""}`;
+  $("#acct-out", box).onclick = () => modal({ title: "Sign out of Orbit?", body: "<p>Your chats and files stay on this computer. Settings stop syncing until you sign in again.</p>", confirm: "Sign out",
+    onConfirm: async () => { await api("/api/link/signout", {}); repaint(); } });
+  $("#acct-sync", box).onclick = async (e) => { e.target.disabled = true; try { await api("/api/link/refresh", {}); await api("/api/link/sync", {}); } catch (error) { fail(error); } repaint(); };
+  const rec = $("#acct-rec", box);
+  if (rec) rec.onsubmit = async (e) => { e.preventDefault(); try { await api("/api/link/recover", { code: $("#acct-rec-code", box).value }); toast("This device is approved"); repaint(); } catch (error) { fail(error); } };
+
+  const trusted = s.device.status === "trusted";
+  devBox.innerHTML = card("Your devices", trusted ? "Approve a new device here after you sign in on it. Removing one signs it out and changes the key your devices use." : "", `<div class="acct-devs">${s.devices.map((d) => deviceRow(d, trusted)).join("")}</div>`);
+  $$("[data-dev]", devBox).forEach((row) => {
+    const d = s.devices.find((x) => x.id === row.dataset.dev);
+    const ap = $("[data-approve]", row);
+    if (ap) ap.onclick = () => modal({ title: `Approve ${d.name}?`, body: `<p>Only approve it if that device shows this code:</p><div class="acct-code-big">${esc(d.code)}</div><p class="muted">It will get the key to your synced settings.</p>`, confirm: "Approve",
+      onConfirm: async () => { await api("/api/link/approve", { device: d.id }); toast(`${d.name} approved`); repaint(); } });
+    const rm = $("[data-remove]", row);
+    if (rm) rm.onclick = () => modal({ title: `Remove ${d.name}?`, body: "<p>It’s signed out of your account and can’t read settings synced from now on. Its own chats and files stay on it.</p>", confirm: "Remove",
+      onConfirm: async () => { await api("/api/link/remove", { device: d.id }); toast(`${d.name} removed`); repaint(); } });
+  });
+  if (s.recoveryCodeToShow && !$(".overlay #acct-rc")) showRecoveryCode();
+}
+
+// At start: when an account is required and nobody is signed in, Orbit shows only this.
+async function requireAccount() {
+  let s;
+  try { s = await load(); } catch { return; }
+  if (!s.required || s.signedIn) return;
+  const el = document.createElement("div");
+  el.className = "locked acct-gate";
+  el.innerHTML = `<div class="locked-card"><h1>Sign in to Orbit</h1><p>Use your email. Your chats and files stay on this computer.</p><div id="acct-gate-form"></div></div>`;
+  document.body.append(el);
+  await new Promise((resolve) => signInForm($("#acct-gate-form", el), { compact: true, onDone: async () => { el.remove(); await showRecoveryCode(); resolve(); } }));
+}
+
+export { accountCardHtml, paintAccount, requireAccount };

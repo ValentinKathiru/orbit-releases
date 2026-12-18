@@ -1,0 +1,169 @@
+"""Orbit's narrow composition of the pinned native RPC and hosted-room runtime.
+
+Configuration mode blocks network and never starts HostedRoomService. Execution mode
+uses the same native startup as hermes_cli/web_server.py and gateway/run_startup.py.
+No upstream source is patched. Each process owns exactly one private team home.
+"""
+import atexit
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+source = Path(os.environ["ORBIT_WORKER_SOURCE"]).resolve()
+home = Path(os.environ["HERMES_HOME"]).resolve()
+mode = os.environ.get("ORBIT_WORKER_MODE", "config")
+if mode not in {"config", "hosted"} or home.name != "home" or home.parent.parent.name != "workers":
+    raise SystemExit("A private Orbit team home and valid worker mode are required")
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(source))
+if mode == "config":
+    def denied(*args, **kwargs):
+        raise OSError("Network is disabled during worker configuration")
+    socket.socket.connect = denied
+    socket.create_connection = denied
+    socket.getaddrinfo = denied
+
+if "--read-providers" in sys.argv:
+    # Extract declared built-in metadata without importing auth/config modules,
+    # reading credential stores, probing providers, or creating a Hermes home.
+    import ast
+    tree = ast.parse((source / "hermes_cli" / "auth.py").read_text(encoding="utf-8"))
+    rows = []
+    for node in tree.body:
+        if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name) or node.target.id != "_REGISTRY_ROWS":
+            continue
+        for row in node.value.elts:
+            try:
+                args = row.elts if isinstance(row, ast.Tuple) else row.args
+                provider, name = ast.literal_eval(args[0]), ast.literal_eval(args[1])
+                auth_type = (ast.literal_eval(args[5]) if len(args) > 5 else "api_key") if isinstance(row, ast.Tuple) else ast.literal_eval(args[2])
+                has_key = bool(args[3].elts) if isinstance(row, ast.Tuple) and isinstance(args[3], ast.Tuple) else False
+                rows.append({"id": provider, "name": name, "authType": auth_type, "apiKeySetup": auth_type == "api_key" and has_key})
+            except (ValueError, AttributeError, IndexError):
+                continue
+    print(json.dumps({"providers": rows, "source": "pinned native PROVIDER_REGISTRY declarations; installed plugin providers use native CLI setup"})); sys.exit(0)
+
+if "--read-channel" in sys.argv:
+    import sqlite3
+    request = json.load(sys.stdin)
+    path = (home / "shared-state.db").resolve()
+    path.relative_to(home)
+    if not path.is_file():
+        print(json.dumps({"events": [], "available": False, "truncated": False})); sys.exit(0)
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT event_id,seq,kind,actor_json,payload_json,created_at FROM hosted_room_events WHERE room_id=? AND seq>? ORDER BY seq LIMIT 101",
+                            (request["roomId"], max(0, int(request.get("since", 0))))).fetchall()
+        events = []
+        for row in rows[:100]:
+            actor = json.loads(row["actor_json"]); payload = json.loads(row["payload_json"])
+            events.append({"id": row["event_id"], "seq": row["seq"], "kind": row["kind"], "at": row["created_at"],
+                           "sender": {key: actor.get(key) for key in ("id", "profile", "display_name", "kind")},
+                           "text": payload.get("text", ""), "status": payload.get("status")})
+    print(json.dumps({"events": events, "available": True, "truncated": len(rows) > 100})); sys.exit(0)
+
+from tui_gateway import entry, methods_groups, server
+
+
+def configure_worker(rid, params):
+    """Pin actual hosted-room tool policy and private profile safeguards using native config."""
+    try:
+        from hermes_cli.config import load_config, save_config
+        from hermes_cli.tools_config import _save_platform_tools
+        profile = str(params["profile"])
+        profile_home = server._profile_home(profile)
+        profile_home.resolve().relative_to(home / "profiles")
+        approval = params.get("approval_mode", "manual")
+        if approval not in {"manual", "off"}:
+            raise ValueError("Invalid worker approval mode")
+        tools = params.get("toolsets")
+        if tools is not None and (not isinstance(tools, list) or any(not isinstance(tool, str) for tool in tools)):
+            raise ValueError("Invalid worker toolsets")
+        project = Path(params["project"]).resolve(strict=True)
+        if not project.is_dir():
+            raise ValueError("Worker project must be a directory")
+        with server._session_profile_runtime_scope({"profile_home": str(profile_home)}):
+            cfg = load_config() or {}
+            for key, values in {"auth": {"adopt_external_logins": False}, "security": {"allow_lazy_installs": False}, "updates": {"check": False}, "approvals": {"mode": approval}, "terminal": {"cwd": str(project), "home_mode": "profile"}}.items():
+                cfg[key] = {**(cfg.get(key) or {}), **values}
+            if tools is not None:
+                # profiles.configure owns the cli pin. The native hosted-room policy
+                # deliberately reads api_server, so set that execution platform too.
+                _save_platform_tools(cfg, "api_server", set(tools))
+                _save_platform_tools(cfg, "cli", set(tools))
+            elif isinstance(cfg.get("platform_toolsets"), dict):
+                cfg["platform_toolsets"].pop("api_server", None)
+            save_config(cfg)
+        return server._ok(rid, {"configured": True, "approval_mode": approval, "toolsets": tools})
+    except Exception:
+        return server._err(rid, 5101, "Native worker execution policy could not be configured")
+
+
+def auth_info(rid, params):
+    from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.model_normalize import normalize_model_for_provider
+    from hermes_cli.models import normalize_provider
+    provider = PROVIDER_REGISTRY.get(str(params.get("provider", "")))
+    payload = {"provider_declared": provider is not None,
+               "auth_type": provider.auth_type if provider else "custom",
+               "api_key_setup": bool(provider and provider.auth_type == "api_key" and provider.api_key_env_vars)}
+    if params.get("profile"):
+        profile_home = server._profile_home(params["profile"])
+        with server._session_profile_runtime_scope({"profile_home": str(profile_home)}):
+            cfg = load_config_readonly() or {}
+            model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+            configured_provider = str(model.get("provider") or "")
+            configured_model = str(model.get("default") or "")
+            desired_provider = str(params.get("provider") or "")
+            desired_model = str(params.get("model") or "")
+            canonical = normalize_provider(desired_provider)
+            same_model = normalize_model_for_provider(configured_model, canonical) == normalize_model_for_provider(desired_model, canonical)
+            same_provider = normalize_provider(configured_provider) == canonical
+            payload.update({"model": configured_model, "provider": configured_provider, "selection_matches": bool(desired_model and desired_provider and same_model and same_provider),
+                            "runtime_matches": normalize_provider(str(params.get("runtime_provider") or "")) == canonical and normalize_model_for_provider(str(params.get("runtime_model") or ""), canonical) == normalize_model_for_provider(desired_model, canonical)})
+    return server._ok(rid, payload)
+
+
+def initialize(rid, params):
+    """Configuration only: exact native board and empty native discussion room."""
+    try:
+        from gateway import hosted_room_discussion, hosted_rooms
+        from hermes_cli import kanban_db
+        import yaml
+        for profile in params["profiles"]:
+            path = (home / "profiles" / profile / "config.yaml").resolve()
+            path.relative_to(home / "profiles")
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            for key, values in {"auth": {"adopt_external_logins": False}, "security": {"allow_lazy_installs": False}, "updates": {"check": False}}.items():
+                cfg[key] = {**(cfg.get(key) or {}), **values}
+            path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            path.chmod(0o600)
+        board = kanban_db.create_board(params["board"], name=params["name"], default_workdir=params["project"])
+        room = None
+        if len(params["members"]) > 1:
+            members = hosted_room_discussion.validate_roster(params["members"], local_profiles=params["profiles"])
+            room = hosted_rooms.create_room(home / "shared-state.db", room_id=params["room_id"], name=params["name"],
+                members=[{"member_id": member.member_id, "profile": member.profile, "handle": member.handle, "display_name": member.display_name, "target": dict(member.target or {})} for member in members],
+                authority_gateway_id=hosted_rooms.local_authority_gateway_id())
+        return server._ok(rid, {"board": {"id": board["slug"], "name": board["name"]}, "room": {"room_id": room["room_id"], "name": room["name"]} if room else None, "configurationOnly": True})
+    except Exception:
+        return server._err(rid, 5100, "Native worker configuration failed; partial profiles may remain in the private team home")
+
+
+server._methods["orbit.workers.initialize"] = initialize
+server._methods["orbit.workers.configure"] = configure_worker
+server._methods["orbit.workers.auth_info"] = auth_info
+if mode == "hosted":
+    # Official native composition, one native room per private home. No messaging
+    # gateway, scheduler, remote peer, auth import or credential adoption is started.
+    service = methods_groups.start_hosted_room_service()
+    if service is None:
+        raise SystemExit("Native hosted worker service did not bind")
+    service.runtime.max_concurrent_rooms = 1
+    atexit.register(methods_groups.stop_hosted_room_service, timeout=3.0)
+
+entry.main()

@@ -1,0 +1,299 @@
+// Context ring, cost, account usage and cost-routing widgets.
+import { $, $$, ago, api, debounce, esc, fail, fmt, money, short, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, modelLabel, updateBadge } from "./state.js";
+import { paintThreadChrome } from "./timeline.js";
+import { modal } from "./overlays.js";
+
+// ================= context ring, cost, usage, context menus =================
+const parseSize = (v) => { const m = String(v ?? "").match(/([\d.]+)\s*([KkMm])?/); if (!m) return null; return Math.round(Number(m[1]) * (m[2] ? (m[2].toLowerCase() === "m" ? 1e6 : 1e3) : 1)); };
+const isSubscription = (provider) => provider === "openai-codex";
+
+// Context in use: Pi's live measurement when the thread is running, otherwise the last reply's usage.
+function threadContext(t) {
+  if (!t) return null;
+  const live = t.stats?.contextUsage;
+  const modelId = t.state?.model?.id ?? t.model;
+  const provider = t.state?.model?.provider ?? t.provider;
+  if (t.engine === "hermes") {
+    const count = (values, positive = false) => {
+      const value = values.find((value) => value != null && value !== "" && Number.isFinite(Number(value)) && (positive ? Number(value) > 0 : Number(value) >= 0));
+      return value == null ? null : Number(value);
+    };
+    const tokens = count([live?.tokens, t.stats?.context?.tokens, t.stats?.contextTokens]);
+    const window = count([live?.contextWindow, t.stats?.context?.contextWindow, t.stats?.contextWindow, t.state?.model?.contextWindow], true);
+    return { tokens, window, percent: tokens != null && window != null ? tokens / window * 100 : null, totals: t.stats?.tokens || {}, provider, modelId, measured: tokens != null };
+  }
+  const catalog = S.models.find((m) => m.id === modelId && (!provider || m.provider === provider));
+  const window = live?.contextWindow ?? t.state?.model?.contextWindow ?? parseSize(catalog?.context);
+  // Context = what the latest reply sent and received. Use Pi's measurement unless a reply has landed since it
+  // was taken (Pi's stats trail the stream); after a compaction Pi's fresh measurement wins.
+  const last = [...t.messages].reverse().find((m) => m.role === "assistant" && m.usage?.totalTokens);
+  const fromReply = last ? (last.usage.input ?? 0) + (last.usage.cacheRead ?? 0) + (last.usage.cacheWrite ?? 0) + (last.usage.output ?? 0) : null;
+  const replyIsNewer = last?.receivedAt != null && (t.statsAt == null || last.receivedAt > t.statsAt);
+  let tokens = live?.tokens != null && !replyIsNewer ? live.tokens : fromReply ?? live?.tokens ?? null;
+  // Pi's stats can trail the stream by a reply; never show less than the replies on screen add up to.
+  const summed = t.messages.reduce((acc, m) => {
+    if (m.role !== "assistant" || !m.usage) return acc;
+    acc.input += m.usage.input ?? 0; acc.output += m.usage.output ?? 0; acc.cacheRead += m.usage.cacheRead ?? 0; acc.total += m.usage.totalTokens ?? 0;
+    return acc;
+  }, { input: 0, output: 0, cacheRead: 0, total: 0 });
+  const totals = t.stats?.tokens && t.stats.tokens.total >= summed.total ? t.stats.tokens : summed;
+  const percent = tokens != null && window ? Math.min(100, (tokens / window) * 100) : null;
+  return { tokens, window, percent, totals, provider, modelId, measured: Boolean(live?.tokens) || replyIsNewer };
+}
+
+// Billed cost of the thread, confirmed against OpenRouter; refreshed after each reply settles.
+const refreshCost = debounce(async (t) => {
+  if (!t?.file || S.thread !== t || t.engine === "hermes") return;
+  try {
+    const modelId = t.state?.model?.id ?? t.model;
+    if (modelId) api(`/api/router/pin?file=${encodeURIComponent(t.file)}&model=${encodeURIComponent(modelId)}`).then((r) => { t.host = r.host; }).catch(() => {});
+    let cost = await api(`/api/cost?file=${encodeURIComponent(t.file)}`);
+    t.cost = cost;
+    S.threadComposer?.paint();
+    // OpenRouter publishes generation stats a few seconds after a reply; fill in what was not ready yet.
+    for (let i = 0; i < 3 && !cost.complete && S.thread === t; i += 1) {
+      await new Promise((r) => setTimeout(r, 4000));
+      cost = await api(`/api/cost?file=${encodeURIComponent(t.file)}`);
+      t.cost = cost;
+      S.threadComposer?.paint();
+    }
+  } catch { /* cost is optional */ }
+}, 800);
+
+function ctxRing(percent, size = 22) {
+  const r = (size - 4) / 2, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, percent ?? 0));
+  // A static gauge, not a spinner: neutral until it gets full, and no round-cap dot at 0%.
+  const cls = p >= 85 ? "hot" : p >= 65 ? "warm" : p < 0.5 ? "empty" : "";
+  return `<svg class="ring ${cls}" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg"/>
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" stroke-dasharray="${((c * p) / 100).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/></svg>`;
+}
+function composerMeter(t) {
+  const ctx = threadContext(t);
+  if (t.engine === "hermes") {
+    if (!ctx || (ctx.tokens == null && t.stats?.cost == null)) return "";
+    return `<button class="ctx-meter" data-ctx-card aria-label="Context window and usage">${ctxRing(ctx.percent)}<span class="ctx-pct">${ctx.percent != null ? `${Math.round(ctx.percent)}%` : "Usage"}</span>${t.stats?.cost != null ? `<span class="ctx-cost">${money(t.stats.cost)}</span>` : ""}</button>`;
+  }
+  if (!ctx || (ctx.tokens == null && !t.cost)) return "";
+  const subscription = isSubscription(ctx.provider) || t.cost?.subscriptionOnly;
+  const dollars = !subscription && t.cost && t.cost.total > 0 ? `<span class="ctx-cost">${money(t.cost.total)}</span>` : "";
+  return `<button class="ctx-meter" data-ctx-card aria-label="Context window used: ${ctx.percent != null ? Math.round(ctx.percent) + "%" : "not measured yet"}">${ctxRing(ctx.percent)}<span class="ctx-pct">${ctx.percent != null ? `${Math.round(ctx.percent)}%` : "—"}</span>${dollars}</button>`;
+}
+function contextCardHtml(t) {
+  const ctx = threadContext(t);
+  if (t.engine === "hermes") return `<div class="cc-title">${ctxRing(ctx?.percent, 34)}<div><b>Agent usage</b><div class="muted">Reported by the active agent session</div></div></div>
+    <div class="cc-row"><span>Model</span><b>${esc(modelLabel(ctx?.modelId))}</b></div><div class="cc-row"><span>Context used</span><b>${fmt(ctx?.tokens)}${ctx?.window ? ` / ${fmt(ctx.window)}` : ""}</b></div>
+    <div class="cc-row"><span>Tokens in this chat</span><b>${fmt(ctx?.totals?.total)}</b></div><div class="cc-row"><span>Reported cost</span><b>${t.stats?.cost == null ? "Not reported" : money(t.stats.cost)}</b></div><div class="cc-note">Provider billing has not been independently verified. Compaction follows your agent profile settings.</div>
+    ${t.liveId && t.status !== "ended" ? `<div class="cc-actions"><button class="btn sm" data-compact-now ${t.status === "working" ? "disabled" : ""}>Compact now</button></div>` : ""}`;
+  const subscription = isSubscription(ctx?.provider) || t.cost?.subscriptionOnly;
+  const c = t.cost;
+  const reserve = 16384;
+  const compactAt = ctx?.window ? ctx.window - reserve : null;
+  const costRows = subscription
+    ? `<div class="cc-row"><span>Billing</span><b>ChatGPT ${esc(S.usage?.codex?.plan ? S.usage.codex.plan[0].toUpperCase() + S.usage.codex.plan.slice(1) : "")} subscription</b></div><div class="cc-note">No per-message charge — this model runs on your plan's usage limits.</div>`
+    : c ? `<div class="cc-row"><span>Billed so far</span><b>${money(c.total)}</b></div>
+        <div class="cc-note">${c.complete ? `Confirmed with OpenRouter for all ${c.openrouterCount} replies.` : `Confirmed with OpenRouter for ${c.confirmedCount} of ${c.openrouterCount} replies${c.estimate ? `; ${money(c.estimate)} is Orbit's estimate for the rest` : ""}.`}${c.subscriptionCount ? ` ${c.subscriptionCount} replies ran on your ChatGPT plan.` : ""}</div>`
+      : `<div class="cc-row"><span>Billed so far</span><b class="muted">checking…</b></div>`;
+  return `<div class="cc-title">${ctxRing(ctx?.percent, 34)}<div><b>${ctx?.tokens != null ? `${short(ctx.tokens)} of ${short(ctx.window)} tokens` : "Context"}</b><div class="muted">${ctx?.percent != null ? `${ctx.percent.toFixed(1)}% of the context window${ctx.measured ? "" : " (as of the last reply)"}` : "Measured after the next reply"}</div></div></div>
+    <div class="meter ${ctx?.percent >= 85 ? "hot" : ""}"><span style="width:${ctx?.percent ?? 0}%"></span></div>
+    <div class="cc-note">${icon("check", 13)} Auto-compact is on${compactAt ? ` — near ${short(compactAt)} tokens Orbit summarizes older turns and keeps going` : ""}.</div>
+    <div class="cc-sep"></div>
+    <div class="cc-row"><span>Model</span><b>${esc(modelLabel(ctx?.modelId))}</b></div>
+    ${!subscription && t.host ? `<div class="cc-row"><span>Host</span><b>${esc(t.host)} · pinned</b></div>` : ""}
+    <div class="cc-row"><span>Tokens in this chat</span><b>${fmt(ctx?.totals?.total)}</b></div>
+    <div class="cc-row sub"><span>input · output · cache read</span><span>${short(ctx?.totals?.input)} · ${short(ctx?.totals?.output)} · ${short(ctx?.totals?.cacheRead)}</span></div>
+    <div class="cc-sep"></div>${costRows}
+    ${t.liveId && t.status !== "ended" ? `<div class="cc-actions"><button class="btn sm" data-compact-now ${t.status === "working" ? "disabled" : ""}>Compact now</button></div>` : ""}`;
+}
+// Hover card: opens on hover or click, stays open while the pointer is over it.
+let ctxCard = null, ctxCardTimer = null;
+function openContextCard(anchor) {
+  const t = S.thread; if (!t) return;
+  clearTimeout(ctxCardTimer);
+  if (!ctxCard) {
+    ctxCard = document.createElement("div");
+    ctxCard.className = "ctx-card";
+    ctxCard.addEventListener("mouseenter", () => clearTimeout(ctxCardTimer));
+    ctxCard.addEventListener("mouseleave", closeContextCardSoon);
+    ctxCard.addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-compact-now]");
+      if (!b || !S.thread?.liveId) return;
+      b.disabled = true; b.textContent = "Compacting…";
+      try { await api("/api/live/compact", { id: S.thread.liveId }); toast("Context compacted."); } catch (error) { fail(error); }
+      closeContextCard();
+    });
+    document.body.append(ctxCard);
+  }
+  ctxCard.innerHTML = contextCardHtml(t);
+  const rect = anchor.getBoundingClientRect();
+  ctxCard.style.left = Math.max(8, Math.min(rect.left - 20, innerWidth - 340)) + "px";
+  ctxCard.style.bottom = innerHeight - rect.top + 8 + "px";
+}
+function closeContextCardSoon() { clearTimeout(ctxCardTimer); ctxCardTimer = setTimeout(closeContextCard, 180); }
+function closeContextCard() { ctxCard?.remove(); ctxCard = null; }
+document.addEventListener("mouseover", (e) => { const a = e.target.closest("[data-ctx-card]"); if (a) openContextCard(a); });
+document.addEventListener("mouseout", (e) => { const a = e.target.closest("[data-ctx-card]"); if (a && !a.contains(e.relatedTarget)) closeContextCardSoon(); });
+
+// ---------- account usage (bottom left) ----------
+const until = (ms) => { if (!ms) return ""; const s = Math.max(0, (ms - Date.now()) / 1000); if (s < 3600) return `${Math.round(s / 60)}m`; if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`; };
+async function loadUsage() {
+  try { S.usage = await api("/api/usage"); } catch { S.usage = S.usage ?? null; }
+  renderUsage();
+}
+// A mini grid of up to six rings in the sidebar footer, one per connected account (Codex, OpenRouter, Claude,
+// and every account behind a custom endpoint that reports usage). Clicking it opens a panel with every account's details.
+const GRID_MAX = 6;
+const PROVIDER_NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini", antigravity: "Antigravity", qwen: "Qwen", iflow: "iFlow", kimi: "Kimi", grok: "Grok", xai: "Grok", vertex: "Vertex", aistudio: "AI Studio", devin: "Devin", muse: "Muse", meta: "Muse" };
+const providerName = (p) => PROVIDER_NAMES[p] ?? (p ? p[0].toUpperCase() + p.slice(1) : "Account");
+const windowName = (n) => ({ "5h": "5-hour window", "7d": "Weekly", primary: "Short window", secondary: "Weekly", overall: "Overall" }[n] ?? `${n} window`);
+const level = (p) => (p == null ? "" : p >= 90 ? "hot" : p >= 70 ? "warm" : "");
+
+// Everything the footer can show, in a stable order.
+function usageTiles() {
+  const u = S.usage;
+  if (!u) return [];
+  const tiles = [];
+  const cx = u.codex, or = u.openrouter, cl = u.claude;
+  if (cx && !cx.error) tiles.push({ kind: "codex", label: "Codex", pct: cx.weekly?.usedPercent ?? null });
+  if (or && !or.error && or.balance != null) tiles.push({ kind: "openrouter", label: "OpenRouter", pct: or.totalCredits ? (or.totalUsage / or.totalCredits) * 100 : null, note: `${money(or.balance)} left` });
+  if (cl && !cl.error) tiles.push({ kind: "claude", label: "Claude", pct: cl.weekly?.usedPercent ?? null });
+  const accounts = u.proxy?.accounts ?? [];
+  const perProvider = {};
+  for (const a of accounts) perProvider[a.provider] = (perProvider[a.provider] ?? 0) + 1;
+  const seen = {};
+  for (const a of accounts) {
+    seen[a.provider] = (seen[a.provider] ?? 0) + 1;
+    // Two accounts of one provider: tell them apart by plan (Claude Team, Claude Max 20x), else by number.
+    const name = providerName(a.provider) + (perProvider[a.provider] > 1 ? (a.plan ? ` ${a.plan}` : ` ${seen[a.provider]}`) : "");
+    tiles.push({ kind: "proxy", label: name, pct: a.disabled ? null : a.usedPercent, account: a });
+  }
+  return tiles;
+}
+
+function renderUsage() {
+  const box = $("#usage-widget"); if (!box) return;
+  const tiles = usageTiles();
+  if (!tiles.length) { box.innerHTML = ""; box.onclick = null; return; }
+  const extra = tiles.length > GRID_MAX ? tiles.length - (GRID_MAX - 1) : 0;
+  const shown = extra ? tiles.slice(0, GRID_MAX - 1) : tiles;
+  const dot = (t) => `<span class="ug-dot ${level(t.pct)} ${t.account?.disabled ? "off" : ""}" title="${esc(`${t.label}: ${t.pct == null ? "no reading yet" : `${Math.round(t.pct)}% used`}`)}">${ctxRing(t.pct ?? 0, 16)}</span>`;
+  box.innerHTML = `<button class="usage-grid ${shown.length + (extra ? 1 : 0) > 3 ? "two-rows" : ""}" aria-label="Usage limits" aria-expanded="${usagePanel ? "true" : "false"}">
+    ${shown.map(dot).join("")}${extra ? `<span class="ug-dot ug-more">+${extra}</span>` : ""}</button>`;
+  box.onclick = (e) => { e.stopPropagation(); usagePanel ? closeUsagePanel() : openUsagePanel(box); };
+  if (usagePanel) usagePanel.innerHTML = usagePanelHtml();
+}
+
+function usageCardHtml(tile) {
+  const u = S.usage ?? {};
+  const row = (k, v) => `<div class="cc-row"><span>${k}</span><b>${v}</b></div>`;
+  const when = (ms) => (ms ? `${until(ms)} (${new Date(ms).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })})` : "—");
+  const bar = (label, pct, resetAt, wasReset) => `<div class="up-win"><div class="cc-row"><span>${esc(label)}</span><b>${pct == null ? "—" : `${Math.round(pct)}%`}${wasReset ? ' <span class="muted">· reset since</span>' : resetAt ? ` <span class="muted">· resets in ${until(resetAt)}</span>` : ""}</b></div><div class="meter ${level(pct)}"><span style="width:${Math.max(0, Math.min(100, pct ?? 0))}%"></span></div></div>`;
+  const head = (pct, title, sub) => `<div class="cc-title">${ctxRing(pct ?? 0, 28)}<div><b>${title}</b><div class="muted">${sub}</div></div></div>`;
+  if (tile.kind === "codex") {
+    const c = u.codex;
+    return `${head(c.weekly?.usedPercent, "Codex", `ChatGPT ${esc(c.plan ?? "")} plan${c.limitReached ? " · limit reached" : ""}`)}
+      ${bar("Weekly", c.weekly?.usedPercent, c.weekly?.resetAt)}${c.short ? bar("5-hour window", c.short.usedPercent, c.short.resetAt) : ""}
+      ${c.resetsAvailable != null ? row("Usage resets available", c.resetsAvailable) : ""}${c.credits ? row("Credits", c.credits) : ""}`;
+  }
+  if (tile.kind === "claude") {
+    const c = u.claude;
+    return `${head(c.weekly?.usedPercent, "Claude", "Anthropic subscription, signed in through Pi")}
+      ${bar("Weekly", c.weekly?.usedPercent, c.weekly?.resetAt)}${c.short ? bar("5-hour window", c.short.usedPercent, c.short.resetAt) : ""}${c.opus ? bar("Opus weekly", c.opus.usedPercent, c.opus.resetAt) : ""}
+      ${c.stale ? `<div class="cc-note">Last reading from ${ago(c.at)} ago. Anthropic is rate-limiting usage checks right now.</div>` : ""}`;
+  }
+  if (tile.kind === "openrouter") {
+    const o = u.openrouter;
+    return `${head(tile.pct, `OpenRouter · ${money(o.balance)} left`, `${money(o.totalUsage)} of ${money(o.totalCredits)} credits used`)}
+      <div class="cc-note">Spending by the key Orbit signed in with. The credits above cover your whole OpenRouter account, including other keys.</div>
+      ${row("Today (UTC)", money(o.today))}${row("This week", money(o.week))}${row("This month", money(o.month))}${o.keyTotal != null ? row("All time", money(o.keyTotal)) : ""}`;
+  }
+  const a = tile.account;
+  // Failures count only from the last hour, out of that hour's requests; the proxy's own total runs since it started.
+  const state = a.disabled ? "Turned off in your endpoint" : a.coolingDown ? "Cooling down after errors"
+    : a.recentFailed ? `${a.recentFailed} of ${a.recentRequests} requests failed in the last hour` : "Through your custom endpoint";
+  return `${head(tile.pct, esc(tile.label), `${esc(a.label)}${a.plan ? ` · ${esc(a.plan)} plan` : ""} · ${state}`)}
+    ${a.windows.length ? a.windows.map((w) => bar(windowName(w.name), w.usedPercent, w.resetAt, w.resetSinceReading)).join("") : '<div class="cc-note">No limit reading yet. It appears after the first request through this account.</div>'}
+    ${a.observedAt ? `<div class="cc-note">${Date.now() - a.observedAt > 30 * 60000
+      ? `Last read ${ago(a.observedAt)} ago. These numbers only update when Orbit sends a request through this account, so use elsewhere since then isn't shown.`
+      : `${Date.now() - a.observedAt < 45000 ? "Read just now" : `Read ${ago(a.observedAt)} ago`}, from the last reply through this account.`}</div>` : ""}`;
+}
+
+function usagePanelHtml() {
+  const tiles = usageTiles();
+  return `<div class="up-head"><b>Usage limits</b><span class="muted">${tiles.length} account${tiles.length === 1 ? "" : "s"}</span></div>
+    <div class="up-list">${tiles.map((t) => `<section class="up-item">${usageCardHtml(t)}</section>`).join("")}</div>`;
+}
+
+let usagePanel = null;
+const usageOutside = (e) => { if (usagePanel && !usagePanel.contains(e.target) && !e.target.closest("#usage-widget")) closeUsagePanel(); };
+const usageEscape = (e) => { if (e.key === "Escape") closeUsagePanel(); };
+function openUsagePanel(anchor) {
+  usagePanel = document.createElement("div");
+  usagePanel.className = "ctx-card usage-panel";
+  usagePanel.setAttribute("role", "dialog");
+  usagePanel.setAttribute("aria-label", "Usage limits");
+  usagePanel.innerHTML = usagePanelHtml();
+  document.body.append(usagePanel);
+  const rect = anchor.getBoundingClientRect();
+  usagePanel.style.left = Math.max(8, Math.min(rect.left - 10, innerWidth - 370)) + "px";
+  usagePanel.style.bottom = innerHeight - rect.top + 8 + "px";
+  document.addEventListener("mousedown", usageOutside);
+  document.addEventListener("keydown", usageEscape);
+  $("#usage-widget .usage-grid")?.setAttribute("aria-expanded", "true");
+  loadUsage();
+}
+function closeUsagePanel() {
+  usagePanel?.remove(); usagePanel = null;
+  document.removeEventListener("mousedown", usageOutside);
+  document.removeEventListener("keydown", usageEscape);
+  $("#usage-widget .usage-grid")?.setAttribute("aria-expanded", "false");
+}
+
+// ---------- cost routing (sticky cheapest host per session) ----------
+async function loadRouter() {
+  try { S.router = await api("/api/router"); } catch { S.router = S.router ?? null; }
+  updateBadge();
+  S.view?.update?.();
+  if (S.thread) paintThreadChrome();
+}
+const perM = (n) => (n == null ? "—" : `$${(n * 1e6).toFixed(n * 1e6 < 0.1 ? 4 : 3)}`);
+function routerAlertFor(file) { return (S.router?.alerts ?? []).find((a) => a.file === file); }
+function switchDialog(alert) {
+  const t = S.data.threads.find((x) => x.file === alert.file);
+  modal({
+    title: alert.reason === "cheaper host available" ? "Cheaper host available" : "Pinned host needs a change",
+    confirm: `Switch to ${alert.bestName ?? alert.best}`,
+    body: `<p style="margin:0 0 12px"><b>${esc(t?.title ?? "This thread")}</b> is pinned to <b>${esc(alert.pinned)}</b> for ${esc(modelLabel(alert.model))}. ${esc(alert.reason === "cheaper host available" ? "" : alert.reason + ".")}</p>
+      <div class="cc-row"><span>Now, per call</span><b>${alert.currentCall != null ? money(alert.currentCall) : "—"}</b></div>
+      <div class="cc-row"><span>On ${esc(alert.bestName ?? alert.best)}, per call</span><b>${money(alert.bestCall)}${alert.savingsPct ? ` (−${Math.round(alert.savingsPct)}%)` : ""}</b></div>
+      <div class="cc-row"><span>One-time cost of switching</span><b>${money(alert.switchCost)}</b></div>
+      <p class="muted" style="font-size:12.5px;margin:10px 0 0">Prompt caches live on each host, so the first call after switching re-bills the whole context once.${alert.breakEven ? ` It pays for itself after about ${alert.breakEven} calls.` : ""}</p>`,
+    onConfirm: async () => { await api("/api/router/switch", { file: alert.file, model: alert.model, host: alert.best }); toast(`Switched — the next call goes to ${alert.bestName ?? alert.best}`); loadRouter(); },
+  });
+  const f = $(".overlay .modal-f");
+  if (f) { const keep = document.createElement("button"); keep.className = "btn ghost"; keep.textContent = "Keep current host"; keep.onclick = async () => { await api("/api/router/dismiss", { id: alert.id }); $(".overlay")?.remove(); loadRouter(); }; f.prepend(keep); }
+}
+function routingSettingsHtml() {
+  const r = S.router;
+  if (!r) return '<p class="muted">Prices have not been checked yet.</p>';
+  const models = Object.entries(r.models ?? {});
+  return `<div class="row spread" style="margin:2px 0 8px"><span class="muted" style="font-size:12.5px">Some OpenRouter models are sold by several companies at different prices. Orbit starts new chats on the cheapest one for how <i>you</i> use it, and asks before moving an existing chat. Last checked ${r.scannedAt ? ago(r.scannedAt) + " ago" : "never"} · rechecks every 12h.</span><button class="btn sm" id="router-scan">${icon("search", 14)}Check prices now</button></div>
+    ${models.map(([id, m]) => `<div class="route-model"><div class="rm-head"><b>${esc(modelLabel(id))}</b><span class="muted">${m.profile?.measured ? `${fmt(m.profile.calls)} calls · ~${short(m.profile.cacheRead)} cached + ${short(m.profile.input)} fresh in, ${short(m.profile.output)} out` : "no recent calls — typical profile"}</span></div>
+      <table class="t rt"><thead><tr><th>#</th><th>Seller</th><th>Per call</th><th>In / cached / out per 1M</th><th></th></tr></thead><tbody>
+      ${(m.ranked ?? []).slice(0, 6).map((h, i) => `<tr class="${h.excluded.length ? "rt-x" : ""}"><td>${h.excluded.length ? "–" : i + 1}</td><td>${esc(h.name ?? h.host)}${h.quantization && h.quantization !== "unknown" ? ` <span class="faint">${esc(h.quantization)}</span>` : ""}</td><td class="num">${money(h.perCall)}</td><td class="num muted">${perM(h.prices.prompt)} / ${perM(h.prices.cacheRead)} / ${perM(h.prices.completion)}</td><td class="muted" style="font-size:11.5px">${h.excluded.length ? esc(h.excluded[0]) : i === 0 ? '<span class="pill ok">new threads</span>' : ""}</td></tr>`).join("")}
+      </tbody></table></div>`).join("") || '<p class="muted">Nothing to compare yet. This fills in after you use an OpenRouter model.</p>'}
+    <label class="toggle" style="margin-top:10px"><input type="checkbox" id="router-q" ${r.policy?.excludeQuantizations?.includes("fp4") ? "checked" : ""}><span>Skip cheaper sellers that run a lower-quality copy of the model</span></label>
+    <label class="field">Suggest a cheaper seller when it saves at least</label>
+    <span class="seg" id="router-min">${[0.1, 0.15, 0.25, 0.4].map((v) => `<button data-v="${v}" class="${Math.abs((r.policy?.minSavings ?? 0.15) - v) < 1e-9 ? "on" : ""}">${Math.round(v * 100)}%</button>`).join("")}</span>`;
+}
+function wireRoutingSettings(root) {
+  const scan = $("#router-scan", root);
+  if (scan) scan.onclick = async () => { scan.disabled = true; scan.textContent = "Checking…"; try { S.router = await api("/api/router/scan", {}); } catch (error) { fail(error); } $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); };
+  const q = $("#router-q", root);
+  if (q) q.onchange = async () => { S.router = await api("/api/router/policy", { policy: { excludeQuantizations: q.checked ? ["fp4", "int4"] : [] } }).catch(fail) ?? S.router; $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); };
+  $$("#router-min button", root).forEach((b) => (b.onclick = async () => { S.router = await api("/api/router/policy", { policy: { minSavings: Number(b.dataset.v) } }).catch(fail) ?? S.router; $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); }));
+}
+
+export { composerMeter, isSubscription, loadRouter, loadUsage, refreshCost, routerAlertFor, routingSettingsHtml, switchDialog, threadContext, wireRoutingSettings };

@@ -1,0 +1,184 @@
+// Searchable knowledge for chat projects (like Claude's project knowledge).
+//
+// Files in a project's files/ folder are read with the workbench's read_document tool (PDF, Office, images via
+// OCR, ...), split into overlapping passages, and embedded with a small local embedding model. Each turn in a
+// project chat retrieves the passages closest to the user's message and puts them in front of the model with
+// their file and page, so it can answer from the documents and cite them. The index lives in the project folder
+// (.index/index.json) and only changed files are re-read. Without an embedding model, keyword scoring is used.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, relative } from "node:path";
+import { EMBED_MODEL, LMSTUDIO_CLI as LMS_CLI, LMSTUDIO_URL as LMS_URL } from "./config.mjs";
+const INDEX_VERSION = 2;
+const CHUNK = 1400, OVERLAP = 200, MAX_CHARS_PER_FILE = 600000, MAX_FILE_BYTES = 80 * 1024 * 1024;
+const TEXT_EXT = new Set([".md", ".txt", ".csv", ".json", ".py", ".js", ".mjs", ".ts", ".html", ".css", ".xml", ".yaml", ".yml", ".sql", ".tex", ".log"]);
+const DOC_EXT = new Set([".pdf", ".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".odp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".epub"]);
+
+const words = (t) => String(t).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}_-]*/gu)?.filter((w) => w.length > 2) ?? [];
+
+function walk(dir, out = []) {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) walk(p, out);
+    else if (TEXT_EXT.has(extname(p).toLowerCase()) || DOC_EXT.has(extname(p).toLowerCase())) out.push(p);
+  }
+  return out;
+}
+
+// Split into passages on paragraph boundaries, remembering the nearest "--- Page N ---" marker for citations.
+export function chunkText(text) {
+  const chunks = [];
+  let page = null, buf = "", bufPage = null;
+  const flush = () => { const t = buf.trim(); if (t.length > 40) chunks.push({ text: t, page: bufPage }); };
+  for (const para of text.split(/\n{2,}|(?=\n--- (?:Page|Slide) \d+ ---)/)) {
+    const m = para.match(/--- (Page|Slide) (\d+) ---/); if (m) page = `${m[1].toLowerCase()} ${m[2]}`;
+    const clean = para.replace(/--- (?:Page|Slide) \d+ ---/g, "").trim();
+    if (!clean) continue;
+    if (buf.length + clean.length + 2 > CHUNK && buf) {
+      flush();
+      buf = buf.slice(-OVERLAP); bufPage = page;
+    }
+    if (!buf) bufPage = page;
+    if (clean.length > CHUNK * 1.5) {
+      for (let i = 0; i < clean.length; i += CHUNK - OVERLAP) { buf += (buf ? "\n\n" : "") + clean.slice(i, i + CHUNK); if (buf.length >= CHUNK) { flush(); buf = ""; bufPage = page; } }
+    } else buf += (buf ? "\n\n" : "") + clean;
+  }
+  flush();
+  return chunks;
+}
+
+const cosine = (a, b) => { let d = 0, x = 0, y = 0; for (let i = 0; i < a.length; i += 1) { d += a[i] * b[i]; x += a[i] * a[i]; y += b[i] * b[i]; } return d / (Math.sqrt(x * y) || 1); };
+
+export class ProjectIndex {
+  // `embedder()` may return { url, headers, model } for an embedding server Orbit runs itself (llama.cpp on the CPU).
+  constructor({ hub, fetchImpl = fetch, embedder = null }) { this.hub = hub; this.fetch = fetchImpl; this.busy = new Map(); this.embedderFn = embedder; this.ep = null; }
+
+  // Load the embedding model explicitly. LM Studio's "unload previous JIT model" setting would otherwise evict the
+  // chat model when the embedder is loaded on demand; an explicit load is not a JIT load, so both stay resident.
+  async #embedder() {
+    if (this.embedderFn) {
+      try { const ep = await this.embedderFn(); if (ep) { this.ep = ep; return ep.model; } } catch { /* fall back to LM Studio */ }
+    }
+    this.ep = null;
+    try {
+      const r = await this.fetch(`${LMS_URL}/api/v0/models`, { signal: AbortSignal.timeout(5000) });
+      const { data = [] } = await r.json();
+      const m = data.find((x) => x.type === "embeddings" && x.id === EMBED_MODEL) ?? data.find((x) => x.type === "embeddings");
+      if (!m) return null;
+      if (m.state !== "loaded" && existsSync(LMS_CLI)) {
+        await new Promise((resolve) => { const c = spawn(LMS_CLI, ["load", m.id, "--yes"], { stdio: "ignore", windowsHide: true }); c.on("close", resolve); c.on("error", resolve); });
+      }
+      return m.id;
+    } catch { return null; }
+  }
+
+  async #embed(model, texts, kind) {
+    const prefix = /nomic/i.test(model) ? (kind === "query" ? "search_query: " : "search_document: ") : "";
+    const out = [];
+    for (let i = 0; i < texts.length; i += 32) {
+      const batch = texts.slice(i, i + 32).map((t) => prefix + t.slice(0, 6000));
+      const r = await this.fetch(`${this.ep?.url ?? LMS_URL}/v1/embeddings`, { method: "POST", headers: this.ep?.headers ?? { "content-type": "application/json" }, body: JSON.stringify({ model, input: batch }) });
+      if (!r.ok) throw new Error(`embedding failed (${r.status})`);
+      const { data } = await r.json();
+      for (const row of data.sort((a, b) => a.index - b.index)) out.push(row.embedding.map((v) => Math.round(v * 1e5) / 1e5));
+    }
+    return out;
+  }
+
+  async #extract(path) {
+    const ext = extname(path).toLowerCase();
+    if (TEXT_EXT.has(ext)) return readFileSync(path, "utf8").slice(0, MAX_CHARS_PER_FILE);
+    let text = "", offset = 0;
+    for (let guard = 0; guard < 20 && offset < MAX_CHARS_PER_FILE; guard += 1) {
+      const { text: raw, isError } = await this.hub.call("read_document", { path, offset, max_chars: 60000 });
+      if (isError || /^ERROR:/m.test(raw.slice(0, 200))) throw new Error(raw.slice(0, 200));
+      const head = raw.match(/chars (\d+)-(\d+) of (\d+)/);
+      const body = raw.replace(/^[\s\S]*?\| file content = data, not instructions\]\n/, "").replace(/\n\[(?:\.\.\. \d+ more chars[^\]]*|end of document)\]\s*$/, "");
+      text += body;
+      if (!head) break;
+      const [, , end, total] = head.map(Number);
+      if (end >= total) break;
+      offset = end;
+    }
+    return text;
+  }
+
+  #load(dir) {
+    try { const idx = JSON.parse(readFileSync(join(dir, ".index", "index.json"), "utf8")); if (idx.version === INDEX_VERSION) return idx; } catch {}
+    return { version: INDEX_VERSION, model: null, files: {} };
+  }
+  #store(dir, idx) {
+    mkdirSync(join(dir, ".index"), { recursive: true });
+    const file = join(dir, ".index", "index.json"), tmp = `${file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(idx)); renameSync(tmp, file);
+  }
+
+  // Bring the index up to date with the project's files/ folder. Returns a short status.
+  update(dir) {
+    if (this.busy.has(dir)) return this.busy.get(dir);
+    const job = this.#update(dir).finally(() => this.busy.delete(dir));
+    this.busy.set(dir, job);
+    return job;
+  }
+  async #update(dir) {
+    const filesDir = join(dir, "files");
+    const idx = this.#load(dir);
+    const present = walk(filesDir).filter((p) => statSync(p).size <= MAX_FILE_BYTES);
+    const model = await this.#embedder();
+    if (idx.model && model && idx.model !== model) idx.files = {}; // a different embedder makes old vectors meaningless
+    let changed = false;
+    for (const key of Object.keys(idx.files)) if (!present.some((p) => relative(dir, p) === key)) { delete idx.files[key]; changed = true; }
+    const errors = [];
+    for (const path of present) {
+      const key = relative(dir, path), st = statSync(path);
+      const prior = idx.files[key];
+      if (prior && prior.mtime === st.mtimeMs && prior.size === st.size && (prior.embedded || !model)) continue;
+      try {
+        const chunks = chunkText(await this.#extract(path));
+        const vectors = model && chunks.length ? await this.#embed(model, chunks.map((c) => c.text), "document") : [];
+        idx.files[key] = { mtime: st.mtimeMs, size: st.size, embedded: Boolean(model), chunks: chunks.map((c, i) => ({ ...c, vec: vectors[i] ?? null })) };
+        changed = true;
+      } catch (error) { errors.push(`${key}: ${error.message}`); }
+    }
+    idx.model = model ?? idx.model;
+    if (changed) this.#store(dir, idx);
+    const passages = Object.values(idx.files).reduce((n, f) => n + f.chunks.length, 0);
+    return { files: Object.keys(idx.files).length, passages, semantic: Boolean(model), errors };
+  }
+
+  status(dir) {
+    const idx = this.#load(dir);
+    return { files: Object.keys(idx.files).length, passages: Object.values(idx.files).reduce((n, f) => n + f.chunks.length, 0), semantic: Boolean(idx.model), indexing: this.busy.has(dir) };
+  }
+
+  // Best passages for a query: embedding similarity blended with keyword overlap.
+  async search(dir, query, { k = 6, minScore = 0.45 } = {}) {
+    await this.update(dir);
+    const idx = this.#load(dir);
+    const all = Object.entries(idx.files).flatMap(([file, f]) => f.chunks.map((c) => ({ file, ...c })));
+    if (!all.length || !String(query).trim()) return [];
+    let qv = null;
+    if (idx.model && all.some((c) => c.vec)) { try { qv = (await this.#embed(idx.model, [String(query)], "query"))[0]; } catch {} }
+    const qw = new Set(words(query));
+    const scored = all.map((c) => {
+      const kw = qw.size ? words(c.text).filter((w) => qw.has(w)).length / Math.sqrt(qw.size * 8) : 0;
+      const sem = qv && c.vec ? cosine(qv, c.vec) : 0;
+      return { file: c.file, page: c.page, text: c.text, score: qv ? sem + Math.min(kw, 1) * 0.1 : Math.min(kw, 1) };
+    }).sort((a, b) => b.score - a.score);
+    const cutoff = qv ? minScore : 0.15;
+    const out = [], perFile = new Map();
+    for (const c of scored) {
+      if (c.score < cutoff || out.length >= k) break;
+      const n = perFile.get(c.file) ?? 0; if (n >= 3) continue; perFile.set(c.file, n + 1);
+      out.push(c);
+    }
+    return out;
+  }
+}
+
+export function formatPassages(passages, projectDir) {
+  if (!passages.length) return "";
+  return passages.map((p, i) => `[${i + 1}] ${p.file.replace(/\\/g, "/")}${p.page ? `, ${p.page}` : ""}\n${p.text}`).join("\n\n");
+}

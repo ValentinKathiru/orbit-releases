@@ -1,0 +1,119 @@
+// Orbit's configuration: every path and port the server uses, resolved in one place.
+//
+// Each setting can be overridden by an environment variable. New names start with ORBIT_; the older names
+// (PI_LAB_*, WORKBENCH_WORKSPACE, MEMORY_FILE_PATH) keep working, so existing launchers and installs are unaffected.
+//
+// Orbit-owned locations (~/.orbit) are preferred. LM Studio's folder (~/.lmstudio) is read as a fallback, because
+// that is where models, MCP settings and memory live on installs that began with LM Studio. Nothing is moved:
+// a location is used from ~/.orbit only once a file exists there.
+import { existsSync, readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { encryptedMemoryFile } from "./vault.mjs";
+
+// First non-empty environment variable among `names`, else `fallback`.
+export function fromEnv(names, fallback, env = process.env) {
+  for (const name of [].concat(names)) if (env[name]) return env[name];
+  return fallback;
+}
+
+// The first of `candidates` that exists, else `fallbackIndex`'s entry.
+export function firstExisting(candidates, fallbackIndex = 0, exists = existsSync) {
+  return candidates.find((path) => exists(path)) ?? candidates[fallbackIndex];
+}
+
+const HOME = homedir();
+const isWindows = process.platform === "win32";
+
+// ---------- source layout ----------
+
+export const UI_DIR = dirname(fileURLToPath(import.meta.url)); // workbench/ui
+export const PUBLIC_DIR = join(UI_DIR, "public");
+export const WORKBENCH_DIR = resolve(UI_DIR, ".."); // workbench/: harness package, profiles, scripts, vendored code
+export const REPO_ROOT = resolve(fromEnv(["ORBIT_PROJECT_ROOT", "PI_LAB_PROJECT_ROOT"], resolve(WORKBENCH_DIR, "..")));
+export const HARNESS_DIR = join(WORKBENCH_DIR, "harness-package");
+export const PROFILES_DIR = join(WORKBENCH_DIR, "profiles");
+export const MODEL_REGISTRY = join(PROFILES_DIR, "per-model-defaults.json");
+export const SCRIPTS_DIR = join(WORKBENCH_DIR, "scripts");
+export const EXTERNAL_DIR = join(WORKBENCH_DIR, "external");
+export const CODE_DEFAULTS_FILE = join(UI_DIR, "defaults.json");
+
+// ---------- Orbit's data ----------
+
+// Everything Orbit itself writes: chats, settings, logs, caches. The folder name predates Orbit and is kept so that
+// existing data keeps loading.
+export const DATA_DIR = resolve(fromEnv(["ORBIT_DATA_DIR", "PI_LAB_RUNTIME_ROOT"], join(REPO_ROOT, "work", "pi-efficiency-lab-runtime")));
+export const LOG_DIR = join(DATA_DIR, "logs");
+export const CODE_AGENT_DIR = join(DATA_DIR, "agent-state"); // Pi agent folder for Code threads
+export const UI_STATE_FILE = join(DATA_DIR, "ui-state.json");
+export const GENERAL_WORKSPACE = join(DATA_DIR, "workspaces", "general");
+export const LOCAL_THREADS_DIR = join(DATA_DIR, "local-threads");
+
+// Orbit's per-user home for things shared by every data folder (engine builds, models, tool settings).
+export const ORBIT_HOME = resolve(fromEnv("ORBIT_HOME", join(HOME, ".orbit")));
+export const LMSTUDIO_HOME = resolve(fromEnv("ORBIT_LMSTUDIO_HOME", join(HOME, ".lmstudio")));
+export const PI_HOME_AGENT_DIR = join(HOME, ".pi", "agent"); // the user's own Pi install (read, never written)
+
+// ---------- Orbit account (Orbit Link) ----------
+
+// The Orbit account service. Signing in is required (ORBIT_ACCOUNT_REQUIRED=off makes it optional, for development).
+// ORBIT_ACCOUNT_URL points Orbit at another service, or "off" turns accounts off so Orbit runs on its own as before.
+const accountUrl = process.env.ORBIT_ACCOUNT_URL?.trim() || "https://account.orbitharness.ai";
+export const ACCOUNT_URL = accountUrl.toLowerCase() === "off" ? null : accountUrl;
+export const ACCOUNT_REQUIRED = Boolean(ACCOUNT_URL) && process.env.ORBIT_ACCOUNT_REQUIRED !== "off";
+
+// ---------- engine ----------
+
+export const LLAMA_DIR = resolve(fromEnv("ORBIT_LLAMA_DIR", join(ORBIT_HOME, "llama.cpp")));
+export const LLAMA_PORT = Number(fromEnv("ORBIT_LLAMA_PORT", 8091));
+export const LLAMA_IDLE_MINUTES = Number(fromEnv("ORBIT_LLAMA_IDLE_MIN", 60));
+// Folders searched for GGUF models, in order. Model ids are paths relative to the folder they were found in.
+export const MODEL_DIRS = process.env.ORBIT_MODELS_DIR
+  ? process.env.ORBIT_MODELS_DIR.split(delimiter).filter(Boolean).map((dir) => resolve(dir))
+  : [join(ORBIT_HOME, "models"), join(LMSTUDIO_HOME, "models")];
+// Where LM Studio keeps its bundled embedding model (only read).
+export const LMSTUDIO_BUNDLED_MODELS = [join(LMSTUDIO_HOME, ".internal", "bundled-models"), join(LMSTUDIO_HOME, "apps")];
+export const LMSTUDIO_URL = fromEnv("ORBIT_LMSTUDIO_URL", "http://127.0.0.1:1234").replace(/\/+$/, "");
+export const LMSTUDIO_CLI = join(LMSTUDIO_HOME, "bin", isWindows ? "lms.exe" : "lms");
+export const DEFAULT_LOCAL_MODEL = fromEnv("ORBIT_LOCAL_MODEL", "0bserverx/qwen3.8-27b-heretic-abliterated-uncensored-gguf/rvn-q4_k_m-mtp.gguf");
+export const EMBED_MODEL = fromEnv("ORBIT_EMBED_MODEL", "text-embedding-nomic-embed-text-v1.5");
+
+// ---------- tools, memory, prompts ----------
+
+export const MCP_CONFIG = resolve(fromEnv("ORBIT_MCP_CONFIG", firstExisting([join(ORBIT_HOME, "mcp.json"), join(LMSTUDIO_HOME, "mcp.json")], 0)));
+
+// An environment variable an MCP server is configured with in mcp.json (so Orbit reads the same files the server writes).
+export function mcpServerEnv(server, name, configPath = MCP_CONFIG) {
+  try { return JSON.parse(readFileSync(configPath, "utf8")).mcpServers?.[server]?.env?.[name] ?? null; } catch { return null; }
+}
+
+// The `memory` MCP server owns the memory graph. Orbit reads whichever file that server is configured to write.
+// Tool servers Orbit installs itself (pinned versions, once, never at launch) and skills the user adds.
+// A packaged app ships the default servers in BUNDLED_MCP_DIR; ~/.orbit/mcp-servers holds ones added later.
+export const MCP_SERVERS_DIR = resolve(fromEnv("ORBIT_MCP_SERVERS_DIR", join(ORBIT_HOME, "mcp-servers")));
+export const BUNDLED_MCP_DIR = process.env.ORBIT_BUNDLED_MCP_DIR ? resolve(process.env.ORBIT_BUNDLED_MCP_DIR) : null;
+export const USER_SKILLS_DIR = resolve(fromEnv("ORBIT_SKILLS_DIR", join(ORBIT_HOME, "skills")));
+// Where a new mcp.json is written: Orbit's own, never LM Studio's (which LM Studio also reads).
+export const ORBIT_MCP_CONFIG = resolve(fromEnv("ORBIT_MCP_CONFIG", join(ORBIT_HOME, "mcp.json")));
+
+// The memory file outside the data folder (where it lives unless encryption is on; see vault.mjs).
+export const MEMORY_FILE_FALLBACK = resolve(fromEnv("MEMORY_FILE_PATH", mcpServerEnv("memory", "MEMORY_FILE_PATH")
+  ?? firstExisting([join(ORBIT_HOME, "memory", "memory.jsonl"), join(LMSTUDIO_HOME, "memory", "memory.jsonl")], 0)));
+export const MEMORY_FILE = process.env.MEMORY_FILE_PATH ? MEMORY_FILE_FALLBACK : encryptedMemoryFile(DATA_DIR) ?? MEMORY_FILE_FALLBACK;
+export const SYSTEM_PROMPT_FILE = resolve(fromEnv("ORBIT_SYSTEM_PROMPT",
+  firstExisting([join(ORBIT_HOME, "system-prompt.md"), join(LMSTUDIO_HOME, "system-prompt.md")], 1)));
+// The user's document workspace: chat projects, uploads, outputs. Shared with the `workbench` MCP server.
+export const WORKSPACE = resolve(fromEnv("WORKBENCH_WORKSPACE", mcpServerEnv("workbench", "WORKBENCH_WORKSPACE") ?? join(HOME, "LM-Workspace")));
+
+// ---------- HTTP ----------
+
+export const DEFAULT_PORT = Number(fromEnv("ORBIT_PORT", 4587));
+export const DEFAULT_HOST = fromEnv("ORBIT_HOST", "127.0.0.1");
+
+// Folders the folder picker may browse.
+export function browseRoots() {
+  const roots = [HOME, DATA_DIR, tmpdir(), "/private/tmp", "/tmp"];
+  if (isWindows) for (const extra of fromEnv("ORBIT_BROWSE_ROOTS", "C:\\dev").split(delimiter).filter(Boolean)) roots.push(extra);
+  return roots;
+}

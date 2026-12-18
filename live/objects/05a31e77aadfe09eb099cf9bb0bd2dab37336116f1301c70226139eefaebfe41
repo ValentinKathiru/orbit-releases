@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Drive the user's real Brave browser over the Chrome DevTools Protocol.
+
+Two modes:
+  enable       ensure Brave is running with --remote-debugging-port (relaunches on the same profile if needed)
+  run          attach to Brave and execute a JSON flow (same format as browser-control)
+
+Safety: uses the real profile (real logins reachable). Writes require --approve. Never dumps cookies.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sys.exit("playwright is not installed. Run browser-control/scripts/ensure_env.sh first.")
+
+BRAVE_APP = "/Applications/Brave Browser.app"
+BRAVE_BIN = f"{BRAVE_APP}/Contents/MacOS/Brave Browser"
+BRAVE_SUPPORT = Path.home() / "Library/Application Support/BraveSoftware/Brave-Browser"
+DEBUG_HOST = "127.0.0.1"
+DEBUG_PORT = 9222
+CDP_URL = f"http://{DEBUG_HOST}:{DEBUG_PORT}"
+
+
+def cdp_alive() -> bool:
+    try:
+        with urllib.request.urlopen(f"{CDP_URL}/json/version", timeout=2) as response:
+            return response.status == 200
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def brave_running() -> bool:
+    return subprocess.run(["pgrep", "-f", "Brave Browser"], capture_output=True).returncode == 0
+
+
+def enable(assume_yes: bool) -> int:
+    if not Path(BRAVE_BIN).exists():
+        print(f"Brave not found at {BRAVE_APP}", file=sys.stderr)
+        return 1
+    if cdp_alive():
+        print(f"Brave automation already available on {CDP_URL}")
+        return 0
+
+    plan = (
+        "Brave is not exposing automation. To enable it we must relaunch Brave once with\n"
+        f"  --remote-debugging-port={DEBUG_PORT}\n"
+        "using the SAME profile, so your tabs and logins are preserved. Brave will reopen.\n"
+    )
+    print(plan)
+    if not assume_yes:
+        answer = input("Relaunch Brave now? [y/N] ").strip().lower()
+        if answer != "y":
+            print("aborted")
+            return 1
+
+    subprocess.run(["osascript", "-e", 'tell application "Brave Browser" to quit'], capture_output=True)
+    for _ in range(30):
+        if not brave_running():
+            break
+        time.sleep(0.5)
+
+    subprocess.Popen(
+        [BRAVE_BIN, f"--remote-debugging-port={DEBUG_PORT}", f"--remote-debugging-address={DEBUG_HOST}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    for _ in range(40):
+        if cdp_alive():
+            print(f"Brave automation enabled on {CDP_URL}")
+            return 0
+        time.sleep(0.5)
+    print("Brave did not expose the debug port; check for a first-run dialog.", file=sys.stderr)
+    return 1
+
+
+CURSOR_OVERLAY = """
+(() => {
+  if (window.__piCursor) return;
+  window.__piCursor = true;
+  const dot = document.createElement('div');
+  Object.assign(dot.style, {position:'fixed',width:'18px',height:'18px',borderRadius:'50%',
+    background:'rgba(37,99,235,0.35)',border:'2px solid rgba(37,99,235,0.9)',pointerEvents:'none',
+    zIndex:2147483647,transition:'left 120ms,top 120ms',left:'0px',top:'0px'});
+  document.documentElement.appendChild(dot);
+  window.__piMove = (x,y) => { dot.style.left=(x-9)+'px'; dot.style.top=(y-9)+'px'; };
+  window.__piRipple = (x,y) => {
+    const r=document.createElement('div');
+    Object.assign(r.style,{position:'fixed',left:(x-12)+'px',top:(y-12)+'px',width:'24px',height:'24px',
+      borderRadius:'50%',border:'3px solid rgba(220,38,38,0.9)',pointerEvents:'none',
+      zIndex:2147483647,transition:'transform 300ms,opacity 300ms'});
+    document.documentElement.appendChild(r);
+    requestAnimationFrame(()=>{r.style.transform='scale(2.2)';r.style.opacity='0';});
+    setTimeout(()=>r.remove(),350);
+  };
+})();
+"""
+
+WRITE_ACTIONS = {"click", "fill", "press"}
+
+
+def mark(page, x, y, ripple=False) -> None:
+    try:
+        page.evaluate("([x,y,r])=>{window.__piMove&&__piMove(x,y);r&&window.__piRipple&&__piRipple(x,y);}", [x, y, ripple])
+    except Exception:
+        pass
+
+
+def run_flow(flow_path: str, approve: bool, slow_mo: int) -> int:
+    if not cdp_alive():
+        print("Brave automation is not enabled. Run: python3 scripts/brave.py enable", file=sys.stderr)
+        return 1
+    flow = json.loads(Path(flow_path).read_text(encoding="utf-8"))
+    base = Path(flow_path).parent
+    steps = flow.get("steps", [])
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(CDP_URL)
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.new_page()
+        page.add_init_script(CURSOR_OVERLAY)
+
+        def log(message: str) -> None:
+            print(f"[brave] {message}", flush=True)
+
+        try:
+            for step in steps:
+                action = step.get("action")
+                if action in WRITE_ACTIONS and not approve:
+                    log(f"SKIP {action} on {step.get('selector')} (needs --approve)")
+                    continue
+                if action == "goto":
+                    page.goto(step["url"], wait_until="domcontentloaded", timeout=step.get("timeout_ms", 30000))
+                    try: page.evaluate(CURSOR_OVERLAY)
+                    except Exception: pass
+                    log(f"goto {step['url']}")
+                elif action == "click":
+                    element = page.locator(step["selector"]).first
+                    element.wait_for(state="visible", timeout=step.get("timeout_ms", 15000))
+                    box = element.bounding_box()
+                    if box: mark(page, box["x"]+box["width"]/2, box["y"]+box["height"]/2, ripple=True)
+                    element.click(timeout=step.get("timeout_ms", 15000))
+                    log(f"click {step['selector']}")
+                elif action == "fill":
+                    box = page.locator(step["selector"]).first.bounding_box()
+                    if box: mark(page, box["x"]+box["width"]/2, box["y"]+box["height"]/2)
+                    page.fill(step["selector"], str(step["value"]), timeout=step.get("timeout_ms", 15000))
+                    log(f"fill {step['selector']}")
+                elif action == "press":
+                    page.press(step["selector"], step["key"], timeout=step.get("timeout_ms", 15000))
+                    log(f"press {step['key']}")
+                elif action == "wait_for":
+                    page.wait_for_selector(step["selector"], timeout=step.get("timeout_ms", 15000))
+                    log(f"wait_for {step['selector']}")
+                elif action == "screenshot":
+                    page.screenshot(path=str(base / step["path"]), full_page=step.get("full_page", True))
+                    log(f"screenshot {step['path']}")
+                elif action == "list_tabs":
+                    log("tabs: " + ", ".join(p.url[:60] for p in context.pages))
+                elif action == "extract":
+                    values = [e.inner_text().strip() for e in page.locator(step["selector"]).all()]
+                    (base / step["out"]).write_text(json.dumps(values, indent=2), encoding="utf-8")
+                    log(f"extract {step['selector']} -> {step['out']} ({len(values)})")
+                elif action == "sleep":
+                    page.wait_for_timeout(int(step["ms"]))
+                elif action == "close":
+                    page.close()
+                    log("closed automated tab")
+                else:
+                    log(f"unknown action {action!r}")
+                if slow_mo:
+                    page.wait_for_timeout(slow_mo)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+    log("done")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Drive the user's real Brave browser.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    enable_parser = sub.add_parser("enable")
+    enable_parser.add_argument("--yes", action="store_true")
+    run_parser = sub.add_parser("run")
+    run_parser.add_argument("--flow", required=True)
+    run_parser.add_argument("--approve", action="store_true", help="allow write actions (click/fill/press)")
+    run_parser.add_argument("--slow-mo", type=int, default=0)
+    run_parser.add_argument("--auto-enable", action="store_true")
+    args = parser.parse_args()
+
+    if args.command == "enable":
+        return enable(args.yes)
+    if args.auto_enable and not cdp_alive():
+        if enable(True) != 0:
+            return 1
+    return run_flow(args.flow, args.approve, args.slow_mo)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

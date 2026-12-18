@@ -1,0 +1,70 @@
+// Tool servers (MCP) in Code threads.
+//
+// Pi has no MCP client of its own. Orbit already runs the user's tool servers for Chat, so this extension asks
+// Orbit which tools are switched on for Code (Settings > Skills and tools) when the thread starts, registers each one
+// as a Pi tool, and runs calls through Orbit's server. One copy of each tool server serves every thread.
+// Orbit passes its address and the per-launch token in ORBIT_URL and ORBIT_TOKEN. A tool that says it can change or
+// delete things (MCP's destructiveHint) asks the user first, like the approval guard does for risky commands.
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { readFileSync } from "node:fs";
+
+type RemoteTool = { name: string; description?: string; parameters?: Record<string, unknown>; server: string; annotations?: { title?: string; readOnlyHint?: boolean; destructiveHint?: boolean } | null };
+
+// Pi's own tools keep their names; a tool server's tool of the same name is registered as <server>_<name>.
+const PI_TOOLS = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"]);
+const MAX_CHARS = 40_000;
+
+async function orbit(path: string, init: RequestInit = {}, timeoutMs = 60_000): Promise<any> {
+  const base = process.env.ORBIT_URL;
+  if (!base) throw new Error("Orbit's address is missing (ORBIT_URL)");
+  const res = await fetch(`${base}${path}`, {
+    ...init, signal: AbortSignal.timeout(timeoutMs),
+    headers: { "content-type": "application/json", "x-orbit-token": process.env.ORBIT_TOKEN ?? "", ...(init.headers ?? {}) },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body?.error ?? `Orbit answered ${res.status}`);
+  return body;
+}
+
+function manualMode() {
+  const file = process.env.ORBIT_PERMISSION_FILE;
+  if (!file) return false;
+  try { return JSON.parse(readFileSync(file, "utf8")).mode === "manual"; } catch { return false; }
+}
+
+export default async function (pi: ExtensionAPI) {
+  let listing: { tools: RemoteTool[]; errors: string[] };
+  try { listing = await orbit("/api/capabilities/tools?mode=code", {}, 120_000); }
+  catch { return; } // Orbit unreachable: the thread runs with Pi's own tools.
+
+  const used = new Set<string>();
+  for (const tool of listing.tools ?? []) {
+    let name = PI_TOOLS.has(tool.name) ? `${tool.server}_${tool.name}` : tool.name;
+    name = name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    if (used.has(name)) continue;
+    used.add(name);
+    const risky = tool.annotations?.destructiveHint === true && tool.annotations?.readOnlyHint !== true;
+    pi.registerTool({
+      name,
+      label: tool.annotations?.title ?? `${tool.server}: ${tool.name}`,
+      description: (tool.description ?? "").slice(0, 2000) || `${tool.name} from the ${tool.server} tool server.`,
+      parameters: Type.Unsafe(tool.parameters ?? { type: "object", properties: {} }),
+      async execute(_id, params, signal, _onUpdate, ctx) {
+        // Manual permission mode (Orbit's per-thread file) asks before any tool that does not say it only reads;
+        // never-ask mode is answered by Orbit itself.
+        if (risky || (tool.annotations?.readOnlyHint !== true && manualMode())) {
+          if (!ctx.hasUI) throw new Error(`${tool.name} can change or delete things and needs the user's approval; no one is available to approve it.`);
+          const ok = await ctx.ui.confirm(`Let ${tool.server} run ${tool.annotations?.title ?? tool.name}?`, JSON.stringify(params, null, 2).slice(0, 1500));
+          if (!ok) throw new Error(`The user declined ${tool.name}. Do not retry it another way; ask what they want instead.`);
+        }
+        if (signal?.aborted) throw new Error("stopped");
+        const result = await orbit("/api/capabilities/call", { method: "POST", body: JSON.stringify({ server: tool.server, tool: tool.name, args: params ?? {} }) }, 600_000);
+        let text = String(result.text ?? "");
+        if (text.length > MAX_CHARS) text = `${text.slice(0, MAX_CHARS)}\n… (${text.length - MAX_CHARS} more characters cut)`;
+        if (result.isError) throw new Error(text || `${tool.name} failed`);
+        return { content: [{ type: "text", text: text || "(no output)" }], details: undefined };
+      },
+    });
+  }
+}

@@ -1,0 +1,65 @@
+# Bloat-free harness container.
+#
+# Purpose: run Pi and its tool skills inside a real OS boundary so browser/computer/document work against
+# business data cannot touch the host. The token-efficiency levers live inside Pi, so nothing here changes
+# efficiency — this only bounds what a wrong or hostile action can reach.
+#
+# Build:  docker build -f container/Dockerfile -t pi-harness:0.2.0 harness-package
+# Run:    see docs/isolation-recipe.md
+
+FROM node:22-bookworm-slim
+
+# Minimal toolchain matching the harness skills:
+#   git/ripgrep  -> code work
+#   python3/venv -> doc-writer, pdf-tools, browser-tools, artifact-verify
+#   libreoffice  -> artifact-verify rendering (docx/xlsx/pptx -> pdf)
+#   poppler-utils-> pdf rendering (pdftotext, pdftoppm)
+#   chromium     -> browser-control (headless)
+# Nothing here is "extras"; each maps to a skill that needs it.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git ca-certificates ripgrep less \
+      python3 python3-venv python3-pip \
+      libreoffice-writer libreoffice-calc libreoffice-impress \
+      poppler-utils \
+      chromium \
+      fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pi itself.
+RUN npm install -g @earendil-works/pi-coding-agent@0.87.0
+
+# Non-root user. Everything runs as this user.
+RUN useradd -m -u 10001 agent
+USER agent
+WORKDIR /work
+
+# Isolated agent state inside the container; never the host's ~/.pi.
+ENV PI_CODING_AGENT_DIR=/home/agent/.pi
+ENV PLAYWRIGHT_BROWSERS_PATH=/home/agent/.cache/ms-playwright
+
+# Pre-install the Python skill environments at build time so first use is fast and offline.
+RUN python3 -m venv /home/agent/skills/doc-writer/.venv \
+ && /home/agent/skills/doc-writer/.venv/bin/pip install --quiet python-docx openpyxl python-pptx \
+ && python3 -m venv /home/agent/skills/pdf-tools/.venv \
+ && /home/agent/skills/pdf-tools/.venv/bin/pip install --quiet pypdf reportlab \
+ && python3 -m venv /home/agent/skills/browser-tools/.venv \
+ && /home/agent/skills/browser-tools/.venv/bin/pip install --quiet beautifulsoup4 lxml \
+ && python3 -m venv /home/agent/skills/brave-control/.venv \
+ && /home/agent/skills/brave-control/.venv/bin/pip install --quiet playwright
+
+RUN python3 -m venv /home/agent/skills/browser-control/.venv \
+ && /home/agent/skills/browser-control/.venv/bin/pip install --quiet playwright \
+ && /home/agent/skills/browser-control/.venv/bin/python -m playwright install --with-deps chromium 2>/dev/null || \
+    /home/agent/skills/browser-control/.venv/bin/python -m playwright install chromium
+COPY --chown=agent:agent skills/ /home/agent/skills/
+COPY --chown=agent:agent prompts/ /home/agent/prompts/
+COPY --chown=agent:agent APPEND_SYSTEM.md /home/agent/APPEND_SYSTEM.md
+COPY --chown=agent:agent scripts/ /home/agent/scripts/
+COPY --chown=agent:agent bin/ /home/agent/bin/
+COPY --chown=agent:agent extensions/read-guard.ts /home/agent/extensions/read-guard.ts
+ENV PATH="/home/agent/bin:${PATH}"
+COPY --chown=agent:agent container/entrypoint.sh /home/agent/entrypoint.sh
+RUN chmod +x /home/agent/entrypoint.sh
+
+ENTRYPOINT ["/home/agent/entrypoint.sh"]
+CMD ["--help"]

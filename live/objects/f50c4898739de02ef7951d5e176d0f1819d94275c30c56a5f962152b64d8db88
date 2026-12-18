@@ -1,0 +1,34 @@
+// Read-only check: is a Hermes messaging gateway (which runs the cron ticker) alive on this host?
+// Scheduled jobs fire only inside that gateway; Orbit's RPC gateway does not tick them.
+import { execFile } from "node:child_process";
+import { dirname, join } from "node:path";
+import { resolveHermesRuntime } from "./hermes-runtime.mjs";
+
+const ANSI = /\u001b\[[0-9;]*m/g;
+
+export function parseCronStatus(text) {
+  const clean = String(text ?? "").replace(ANSI, "").trim();
+  if (/cron jobs will fire automatically/i.test(clean)) return { state: "running", running: true };
+  if (/Gateway is running but/i.test(clean)) return { state: "degraded", running: false };
+  if (/No gateway is running/i.test(clean)) return { state: "stopped", running: false };
+  return { state: "unknown", running: false };
+}
+
+export function createSchedulerStatus({ runtimeRoot, ttlMs = 30000, run = execFile } = {}) {
+  let cached = null, pending = null;
+  return async function schedulerStatus({ refresh = false } = {}) {
+    if (!refresh && cached && Date.now() - cached.at < ttlMs) return cached.value;
+    if (pending) return pending;
+    pending = new Promise((resolveStatus) => {
+      const runtime = resolveHermesRuntime({ runtimeRoot });
+      if (!runtime.available) { resolveStatus({ state: "unavailable", running: false, reason: runtime.reason }); return; }
+      const bin = join(dirname(runtime.command), process.platform === "win32" ? "hermes.exe" : "hermes");
+      run(bin, ["cron", "status"], { env: runtime.env, cwd: runtime.cwd, timeout: 30000, maxBuffer: 256 * 1024 }, (error, stdout = "", stderr = "") => {
+        const parsed = parseCronStatus(stdout);
+        const detail = String(stdout).replace(ANSI, "").split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 3).join("\n");
+        resolveStatus(error && parsed.state === "unknown" ? { state: "unknown", running: false, reason: String(stderr || error.message).replace(ANSI, "").slice(0, 300) } : { ...parsed, detail });
+      });
+    }).then((value) => { cached = { at: Date.now(), value }; return value; }).finally(() => { pending = null; });
+    return pending;
+  };
+}

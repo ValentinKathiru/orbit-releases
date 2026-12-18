@@ -1,0 +1,301 @@
+// Standard SSH transport. Stores connection labels only; never copies credentials or runs arbitrary commands.
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { hermesPin } from './hermes-runtime.mjs';
+import { privateDirectory, validateSocketPath, workerHostProtocol, workerHostVersion } from './worker-host-health.mjs';
+
+const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const fail = (code, message, action, status = 503) => Object.assign(new Error(message), { code, status, action });
+const cancelled = () => fail('cancelled', 'This host connection was cancelled.', 'Connect again when ready.', 409);
+const exposedError = error => error?.action && typeof error.code === 'string' ? error
+  : fail('host_unavailable', 'The worker host returned an invalid or unavailable response.', 'Check its installation and reconnect.');
+const checkSignal = signal => { if (signal?.aborted) throw cancelled(); };
+const delay = (ms, signal) => new Promise((accept, reject) => {
+  checkSignal(signal);
+  const done = () => { signal?.removeEventListener('abort', abort); accept(); };
+  const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(cancelled()); };
+  const timer = setTimeout(done, ms); signal?.addEventListener('abort', abort, { once: true });
+});
+
+export function normalizeWorkerHost(input, { id = `host-${randomUUID()}` } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail('invalid_host', 'Enter an SSH host.', 'Use an existing SSH alias or user@address.', 400);
+  for (const key of Object.keys(input)) if (!['id', 'name', 'sshTarget', 'sshPort'].includes(key)) throw fail('invalid_host', 'Only a name, SSH target, and optional port can be saved.', 'Configure SSH access outside Orbit.', 400);
+  if (typeof input.name !== 'string' || typeof input.sshTarget !== 'string' || (input.id != null && typeof input.id !== 'string')) throw fail('invalid_host', 'The host name, SSH target, and id must be text.', 'Check the connection fields.', 400);
+  const value = { id: input.id ?? id, name: String(input.name ?? '').trim(), sshTarget: String(input.sshTarget ?? '').trim() };
+  if (!idPattern.test(value.id) || value.id === 'local') throw fail('invalid_host', 'Invalid remote host id.', 'Save the connection again.', 400);
+  if (!value.name || value.name.length > 80 || /[\x00-\x1f\x7f]/.test(value.name)) throw fail('invalid_host', 'Give this host a name of at most 80 characters.', 'Enter a short name.', 400);
+  // Bracketed and plain IPv6 addresses are accepted. Leading options, URLs and shell syntax are not.
+  if (!value.sshTarget || value.sshTarget.length > 255 || !/^[a-zA-Z0-9_][a-zA-Z0-9_.:@\[\]-]*$/.test(value.sshTarget)
+      || (value.sshTarget.match(/@/g)?.length ?? 0) > 1 || value.sshTarget.includes('..') || value.sshTarget.endsWith('@')) {
+    throw fail('invalid_host', 'Use an existing SSH alias or user@address without spaces.', 'Check the SSH target.', 400);
+  }
+  if (input.sshPort != null && input.sshPort !== '') {
+    const port = Number(input.sshPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw fail('invalid_host', 'The SSH port must be between 1 and 65535.', 'Leave it blank to use SSH configuration.', 400);
+    value.sshPort = port;
+  }
+  return value;
+}
+
+export function workerHostSshArgs(host, { tunnel, command } = {}) {
+  const args = ['-T', '-a', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'GSSAPIDelegateCredentials=no',
+    '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'RemoteCommand=none', '-o', 'RequestTTY=no',
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'];
+  if (host.sshPort != null) args.push('-p', String(host.sshPort));
+  if (tunnel) {
+    validateSocketPath(tunnel.socketPath);
+    if (!Number.isInteger(tunnel.port) || tunnel.port < 1 || tunnel.port > 65535) throw fail('invalid_tunnel', 'Invalid local tunnel port.', 'Connect again.');
+    args.push('-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'GatewayPorts=no', '-L', `127.0.0.1:${tunnel.port}:${tunnel.socketPath}`);
+  } else args.push('-o', 'ClearAllForwardings=yes');
+  args.push(host.sshTarget); if (command) args.push(command);
+  return args;
+}
+
+// Reads only installer-created, owner-only PUBLIC metadata. Never reads SSH, provider or environment secrets.
+const metadataScript = String.raw`
+import json, os, pathlib, stat, sys
+path = pathlib.Path.home() / '.local/state/orbit-worker-host/connection.json'
+try:
+ for parent in (path.parent, *path.parent.parents):
+  if parent.is_symlink(): raise ValueError('unsafe')
+ ps = path.parent.lstat(); fs = path.lstat()
+ if not stat.S_ISDIR(ps.st_mode) or ps.st_uid != os.getuid() or ps.st_mode & 0o077: raise ValueError('unsafe')
+ if not stat.S_ISREG(fs.st_mode) or fs.st_uid != os.getuid() or fs.st_mode & 0o077 or fs.st_size > 16384: raise ValueError('unsafe')
+ data = json.loads(path.read_text())
+ print(json.dumps({k:data.get(k) for k in ('protocol','version','hostId','socketPath','hermesRevision','runtimeRoot','projectRoot')}))
+except FileNotFoundError:
+ print(json.dumps({'error':'setup_required'})); sys.exit(3)
+except Exception:
+ print(json.dumps({'error':'invalid_metadata'})); sys.exit(4)
+`;
+const metadataCommand = `python3 -c 'import base64;exec(base64.b64decode("${Buffer.from(metadataScript).toString('base64')}"))'`;
+
+function sshFailure(stderr = '') {
+  if (/host key verification failed|remote host identification has changed/i.test(stderr)) return fail('host_key', 'SSH could not verify this host.', 'Verify the server fingerprint with your provider and connect once using standard SSH.');
+  if (/permission denied|authentication failed|no supported authentication/i.test(stderr)) return fail('ssh_auth', 'SSH authentication is unavailable.', 'Configure access for this target using your existing SSH client.');
+  if (/could not resolve|name or service not known/i.test(stderr)) return fail('ssh_address', 'SSH could not find this host.', 'Check the SSH alias or address.');
+  return fail('ssh_unavailable', 'The SSH connection failed or timed out.', 'Check the host and SSH access, then retry.');
+}
+
+export function readRemoteWorkerMetadata(host, { spawnProcess = spawn, sshBin = 'ssh', timeoutMs = 15000, signal } = {}) {
+  return new Promise((accept, reject) => {
+    checkSignal(signal); let child, stdout = '', stderr = '', done = false, forceTimer;
+    const stop = () => { child?.kill('SIGTERM'); forceTimer = setTimeout(() => { if (child?.exitCode == null) child?.kill('SIGKILL'); }, 1000); forceTimer.unref?.(); };
+    const finish = (error, value) => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); error ? reject(error) : accept(value); };
+    const abort = () => { stop(); finish(cancelled()); };
+    const timer = setTimeout(() => { stop(); finish(sshFailure(stderr)); }, timeoutMs);
+    signal?.addEventListener('abort', abort, { once: true });
+    try { child = spawnProcess(sshBin, workerHostSshArgs(host, { command: metadataCommand }), { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch { finish(sshFailure()); return; }
+    child.stdout.on('data', chunk => { stdout += chunk; if (Buffer.byteLength(stdout) > 16384) { stop(); finish(fail('invalid_metadata', 'The host returned invalid service metadata.', 'Run the worker host installer on the VPS.')); } });
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+    child.once('error', () => finish(sshFailure(stderr)));
+    child.once('close', code => {
+      clearTimeout(forceTimer);
+      if (code === 3) return finish(fail('setup_required', 'Orbit Workers is not installed on this host.', 'Install the generated worker host package on the VPS.'));
+      if (code !== 0) return finish(code === 4 ? fail('invalid_metadata', 'Worker host metadata is unsafe or invalid.', 'Repair the owner-only worker host installation.') : sshFailure(stderr));
+      try { finish(null, validateWorkerMetadata(JSON.parse(stdout))); }
+      catch { finish(fail('invalid_metadata', 'The host returned invalid service metadata.', 'Run the worker host installer on the VPS.')); }
+    });
+  });
+}
+
+export function validateWorkerMetadata(value) {
+  if (!value || value.protocol !== workerHostProtocol || value.version !== workerHostVersion || !idPattern.test(value.hostId)
+      || value.hostId === 'local' || value.hermesRevision !== hermesPin.revision) throw fail('host_version', 'This host uses an incompatible Orbit runtime.', 'Install the current worker host package.');
+  validateSocketPath(value.socketPath);
+  for (const key of ['runtimeRoot', 'projectRoot']) if (typeof value[key] !== 'string' || !value[key].startsWith('/') || value[key].length > 4096 || /[\x00-\x1f]/.test(value[key])) throw fail('invalid_metadata', 'The remote service paths are invalid.', 'Repair the worker host installation.');
+  return Object.fromEntries(['protocol', 'version', 'hostId', 'socketPath', 'hermesRevision', 'runtimeRoot', 'projectRoot'].map(key => [key, value[key]]));
+}
+
+export const reserveWorkerPort = () => new Promise((accept, reject) => {
+  const server = createServer(); server.once('error', reject);
+  server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(error => error ? reject(error) : accept(port)); });
+});
+
+export function openWorkerTunnel(host, metadata, { port, spawnProcess = spawn, sshBin = 'ssh', signal } = {}) {
+  checkSignal(signal);
+  const child = spawnProcess(sshBin, workerHostSshArgs(host, { tunnel: { port, socketPath: metadata.socketPath } }), { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stopped = false, stderr = '', forceTimer, resolveClosed;
+  const closed = new Promise(accept => { resolveClosed = accept; });
+  const transport = { child, baseUrl: `http://127.0.0.1:${port}`, closed, exited: false, failure: null, close() {
+    if (stopped) return; stopped = true; child.kill('SIGTERM');
+    forceTimer = setTimeout(() => { if (!transport.exited) child.kill('SIGKILL'); }, 1000); forceTimer.unref?.();
+  } };
+  const settle = error => { if (transport.exited) return; transport.exited = true; transport.failure = error; clearTimeout(forceTimer); signal?.removeEventListener('abort', abort); resolveClosed(error); };
+  const abort = () => transport.close(); signal?.addEventListener('abort', abort, { once: true });
+  child.stdout.on('data', () => {}); child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  child.once('error', () => settle(sshFailure(stderr))); child.once('close', () => settle(stopped ? null : sshFailure(stderr)));
+  return transport;
+}
+
+function validateHealth(value, metadata) {
+  if (value?.protocol !== workerHostProtocol || value.version !== workerHostVersion || value.hostId !== metadata.hostId
+      || value.hermesRevision !== hermesPin.revision || value.source?.hostId !== metadata.hostId || typeof value.source?.epoch !== 'string') {
+    throw fail('host_identity', 'The service identity or runtime does not match this SSH host.', 'Repair the remote installation before reconnecting.');
+  }
+  return value;
+}
+
+export class WorkerHostManager extends EventEmitter {
+  constructor({ runtimeRoot, configPath = join(resolve(runtimeRoot), 'worker-hosts', 'config.json'),
+    readMetadata = readRemoteWorkerMetadata, openTunnel = openWorkerTunnel, reservePort = reserveWorkerPort,
+    fetchImpl = fetch, timeoutMs = 15000, spawnProcess = spawn, sshBin = 'ssh' } = {}) {
+    super(); Object.assign(this, { configPath: resolve(configPath), readMetadata, openTunnel, reservePort, fetchImpl, timeoutMs, spawnProcess, sshBin });
+    this.hosts = new Map(); this.aliases = new Map(); this.operations = new Map(); this.connections = new Map(); this.selectedHostId = 'local'; this.selectionRevision = 0; this.closed = false;
+    try {
+      const stat = lstatSync(this.configPath); privateDirectory(dirname(this.configPath));
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > 100000) throw new Error('unsafe');
+      const stored = JSON.parse(readFileSync(this.configPath, 'utf8'));
+      for (const input of stored.hosts ?? []) { const row = normalizeWorkerHost(input); this.hosts.set(row.id, { ...row, status: 'disconnected', lastChecked: null }); }
+      for (const [alias, id] of Object.entries(stored.aliases ?? {})) if (idPattern.test(alias) && this.hosts.has(id)) this.aliases.set(alias, id);
+      if (stored.selectedHostId === 'local' || this.hosts.has(stored.selectedHostId)) this.selectedHostId = stored.selectedHostId;
+    } catch (error) { if (error.code !== 'ENOENT') throw fail('host_config', 'Saved host configuration is invalid or unsafe.', 'Preserve the configuration file before repairing it.'); }
+  }
+  resolveId(id) { return this.aliases.get(id) ?? id; }
+  host(id) { const host = this.hosts.get(this.resolveId(id)); if (!host) throw fail('unknown_host', 'This host is not saved.', 'Save an SSH target first.', 404); return host; }
+  list() { return { hosts: [...this.hosts.values()].map(row => structuredClone(row)), selectedHostId: this.selectedHostId }; }
+  result(host) { return { host: structuredClone(host), selectedHostId: this.selectedHostId }; }
+  persist() {
+    privateDirectory(dirname(this.configPath), { create: true });
+    try { const stat = lstatSync(this.configPath); if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('unsafe'); } catch (error) { if (error.code !== 'ENOENT') throw fail('host_config', 'Host configuration cannot be written safely.', 'Use an owner-only configuration directory.'); }
+    const temporary = `${this.configPath}.${randomUUID()}.tmp`;
+    const hosts = [...this.hosts.values()].map(({ id, name, sshTarget, sshPort }) => ({ id, name, sshTarget, ...(sshPort != null ? { sshPort } : {}) }));
+    writeFileSync(temporary, JSON.stringify({ version: 1, selectedHostId: this.selectedHostId, hosts, aliases: Object.fromEntries(this.aliases) }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, this.configPath);
+  }
+  changed() { this.emit('change', this.list()); }
+  save(input) {
+    if (this.closed) throw cancelled();
+    const current = input?.id ? this.host(input.id) : null;
+    const config = normalizeWorkerHost({ ...input, ...(current ? { id: current.id } : {}) });
+    if (current && (current.sshTarget !== config.sshTarget || current.sshPort !== config.sshPort)) this.disconnect(current.id);
+    const host = { ...(current ?? {}), ...config, status: current?.status ?? 'disconnected', lastChecked: current?.lastChecked ?? null };
+    this.hosts.set(host.id, host); this.persist(); this.changed(); return this.result(host);
+  }
+  adopt(host, metadata) {
+    const existing = this.hosts.get(metadata.hostId);
+    if (existing && existing !== host && (existing.sshTarget !== host.sshTarget || existing.sshPort !== host.sshPort)) throw fail('host_identity', 'This service is already saved under a different SSH target.', 'Use the existing saved host or review its SSH target.');
+    if (host.id !== metadata.hostId) {
+      const old = host.id; this.hosts.delete(old); host.id = metadata.hostId; this.hosts.set(host.id, host); this.aliases.set(old, host.id);
+      for (const [alias, value] of this.aliases) if (value === old) this.aliases.set(alias, host.id);
+      if (this.selectedHostId === old) this.selectedHostId = host.id;
+    }
+  }
+  async inspect(host, signal) {
+    checkSignal(signal);
+    const metadata = validateWorkerMetadata(await this.readMetadata(host, { signal, timeoutMs: this.timeoutMs, spawnProcess: this.spawnProcess, sshBin: this.sshBin }));
+    checkSignal(signal);
+    const port = await this.reservePort(); checkSignal(signal);
+    const tunnel = this.openTunnel(host, metadata, { port, signal, spawnProcess: this.spawnProcess, sshBin: this.sshBin });
+    const deadline = Date.now() + this.timeoutMs;
+    try {
+      while (Date.now() < deadline) {
+        checkSignal(signal); if (tunnel.exited) throw tunnel.failure ?? fail('ssh_unavailable', 'The SSH tunnel closed.', 'Connect again.');
+        let response;
+        try { response = await this.fetchImpl(`${tunnel.baseUrl}/api/worker-host/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(750)]), headers: { Accept: 'application/json' } }); }
+        catch { checkSignal(signal); await delay(100, signal); continue; }
+        if (!response.ok) throw fail('service_unavailable', 'The worker service is not responding.', 'Check the VPS service status.');
+        const service = validateHealth(await response.json(), metadata); checkSignal(signal);
+        return { tunnel, metadata, service };
+      }
+      throw fail('service_unavailable', 'SSH connected, but the worker service did not become available.', 'Start or repair orbit-worker-host.service on the VPS.');
+    } catch (error) { tunnel.close(); throw error; }
+  }
+  async runConnection(id, select, options = {}) {
+    if (this.closed) throw cancelled();
+    checkSignal(options.signal);
+    const host = this.host(id), existing = this.operations.get(host.id);
+    if (existing) { await existing.promise; return select && !existing.select ? this.runConnection(this.resolveId(id), true, options) : this.result(this.host(id)); }
+    const selection = select ? ++this.selectionRevision : null;
+    const checkSelection = () => { if (select && selection !== this.selectionRevision) throw cancelled(); };
+    const prior = this.connections.get(host.id);
+    if (prior && !prior.tunnel.exited) {
+      try {
+        const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
+        const response = await this.fetchImpl(`${prior.tunnel.baseUrl}/api/worker-host/health`, { signal, headers: { Accept: 'application/json' } });
+        if (!response.ok) throw fail('service_unavailable', 'The worker service is not responding.', 'Check the VPS service status.');
+        const service = validateHealth(await response.json(), prior.metadata);
+        checkSignal(options.signal); checkSelection(); if (this.connections.get(host.id) !== prior) throw cancelled();
+        host.service = service; host.lastChecked = new Date().toISOString();
+        if (select) { this.selectedHostId = host.id; this.persist(); } this.changed(); return this.result(host);
+      } catch (error) {
+        if (error.code === 'cancelled' || options.signal?.aborted || this.connections.get(host.id) !== prior) throw cancelled();
+        this.connections.delete(host.id); prior.tunnel.close(); host.status = 'error';
+        error = exposedError(error); host.error = { code: error.code, message: error.message, action: error.action }; this.changed(); throw error;
+      }
+    }
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    const operation = { controller, promise: null, select }; const originalId = host.id;
+    host.status = 'connecting'; delete host.error; this.changed();
+    operation.promise = (async () => {
+      let inspected;
+      try {
+        inspected = await this.inspect(host, signal); checkSignal(signal); checkSelection();
+        this.adopt(host, inspected.metadata); host.service = inspected.service; host.lastChecked = new Date().toISOString();
+        if (select) {
+          host.status = 'connected'; this.connections.set(host.id, inspected); this.selectedHostId = host.id;
+          inspected.tunnel.closed.then(error => {
+            if (this.connections.get(host.id) !== inspected) return;
+            this.connections.delete(host.id); host.status = error ? 'error' : 'disconnected';
+            if (error) host.error = { code: error.code, message: error.message, action: error.action }; this.changed();
+          });
+        } else { inspected.tunnel.close(); host.status = 'disconnected'; }
+        this.persist(); this.changed(); return this.result(host);
+      } catch (error) {
+        inspected?.tunnel.close(); if (this.connections.get(host.id) === inspected) this.connections.delete(host.id);
+        const wasCancelled = signal.aborted || error.code === 'cancelled';
+        host.status = wasCancelled ? 'disconnected' : 'error'; error = exposedError(error);
+        if (!wasCancelled) host.error = { code: error.code, message: error.message, action: error.action };
+        this.changed(); throw wasCancelled ? cancelled() : error;
+      } finally { if (this.operations.get(originalId) === operation) this.operations.delete(originalId); }
+    })();
+    this.operations.set(originalId, operation); return operation.promise;
+  }
+  probe(id, options) { return this.runConnection(id, false, options); }
+  connect(id, options) { return this.runConnection(id, true, options); }
+  disconnect(id) {
+    const host = this.host(id);
+    for (const [key, operation] of this.operations) if (this.resolveId(key) === host.id) operation.controller.abort();
+    const connection = this.connections.get(host.id); this.connections.delete(host.id); connection?.tunnel.close();
+    host.status = 'disconnected'; delete host.error; this.changed(); return this.result(host);
+  }
+  select(id) {
+    if (id !== 'local') { const host = this.host(id); if (!this.connections.has(host.id)) throw fail('host_disconnected', 'Reconnect this host before selecting it.', 'Choose Connect VPS.'); id = host.id; }
+    ++this.selectionRevision; this.selectedHostId = id; this.persist(); this.changed(); return this.list();
+  }
+  async fetch(id, path, { method = 'GET', body, signal, accept = 'application/json' } = {}) {
+    const host = this.host(id), connection = this.connections.get(host.id);
+    if (!connection || connection.tunnel.exited) throw fail('host_disconnected', 'This VPS is disconnected. Its workers may still be running.', 'Reconnect to view the VPS.');
+    if (typeof path !== 'string' || !/^\/api\/(?:workers(?:\/[-a-z]+)?|worker-host\/health)(?:\?[^#]*)?$/.test(path) || /[\\\x00-\x1f]/.test(path) || !['GET', 'POST'].includes(method)) throw fail('invalid_request', 'Invalid worker host request.', 'Refresh the Workers workspace.', 400);
+    if (method === 'POST' && (body?.selectedHostId !== host.id)) throw fail('host_changed', 'Review this action on the selected VPS before running it.', 'Refresh Workers on this host.', 409);
+    const url = `${connection.tunnel.baseUrl}${path}`;
+    const headers = { Accept: accept, Origin: connection.tunnel.baseUrl, ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) };
+    try {
+      return await this.fetchImpl(url, { method, headers, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000) });
+    } catch {
+      throw fail(method === 'POST' ? 'outcome_unknown' : 'host_disconnected', method === 'POST' ? 'The connection ended before this action was confirmed. It may have completed on the VPS.' : 'The VPS could not be reached.', method === 'POST' ? 'Reconnect and check team activity before retrying.' : 'Reconnect the VPS.');
+    }
+  }
+  async request(id, path, options) {
+    const response = await this.fetch(id, path, options); let value;
+    try { value = await response.json(); } catch {
+      throw options?.method === 'POST' ? fail('outcome_unknown', 'The VPS action may have completed, but its response could not be read.', 'Check team activity before retrying.')
+        : fail('invalid_response', 'The VPS returned an unreadable response.', 'Check the worker service.');
+    }
+    if (value?.source?.hostId && value.source.hostId !== this.resolveId(id)) throw fail('host_identity', 'The worker response came from a different host.', 'Reconnect and review the selected host.');
+    if (!response.ok) throw fail(value.code ?? 'remote_error', typeof value.error === 'string' ? value.error : 'The remote worker action failed.', 'Review the VPS worker activity.', response.status);
+    return value;
+  }
+  close() {
+    this.closed = true; ++this.selectionRevision; for (const operation of this.operations.values()) operation.controller.abort();
+    for (const connection of this.connections.values()) connection.tunnel.close(); this.connections.clear();
+  }
+}

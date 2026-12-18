@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// Orbit Web: Orbit's own web search and page reader, as a tool server (MCP over stdio). Plain Node, no packages,
+// nothing to install, so every mode (Chat, Code, Agents) has the web on any computer, Python or not.
+//
+// Tools (names match the search server Orbit used before, so existing callers keep working):
+//   search(query, max_results)                     result titles, links and snippets
+//   fetch_content(url, focus, start_index, max_length)
+//       a page as clean text with its headings, lists, tables and code kept. With `focus`, only the passages
+//       that match it come back (in page order, each marked with where it sits), so the model reads 2 to 4 KB
+//       instead of a whole page. A follow-up call with start_index pages through the rest.
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { doiOf, extractPage, scholarKey, focusPassages, fullTextLinks, isBlocked, isThin, parseDuckResults, pageSlice } from "./web-core.mjs";
+
+const VERSION = "1.1.0";
+const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const MAX_BYTES = 6 * 1024 * 1024;
+
+const TOOLS = [
+  { name: "search", description: "Search the web. Returns up to max_results results, each with title, URL and a snippet. Read a result with fetch_content.",
+    inputSchema: { type: "object", properties: { query: { type: "string", description: "What to search for" }, max_results: { type: "integer", description: "How many results (1 to 15, default 8)" } }, required: ["query"] } },
+  { name: "fetch_content", description: "Read a web page (or a text, JSON or Markdown file at a URL) as clean text, keeping headings, lists, tables, links' text and code. Pass `focus` with what you are looking for to get only the matching passages, which is much shorter. Long pages come in parts: call again with start_index to continue.",
+    inputSchema: { type: "object", properties: {
+      url: { type: "string", description: "http or https URL" },
+      focus: { type: "string", description: "Optional: words or a question; returns only the passages about it" },
+      start_index: { type: "integer", description: "Optional: character offset to continue from (default 0)" },
+      max_length: { type: "integer", description: "Optional: most characters to return (default 12000, at most 40000)" } }, required: ["url"] } },
+];
+
+async function getText(url, { method = "GET", body = null, headers = {}, timeoutMs = 20000 } = {}) {
+  const res = await fetch(url, { method, body, redirect: "follow", signal: AbortSignal.timeout(timeoutMs),
+    headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9", accept: "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5", ...headers } });
+  const type = res.headers.get("content-type") ?? "";
+  const reader = res.body?.getReader();
+  const chunks = []; let size = 0;
+  if (reader) for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length; chunks.push(value);
+    if (size > MAX_BYTES) { await reader.cancel().catch(() => {}); break; }
+  }
+  const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  return { status: res.status, ok: res.ok, url: res.url || url, type, buf, truncated: size > MAX_BYTES };
+}
+
+async function search({ query, max_results = 8 }) {
+  const q = String(query ?? "").trim();
+  if (!q) throw new Error("query is empty");
+  const n = Math.max(1, Math.min(15, Number(max_results) || 8));
+  let results = [];
+  if (process.env.BRAVE_SEARCH_API_KEY) {
+    const r = await getText(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${n}`, { headers: { accept: "application/json", "x-subscription-token": process.env.BRAVE_SEARCH_API_KEY } });
+    if (r.ok) results = (JSON.parse(r.buf.toString("utf8")).web?.results ?? []).map((x) => ({ title: x.title, url: x.url, snippet: (x.description ?? "").replace(/<[^>]+>/g, "") }));
+  }
+  if (!results.length) {
+    const r = await getText("https://html.duckduckgo.com/html/", { method: "POST", body: new URLSearchParams({ q, kl: "us-en" }).toString(), headers: { "content-type": "application/x-www-form-urlencoded" } });
+    results = parseDuckResults(r.buf.toString("utf8"));
+  }
+  if (!results.length) {
+    const r = await getText(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`);
+    results = parseDuckResults(r.buf.toString("utf8"));
+  }
+  if (!results.length) return { text: `No results for "${q}". The search service may be limiting requests; try again shortly or rephrase.`, isError: true };
+  const list = results.slice(0, n).map((x, i) => `${i + 1}. ${x.title}\n   ${x.url}${x.snippet ? `\n   ${x.snippet}` : ""}`).join("\n");
+  return { text: `Results for "${q}":\n${list}`, isError: false };
+}
+
+// ---------- reading a page, however it holds its content ----------
+// A plain fetch only sees the HTML the server sends. Much of the web keeps its content elsewhere: in a PDF, in an
+// embedded viewer or iframe, behind a "PDF" link, drawn by JavaScript, or behind a bot wall. The reader tries, in
+// order and only while the result is still thin: the page itself (PDFs read as text), the full-text links the page
+// names, the page rendered by a local browser, an open copy of the same paper (by DOI), and the Internet Archive's
+// copy. No model calls: reading more never costs tokens, only a few seconds on hard pages.
+
+const run = (cmd, args, { timeoutMs = 30000, maxBuffer = 1 << 26 } = {}) => new Promise((resolve) => {
+  execFile(cmd, args, { timeout: timeoutMs, maxBuffer, encoding: "utf8" }, (error, stdout) => resolve(error ? null : stdout));
+});
+
+// A PDF's text layer: macOS PDFKit, else pdftotext when installed. null when neither works.
+async function pdfText(buf) {
+  const dir = mkdtempSync(join(tmpdir(), "orbit-web-"));
+  try {
+    const file = join(dir, "doc.pdf"); writeFileSync(file, buf);
+    const text = process.platform === "darwin"
+      ? await run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("PDFKit"); const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(${JSON.stringify(file)})); d ? ObjC.unwrap(d.string) : ""`])
+      : await run("pdftotext", ["-layout", file, "-"]);
+    return text && text.trim() ? text.replace(/\r/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim() : null;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// A local Chromium-family browser, for pages that draw their content with JavaScript.
+const BROWSER = (() => {
+  if (process.env.ORBIT_BROWSER) return existsSync(process.env.ORBIT_BROWSER) ? process.env.ORBIT_BROWSER : null;
+  const mac = ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"].map((n) => `/Applications/${n}.app/Contents/MacOS/${n}`);
+  const win = ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"];
+  const linux = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge", "/opt/pw-browsers/chromium"];
+  return [...(process.platform === "darwin" ? mac : process.platform === "win32" ? win : linux)].find((p) => existsSync(p)) ?? null;
+})();
+
+// The page's HTML after its scripts ran: a throwaway profile (no cookies, no sign-ins), headless, 25 s at most.
+async function renderPage(url) {
+  if (!BROWSER) return null;
+  const profile = mkdtempSync(join(tmpdir(), "orbit-render-"));
+  try {
+    return await run(BROWSER, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--mute-audio", `--user-data-dir=${profile}`,
+      `--user-agent=${UA}`, "--virtual-time-budget=7000", "--timeout=20000", "--dump-dom", url], { timeoutMs: 25000 });
+  } finally { rmSync(profile, { recursive: true, force: true }); }
+}
+
+// One fetch, turned into text. { ok, status, url, title, text, html, kind }.
+async function readOnce(url) {
+  let r;
+  try { r = await getText(url); } catch (error) { return { ok: false, status: 0, url, title: "", text: "", html: "", kind: "error", error: error.message }; }
+  const raw = /pdf/i.test(r.type) || r.buf.subarray(0, 5).toString("latin1") === "%PDF-" ? null : r.buf.toString("utf8");
+  if (raw == null) {
+    const text = r.ok ? await pdfText(r.buf) : null;
+    return { ok: r.ok && Boolean(text), status: r.status, url: r.url, title: "", text: text ?? "", html: "", kind: "pdf", note: text ? "" : r.ok ? "a PDF with no text layer (it may be a scan)" : "" };
+  }
+  if (/^(image|audio|video)\//i.test(r.type) || /octet-stream|zip/i.test(r.type)) return { ok: false, status: r.status, url: r.url, title: "", text: "", html: "", kind: "binary", note: `${r.type || "binary data"}, not text` };
+  const isHtml = /html|xml/i.test(r.type) || /^\s*<(!doctype|html)/i.test(raw);
+  const page = isHtml ? extractPage(raw, r.url) : { title: "", text: /json/i.test(r.type) ? tryPretty(raw) : raw };
+  return { ok: r.ok && !isBlocked(r.status, page.text), status: r.status, url: r.url, title: page.title, text: page.text, html: isHtml ? raw : "", kind: isHtml ? "html" : "text", truncated: r.truncated };
+}
+
+const good = (p) => p && p.ok && !isThin(p.text);
+const better = (a, b) => (!a ? b : !b ? a : (good(b) && !good(a)) || (b.ok && !a.ok) || (b.ok === a.ok && b.text.length > a.text.length * 1.5) ? b : a);
+
+// Other places to read a paper: open-access copies and repository pages OpenAlex lists for its DOI.
+async function openCopies(doi) {
+  try {
+    const r = await getText(`https://api.openalex.org/works/doi:${encodeURIComponent(doi)}`, { headers: { accept: "application/json" }, timeoutMs: 10000 });
+    if (!r.ok) return [];
+    const w = JSON.parse(r.buf.toString("utf8"));
+    const locs = [w.best_oa_location, ...(w.locations ?? [])].filter(Boolean);
+    return [...new Set(locs.flatMap((l) => [l.pdf_url, l.landing_page_url]).filter((u) => u && !/doi\.org\//.test(u)))].slice(0, 4);
+  } catch { return []; }
+}
+
+async function archiveCopy(url) {
+  try {
+    const r = await getText(`https://archive.org/wayback/available?url=${encodeURIComponent(url)}`, { headers: { accept: "application/json" }, timeoutMs: 10000 });
+    const snap = r.ok ? JSON.parse(r.buf.toString("utf8")).archived_snapshots?.closest : null;
+    return snap?.available ? String(snap.url).replace(/^http:/, "https:") : null;
+  } catch { return null; }
+}
+
+const norm = (u) => String(u).replace(/^https?:\/\/(www\.)?/, "").replace(/^web\.archive\.org\/web\/\d+\/https?:\/\/(www\.)?/, "").replace(/#.*$/, "").replace(/\/$/, "");
+export async function readDeep(url, { deadline = Date.now() + 50000, archive = true, visited = new Set() } = {}) {
+  const tried = [];
+  visited.add(norm(url));
+  let best = await readOnce(url);
+  const via = (p, how) => { if (p) p.via = how; return p; };
+  // A paper's landing page (an abstract and a "PDF" button) reads fine but is not the paper: when the page names
+  // its full text, read that too and keep whichever holds more.
+  const landing = (p) => p.kind === "html" && p.text.length < 15000 && /citation_pdf_url|citation_fulltext_html_url/i.test(p.html);
+  if (good(best) && !landing(best)) return best;
+  tried.push(`${url}: ${best.ok ? "almost no text" : best.status ? `HTTP ${best.status}` : best.error ?? "unreadable"}`);
+  const follow = async (links, limit, { more = false } = {}) => {
+    for (const { url: link, why } of links.filter((l) => !visited.has(norm(l.url))).slice(0, limit)) {
+      if (Date.now() > deadline) return;
+      visited.add(norm(link));
+      const p = via(await readOnce(link), `${why}: ${link}`);
+      best = better(best, p);
+      if (good(best) && !(more && landing(best))) return;
+      tried.push(`${link}: ${p.ok ? "almost no text" : p.status ? `HTTP ${p.status}` : "unreadable"}`);
+    }
+  };
+  // 1. Full text the page itself points to (embedded viewers, PDF versions, full-text links).
+  if (best.html) await follow(fullTextLinks(best.html, best.url), 4, { more: true });
+  if (good(best)) return best;
+  // 2. The page drawn by a browser, for content built by scripts (and the links that only appear then).
+  if (!good(best) && Date.now() < deadline && (best.kind === "html" || isBlocked(best.status))) {
+    const dom = await renderPage(url);
+    if (dom) {
+      const page = extractPage(dom, url);
+      const rendered = { ok: !isBlocked(200, page.text), status: 200, url, title: page.title, text: page.text, html: dom, kind: "html", via: "the page rendered in a browser" };
+      best = better(best, rendered);
+      if (!good(best) || landing(best)) await follow(fullTextLinks(dom, url), 4, { more: true });
+    }
+  }
+  // 3. An open copy of the same paper elsewhere: by DOI, then by searching its exact title for a PDF.
+  const doi = !good(best) && Date.now() < deadline ? doiOf(best.html, url) : null;
+  if (doi) await follow((await openCopies(doi)).map((u) => ({ url: u, why: `an open copy of doi:${doi}` })), 3);
+  const paper = scholarKey(best.html);
+  if (!good(best) && paper.title && Date.now() < deadline) {
+    const found = await search({ query: `"${paper.title}" pdf`, max_results: 8 }).catch(() => null);
+    const links = [...new Set(found?.text?.match(/https?:\/\/[^\s)<>\]"']+/g) ?? [])].filter((u) => /\.pdf([?#]|$)|\/pdf\//i.test(u) && u !== url);
+    await follow(links.map((u) => ({ url: u, why: "another copy of the paper found by its title" })), 3);
+  }
+  // 4. The Internet Archive's copy, then what that copy points to.
+  if (!good(best) && archive && Date.now() < deadline) {
+    const snap = await archiveCopy(url);
+    if (snap) { const p = await readDeep(snap, { deadline, archive: false, visited }); best = better(best, via(p, p.via ? `the Internet Archive's copy, then ${p.via}` : `the Internet Archive's copy: ${snap}`)); }
+  }
+  best.tried = tried;
+  return best;
+}
+
+async function fetchContent({ url, focus = "", start_index = 0, max_length = 12000 }) {
+  let u;
+  try { u = new URL(String(url ?? "")); } catch { throw new Error("not a valid URL"); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error("only http and https URLs can be read");
+  const page = await readDeep(u.href);
+  const limit = Math.max(500, Math.min(40000, Number(max_length) || 12000));
+  if (!page.ok && !page.text.trim()) {
+    const why = page.note ?? (page.status ? `answered HTTP ${page.status}` : page.error ?? "could not be read");
+    return { text: `${u.href} ${why}.${page.tried?.length > 1 ? ` Also tried: ${page.tried.slice(1).join("; ")}.` : ""}`, isError: true };
+  }
+  const head = `${page.title ? `# ${page.title}\n` : ""}Source: ${u.href}${page.via ? `\nRead via ${page.via}` : ""}${page.kind === "pdf" ? " (PDF)" : ""}${page.truncated ? " (page cut at 6 MB)" : ""}${!page.ok || isThin(page.text) ? "\nNote: this is all the readable text Orbit could get from this page." : ""}\n\n`;
+  if (focus && String(focus).trim()) {
+    const f = focusPassages(page.text, String(focus), { budget: limit });
+    if (f) return { text: `${head}${f}`, isError: false };
+  }
+  return { text: head + pageSlice(page.text, Number(start_index) || 0, limit), isError: false };
+}
+const tryPretty = (s) => { try { return JSON.stringify(JSON.parse(s), null, 1); } catch { return s; } };
+
+// MCP stdio: one JSON-RPC message per line.
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return; // notifications
+  try {
+    if (method === "initialize") return send({ id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "orbit-web", version: VERSION } } });
+    if (method === "ping") return send({ id, result: {} });
+    if (method === "tools/list") return send({ id, result: { tools: TOOLS } });
+    if (method === "tools/call") {
+      const fn = { search, fetch_content: fetchContent }[params?.name];
+      if (!fn) return send({ id, error: { code: -32602, message: `unknown tool ${params?.name}` } });
+      try {
+        const out = await fn(params.arguments ?? {});
+        return send({ id, result: { content: [{ type: "text", text: out.text }], isError: Boolean(out.isError) } });
+      } catch (error) {
+        return send({ id, result: { content: [{ type: "text", text: `Could not ${params.name === "search" ? "search" : "read the page"}: ${error.message}` }], isError: true } });
+      }
+    }
+    send({ id, error: { code: -32601, message: `method not found: ${method}` } });
+  } catch (error) { send({ id, error: { code: -32603, message: String(error.message ?? error) } }); }
+});

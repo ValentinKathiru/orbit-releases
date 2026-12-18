@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# run-quiet.sh [--tail N] -- <command...>
+# Run a noisy command (tests, builds, installs), keep the full log on disk, and print only what matters:
+# exit code, elapsed, size, deduped failure lines, and the last N lines. Output < 2 KB is passed through.
+# Preserves the command's exit code. No dependencies beyond bash + coreutils/awk/grep. Bash 3.2 safe.
+set -u
+
+tail_n=15
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tail) tail_n="${2:?--tail needs a number}"; shift 2 ;;
+    --tail=*) tail_n="${1#--tail=}"; shift ;;
+    --) shift; break ;;
+    -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "usage: run-quiet.sh [--tail N] -- <command...>" >&2; exit 2; }
+case "$tail_n" in ''|*[!0-9]*) echo "run-quiet: --tail must be a non-negative integer" >&2; exit 2 ;; esac
+
+log_dir="${TMPDIR:-/tmp}"; log_dir="${log_dir%/}/orbit-logs"
+mkdir -p "$log_dir" || exit 2
+slug="$(printf '%s-' "$@" | LC_ALL=C tr -cs 'A-Za-z0-9._' '-' | cut -c1-40)"
+slug="${slug%-}"; slug="${slug#-}"
+log="$log_dir/$(date +%Y%m%d-%H%M%S)-$$-${slug:-cmd}.log"
+
+now() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then echo "$EPOCHREALTIME"
+  elif command -v perl >/dev/null 2>&1; then perl -MTime::HiRes=time -e 'printf "%.3f\n", time'
+  else date +%s; fi
+}
+start="$(now)"
+"$@" >"$log" 2>&1
+code=$?
+end="$(now)"
+elapsed="$(awk -v a="$start" -v b="$end" 'BEGIN { printf (b - a < 10 ? "%.1f" : "%.0f"), b - a }')"
+
+bytes=$(wc -c <"$log" | tr -d ' ')
+lines=$(awk 'END { print NR }' "$log")
+
+if [ "$bytes" -lt 2048 ]; then
+  cat "$log"
+  [ "$bytes" -gt 0 ] && [ -n "$(tail -c 1 "$log")" ] && echo
+  echo "[exit $code · ${elapsed}s]"
+  rm -f "$log"
+  exit "$code"
+fi
+
+echo "[exit $code · ${elapsed}s · $bytes bytes · $lines lines]"
+
+# Failure lines outside the tail window, deduped by exact text (whitespace-normalized), each clipped to 300 chars.
+limit=$((lines - tail_n))
+LC_ALL=C grep -a -n -i -E 'error|fail|✗|panic|exception|traceback|not ok|assert' "$log" 2>/dev/null |
+  LC_ALL=C awk -v limit="$limit" -v cap=40 '
+    {
+      n = index($0, ":"); ln = substr($0, 1, n - 1) + 0; text = substr($0, n + 1)
+      if (ln > limit) next
+      key = text; gsub(/[ \t]+/, " ", key)
+      if (key in seen) { dup++; next }
+      seen[key] = 1; total++
+      if (total <= cap) {
+        if (length(text) > 300) text = substr(text, 1, 299) "…"
+        out[total] = ln ": " text
+      }
+    }
+    END {
+      if (total == 0) exit
+      printf "--- failure lines (%d unique%s) ---\n", total, (dup ? ", " dup " repeats hidden" : "")
+      for (i = 1; i <= (total < cap ? total : cap); i++) print out[i]
+      if (total > cap) printf "(+%d more; grep -niE \"error|fail\" the log)\n", total - cap
+    }'
+
+if [ "$tail_n" -gt 0 ]; then
+  echo "--- last $tail_n lines ---"
+  tail -n "$tail_n" "$log" | LC_ALL=C awk '{ if (length($0) > 300) $0 = substr($0, 1, 299) "…"; print }'
+fi
+echo "full log: $log"
+exit "$code"

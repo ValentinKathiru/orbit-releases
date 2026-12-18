@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// Artifact browser for lab runs: list and open the deliverables a run produced.
+// This is the "files and deliverables" capability from the replacement plan: an easy path from a run
+// to its patch, session log, verification output, and any artifact files it wrote.
+//
+// Usage:
+//   node scripts/artifacts.mjs list [--run-id RUN_ID] [--limit N]
+//   node scripts/artifacts.mjs show --run-id RUN_ID
+//   node scripts/artifacts.mjs open --run-id RUN_ID --file NAME
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const labRoot = resolve(scriptDir, "..");
+const projectRoot = resolve(process.env.PI_LAB_PROJECT_ROOT ?? resolve(labRoot, "..", ".."));
+const runtimeRoot = resolve(process.env.PI_LAB_RUNTIME_ROOT ?? join(projectRoot, "work", "pi-efficiency-lab-runtime"));
+
+function walk(dir, name, out = []) {
+  if (!existsSync(dir)) return out;
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) walk(p, name, out);
+    else if (e.isFile() && e.name === name) out.push(p);
+  }
+  return out;
+}
+
+function parse(args) {
+  const cmd = args[0];
+  const v = {};
+  for (let i = 1; i < args.length; i += 1) {
+    if (!args[i].startsWith("--")) continue;
+    v[args[i].slice(2)] = args[i + 1];
+    i += 1;
+  }
+  return { cmd, v };
+}
+
+// Artifact kinds we know how to surface for a run.
+function artifactsFor(runDir) {
+  const kinds = [];
+  const patch = join(runDir, "changes.patch");
+  if (existsSync(patch) && statSync(patch).size > 0) kinds.push({ name: "changes.patch", kind: "diff", path: patch });
+  for (const name of ["result.json", "manual-quality.json", "pi-events.ndjson", "pi-stderr.log"]) {
+    const p = join(runDir, name);
+    if (existsSync(p)) kinds.push({ name, kind: name.endsWith(".json") ? "json" : "log", path: p });
+  }
+  // Only files the agent actually produced or changed. For git-worktree runs the patch lists them;
+  // for copied-directory runs we compare against the source when available.
+  const changed = new Set();
+  const patchPath = join(runDir, "changes.patch");
+  if (existsSync(patchPath)) {
+    for (const line of readFileSync(patchPath, "utf8").split("\n")) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      if (m) changed.add(m[2]);
+    }
+  }
+  const workspace = join(runDir, "workspace");
+  if (existsSync(workspace)) {
+    // New untracked files (e.g. a deliverable) are not always in the patch; include files newer than
+    // the run directory's creation time as a heuristic, and always include non-source deliverable names.
+    const deliverableNames = ["summary.json", "deliverable.json", "deliverable.md", "report.md", "output.csv", "output.tsv"];
+    for (const e of readdirSync(workspace, { withFileTypes: true })) {
+      if (e.isDirectory()) continue;
+      if (deliverableNames.includes(e.name)) changed.add(e.name);
+    }
+  }
+  for (const name of [...changed].sort()) {
+    const p = join(workspace, name);
+    if (existsSync(p)) kinds.push({ name: `workspace/${name}`, kind: "deliverable", path: p });
+  }
+  return kinds;
+}
+
+function listArtifactsExportMarker() {}
+
+export function listArtifacts(runtimeRootDir = runtimeRoot) {
+  const results = walk(join(runtimeRootDir, "runs"), "result.json");
+  return results.map((p) => {
+    const runDir = dirname(p);
+    const value = JSON.parse(readFileSync(p, "utf8"));
+    return {
+      runId: value.runId,
+      taskId: value.task.id,
+      profile: value.profile.name,
+      verificationPassed: value.verificationPassed,
+      artifacts: artifactsFor(runDir).map(({ name, kind }) => ({ name, kind })),
+      runDir,
+    };
+  });
+}
+
+function main() {
+  const { cmd, v } = parse(process.argv.slice(2));
+  if (!cmd || cmd === "help" || cmd === "--help") {
+    console.log(`Pi artifact browser:
+  node scripts/artifacts.mjs list [--limit N]
+  node scripts/artifacts.mjs show --run-id RUN_ID
+  node scripts/artifacts.mjs open --run-id RUN_ID --file NAME
+Surfaces patches, deliverables, verification, and session logs for a run.`);
+    return;
+  }
+  const rows = listArtifacts();
+  if (cmd === "list") {
+    const limit = Number(v.limit ?? 15);
+    for (const r of rows.slice(0, limit)) {
+      const deliverables = r.artifacts.filter((a) => a.kind === "deliverable").map((a) => a.name).join(", ");
+      console.log(`${r.runId}  ${r.taskId}  ${r.verificationPassed ? "verified" : "FAILED"}  [${r.artifacts.length} files]${deliverables ? `  deliverables: ${deliverables}` : ""}`);
+    }
+    return;
+  }
+  if (cmd === "show") {
+    const r = rows.find((x) => x.runId === v["run-id"]);
+    if (!r) throw new Error(`Run not found: ${v["run-id"] ?? "(missing --run-id)"}`);
+    console.log(`Run:    ${r.runId}`);
+    console.log(`Task:   ${r.taskId}`);
+    console.log(`Profile:${r.profile}`);
+    console.log(`Verify: ${r.verificationPassed ? "passed" : "FAILED"}`);
+    console.log(`Dir:    ${relative(projectRoot, r.runDir)}`);
+    console.log(`Artifacts:`);
+    for (const a of r.artifacts) console.log(`  ${a.kind.padEnd(11)} ${a.name}`);
+    return;
+  }
+  if (cmd === "open") {
+    const r = rows.find((x) => x.runId === v["run-id"]);
+    if (!r) throw new Error(`Run not found: ${v["run-id"] ?? "(missing --run-id)"}`);
+    const a = r.artifacts.find((x) => x.name === v.file || x.name === `workspace/${v.file}`);
+    if (!a) throw new Error(`Artifact not found: ${v.file}`);
+    const target = join(r.runDir, a.name);
+    const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+    spawnSync(opener, [target], { stdio: "inherit" });
+    console.log(`Opened ${target}`);
+    return;
+  }
+  throw new Error(`Unknown command: ${cmd}`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  main();
+}

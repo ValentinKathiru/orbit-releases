@@ -1,0 +1,82 @@
+// Hash router: parses #/... routes and mounts views.
+import { $, $$, morph, store } from "./util.js";
+import { S } from "./state.js";
+import { renderSidebar } from "./sidebar.js";
+import { ChatHomeView, ChatProjectView, ChatProjectsView, inCodeFolder } from "./chat.js";
+import { MemoryView } from "./memory.js";
+import { AGENT_TABS, AgentsView } from "./agents-view.js";
+import { HomeView } from "./home.js";
+import { ProjectView } from "./project.js";
+import { ThreadView } from "./thread.js";
+import { TaskView, TasksView } from "./tasks.js";
+import { LabView } from "./lab.js";
+import { SettingsView } from "./settings.js";
+
+// ================= router =================
+function parseRoute() {
+  const h = location.hash.replace(/^#/, "") || "/";
+  const [, a, ...rest] = h.split("/");
+  const b = rest.join("/");
+  if (!a) return { name: "chatHome" };
+  if (a === "code") return { name: "home" };
+  if (a === "cp") return b ? { name: "chatProject", project: decodeURIComponent(b) } : { name: "chatProjects" };
+  if (a === "memory") return { name: "memory" };
+  if (a === "t") return { name: "thread", file: decodeURIComponent(b) };
+  if (a === "l") return { name: "thread", liveId: b };
+  if (a === "p") return { name: "project", path: decodeURIComponent(b) };
+  if (a === "agents") {
+    const [tab, ...more] = b ? b.split("/") : [];
+    if (!tab) return { name: "agents", tab: "overview" };
+    if (AGENT_TABS.some(([id]) => id === tab)) return { name: "agents", tab, sub: more.length ? decodeURIComponent(more.join("/")) : null };
+    return { name: "agents", tab: "activity", sub: decodeURIComponent(b) }; // older #/agents/<runId> links
+  }
+  if (a === "workers") return { name: "agents", tab: "teams", sub: b ? decodeURIComponent(b) : null, legacy: true };
+  if (a === "tasks") return { name: "tasks" };
+  if (a === "task") return { name: "task", id: decodeURIComponent(b) };
+  if (a === "lab") return { name: "lab", tab: b || "overview" };
+  if (a === "settings") { const [tab, sub] = (b || "profile").split("/"); return { name: "settings", tab, sub: sub || null }; }
+  return { name: "chatHome" };
+}
+// Which sidebar section a route belongs to. Threads follow their engine: local chats live under Chat.
+function sectionFor(r) {
+  if (["chatHome", "chatProjects", "chatProject", "memory"].includes(r.name)) return "chat";
+  if (r.name === "agents") return "agents";
+  // Sessions lists everything, so it stays in whichever section you opened it from.
+  if (r.name === "tasks" || r.name === "settings") return S.section || "code";
+  // Starting an agent chat uses the Code composer with the agent picked; it still belongs to Agents.
+  if (r.name === "home" && S.draft.engine === "hermes") return "agents";
+  if (r.name === "thread") {
+    const row = S.data.threads.find((x) => (r.file && x.file === r.file) || (r.liveId && x.liveId === r.liveId));
+    const engine = row ? row.engine || "pi" : r.file?.startsWith("local:") ? "local" : r.liveId && S.pendingFirstPrompt?.liveId === r.liveId ? S.pendingFirstPrompt.live?.engine : S.thread?.engine;
+    if (row?.origin) return "agents";
+    return engine === "local" && !inCodeFolder(row?.cwd) ? "chat" : engine === "hermes" ? "agents" : engine ? "code" : S.section;
+  }
+  return "code";
+}
+function setSection(section) {
+  S.section = section; store.set("section", section);
+  document.body.dataset.section = section;
+  $$("#section-switch [data-section]").forEach((b) => { b.classList.toggle("on", b.dataset.section === section); b.setAttribute("aria-selected", String(b.dataset.section === section)); });
+  $("#btn-new-label").textContent = section === "agents" ? "New agent chat" : "New chat";
+}
+function route() {
+  const r = parseRoute();
+  setSection(sectionFor(r));
+  // Staying on the same live thread (e.g. the URL gained its session file) keeps the stream open.
+  if (r.name === "thread" && S.thread && ((r.file && S.thread.file === r.file) || (r.liveId && S.thread.liveId === r.liveId))) { S.route = r; renderSidebar(); return; }
+  // Workers moved into Agents → Teams; keep old links working and the nav highlighted.
+  if (r.legacy) history.replaceState(null, "", `#/agents/teams${r.sub ? `/${encodeURIComponent(r.sub)}` : ""}`);
+  S.view?.unmount?.();
+  S.route = r;
+  // On a phone-width window the Details panel covers the chat, so it starts closed there (not saved).
+  if (innerWidth <= 760) S.inspectorOpen = false;
+  const views = { chatHome: ChatHomeView, chatProjects: ChatProjectsView, chatProject: ChatProjectView, memory: MemoryView, home: HomeView, project: ProjectView, thread: ThreadView, agents: AgentsView, tasks: TasksView, settings: SettingsView, task: TaskView, lab: LabView };
+  S.view = views[r.name](r);
+  $("#app").classList.toggle("inspector-open", r.name === "thread" && S.inspectorOpen);
+  $("#inspector").classList.toggle("hidden", !(r.name === "thread" && S.inspectorOpen));
+  renderSidebar();
+  $("#view").scrollTop = 0;
+}
+function topbar(html, { patch = false } = {}) { if (patch) morph($("#topbar"), html); else $("#topbar").innerHTML = html; }
+
+export { parseRoute, route, topbar };

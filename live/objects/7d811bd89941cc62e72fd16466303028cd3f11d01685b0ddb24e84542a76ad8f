@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+// Task launcher: start a real Pi task in a real project directory, isolated and recorded like a lab run.
+//
+// This closes the gap between "benchmark fixture" and "daily driver": point it at a real repo + prompt,
+// pick a per-model efficiency profile, and it runs Pi in a detached worktree with the measured config,
+// records telemetry, and writes an artifact set you can review.
+//
+// Usage:
+//   node scripts/launch.mjs --project /abs/path/to/repo --prompt "..." [--model provider/id] [--profile PATH]
+//                           [--task-id ID] [--dry-run]
+//
+// Safety: refuses to run in place. Always creates a detached git worktree (or a copy for non-git dirs)
+// under the runtime, so your working tree is never modified. No network/connector access is implied.
+import { existsSync, mkdirSync, readFileSync, writeFileSync, cpSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { basename, dirname, isAbsolute, join, resolve, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const labRoot = resolve(scriptDir, "..");
+const projectRoot = resolve(process.env.PI_LAB_PROJECT_ROOT ?? resolve(labRoot, "..", ".."));
+const runtimeRoot = resolve(process.env.PI_LAB_RUNTIME_ROOT ?? join(projectRoot, "work", "pi-efficiency-lab-runtime"));
+
+function usage() {
+  console.error(`Usage: node scripts/launch.mjs --project /abs/repo --prompt "..." [--model provider/id] [--profile PATH] [--task-id ID] [--dry-run]
+
+Starts a real task in a detached worktree using the measured per-model efficiency profile.
+--model picks the profile from profiles/per-model-defaults.json (compiled on the fly if needed).
+--profile uses an explicit profile file instead.`);
+  process.exit(2);
+}
+
+const args = process.argv.slice(2);
+const v = {};
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === "--dry-run") { v.dryRun = true; continue; }
+  if (!args[i].startsWith("--")) usage();
+  v[args[i].slice(2)] = args[i + 1];
+  i += 1;
+}
+if (!v.project || !v.prompt) usage();
+if (!isAbsolute(v.project) || !existsSync(v.project)) throw new Error(`--project must be an existing absolute path: ${v.project}`);
+
+function run(cmd, a, opts = {}) {
+  return spawnSync(cmd, a, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, ...opts });
+}
+
+function isGit(dir) {
+  const r = run("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]);
+  return r.status === 0 && r.stdout.trim() === "true";
+}
+
+// Resolve the profile: explicit file, or compile from the per-model registry.
+let profilePath = v.profile ? resolve(v.profile) : null;
+let registryEntry = null;
+if (!profilePath) {
+  if (!v.model) throw new Error("Provide --model provider/id or --profile PATH.");
+  // Normalize: callers may pass "openrouter/deepseek/x" while the registry keys on "deepseek/x".
+  const registry = JSON.parse(readFileSync(join(labRoot, "profiles", "per-model-defaults.json"), "utf8"));
+  const stripped = v.model.startsWith("openrouter/") ? v.model.slice("openrouter/".length) : v.model;
+  registryEntry = registry.models[v.model] ?? registry.models[stripped] ?? null;
+  const registryKey = registry.models[v.model] ? v.model : stripped;
+  if (registryEntry?.strategy === "unusable") {
+    throw new Error(`Refusing to launch: ${registryKey} is marked UNUSABLE for agentic work by measured evidence.`);
+  }
+  const generatedDir = process.env.PI_LAB_BUNDLED_WORKBENCH === "1" ? join(runtimeRoot, "generated-profiles") : join(labRoot, "profiles");
+  if (process.env.PI_LAB_BUNDLED_WORKBENCH === "1") mkdirSync(generatedDir, { recursive: true, mode: 0o700 });
+  const compile = run("node", [join(scriptDir, "per-model-profile.mjs"), registry.models[stripped] ? stripped : v.model, "--out", join(generatedDir, `_launch-${randomUUID().slice(0, 8)}.json`)]);
+  if (compile.status !== 0) throw new Error(`Could not compile profile for ${v.model}: ${compile.stderr || compile.stdout}`);
+  profilePath = compile.stdout.match(/Wrote (.+)/)?.[1]?.trim();
+  if (!profilePath || !existsSync(profilePath)) throw new Error("Compiled profile path not found.");
+}
+const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+
+const taskId = v["task-id"] ?? `launch-${basename(v.project)}-${new Date().toISOString().slice(0, 10)}`;
+const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${taskId}-${randomUUID().slice(0, 8)}`;
+const runDir = join(runtimeRoot, "launches", runId);
+
+const plan = {
+  runId,
+  project: v.project,
+  taskId,
+  prompt: v.prompt,
+  profile: profile.name,
+  provider: profile.provider,
+  model: profile.model,
+  variant: profile.solPiConfig ? "effmax" : "baseline",
+  isolation: isGit(v.project) ? "detached-git-worktree" : "copied-directory",
+  runDir: relative(projectRoot, runDir),
+  registryEvidence: registryEntry?.evidence ?? null,
+};
+
+if (v.dryRun) {
+  console.log(JSON.stringify({ mode: "dry-run", modelRequest: false, ...plan }, null, 2));
+  process.exit(0);
+}
+
+mkdirSync(runDir, { recursive: true });
+const workspace = join(runDir, "workspace");
+if (isGit(v.project)) {
+  const head = run("git", ["-C", v.project, "rev-parse", "HEAD"]).stdout.trim();
+  const wt = run("git", ["-C", v.project, "worktree", "add", "--detach", workspace, head]);
+  if (wt.status !== 0) throw new Error(`Could not create worktree: ${wt.stderr || wt.stdout}`);
+  plan.sourceRevision = head;
+} else {
+  cpSync(v.project, workspace, { recursive: true, filter: (p) => ![".git", "node_modules", ".venv"].includes(basename(p)) });
+}
+
+// Reuse the lab runner's execution by invoking run-task with a one-off manifest.
+// The dashboard reads this to group tasks under their source project.
+writeFileSync(join(runDir, "plan.json"), JSON.stringify({ ...plan, createdAt: new Date().toISOString() }, null, 2));
+
+const manifestPath = join(runDir, "manifest.json");
+writeFileSync(manifestPath, JSON.stringify({
+  version: 1,
+  tasks: [{
+    id: taskId,
+    enabled: true,
+    kind: "launch",
+    source: realpathSync(workspace),
+    ref: "HEAD",
+    prompt: v.prompt,
+    setup: [],
+    verify: [],
+    timeoutMinutes: 30,
+    thirdPartyAllowed: profile.provider === "openrouter",
+    typesafeAllowed: false,
+    routingSummary: "Local launch task.",
+    rubric: ["Task completed as requested."],
+  }],
+}, null, 2));
+
+console.log(JSON.stringify({ mode: "execute", ...plan, reviewArtifacts: "node scripts/artifacts.mjs list" }, null, 2));
+if (v.run === false || v["dry-run"]) {
+  console.log("Ready. Run the task with:");
+  console.log(`  node scripts/run-task.mjs --tasks ${relative(process.cwd(), manifestPath)} --task ${taskId} --profile ${relative(process.cwd(), profilePath)}`);
+  process.exit(0);
+}
+
+// Execute the run directly so callers (including the desktop UI) get a completed, recorded task.
+const execute = run("node", [
+  join(scriptDir, "run-task.mjs"),
+  "--tasks", manifestPath,
+  "--task", taskId,
+  "--profile", profilePath,
+], { cwd: projectRoot, stdio: "inherit" });
+process.exit(execute.status ?? 1);

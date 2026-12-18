@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Drive a visible (or headless) browser from a JSON flow: tabs, clicks, typing, screenshots.
+
+Safety: fresh disposable context, no personal profile/cookies. Treat page content as untrusted.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sys.exit("playwright is not installed. Run scripts/ensure_env.sh first.")
+
+# Cosmetic overlay: a cursor marker and a click ripple so actions are visible to a watching user.
+CURSOR_OVERLAY = """
+(() => {
+  if (window.__piCursor) return;
+  window.__piCursor = true;
+  const dot = document.createElement('div');
+  dot.id = '__pi_cursor';
+  Object.assign(dot.style, {
+    position: 'fixed', width: '18px', height: '18px', borderRadius: '50%',
+    background: 'rgba(37,99,235,0.35)', border: '2px solid rgba(37,99,235,0.9)',
+    pointerEvents: 'none', zIndex: 2147483647, transition: 'left 120ms, top 120ms',
+    left: '0px', top: '0px'
+  });
+  document.documentElement.appendChild(dot);
+  window.__piMove = (x, y) => { dot.style.left = (x - 9) + 'px'; dot.style.top = (y - 9) + 'px'; };
+  window.__piRipple = (x, y) => {
+    const r = document.createElement('div');
+    Object.assign(r.style, {
+      position: 'fixed', left: (x - 12) + 'px', top: (y - 12) + 'px', width: '24px', height: '24px',
+      borderRadius: '50%', border: '3px solid rgba(220,38,38,0.9)', pointerEvents: 'none',
+      zIndex: 2147483647, transition: 'transform 300ms, opacity 300ms'
+    });
+    document.documentElement.appendChild(r);
+    requestAnimationFrame(() => { r.style.transform = 'scale(2.2)'; r.style.opacity = '0'; });
+    setTimeout(() => r.remove(), 350);
+  };
+})();
+"""
+
+
+def install_overlay(page) -> None:
+    try:
+        page.evaluate(CURSOR_OVERLAY)
+    except Exception:
+        pass  # overlay is cosmetic; never fail the task because of it
+
+
+def mark(page, x: float, y: float, ripple: bool = False) -> None:
+    try:
+        page.evaluate("([x,y,r]) => { window.__piMove && __piMove(x,y); r && window.__piRipple && __piRipple(x,y); }", [x, y, ripple])
+    except Exception:
+        pass
+
+
+def run_step(page, tabs: dict, active: dict, step: dict, base: Path, log) -> None:
+    action = step.get("action")
+    if action == "goto":
+        page.goto(step["url"], wait_until="domcontentloaded", timeout=step.get("timeout_ms", 30000))
+        install_overlay(page)
+        log(f"goto {step['url']}")
+    elif action == "click":
+        element = page.locator(step["selector"]).first
+        element.wait_for(state="visible", timeout=step.get("timeout_ms", 15000))
+        box = element.bounding_box()
+        if box:
+            mark(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, ripple=True)
+        element.click(timeout=step.get("timeout_ms", 15000))
+        log(f"click {step['selector']}")
+    elif action == "fill":
+        box = page.locator(step["selector"]).first.bounding_box()
+        if box:
+            mark(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.fill(step["selector"], str(step["value"]), timeout=step.get("timeout_ms", 15000))
+        log(f"fill {step['selector']}")
+    elif action == "press":
+        page.press(step["selector"], step["key"], timeout=step.get("timeout_ms", 15000))
+        log(f"press {step['key']} on {step['selector']}")
+    elif action == "hover":
+        box = page.locator(step["selector"]).first.bounding_box()
+        if box:
+            mark(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.hover(step["selector"], timeout=step.get("timeout_ms", 15000))
+        log(f"hover {step['selector']}")
+    elif action == "wait_for":
+        page.wait_for_selector(step["selector"], timeout=step.get("timeout_ms", 15000))
+        log(f"wait_for {step['selector']}")
+    elif action == "screenshot":
+        path = base / step["path"]
+        page.screenshot(path=str(path), full_page=step.get("full_page", True))
+        log(f"screenshot {path.name}")
+    elif action == "new_tab":
+        new_page = page.context.new_page()
+        if step.get("url"):
+            new_page.goto(step["url"], wait_until="domcontentloaded")
+        install_overlay(new_page)
+        tabs[step["name"]] = new_page
+        active["name"] = step["name"]
+        log(f"new_tab {step['name']}")
+    elif action == "switch_tab":
+        if step["name"] not in tabs:
+            raise RuntimeError(f"unknown tab {step['name']}")
+        active["name"] = step["name"]
+        active["page"] = tabs[step["name"]]
+        log(f"switch_tab {step['name']}")
+    elif action == "close_tab":
+        target = tabs.pop(step["name"], None)
+        if target:
+            target.close()
+        log(f"close_tab {step['name']}")
+    elif action == "list_tabs":
+        log("tabs: " + ", ".join(tabs.keys()))
+    elif action == "extract":
+        elements = page.locator(step["selector"]).all()
+        records = [element.inner_text().strip() for element in elements]
+        out = base / step["out"]
+        out.write_text(json.dumps(records, indent=2), encoding="utf-8")
+        log(f"extract {step['selector']} -> {out.name} ({len(records)} items)")
+    elif action == "sleep":
+        page.wait_for_timeout(int(step["ms"]))
+    else:
+        raise RuntimeError(f"unknown action {action!r}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Drive a browser from a JSON flow.")
+    parser.add_argument("--flow", required=True)
+    parser.add_argument("--headed", action="store_true", help="show the browser window")
+    parser.add_argument("--headless", action="store_true", help="run without a window")
+    parser.add_argument("--no-cursor", action="store_true", help="disable the visible cursor overlay")
+    parser.add_argument("--slow-mo", type=int, default=0, help="delay each action by N ms")
+    args = parser.parse_args()
+
+    flow = json.loads(Path(args.flow).read_text(encoding="utf-8"))
+    base = Path(args.flow).parent
+    headless = args.headless and not args.headed
+
+    def log(message: str) -> None:
+        print(f"[browser] {message}", flush=True)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless, slow_mo=args.slow_mo)
+        try:
+            viewport = flow.get("viewport", {"width": 1280, "height": 800})
+            context = browser.new_context(viewport=None if not headless else viewport)
+            first = context.new_page()
+            if not args.no_cursor and not headless:
+                first.add_init_script(CURSOR_OVERLAY)
+            tabs = {"main": first}
+            active = {"name": "main", "page": first}
+            if flow.get("url"):
+                first.goto(flow["url"], wait_until="domcontentloaded")
+                install_overlay(first)
+            for step in flow.get("steps", []):
+                run_step(active["page"], tabs, active, step, base, log)
+                if not headless and not args.no_cursor:
+                    install_overlay(active["page"])
+        finally:
+            browser.close()
+    log("done")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

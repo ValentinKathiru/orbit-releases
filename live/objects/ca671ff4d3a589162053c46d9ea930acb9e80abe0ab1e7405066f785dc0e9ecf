@@ -1,0 +1,323 @@
+// Read-only agent workspace. All activity and relationships come from the local read model.
+const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+const list = (value) => Array.isArray(value) ? value : [];
+const text = (value) => typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+const glyph = (kind = "agent") => `<svg class="i" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${kind === "flow" ? '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 5h3a7 7 0 0 1 7 5"/>' : kind === "tool" ? '<path d="m14.7 6.3-2.6 2.6.6 2.4 2.4.6 2.6-2.6a4 4 0 0 1-5.4 5.4L6 21l-3-3 6.3-6.3a4 4 0 0 1 5.4-5.4z"/>' : kind === "clock" ? '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>' : '<rect x="5" y="6" width="14" height="12" rx="4"/><path d="M12 3v3M9 11h.01M15 11h.01M9 15h6M2 10v4M22 10v4"/>'}</svg>`;
+
+export function agentStatus(value, { configured = false } = {}) {
+  const status = String(value || (configured ? "configured" : "unknown")).toLowerCase();
+  const labels = { working: "Running", running: "Running", streaming: "Running", starting: "Starting", queued: "Queued", pending: "Pending", ready: "Ready", idle: "Idle", configured: "Configured", saved: "Saved", recorded: "Recorded", scheduled: "Scheduled", disabled: "Disabled", interrupted: "Interrupted", completed: "Completed", complete: "Completed", done: "Done", review: "Needs review", waiting: "Waiting", blocked: "Blocked", attention: "Needs you", needs_approval: "Needs approval", paused: "Paused", stopped: "Stopped", ended: "Ended", cancelled: "Cancelled", failed: "Failed", error: "Error", unavailable: "Unavailable", unknown: "Not reported" };
+  const active = ["working", "running", "streaming", "starting"].includes(status);
+  const attention = ["review", "waiting", "blocked", "attention", "needs_approval", "failed", "error"].includes(status);
+  const tone = active ? "accent" : ["failed", "error"].includes(status) ? "bad" : attention || status === "unavailable" ? "warn" : ["done", "completed", "complete"].includes(status) ? "ok" : "";
+  return { status, label: labels[status] || status.replace(/_/g, " "), active, attention, tone };
+}
+
+const pill = (status, options) => { const value = agentStatus(status, options); return `<span class="pill ${value.tone}"><span class="ag-status-dot ${value.active ? "active" : ""}"></span>${escape(value.label)}</span>`; };
+const timestamp = (value) => {
+  if (value == null || value === "") return "";
+  const number = typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
+  if (!Number.isFinite(number)) return "";
+  return new Date(number).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+};
+const engineName = (value) => value === "hermes" ? "Hermes" : value === "pi" ? "Pi" : value || "Not reported";
+
+// A local route may be supplied by the server. Never navigate to arbitrary URLs from a run record.
+export function agentConversationHref(run) {
+  const href = run?.conversationHref || run?.href;
+  if (typeof href === "string" && /^#\/(?:t|l|task)\/[^\s]+$/.test(href)) return href;
+  if (run?.sessionFile) return `#/t/${encodeURIComponent(run.sessionFile)}`;
+  if (run?.liveId) return `#/l/${encodeURIComponent(run.liveId)}`;
+  return null;
+}
+
+// Follow only explicit parent IDs. A shared profile, title, or folder is not a flow edge.
+function agentGraph(runs, edges = []) {
+  const byId = new Map(list(runs).filter((run) => run?.id).map((run) => [String(run.id), run]));
+  const parents = new Map();
+  for (const [id, run] of byId) {
+    const parent = run.parentId == null ? null : String(run.parentId);
+    if (parent && parent !== id && byId.has(parent)) parents.set(id, parent);
+  }
+  for (const edge of list(edges)) {
+    const parent = String(edge.parentId || ""), child = String(edge.childId || "");
+    if (parent && child && parent !== child && byId.has(parent) && byId.has(child) && !parents.has(child)) parents.set(child, parent);
+  }
+  // Ignore malformed cycles rather than creating a relationship or recursing indefinitely.
+  for (const id of parents.keys()) {
+    const visited = new Set([id]); let parent = parents.get(id);
+    while (parent) {
+      if (visited.has(parent)) { parents.delete(id); break; }
+      visited.add(parent); parent = parents.get(parent);
+    }
+  }
+  const children = new Map();
+  for (const [id, parent] of parents) { const values = children.get(parent) || []; values.push(id); children.set(parent, values); }
+  const build = (id) => ({ run: byId.get(id), children: (children.get(id) || []).map(build) });
+  return { byId, parents, build, roots: [...byId.keys()].filter((id) => !parents.has(id)).map(build) };
+}
+
+export function agentFlow(runs, selectedId, edges = []) {
+  const graph = agentGraph(runs, edges);
+  if (!graph.byId.has(String(selectedId))) return null;
+  let rootId = String(selectedId);
+  while (graph.parents.has(rootId)) rootId = graph.parents.get(rootId);
+  const root = graph.build(rootId);
+  const count = (node) => 1 + node.children.reduce((sum, child) => sum + count(child), 0);
+  return { root, count: count(root) };
+}
+
+export function agentsFlowHtml(runs, selectedId, { edges = [], navigableIds = null, fullForest = false } = {}) {
+  const flow = agentFlow(runs, selectedId, edges), roots = !fullForest && flow ? [flow.root] : agentGraph(runs, edges).roots;
+  if (!roots.length) return '<p class="ag-quiet">No flow information reported yet.</p>';
+  const node = ({ run, children }) => {
+    const href = agentConversationHref(run);
+    const navigable = !navigableIds || navigableIds.has(String(run.id)) || !!href;
+    const tag = navigable ? "button" : "div", selected = String(run.id) === String(selectedId);
+    const action = href && navigableIds && !navigableIds.has(String(run.id)) ? `data-ag-open="${escape(href)}"` : `data-ag-run="${escape(run.id)}" aria-pressed="${selected}"`;
+    return `<li><${tag} ${navigable ? `type="button" ${action}` : ""} class="ag-flow-node ${selected ? "selected" : ""}"><span class="ag-flow-label">${escape(run.title || run.name || "Untitled run")}</span>${pill(run.status)}<small>${escape(run.kind || run.type || "Run")}${run.model ? ` · ${escape(run.model)}` : ""}</small>${href && navigableIds && !navigableIds.has(String(run.id)) ? '<span class="ag-flow-open">Open conversation ↗</span>' : ""}</${tag}>${children.length ? `<ol>${children.map(node).join("")}</ol>` : ""}</li>`;
+  };
+  return `<div class="ag-flow" aria-label="Reported run hierarchy"><ol>${roots.map(node).join("")}</ol></div>${list(runs).length < 2 ? '<p class="ag-quiet">No linked child runs reported.</p>' : ""}`;
+}
+
+export function agentsSnapshot(raw = {}) {
+  return { ...raw, roster: list(raw.roster), runs: list(raw.runs), tasks: list(raw.tasks), jobs: list(raw.jobs), groups: list(raw.groups), processes: list(raw.processes), sources: list(raw.sources) };
+}
+
+export function visibleAgentRuns(snapshot, { ownerId = "", query = "", status = "all" } = {}) {
+  const needle = String(query).trim().toLowerCase();
+  return list(snapshot.runs).filter((run) => {
+    if (ownerId && run.ownerId !== ownerId) return false;
+    const state = agentStatus(run.status);
+    if (status === "active" && !state.active && state.status !== "queued") return false;
+    if (status === "attention" && !state.attention && !run.pendingApprovals) return false;
+    return !needle || [run.title, run.name, run.profile, run.kind, run.type, run.model, run.status].filter(Boolean).join(" ").toLowerCase().includes(needle);
+  });
+}
+
+export function reconcileAgentSelection(snapshot, state) {
+  const runs = visibleAgentRuns(snapshot, state);
+  // A transient failure or filtered list must not silently select a different owner/run.
+  if (state.runId) return state.runId;
+  return runs[0]?.id || null;
+}
+
+const summaryHtml = (snapshot) => {
+  const runs = snapshot.runs, active = runs.filter((run) => agentStatus(run.status).active), attention = runs.filter((run) => agentStatus(run.status).attention || run.pendingApprovals);
+  return `<div class="ag-summary"><div><span class="ag-summary-value">${snapshot.roster.length}</span><span>Agents</span></div><div><span class="ag-summary-value">${active.length}</span><span>Running</span></div><div><span class="ag-summary-value">${attention.length}</span><span>Needs you</span></div><div><span class="ag-summary-value">${snapshot.tasks.length + snapshot.jobs.length}</span><span>Tasks and jobs</span></div></div>`;
+};
+
+const rosterHtml = (snapshot, state) => {
+  const missing = state.ownerId && !snapshot.roster.some((owner) => owner.id === state.ownerId);
+  return `<aside class="ag-roster" aria-label="Bots and profiles"><div class="ag-panel-heading"><h2>Agents</h2><span>${snapshot.roster.length}</span></div><div class="ag-roster-list" data-ag-scroll="roster"><button type="button" class="ag-owner ${!state.ownerId ? "selected" : ""}" data-ag-owner="" aria-pressed="${!state.ownerId}"><span class="ag-avatar">${glyph("flow")}</span><span class="ag-owner-copy"><b>All agents</b><small>Every reported run</small></span></button>${snapshot.roster.map((owner) => `<button type="button" class="ag-owner ${owner.id === state.ownerId ? "selected" : ""}" data-ag-owner="${escape(owner.id)}" aria-pressed="${owner.id === state.ownerId}"><span class="ag-avatar">${glyph()}</span><span class="ag-owner-copy"><b>${escape(owner.name || owner.profile || owner.id)}</b><small>${escape(owner.kind === "bot" ? "Bot" : "Profile")}${owner.description ? ` · ${escape(owner.description)}` : ""}</small>${pill(owner.status, { configured: owner.kind !== "bot" })}${Number.isInteger(owner.activeRunCount) && owner.activeRunCount > 0 ? `<small>${owner.activeRunCount} active run${owner.activeRunCount === 1 ? "" : "s"}</small>` : ""}</span></button>`).join("")}${missing ? '<div class="ag-empty compact"><b>Selected profile unavailable.</b><p>Your selection is retained while its source is unavailable.</p></div>' : ""}</div>${!snapshot.roster.length ? '<div class="ag-empty"><b>No bots or profiles reported.</b><p>Open Agent settings to check setup and profiles.</p><button class="btn sm" type="button" data-ag-controls>Manage profiles</button></div>' : ""}<div class="ag-roster-footer"><p>Profiles describe an agent’s setup. A configured profile is not a running bot.</p><button class="btn sm" type="button" data-ag-controls>Manage profiles</button></div></aside>`;
+};
+
+const runsHtml = (snapshot, state) => {
+  const runs = visibleAgentRuns(snapshot, state), owner = snapshot.roster.find((item) => item.id === state.ownerId);
+  return `<section class="ag-runs" aria-label="Flows and runs"><div class="ag-panel-heading"><h2>Flows & runs</h2><span>${runs.length}</span></div><div class="ag-list-tools"><label class="sr-only" for="ag-search">Search runs</label><input id="ag-search" type="search" placeholder="Search runs…" value="${escape(state.query || "")}" autocomplete="off"><label class="sr-only" for="ag-status">Filter run status</label><select id="ag-status"><option value="all" ${state.status === "all" ? "selected" : ""}>All statuses</option><option value="active" ${state.status === "active" ? "selected" : ""}>Active</option><option value="attention" ${state.status === "attention" ? "selected" : ""}>Needs you</option></select></div>${owner ? `<div class="ag-scope">${escape(owner.name || owner.profile)}${owner.profile ? `<button class="btn sm" type="button" data-ag-new-thread="${escape(owner.profile)}">New agent chat</button>` : ""}</div>` : ""}<div class="ag-run-list" data-ag-scroll="runs">${runs.map((run) => `<button type="button" class="ag-run ${String(run.id) === String(state.runId) ? "selected" : ""}" data-ag-run="${escape(run.id)}" aria-pressed="${String(run.id) === String(state.runId)}"><span class="ag-run-top"><b>${escape(run.title || run.name || "Untitled run")}</b>${pill(run.status)}</span><span class="ag-run-meta">${escape(engineName(run.engine))}${run.profile ? ` · ${escape(run.profile)}` : ""} · ${escape(run.kind || run.type || "Run")}</span>${run.summary ? `<span class="ag-run-summary">${escape(run.summary)}</span>` : ""}<time>${escape(timestamp(run.updatedAt || run.lastActivity || run.startedAt))}</time></button>`).join("") || `<div class="ag-empty"><span class="ag-empty-icon">${glyph("flow")}</span><b>${state.query || state.status !== "all" ? "No matching runs." : "No runs reported yet."}</b><p>${state.query || state.status !== "all" ? "Try another search or status." : "Agent activity and delegated work will appear here when the runtime reports them."}</p>${owner?.profile ? `<button class="btn sm" type="button" data-ag-new-thread="${escape(owner.profile)}">New agent chat with this profile</button>` : '<button class="btn sm" type="button" data-ag-new-thread>Start a new agent chat</button>'}</div>`}</div></section>`;
+};
+
+const metadataHtml = (run) => {
+  const fields = [["Profile", run.profile], ["Engine", engineName(run.engine)], ["Model", run.model], ["Messages", run.messageCount], ["Tool steps", run.toolCount], ["Started", timestamp(run.startedAt)], ["Updated", timestamp(run.updatedAt || run.lastActivity)], ["Workspace", run.cwd]];
+  return `<dl class="ag-metadata">${fields.filter(([, value]) => value != null && value !== "").map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>`;
+};
+
+export function agentActivityHtml(detail = {}) {
+  const activity = list(detail.activity);
+  if (!activity.length) return '<div class="ag-empty compact"><p>No activity steps reported for this run yet.</p></div>';
+  const names = { message: "Message", tool: "Tool step", progress: "Progress", summary: "Summary", thinking: "Reasoning", event: "Event" };
+  return `<ol class="ag-activity">${activity.map((entry) => `<li><span class="ag-activity-glyph">${glyph(entry.kind === "tool" ? "tool" : "clock")}</span><div><div class="ag-activity-top"><b>${escape(entry.title || entry.name || names[entry.kind] || "Activity")}</b>${entry.status ? pill(entry.status) : ""}</div>${entry.text || entry.summary ? entry.kind === "thinking" ? `<details><summary>Show reasoning</summary><p>${escape(text(entry.text || entry.summary))}</p></details>` : `<p>${escape(text(entry.text || entry.summary))}</p>` : ""}<time>${escape(timestamp(entry.at || entry.timestamp || entry.startedAt))}</time></div></li>`).join("")}</ol>`;
+}
+
+const workHtml = (items, kind) => items.length ? `<ul class="ag-work-list">${items.map((item) => `<li><div><b>${escape(item.title || item.name || item.prompt || `${kind} ${item.id || ""}`)}</b>${item.summary ? `<p>${escape(item.summary)}</p>` : ""}<small>${escape(item.profile || item.owner || item.schedule || "")}</small></div>${pill(item.status)}${agentConversationHref(item) ? `<button class="btn sm" type="button" data-ag-open="${escape(agentConversationHref(item))}">Open</button>` : ""}</li>`).join("")}</ul>` : `<p class="ag-quiet">No ${kind.toLowerCase()} reported.</p>`;
+
+export function agentsDetailHtml(snapshot, state, detail) {
+  const content = detail?.run && String(detail.run.id) === String(state.runId) ? detail : null;
+  const overviewRun = snapshot.runs.find((item) => String(item.id) === String(state.runId));
+  const run = overviewRun ? { ...content?.run, ...overviewRun } : content?.run;
+  if (!run) return `<section class="ag-detail" aria-label="Run details" data-ag-scroll="detail"><div class="ag-panel-heading"><h2>Run details</h2></div><div class="ag-empty"><span class="ag-empty-icon">${glyph()}</span><b>${state.detailLoading ? "Reading run details…" : state.runId ? "Selected run is not in this snapshot." : "Select a run to inspect it."}</b><p>${state.runId ? "Your selection is retained. Refresh to check its source again." : "See its reported flow, tool steps, and activity here."}</p>${state.detailError ? `<p class="ag-inline-error" role="alert">${escape(state.detailError)}</p><button class="btn sm" type="button" data-ag-detail-retry>Retry details</button>` : ""}</div></section>`;
+  const href = agentConversationHref(run), owner = snapshot.roster.find((item) => item.id === run.ownerId);
+  const tasks = content?.tasks || snapshot.tasks.filter((item) => item.runId === run.id), jobs = content?.jobs || snapshot.jobs.filter((item) => item.runId === run.id);
+  const nodes = content?.nodes?.length ? content.nodes : snapshot.runs;
+  const selectedNode = nodes.some((node) => String(node.id) === String(run.id)) ? run.id : run.nativeId;
+  const source = run.provenance?.method || run.provenance?.kind;
+  const profile = owner?.profile || (run.engine === "hermes" ? run.profile : null);
+  const issues = [...new Set([run, ...nodes].map((node) => node.relationshipIssue).filter(Boolean))];
+  const warnings = list(content?.relationshipWarnings);
+  const relationshipWarning = issues.length || warnings.length ? `<p class="ag-relationship-warning" role="status">Some reported relationships are incomplete. ${issues.includes("orphan") ? "A parent is absent from this snapshot. " : ""}${issues.includes("cycle") ? "A cyclic link was omitted. " : ""}${warnings.length ? "The source omitted invalid or unavailable links. " : ""}Only verified links are drawn.</p>` : "";
+  return `<section class="ag-detail" aria-label="Run details" data-ag-scroll="detail"><div class="ag-detail-head"><div class="ag-detail-kind">${escape(run.kind || run.type || "Run")} · ${escape(engineName(run.engine))}</div><h3>${escape(run.title || run.name || "Untitled run")}</h3>${pill(run.status)}${!overviewRun ? '<p class="ag-quiet">Retained details; this run is absent from the current overview.</p>' : ""}<div class="ag-detail-actions">${href ? `<button class="btn sm accent" type="button" data-ag-open="${escape(href)}">Open conversation</button>` : '<span class="ag-quiet">No conversation link reported.</span>'}${profile ? `<button class="btn sm" type="button" data-ag-new-thread="${escape(profile)}">New agent chat</button>` : ""}</div></div>${metadataHtml(run)}<div class="ag-detail-section"><div class="ag-panel-heading"><h2>${glyph("flow")}Flow</h2><span>Reported relationships</span></div>${relationshipWarning}${agentsFlowHtml(nodes, selectedNode, { edges: content?.edges, navigableIds: new Set(snapshot.runs.map((item) => String(item.id))), fullForest: Boolean(content?.nodes?.length) })}${source ? `<p class="ag-source-note">Source: ${escape(source)}</p>` : ""}</div><div class="ag-detail-section"><div class="ag-panel-heading"><h2>Activity & tool steps</h2>${state.detailLoading ? '<span class="spin" role="status" aria-label="Loading activity"></span>' : ""}</div>${state.detailError ? `<p class="ag-inline-error" role="alert">${escape(state.detailError)}${content ? " Showing the last successful detail." : ""}<button class="btn sm" type="button" data-ag-detail-retry>Retry</button></p>` : ""}${content ? agentActivityHtml(content) : state.detailLoading ? '<p class="ag-quiet">Reading run activity…</p>' : '<p class="ag-quiet">No detail available for this run.</p>'}</div>${tasks.length || jobs.length ? `<div class="ag-detail-section"><h2>Tasks</h2>${workHtml(list(tasks), "Tasks")}<h2>Jobs</h2>${workHtml(list(jobs), "Jobs")}</div>` : ""}${content?.sources?.length ? sourcesHtml(content.sources, true) : ""}</section>`;
+}
+
+function sourcesHtml(sources, compact = false) {
+  const issues = list(sources).filter((source) => ["error", "unavailable"].includes(source.status));
+  return `${issues.length ? `<div class="ag-source-warning" role="status">${issues.length} data source${issues.length === 1 ? " is" : "s are"} unavailable. Counts and flows cover the sources that responded.</div>` : ""}<details class="ag-sources ${compact ? "compact" : ""}"><summary>Data sources${issues.length ? ` · ${issues.length} unavailable` : ""}</summary><ul>${list(sources).map((source) => `<li><b>${escape(source.label || source.id || "Source")}</b><span>${escape(source.status === "ok" ? "Available" : source.status === "empty" ? "No records" : source.status === "unavailable" ? "Unavailable" : "Error")}</span>${source.message ? `<p>${escape(source.message)}</p>` : ""}${source.truncated ? '<small>Only the bounded set reported by this source is shown.</small>' : ""}</li>`).join("") || '<li>No source information reported.</li>'}</ul></details>`;
+}
+
+function workspaceParts(snapshot, state, detail) {
+  const owner = snapshot.roster.find((item) => item.id === state.ownerId);
+  return {
+    heading: `<header class="ag-heading"><div><h1>Activity</h1><p>Everything your agents have done: each run, who helped, the steps they took, and scheduled jobs. Looking here never starts anything.</p></div><div class="ag-heading-actions"><span class="ag-updated" role="status">${state.loading ? '<span class="spin"></span>Refreshing…' : state.updatedAt ? `Updated ${escape(timestamp(state.updatedAt))}` : "Waiting for data"}</span><button class="btn sm" type="button" data-ag-refresh ${state.loading ? "disabled" : ""}>Refresh</button><button class="btn sm accent" type="button" data-ag-new-thread="${escape(owner?.profile || "")}">New agent chat</button></div></header>`,
+    error: state.error ? `<div class="ag-error" role="alert"><b>Agents could not refresh.</b><span>${escape(state.error)}</span>${state.updatedAt ? '<span>Showing the last successful snapshot.</span>' : ""}<button class="btn sm" type="button" data-ag-refresh>Retry</button></div>` : "",
+    summary: state.updatedAt ? summaryHtml(snapshot) : `<div class="ag-initial" role="status">${state.loading ? '<span class="spin"></span>Reading agent profiles and reported work…' : 'No snapshot available. Retry to read agent profiles and work.'}</div>`,
+    roster: state.updatedAt ? rosterHtml(snapshot, state) : "",
+    runs: state.updatedAt ? runsHtml(snapshot, state) : "",
+    detail: state.updatedAt ? agentsDetailHtml(snapshot, state, detail) : "",
+    // Tasks and jobs get their own panels only when there is something to show.
+    work: !state.updatedAt ? "" : snapshot.tasks.length || snapshot.jobs.length ? `<section class="ag-operations" aria-label="Tasks and jobs"><div><div class="ag-panel-heading"><h2>Tasks</h2><span>${snapshot.tasks.length}</span></div>${workHtml(snapshot.tasks, "Tasks")}</div><div><div class="ag-panel-heading"><h2>Jobs</h2><span>${snapshot.jobs.length}</span></div>${workHtml(snapshot.jobs, "Jobs")}</div></section>` : '<p class="ag-quiet ag-operations-empty">No tasks or scheduled jobs yet. To repeat a job on a schedule, open Agent settings → Scheduled jobs.</p>',
+    sources: state.updatedAt ? sourcesHtml(snapshot.sources) : "",
+  };
+}
+
+export function agentsWorkspaceHtml(snapshot, state, detail) {
+  const parts = workspaceParts(snapshot, state, detail), slot = (name) => `<div data-ag-slot="${name}">${parts[name]}</div>`;
+  return `${slot("heading")}${slot("error")}${slot("summary")}<div class="ag-layout ${state.updatedAt && !snapshot.runs.length ? "ag-no-runs" : ""}">${slot("roster")}${slot("runs")}${slot("detail")}</div>${slot("work")}${slot("sources")}`;
+}
+
+// Patch independent panels only when their actual content changes. Poll timestamps do not
+// replace the roster, search input, flow, or activity nodes.
+export function createAgentsRenderer(root, document = globalThis.document) {
+  const previous = new Map();
+  let mounted = false;
+  return (snapshot, state, detail) => {
+    const parts = workspaceParts(snapshot, state, detail);
+    if (!mounted) {
+      root.innerHTML = agentsWorkspaceHtml(snapshot, state, detail);
+      for (const [name, html] of Object.entries(parts)) previous.set(name, html);
+      mounted = true;
+      return;
+    }
+    const scroll = [...root.querySelectorAll("[data-ag-scroll]")].map((node) => ({ key: node.getAttribute("data-ag-scroll"), top: node.scrollTop, left: node.scrollLeft }));
+    const ancestors = [];
+    for (let node = root; node; node = node.parentElement) ancestors.push({ node, top: node.scrollTop, left: node.scrollLeft });
+    const active = document?.activeElement;
+    let focus = null;
+    if (active && root.contains(active)) {
+      const attrs = ["data-ag-owner", "data-ag-run", "data-ag-open", "data-ag-new-thread", "data-ag-refresh", "data-ag-controls", "data-ag-detail-retry"];
+      const attr = attrs.find((name) => active.hasAttribute(name));
+      focus = { node: active, id: active.id, attr, value: attr ? active.getAttribute(attr) : null, start: active.selectionStart, end: active.selectionEnd };
+    }
+    for (const [name, html] of Object.entries(parts)) {
+      if (previous.get(name) === html) continue;
+      const slot = root.querySelector(`[data-ag-slot="${name}"]`);
+      if (slot) slot.innerHTML = html;
+      previous.set(name, html);
+    }
+    root.querySelector(".ag-layout")?.classList?.toggle("ag-no-runs", Boolean(state.updatedAt) && !snapshot.runs.length);
+    if (focus && !root.contains(focus.node)) {
+      const target = focus.id ? root.querySelector(`#${focus.id}`) : focus.attr ? [...root.querySelectorAll(`[${focus.attr}]`)].find((node) => node.getAttribute(focus.attr) === focus.value) : null;
+      target?.focus({ preventScroll: true });
+      if (target?.setSelectionRange && Number.isInteger(focus.start)) target.setSelectionRange(focus.start, focus.end);
+    }
+    for (const saved of scroll) {
+      const node = [...root.querySelectorAll("[data-ag-scroll]")].find((item) => item.getAttribute("data-ag-scroll") === saved.key);
+      if (node) { node.scrollTop = saved.top; node.scrollLeft = saved.left; }
+    }
+    for (const saved of ancestors) { saved.node.scrollTop = saved.top; saved.node.scrollLeft = saved.left; }
+  };
+}
+
+export function createAgentsWorkspace({ root, api, initial = {}, onSelection = () => {}, onOpen = () => {}, onNewThread = () => {}, onControls = () => {}, document = globalThis.document, setTimer = globalThis.setTimeout, clearTimer = globalThis.clearTimeout, pollMs = 5000, now = () => new Date().toISOString(), render = createAgentsRenderer(root, document) }) {
+  let snapshot = agentsSnapshot(), detail = null, alive = true, timer = null, overviewTask = null, detailTask = null, detailEpoch = 0;
+  const state = { ownerId: initial.ownerId || "", runId: initial.runId || null, query: "", status: "all", loading: true, error: null, detailLoading: false, detailError: null, updatedAt: null };
+  const paint = () => { if (alive) render(snapshot, { ...state }, detail); };
+  const remember = () => onSelection({ ownerId: state.ownerId, runId: state.runId });
+  const schedule = () => {
+    clearTimer(timer);
+    if (alive) timer = setTimer(() => { timer = null; if (document?.hidden) schedule(); else refresh(); }, pollMs);
+  };
+  function loadDetail() {
+    if (!alive || !state.runId) return Promise.resolve();
+    if (detailTask?.id === state.runId && detailTask.epoch === detailEpoch) return detailTask.promise;
+    const id = state.runId, epoch = ++detailEpoch;
+    state.detailLoading = !detail; state.detailError = null; paint();
+    const promise = Promise.resolve().then(() => api(`/api/agents/run?id=${encodeURIComponent(id)}`)).then((result) => {
+      if (!alive || epoch !== detailEpoch || id !== state.runId) return;
+      if (!result?.run || String(result.run.id) !== String(id)) throw new Error("The source returned a different run. Refresh to retry.");
+      detail = result;
+    }).catch((error) => {
+      if (alive && epoch === detailEpoch && id === state.runId) state.detailError = error?.message || "Run details are unavailable.";
+    }).finally(() => {
+      if (!alive || epoch !== detailEpoch || id !== state.runId) return;
+      detailTask = null; state.detailLoading = false; paint();
+    });
+    detailTask = { id, epoch, promise };
+    return promise;
+  }
+  function refresh() {
+    if (!alive) return Promise.resolve();
+    if (overviewTask) return overviewTask;
+    clearTimer(timer); timer = null;
+    state.loading = true; paint();
+    overviewTask = Promise.resolve().then(() => api("/api/agents")).then(async (result) => {
+      if (!alive) return;
+      snapshot = agentsSnapshot(result);
+      state.updatedAt = snapshot.generatedAt || now(); state.error = null;
+      const selected = reconcileAgentSelection(snapshot, state);
+      if (selected !== state.runId) { state.runId = selected; detail = null; ++detailEpoch; remember(); }
+      state.loading = false; paint();
+      await loadDetail();
+    }).catch((error) => {
+      if (alive) state.error = error?.message || "Agent sources are unavailable.";
+    }).finally(() => {
+      overviewTask = null;
+      if (alive) { state.loading = false; paint(); schedule(); }
+    });
+    return overviewTask;
+  }
+  function selectRun(id) {
+    if (!alive) return Promise.resolve();
+    const runId = id ? String(id) : null;
+    if (state.runId === runId) return loadDetail();
+    state.runId = runId; detail = null; state.detailLoading = false; state.detailError = null; ++detailEpoch;
+    remember(); paint();
+    const panel = root.querySelector('[data-ag-scroll="detail"]');
+    if (panel) panel.scrollTop = 0;
+    return loadDetail();
+  }
+  function selectOwner(id) {
+    if (!alive) return Promise.resolve();
+    state.ownerId = id || "";
+    state.runId = null;
+    const selected = reconcileAgentSelection(snapshot, state);
+    detail = null; state.detailLoading = false; state.detailError = null; ++detailEpoch;
+    state.runId = selected; remember(); paint();
+    return loadDetail();
+  }
+  function onClick(event) {
+    const target = event.target?.closest?.("[data-ag-owner], [data-ag-run], [data-ag-open], [data-ag-refresh], [data-ag-detail-retry], [data-ag-new-thread], [data-ag-controls]");
+    if (!target || !root.contains(target) || target.disabled) return;
+    event.preventDefault();
+    if (target.hasAttribute("data-ag-owner")) { selectOwner(target.getAttribute("data-ag-owner")); return; }
+    if (target.hasAttribute("data-ag-run")) { selectRun(target.getAttribute("data-ag-run")); return; }
+    if (target.hasAttribute("data-ag-open")) {
+      const href = agentConversationHref({ conversationHref: target.getAttribute("data-ag-open") });
+      if (href) onOpen(href);
+      return;
+    }
+    if (target.hasAttribute("data-ag-refresh")) { refresh(); return; }
+    if (target.hasAttribute("data-ag-detail-retry")) { loadDetail(); return; }
+    if (target.hasAttribute("data-ag-controls")) { onControls(); return; }
+    if (target.hasAttribute("data-ag-new-thread")) {
+      const supplied = target.getAttribute("data-ag-new-thread");
+      const owner = snapshot.roster.find((item) => item.id === state.ownerId);
+      const run = snapshot.runs.find((item) => String(item.id) === String(state.runId));
+      const profile = supplied || owner?.profile || (run?.engine === "hermes" ? run.profile : null) || "";
+      onNewThread(profile);
+    }
+  }
+  function onFilter(event) {
+    if (event.target?.id === "ag-search") state.query = event.target.value;
+    else if (event.target?.id === "ag-status") state.status = event.target.value;
+    else return;
+    paint();
+  }
+  const onVisibility = () => { if (!document?.hidden) refresh(); };
+  root.addEventListener("click", onClick); root.addEventListener("input", onFilter); root.addEventListener("change", onFilter);
+  document?.addEventListener("visibilitychange", onVisibility);
+  const ready = refresh();
+  return {
+    ready, refresh, selectRun, selectOwner,
+    get state() { return { ...state }; }, get snapshot() { return snapshot; }, get detail() { return detail; },
+    dispose() { alive = false; ++detailEpoch; clearTimer(timer); root.removeEventListener("click", onClick); root.removeEventListener("input", onFilter); root.removeEventListener("change", onFilter); document?.removeEventListener("visibilitychange", onVisibility); },
+  };
+}

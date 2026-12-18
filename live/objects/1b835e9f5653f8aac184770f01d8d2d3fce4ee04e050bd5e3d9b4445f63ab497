@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Compile a .tex file to PDF using whatever TeX compiler is installed. Local only."""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def find_compiler() -> tuple[str, list[str]] | None:
+    for name, args in (("tectonic", ["-X", "compile"]), ("latexmk", ["-pdf", "-interaction=nonstopmode"]),
+                       ("pdflatex", ["-interaction=nonstopmode"]), ("xelatex", ["-interaction=nonstopmode"])):
+        path = shutil.which(name)
+        if path:
+            return path, args
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compile a LaTeX file to PDF.")
+    parser.add_argument("source")
+    parser.add_argument("--out", help="output PDF path (single-run compilers)")
+    parser.add_argument("--check", action="store_true", help="report log warnings without building")
+    args = parser.parse_args()
+
+    found = find_compiler()
+    if not found:
+        print("No TeX compiler installed. See scripts/ensure_env.sh.", file=sys.stderr)
+        return 1
+    compiler, base_args = found
+    source = Path(args.source)
+    if not source.exists():
+        print(f"missing source: {source}", file=sys.stderr)
+        return 1
+
+    command = [compiler, *base_args, source.name]
+    result = subprocess.run(command, cwd=str(source.parent), capture_output=True, text=True, timeout=600)
+    log = (result.stdout or "") + (result.stderr or "")
+
+    errors = [line for line in log.splitlines() if line.startswith("!") or "Error" in line]
+    warnings = [line for line in log.splitlines() if "Warning" in line or "Overfull" in line]
+
+    if args.check:
+        print(f"{len(errors)} error(s), {len(warnings)} warning(s)")
+        for line in (errors + warnings)[:30]:
+            print(" ", line)
+        return 1 if errors else 0
+
+    produced = sorted(source.parent.glob("*.pdf"))
+    if result.returncode != 0 or not produced:
+        print(f"compile failed (exit {result.returncode})", file=sys.stderr)
+        for line in errors[:20]:
+            print(" !", line, file=sys.stderr)
+        return 1
+
+    output = produced[0]
+    if args.out and Path(args.out) != output:
+        target = Path(args.out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(output), str(target))
+        output = target
+    print(f"wrote {output}")
+    if warnings:
+        print(f"({len(warnings)} warning(s); run with --check to list)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

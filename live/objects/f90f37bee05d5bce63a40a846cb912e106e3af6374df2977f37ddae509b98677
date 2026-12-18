@@ -1,0 +1,586 @@
+#!/usr/bin/env node
+
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { makePiEnvironment } from "./runtime-environment.mjs";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const labRoot = resolve(scriptDir, "..");
+const projectRoot = resolve(process.env.PI_LAB_PROJECT_ROOT ?? resolve(labRoot, "..", ".."));
+const defaultRuntimeRoot = join(projectRoot, "work", "pi-efficiency-lab-runtime");
+let releasePiAgentStateLock = () => {};
+
+function usage() {
+  console.error(
+    "Usage: node scripts/run-task.mjs --tasks tasks/manifest.json --task TASK_ID --profile profiles/PROFILE.json",
+  );
+  process.exit(2);
+}
+
+function parseArgs(argv) {
+  const values = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (!argument.startsWith("--")) usage();
+    const key = argument.slice(2);
+    const value = argv[index + 1];
+    if (!value || value.startsWith("--")) usage();
+    values[key] = value;
+    index += 1;
+  }
+  if (!values.tasks || !values.task || !values.profile) usage();
+  return values;
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    throw new Error(`Could not read JSON at ${path}: ${error.message}`);
+  }
+}
+
+function requireModel(profile, profilePath) {
+  if (!profile.model || profile.model.includes("REPLACE_WITH")) {
+    throw new Error(
+      `Set the exact Pi model ID in ${profilePath} after authenticating with /login and checking /model.`,
+    );
+  }
+}
+
+function appendSystemPrompt(profile, profilePath) {
+  if (profile.appendSystemPromptFile) {
+    const promptPath = resolve(dirname(profilePath), profile.appendSystemPromptFile);
+    if (!existsSync(promptPath)) throw new Error(`Could not read append-system-prompt file at ${promptPath}.`);
+    return readFileSync(promptPath, "utf8").trim();
+  }
+  if (typeof profile.appendSystemPrompt === "string") return profile.appendSystemPrompt.trim();
+  return "";
+}
+
+const safeHostEnvironment = makePiEnvironment().env;
+
+function run(command, args, options = {}) {
+  return spawnSync(command, args, {
+    cwd: options.cwd,
+    env: options.env ?? safeHostEnvironment,
+    encoding: "utf8",
+    timeout: options.timeoutMs,
+    maxBuffer: 50 * 1024 * 1024,
+  });
+}
+
+// Repo-relative paths of an extension entry file and everything it imports through relative specifiers,
+// recursively. Package and node: imports are resolved by Pi, not the checkout, so they are not part of the pin.
+export function importClosure(entry, gitRoot, id = "extension") {
+  const seen = new Set();
+  const pending = [entry];
+  while (pending.length) {
+    const file = pending.pop();
+    if (seen.has(file)) continue;
+    const rel = relative(gitRoot, file);
+    if (rel.startsWith("..") || isAbsolute(rel)) throw new Error(`Extension '${id}' imports ${file}, outside its pinned Git checkout.`);
+    seen.add(file);
+    if (!existsSync(file)) continue;
+    const source = readFileSync(file, "utf8");
+    for (const match of source.matchAll(/(?:import|export)\s[^"']*?from\s*["'](\.{1,2}\/[^"']+)["']|import\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/g)) {
+      pending.push(resolve(dirname(file), match[1] ?? match[2]));
+    }
+  }
+  return [...seen].map((file) => relative(gitRoot, file)).sort();
+}
+
+export function resolveExtensionPackages(profile, profilePath) {
+  if (profile.extensions === undefined) return [];
+  if (!Array.isArray(profile.extensions)) throw new Error("Profile extensions must be an array of pinned local Git sources.");
+  return profile.extensions.map((extension) => {
+    if (!extension || typeof extension.id !== "string" || !/^[a-zA-Z0-9._-]+$/.test(extension.id)) {
+      throw new Error("Each profile extension requires a simple id.");
+    }
+    if (typeof extension.path !== "string" || typeof extension.revision !== "string" || !/^[0-9a-f]{40}$/.test(extension.revision)) {
+      throw new Error(`Extension '${extension.id}' requires a local path and exact lowercase 40-character Git revision.`);
+    }
+    const extensionPath = realpathSync(resolve(dirname(profilePath), extension.path));
+    if (!existsSync(extensionPath)) throw new Error(`Extension '${extension.id}' does not exist at ${extensionPath}.`);
+    const gitCwd = statSync(extensionPath).isDirectory() ? extensionPath : dirname(extensionPath);
+    const root = run("git", ["-C", gitCwd, "rev-parse", "--show-toplevel"]);
+    if (root.status !== 0) throw new Error(`Extension '${extension.id}' must be inside a Git checkout.`);
+    const gitRoot = realpathSync(root.stdout.trim());
+    const relativePath = relative(gitRoot, extensionPath);
+    if (relativePath.startsWith("..") || isAbsolute(relativePath)) {
+      throw new Error(`Extension '${extension.id}' must resolve inside its pinned Git checkout.`);
+    }
+    // The code that runs must be exactly the pinned code. The pin must be HEAD or an ancestor of it, and every
+    // file in the extension's relative-import closure must be identical to the pin in both the index and the
+    // working tree. Unrelated later commits elsewhere in the repo are allowed.
+    const ancestor = run("git", ["-C", gitRoot, "merge-base", "--is-ancestor", extension.revision, "HEAD"]);
+    if (ancestor.status !== 0) {
+      throw new Error(`Extension '${extension.id}' checkout revision does not match the profile pin.`);
+    }
+    const scope = statSync(extensionPath).isDirectory() ? [relative(gitRoot, extensionPath) || "."] : importClosure(extensionPath, gitRoot, extension.id);
+    const drift = run("git", ["-C", gitRoot, "diff", "--quiet", extension.revision, "--", ...scope]);
+    const status = run("git", ["-C", gitRoot, "status", "--porcelain", "--untracked-files=all", "--", ...scope]);
+    if (drift.status !== 0 || status.status !== 0 || status.stdout.trim()) {
+      throw new Error(`Extension '${extension.id}' checkout must be clean before use.`);
+    }
+    return {
+      id: extension.id,
+      path: extensionPath,
+      sourceRoot: gitRoot,
+      revision: extension.revision,
+    };
+  });
+}
+
+function validateSolPiConfig(profile, extensionPackages) {
+  if (profile.solPiConfig === undefined) return null;
+  if (!extensionPackages.some(({ id }) => id === "sol-pi")) {
+    throw new Error("A solPiConfig requires the pinned 'sol-pi' extension.");
+  }
+  if (profile.bare !== true) throw new Error("SoL-Pi ablations must keep the rest of the Pi profile bare.");
+  const config = profile.solPiConfig;
+  if (!config || typeof config !== "object" || Array.isArray(config) || config.version !== 1) {
+    throw new Error("SoL-Pi configuration must be an object with version 1.");
+  }
+  const allowedKeys = new Set([
+    "version",
+    "actionFusion",
+    "observationPack",
+    "evidencePreservingReducer",
+    "onlineContextCompact",
+    "cacheWriteReadRatio",
+  ]);
+  if (Object.keys(config).some((key) => !allowedKeys.has(key))) throw new Error("SoL-Pi configuration contains an unknown key.");
+  const featureKeys = ["actionFusion", "observationPack", "evidencePreservingReducer", "onlineContextCompact"];
+  if (featureKeys.some((key) => typeof config[key] !== "boolean")) {
+    throw new Error("SoL-Pi ablations must set all four mechanism flags to booleans.");
+  }
+  if (config.evidencePreservingReducer || config.onlineContextCompact) {
+    if (!profile.allowReducerMechanisms) {
+      throw new Error("Only Action Fusion or ObservationPack may be enabled in this offline ablation phase (set allowReducerMechanisms only for a deliberate reducer test).");
+    }
+    if (!config.evidencePreservingReducer && !config.onlineContextCompact) {
+      throw new Error("allowReducerMechanisms requires evidencePreservingReducer or onlineContextCompact enabled.");
+    }
+    // Reducer mechanisms are single-mechanism tests too: do not combine with the packing mechanisms.
+    if (config.actionFusion || config.observationPack) {
+      throw new Error("Reducer mechanisms must be tested alone, not combined with Action Fusion or ObservationPack.");
+    }
+    if (config.cacheWriteReadRatio !== undefined && (!Number.isFinite(config.cacheWriteReadRatio) || config.cacheWriteReadRatio < 0)) {
+      throw new Error("SoL-Pi cacheWriteReadRatio must be a finite non-negative number.");
+    }
+    return { ...config };
+  }
+  if (Number(config.actionFusion) + Number(config.observationPack) !== 1) {
+    if (!profile.allowCombinedMechanisms) {
+      throw new Error("Enable exactly one of Action Fusion or ObservationPack per ablation (set allowCombinedMechanisms only for a deliberate stacking test).");
+    }
+    if (!(config.actionFusion && config.observationPack)) {
+      throw new Error("allowCombinedMechanisms requires both Action Fusion and ObservationPack enabled.");
+    }
+  }
+  if (config.cacheWriteReadRatio !== undefined && (!Number.isFinite(config.cacheWriteReadRatio) || config.cacheWriteReadRatio < 0)) {
+    throw new Error("SoL-Pi cacheWriteReadRatio must be a finite non-negative number.");
+  }
+  return { ...config };
+}
+
+function tail(value, max = 6000) {
+  if (!value) return "";
+  return value.length > max ? `[truncated]\n${value.slice(-max)}` : value;
+}
+
+function ensureDirectory(path) {
+  mkdirSync(path, { recursive: true });
+}
+
+function acquirePiAgentStateLock(agentState, runId) {
+  const lockPath = join(agentState, ".pi-lab-run.lock");
+  try {
+    writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() })}\n`, {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      throw new Error("Another Pi lab run is using the shared isolated agent state; inspect it and retry after it finishes.");
+    }
+    throw error;
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      unlinkSync(lockPath);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  };
+}
+
+function isGitRepository(source) {
+  const result = run("git", ["-C", source, "rev-parse", "--is-inside-work-tree"]);
+  return result.status === 0 && result.stdout.trim() === "true";
+}
+
+function createWorkspace(task, runDirectory) {
+  const workspace = join(runDirectory, "workspace");
+  if (isGitRepository(task.source)) {
+    const status = run("git", ["-C", task.source, "status", "--porcelain"]);
+    if (status.status !== 0) throw new Error(`Could not inspect Git status for ${task.source}.`);
+    const requestedRef = task.ref ?? "HEAD";
+    const revision = run("git", ["-C", task.source, "rev-parse", `${requestedRef}^{commit}`]);
+    if (revision.status !== 0) throw new Error(`Could not resolve '${requestedRef}' in ${task.source}.`);
+    const sourceRevision = revision.stdout.trim();
+    const worktree = run("git", ["-C", task.source, "worktree", "add", "--detach", workspace, sourceRevision]);
+    if (worktree.status !== 0) throw new Error(`Could not create detached worktree: ${tail(worktree.stderr || worktree.stdout)}`);
+    return { workspace, type: "git-worktree", sourceRevision, sourceWasDirty: Boolean(status.stdout.trim()) };
+  }
+
+  cpSync(task.source, workspace, {
+    recursive: true,
+    filter: (candidate) => ![".git", "node_modules", ".venv", ".pytest_cache"].includes(basename(candidate)),
+  });
+  return { workspace, type: "copied-directory", sourceRevision: null, sourceWasDirty: null };
+}
+
+function executeCommands(commands, workspace, timeoutMs, env = safeHostEnvironment) {
+  return (commands ?? []).map((command) => {
+    const startedMs = Date.now();
+    const result = run("zsh", ["-fc", command], { cwd: workspace, timeoutMs, env });
+    return {
+      command,
+      exitCode: result.status,
+      signal: result.signal,
+      elapsedMs: Date.now() - startedMs,
+      stdout: tail(result.stdout),
+      stderr: tail(result.stderr),
+      timedOut: Boolean(result.error?.code === "ETIMEDOUT"),
+    };
+  });
+}
+
+function usageTotals() {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
+}
+
+function addUsage(total, usage) {
+  if (!usage) return;
+  total.input += Number(usage.input ?? 0);
+  total.output += Number(usage.output ?? 0);
+  total.cacheRead += Number(usage.cacheRead ?? 0);
+  total.cacheWrite += Number(usage.cacheWrite ?? 0);
+  total.totalTokens += Number(
+    usage.totalTokens ?? (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0),
+  );
+  total.cost += Number(usage.cost?.total ?? 0);
+}
+
+function findJsonl(directory) {
+  if (!existsSync(directory)) return [];
+  const results = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) results.push(...findJsonl(path));
+    if (entry.isFile() && entry.name.endsWith(".jsonl")) results.push(path);
+  }
+  return results;
+}
+
+function parseTelemetry(sessionDirectory) {
+  const totals = usageTotals();
+  const result = {
+    sessionFiles: findJsonl(sessionDirectory),
+    assistantTurns: 0,
+    toolCalls: 0,
+    toolCallsByName: {},
+    toolCallsWithThenRun: 0,
+    observationRecallCalls: 0,
+    observationPack: {
+      fullSends: 0,
+      placeholders: 0,
+      estimatedTokensAvoided: 0,
+      originalBytesReplaced: 0,
+      placeholderBytesSent: 0,
+      recalledChunks: 0,
+    },
+    toolErrors: 0,
+    compactions: 0,
+    usage: totals,
+    usageBySource: {
+      assistant: usageTotals(),
+      extra: usageTotals(),
+      compaction: usageTotals(),
+      nestedTool: usageTotals(),
+    },
+  };
+
+  for (const sessionFile of result.sessionFiles) {
+    for (const line of readFileSync(sessionFile, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (entry.event === "full") result.observationPack.fullSends += 1;
+      if (entry.event === "placeholder") {
+        result.observationPack.placeholders += 1;
+        result.observationPack.estimatedTokensAvoided += Number(entry.removedTokens ?? 0);
+        result.observationPack.originalBytesReplaced += Number(entry.originalBytes ?? 0);
+        result.observationPack.placeholderBytesSent += Number(entry.placeholderBytes ?? 0);
+      }
+      if (entry.event === "recall") result.observationPack.recalledChunks += 1;
+
+      if (entry.type === "usage") {
+        addUsage(totals, entry.usage);
+        addUsage(result.usageBySource.extra, entry.usage);
+      }
+      if (entry.type === "compaction" || entry.type === "branch_summary") {
+        if (entry.type === "compaction") result.compactions += 1;
+        addUsage(totals, entry.usage);
+        addUsage(result.usageBySource.compaction, entry.usage);
+      }
+      if (entry.type !== "message") continue;
+
+      const message = entry.message;
+      if (message?.role === "assistant") {
+        result.assistantTurns += 1;
+        const toolCalls = (message.content ?? []).filter((block) => block.type === "toolCall");
+        result.toolCalls += toolCalls.length;
+        for (const call of toolCalls) {
+          const name = call.name ?? call.toolName ?? "unknown";
+          result.toolCallsByName[name] = (result.toolCallsByName[name] ?? 0) + 1;
+          const arguments_ = call.arguments ?? call.input ?? {};
+          if (["edit", "write"].includes(name) && arguments_.then_run) result.toolCallsWithThenRun += 1;
+          if (name === "obs_recall") result.observationRecallCalls += 1;
+        }
+        addUsage(totals, message.usage);
+        addUsage(result.usageBySource.assistant, message.usage);
+      }
+      if (message?.role === "toolResult") {
+        if (message.isError) result.toolErrors += 1;
+        addUsage(totals, message.usage);
+        addUsage(result.usageBySource.nestedTool, message.usage);
+      }
+    }
+  }
+  return result;
+}
+
+function writeManualQualityTemplate(task, runId, path) {
+  writeFileSync(
+    path,
+    `${JSON.stringify(
+      {
+        runId,
+        taskId: task.id,
+        status: "pending",
+        overall: null,
+        rubric: task.rubric.map((criterion) => ({ criterion, score: null, evidence: "" })),
+        reviewerNotes: "",
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+function writePatch(workspace, runDirectory, isGit) {
+  if (!isGit) return null;
+  const addIntentToAdd = run("git", ["add", "--intent-to-add", "--all", "--", "."], { cwd: workspace });
+  if (addIntentToAdd.status !== 0) {
+    throw new Error(`Could not include new files in the review diff: ${tail(addIntentToAdd.stderr || addIntentToAdd.stdout)}`);
+  }
+  const patch = run("git", ["diff", "--binary", "--no-ext-diff"], { cwd: workspace });
+  if (patch.status !== 0) throw new Error(`Could not capture the review diff: ${tail(patch.stderr || patch.stdout)}`);
+  const patchPath = join(runDirectory, "changes.patch");
+  writeFileSync(patchPath, patch.stdout || "");
+  return patchPath;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const tasksPath = resolve(args.tasks);
+  const profilePath = resolve(args.profile);
+  const manifest = readJson(tasksPath);
+  const profile = readJson(profilePath);
+  const profileConfigSha256 = createHash("sha256").update(readFileSync(profilePath)).digest("hex");
+  requireModel(profile, profilePath);
+  const extensionPackages = resolveExtensionPackages(profile, profilePath);
+  const solPiConfig = validateSolPiConfig(profile, extensionPackages);
+
+  const task = manifest.tasks?.find((candidate) => candidate.id === args.task);
+  if (!task) throw new Error(`Task '${args.task}' is not present in ${tasksPath}.`);
+  if (!task.enabled) throw new Error(`Task '${task.id}' is disabled. Enable it only after replacing its placeholders.`);
+  if (!isAbsolute(task.source) || !existsSync(task.source)) {
+    throw new Error(`Task '${task.id}' requires an existing absolute source path.`);
+  }
+  if (profile.provider === "openrouter" && !task.thirdPartyAllowed) {
+    throw new Error(`Task '${task.id}' is not approved for a third-party provider.`);
+  }
+
+  const runtimeRoot = resolve(process.env.PI_LAB_RUNTIME_ROOT ?? defaultRuntimeRoot);
+  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${task.id}-${randomUUID().slice(0, 8)}`;
+  const runDirectory = join(runtimeRoot, "runs", runId);
+  const sessionDirectory = join(runDirectory, "sessions");
+  const agentState = join(runtimeRoot, "agent-state");
+  ensureDirectory(runDirectory);
+  ensureDirectory(sessionDirectory);
+  ensureDirectory(agentState);
+  releasePiAgentStateLock = acquirePiAgentStateLock(agentState, runId);
+  const taskEnvironment = makePiEnvironment({
+    ...process.env,
+    PI_CODING_AGENT_DIR: agentState,
+  });
+  const contextPolicy = profile.bare ? "no-context-files" : profile.contextPolicy ?? "pi-default-context-files";
+  const instructionContext = profile.bare
+    ? {
+        policy: contextPolicy,
+        maxBytes: 0,
+        includedBytes: 0,
+        sha256: createHash("sha256").digest("hex"),
+        files: [],
+      }
+    : null;
+
+  const timeoutMinutes = task.timeoutMinutes ?? profile.timeoutMinutes ?? 30;
+  const timeoutMs = timeoutMinutes * 60_000;
+  writeFileSync(join(agentState, "settings.json"), `${JSON.stringify({
+    cacheWarming: profile.cacheWarming ?? "off",
+    showCacheMissNotices: true,
+    ...(profile.thinkingBudgets ? { thinkingBudgets: profile.thinkingBudgets } : {}),
+    ...(profile.skills?.length ? { skills: profile.skills } : {}),
+    compaction: profile.compaction,
+  }, null, 2)}\n`);
+  if (solPiConfig) writeFileSync(join(agentState, "sol-pi.json"), `${JSON.stringify(solPiConfig, null, 2)}\n`);
+
+  const workspaceInfo = createWorkspace(task, runDirectory);
+  const setup = executeCommands(task.setup, workspaceInfo.workspace, timeoutMs, taskEnvironment.env);
+  const setupPassed = setup.every((item) => item.exitCode === 0 && !item.timedOut);
+  const setupElapsedMs = setup.reduce((sum, item) => sum + item.elapsedMs, 0);
+
+  const piArgs = [
+    "--provider", profile.provider,
+    "--model", profile.model,
+    "--thinking", profile.thinking ?? "low",
+    "--mode", "json",
+    "--print",
+    "--session-dir", sessionDirectory,
+    "--session-id", runId,
+    "--name", `pi-lab:${task.id}:${profile.name}`,
+  ];
+  if (profile.bare) {
+    piArgs.push("--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "--no-approve");
+  }
+  for (const extension of extensionPackages) piArgs.push("--extension", extension.path);
+  const systemPromptAppendix = appendSystemPrompt(profile, profilePath);
+  const systemPromptAppendixSha256 = createHash("sha256").update(systemPromptAppendix).digest("hex");
+  if (systemPromptAppendix) piArgs.push("--append-system-prompt", systemPromptAppendix);
+  if (profile.tools?.length) piArgs.push("--tools", profile.tools.join(","));
+  piArgs.push("--", task.prompt);
+
+  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const piBin = process.env.PI_LAB_PI_BIN ?? "pi";
+  const pi = setupPassed
+    ? run(piBin, piArgs, {
+        cwd: workspaceInfo.workspace,
+        timeoutMs,
+        env: taskEnvironment.env,
+      })
+    : { status: null, signal: null, stdout: "", stderr: "Pi skipped because setup failed.", error: null };
+  const elapsedMs = Date.now() - startedMs;
+  const finishedAt = new Date().toISOString();
+
+  writeFileSync(join(runDirectory, "pi-events.ndjson"), pi.stdout ?? "");
+  writeFileSync(join(runDirectory, "pi-stderr.log"), pi.stderr ?? "");
+  const verification = executeCommands(task.verify, workspaceInfo.workspace, timeoutMs, taskEnvironment.env);
+  const verificationPassed = verification.every((item) => item.exitCode === 0 && !item.timedOut);
+  const verificationElapsedMs = verification.reduce((sum, item) => sum + item.elapsedMs, 0);
+  const telemetry = parseTelemetry(sessionDirectory);
+  const patchPath = writePatch(workspaceInfo.workspace, runDirectory, workspaceInfo.type === "git-worktree");
+  const manualQualityPath = join(runDirectory, "manual-quality.json");
+  writeManualQualityTemplate(task, runId, manualQualityPath);
+
+  const result = {
+    version: 1,
+    runner: { name: "pi" },
+    instructionContext,
+    extensions: extensionPackages,
+    solPiConfig,
+    processEnvironment: {
+      policy: "credential-environment-denylist-v1",
+      removedCredentialEnvironmentKeys: taskEnvironment.removedKeys,
+    },
+    runId,
+    startedAt,
+    finishedAt,
+    elapsedMs,
+    endToEndElapsedMs: setupElapsedMs + elapsedMs + verificationElapsedMs,
+    task: {
+      id: task.id,
+      kind: task.kind,
+      source: task.source,
+      ref: task.ref ?? "HEAD",
+      thirdPartyAllowed: Boolean(task.thirdPartyAllowed),
+      prompt: task.prompt,
+      rubric: task.rubric,
+    },
+    profile: {
+      name: profile.name,
+      profileConfigSha256,
+      provider: profile.provider,
+      model: profile.model,
+      thinking: profile.thinking ?? "low",
+      bare: Boolean(profile.bare),
+      cacheWarming: profile.cacheWarming ?? "off",
+      contextPolicy,
+      intervention: profile.intervention ?? null,
+      extensionIds: extensionPackages.map(({ id }) => id),
+      appendSystemPromptFile: profile.appendSystemPromptFile ?? null,
+      systemPromptAppendixSha256,
+      systemPromptAppendixBytes: Buffer.byteLength(systemPromptAppendix, "utf8"),
+    },
+    workspace: { ...workspaceInfo, relativeRunDirectory: relative(projectRoot, runDirectory) },
+    setup,
+    setupPassed,
+    setupElapsedMs,
+    pi: {
+      exitCode: pi.status,
+      signal: pi.signal,
+      timedOut: Boolean(pi.error?.code === "ETIMEDOUT"),
+      error: pi.error?.message ?? null,
+    },
+    verification,
+    verificationElapsedMs,
+    verificationPassed,
+    telemetry,
+    patchPath: patchPath ? relative(projectRoot, patchPath) : null,
+    manualQualityPath: relative(projectRoot, manualQualityPath),
+  };
+  writeFileSync(join(runDirectory, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+
+  console.log(`Completed ${runId}`);
+  console.log(`Verification: ${verificationPassed ? "passed" : "failed"}`);
+  console.log(`Tokens: ${telemetry.usage.totalTokens}`);
+  console.log(`Elapsed: ${(elapsedMs / 1000).toFixed(1)}s`);
+  console.log(`Review quality: ${manualQualityPath}`);
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`pi-lab: ${error.message}`);
+    process.exitCode = 1;
+  } finally {
+    releasePiAgentStateLock();
+  }
+}

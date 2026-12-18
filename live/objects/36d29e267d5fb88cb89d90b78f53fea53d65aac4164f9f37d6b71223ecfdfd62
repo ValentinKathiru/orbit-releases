@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+// Routing policy: decide tier (primary subscription vs cheap substitute) and efficiency profile.
+// Deterministic, deny-by-default. The cheap tier requires an explicit completion gate and third-party
+// approval; anything quality- or privacy-critical stays on the primary tier.
+//
+// Usage:
+//   node scripts/route.mjs --task-json '{"gate":true,"thirdPartyAllowed":true,"complexity":"low","tokenHeavy":true}'
+//   node scripts/route.mjs --gate --third-party --low-complexity --token-heavy
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const labRoot = resolve(scriptDir, "..");
+const registry = JSON.parse(readFileSync(join(labRoot, "profiles", "per-model-defaults.json"), "utf8"));
+
+const PRIMARY = [
+  { model: "openai-codex/gpt-6-luna", provider: "openai-codex", modelId: "gpt-6-luna" },
+  { model: "openai-codex/gpt-6-sol", provider: "openai-codex", modelId: "gpt-6-sol" },
+];
+const CHEAP = [
+  { model: "openrouter/deepseek/deepseek-v4.1-flash", provider: "openrouter", modelId: "deepseek/deepseek-v4.1-flash" },
+];
+const EXCLUDED = new Set([
+  "qwen/qwen3.8-omni-flash", "qwen/qwen3.7-flash", "mistralai/mistral-small-2603",
+]);
+
+function resolveProfile(modelId) {
+  const entry = registry.models[modelId];
+  if (!entry) return { variant: "baseline", note: "unqualified model; conservative baseline" };
+  if (entry.strategy === "unusable") return null;
+  return { variant: entry.strategy, note: entry.evidence };
+}
+
+export function route(task) {
+  const reasons = [];
+  const {
+    gate = false,
+    thirdPartyAllowed = false,
+    complexity = "high",
+    tokenHeavy = false,
+    critical = false,
+  } = task ?? {};
+
+  if (critical) reasons.push("task is quality/safety-critical -> primary tier");
+  if (!gate) reasons.push("no deterministic completion gate -> primary tier");
+  if (complexity !== "low") reasons.push(`complexity=${complexity} (not low) -> primary tier`);
+
+  const cheapEligible = !critical && gate && complexity === "low";
+
+  if (cheapEligible) {
+    if (!thirdPartyAllowed) {
+      reasons.push("cheap tier needs thirdPartyAllowed=true; not approved -> primary tier");
+      return routeResult(PRIMARY[0], "primary", reasons, gate);
+    }
+    reasons.push("low-complexity, gated, third-party approved -> cheap tier");
+    if (!tokenHeavy) reasons.push("note: not token-heavy, so efficiency gain is smaller");
+    return routeResult(CHEAP[0], "cheap", reasons, gate);
+  }
+
+  return routeResult(PRIMARY[0], "primary", reasons, gate);
+}
+
+function routeResult(candidate, tier, reasons, gate) {
+  if (EXCLUDED.has(candidate.modelId)) throw new Error(`Model ${candidate.modelId} is excluded by measured evidence.`);
+  const profile = resolveProfile(candidate.modelId);
+  if (!profile) throw new Error(`Model ${candidate.modelId} is marked unusable.`);
+  return {
+    tier,
+    provider: candidate.provider,
+    model: candidate.modelId,
+    profileVariant: profile.variant,
+    profileNote: profile.note,
+    requiresCompletionGate: tier === "cheap",
+    reasons,
+  };
+}
+
+function parseArgs(args) {
+  const v = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a.startsWith("--")) continue;
+    if (a === "--gate" || a === "--third-party" || a === "--low-complexity" || a === "--token-heavy" || a === "--critical") {
+      v[a.slice(2)] = true;
+      continue;
+    }
+    v[a.slice(2)] = args[i + 1];
+    i += 1;
+  }
+  if (v["task-json"]) return JSON.parse(v["task-json"]);
+  return {
+    gate: Boolean(v.gate),
+    thirdPartyAllowed: Boolean(v["third-party"]),
+    complexity: v["low-complexity"] ? "low" : (v.complexity ?? "high"),
+    tokenHeavy: Boolean(v["token-heavy"]),
+    critical: Boolean(v.critical),
+  };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  const task = parseArgs(process.argv.slice(2));
+  console.log(JSON.stringify({ task, decision: route(task) }, null, 2));
+}

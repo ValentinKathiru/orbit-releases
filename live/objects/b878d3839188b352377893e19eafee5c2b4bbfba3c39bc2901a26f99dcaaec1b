@@ -1,0 +1,154 @@
+// Turning messages into blocks and describing tool steps.
+import { esc, short } from "./util.js";
+import { diffHtml, hermesToolArtifacts, md } from "./markdown.js";
+import { relPath } from "./state.js";
+import { toolName } from "./thread-blocks.js";
+
+// Turn messages into display blocks: user bubbles, assistant text, and grouped tool steps.
+function buildBlocks(messages, tools) {
+  const results = new Map(tools);
+  for (const m of messages) if (m.role === "toolResult" && !results.has(m.toolCallId)) results.set(m.toolCallId, { status: m.isError ? "error" : "ok", text: m.text, at: m.timestamp });
+  const blocks = [];
+  let group = null;
+  const addStep = (step) => { if (!group) { group = { type: "group", steps: [], key: step.id || `g${blocks.length}` }; blocks.push(group); } group.steps.push(step); };
+  let lastTs = null;      // previous message timestamp, for per-turn elapsed
+  let turnStart = null;   // first timestamp of the current assistant turn
+  for (const m of messages) {
+    if (m.role === "toolResult") continue;
+    if (m.role === "user") { group = null; blocks.push({ type: "user", m, at: m.timestamp }); turnStart = null; lastTs = m.timestamp ?? lastTs; continue; }
+    // Every assistant turn records when it began so we can show how long it took.
+    if (m.role === "assistant" && m.timestamp && turnStart == null) turnStart = m.timestamp;
+    if (m.role === "notice") { group = null; blocks.push({ type: "notice", m }); continue; }
+    if (m.role === "bashExecution") { addStep({ id: `bash-${blocks.length}`, name: "bash", input: { command: m.command }, result: { status: m.exitCode ? "error" : "ok", text: m.text }, user: true, at: m.timestamp }); continue; }
+    if (m.role === "compactionSummary" || m.role === "branchSummary") { group = null; blocks.push({ type: "divider", text: m.role === "compactionSummary" ? `Context compacted${m.tokensBefore ? ` (was ${short(m.tokensBefore)} tokens)` : ""}` : "Branch summary" }); continue; }
+    if (m.role === "custom") { group = null; blocks.push({ type: "text", text: (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n") }); continue; }
+    for (const p of m.parts || []) {
+      if (p.kind === "tool") addStep({ id: p.id, name: p.name, input: p.input || {}, result: results.get(p.id), preparing: p.preparing && !results.get(p.id), at: m.timestamp });
+      else if (p.kind === "thinking" && m.streaming) { if (group && group.steps.length) group = null; blocks.push({ type: "thinking", text: p.text, live: true, at: m.timestamp }); }
+      else if (p.kind === "thinking") { const startedAt = m.timestamp ?? null; const prev = blocks[blocks.length - 1]; const elapsedMs = Number.isFinite(p.ms) ? p.ms : startedAt && prev?.at ? startedAt - prev.at : null; group = null; blocks.push({ type: "thinking", text: p.text, elapsed: elapsedMs, at: startedAt }); }
+      else if (p.kind === "text" && p.text.trim()) { group = null; blocks.push({ type: "text", text: p.text, live: Boolean(m.streaming), at: m.streaming ? null : (m.receivedAt ?? m.timestamp), turnElapsed: turnStart && m.timestamp ? m.timestamp - turnStart : null }); }
+      else if (p.kind === "image") { group = null; blocks.push({ type: "image", p }); }
+    }
+    if (m.timestamp) lastTs = m.timestamp;
+    if (m.errorMessage && m.stopReason !== "aborted" && !/abort/i.test(m.errorMessage)) { group = null; blocks.push({ type: "error", text: m.errorMessage }); }
+    else if (m.errorMessage && m.stopReason !== "aborted") { group = null; blocks.push({ type: "notice", m: { level: "warn", text: "Stopped" } }); }
+    if (m.stopReason === "aborted") { group = null; blocks.push({ type: "notice", m: { level: "warn", text: "Stopped" } }); }
+  }
+  return blocks;
+}
+
+// Read string fields out of tool arguments that are still streaming (incomplete JSON), e.g. the code being written.
+function partialArgs(raw) {
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch { /* still streaming */ }
+  const out = {};
+  const re = /"([A-Za-z_]+)"\s*:\s*"/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    let i = re.lastIndex, s = "";
+    for (; i < raw.length; i += 1) {
+      const c = raw[i];
+      if (c === "\\") {
+        const n = raw[i + 1]; if (n === undefined) break;
+        if (n === "u") { const hex = raw.slice(i + 2, i + 6); if (hex.length < 4) break; s += String.fromCharCode(parseInt(hex, 16)); i += 5; continue; }
+        s += { n: "\n", t: "\t", r: "", b: "\b", f: "\f", '"': '"', "\\": "\\", "/": "/" }[n] ?? n; i += 1; continue;
+      }
+      if (c === '"') break;
+      s += c;
+    }
+    out[m[1]] = s;
+    re.lastIndex = i + 1;
+  }
+  return out;
+}
+const host = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return String(url || ""); } };
+const baseName = (p) => String(p || "").split(/[\\/]/).pop();
+// Plain-English labels for the Chat engine's tools. phase: preparing (model still writing the call) | running | done.
+const FRIENDLY_TOOLS = {
+  run_python: (i, ph) => ({ verb: ph === "preparing" ? "Writing Python" : ph === "running" ? "Running Python" : "Ran Python", target: pyPurpose(i.code), icon: "code" }),
+  search: (i) => ({ verb: "Searched the web", target: i.query || "", icon: "globe" }),
+  fetch_content: (i) => ({ verb: "Read page", target: host(i.url), icon: "globe" }),
+  read_document: (i) => ({ verb: "Read", target: baseName(i.path), icon: "file" }),
+  document_info: (i) => ({ verb: "Looked at", target: baseName(i.path), icon: "file" }),
+  find_files: (i) => ({ verb: "Looked for files", target: i.pattern || i.folder || "", icon: "search" }),
+  search_documents: (i) => ({ verb: "Searched documents", target: i.query || "", icon: "search" }),
+  create_document: (i, ph) => ({ verb: ph === "preparing" ? "Writing document" : "Created", target: baseName(i.path), icon: "file" }),
+  edit_document: (i) => ({ verb: "Edited", target: baseName(i.path), icon: "edit" }),
+  write_spreadsheet: (i, ph) => ({ verb: ph === "preparing" ? "Writing spreadsheet" : "Wrote spreadsheet", target: baseName(i.path), icon: "table" }),
+  create_presentation: (i, ph) => ({ verb: ph === "preparing" ? "Writing slides" : "Created slides", target: baseName(i.path), icon: "stack" }),
+  convert_document: (i) => ({ verb: "Converted", target: `${baseName(i.path)}${i.to ? ` to ${String(i.to).toUpperCase()}` : ""}`, icon: "file" }),
+  pdf_tools: (i) => ({ verb: "PDF", target: `${i.action || ""} ${baseName(i.path || (i.paths || [])[0])}`.trim(), icon: "file" }),
+  manage_files: (i) => ({ verb: { copy: "Copied", move: "Moved", rename: "Renamed", delete: "Deleted", mkdir: "Made folder" }[i.action] || "Files", target: baseName(i.path), icon: "folder" }),
+  open_file: (i) => ({ verb: "Opened", target: baseName(i.path), icon: "external" }),
+  project: (i) => ({ verb: "Project", target: `${i.action || ""} ${i.name || ""}`.trim(), icon: "folder" }),
+  create_entities: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  add_observations: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  create_relations: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  search_nodes: (i) => ({ verb: "Checked memory", target: i.query || "", icon: "brain" }),
+  open_nodes: () => ({ verb: "Checked memory", target: "", icon: "brain" }),
+  read_graph: () => ({ verb: "Checked memory", target: "", icon: "brain" }),
+  delete_entities: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  delete_observations: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  delete_relations: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  search_past_chats: (i) => ({ verb: "Searched past chats", target: i.query || "", icon: "search" }),
+  read_past_chat: () => ({ verb: "Opened an earlier chat", target: "", icon: "message" }),
+  search_project_files: (i) => ({ verb: "Searched project files", target: i.query || "", icon: "search" }),
+};
+// A short description of what a Python snippet does: its first comment, else the file it saves, else its first statement.
+function pyPurpose(code) {
+  const src = String(code || "");
+  if (!src.trim()) return "";
+  const comment = src.match(/^\s*#\s*(.{4,90})$/m)?.[1];
+  if (comment && !/^!|coding[:=]/.test(comment)) return comment.trim();
+  const saved = src.match(/(?:savefig|open|to_excel|to_csv|save)\(\s*(?:r?f?["'])([^"']+\.(?:png|jpe?g|svg|html?|csv|xlsx|docx|pdf|md|txt|json))/i)?.[1];
+  if (saved) return `saves ${baseName(saved)}`;
+  const line = src.split("\n").map((l) => l.trim()).find((l) => l && !/^(import|from)\s/.test(l) && !l.startsWith("#"));
+  return line ? line.slice(0, 90) : "";
+}
+function toolInfo(name, input, cwd, phase = "done") {
+  const n = toolName(name);
+  const friendly = FRIENDLY_TOOLS[String(name || "").split("__").pop()];
+  if (friendly) return friendly(input || {}, phase);
+  const path = relPath(input.path || input.file_path || "", cwd);
+  if (n === "bash") return { verb: "Ran", target: input.command || "", icon: "$" };
+  if (n === "read") return { verb: "Read", target: path + (input.offset ? `:${input.offset}` : ""), icon: "◧" };
+  if (n === "edit") return { verb: "Edited", target: path, icon: "✎" };
+  if (n === "write") return { verb: "Wrote", target: path, icon: "✚", meta: input.content ? `${String(input.content).split("\n").length} lines` : "" };
+  if (n === "grep") return { verb: "Searched", target: `${input.pattern ?? input.query ?? ""}${input.path ? `  in ${relPath(input.path, cwd)}` : ""}`, icon: "⌕" };
+  if (n === "find") return { verb: "Found", target: input.pattern ?? input.query ?? "", icon: "⌕" };
+  if (n === "ls") return { verb: "Listed", target: path || ".", icon: "▤" };
+  const first = Object.values(input || {}).find((v) => typeof v === "string");
+  return { verb: name || "Tool", target: first ? String(first).slice(0, 160) : "", icon: "◆" };
+}
+function stepDetail(step, cwd) {
+  const n = toolName(step.name);
+  const input = step.input || {};
+  const base = String(step.name || "").split("__").pop();
+  // Chat-engine tools: show what matters (the code, the query, the page) instead of raw JSON.
+  if (FRIENDLY_TOOLS[base]) {
+    let html = "";
+    if (base === "run_python") html += input.code ? `<div class="step-code">${md("```python\n" + String(input.code).slice(0, 20000) + "\n```")}</div>` : '<div class="muted small">Writing the code…</div>';
+    else if (["create_document"].includes(base) && input.content) html += `<div class="step-doc md">${md(String(input.content).slice(0, 6000))}</div>`;
+    else if (base === "fetch_content" && input.url) html += `<a class="step-link" href="${esc(input.url)}" target="_blank" rel="noopener noreferrer">${esc(input.url)}</a>`;
+    else if (!["search", "read_document", "document_info", "search_past_chats", "search_project_files", "search_nodes", "read_graph", "open_nodes"].includes(base)) {
+      const rest = Object.fromEntries(Object.entries(input).filter(([k]) => !["code"].includes(k)));
+      if (Object.keys(rest).length) html += `<pre class="wrap">${esc(JSON.stringify(rest, null, 2).slice(0, 3000))}</pre>`;
+    }
+    const r = step.result;
+    if (r?.text) html += `<div class="step-out-label">${r.status === "error" ? "Error" : "Result"}</div><pre class="wrap step-out ${r.status === "error" ? "err" : ""}">${esc(r.text.slice(0, 6000))}${r.text.length > 6000 ? "\n…" : ""}</pre>`;
+    return html || '<div class="muted small">No details.</div>';
+  }
+  let html = "";
+  if (n === "bash") html += `<pre class="wrap">$ ${esc(input.command || "")}</pre>`;
+  else if (n === "edit") {
+    const edits = Array.isArray(input.edits) ? input.edits : [{ oldText: input.oldText ?? input.old_string, newText: input.newText ?? input.new_string }];
+    html += edits.map((e) => diffHtml([...String(e.oldText ?? "").split("\n").map((l) => "-" + l), ...String(e.newText ?? "").split("\n").map((l) => "+" + l)].join("\n"), { maxLines: 300 })).join('<div style="height:6px"></div>');
+  } else if (n === "write") html += `<pre>${esc(String(input.content ?? "").split("\n").slice(0, 80).join("\n"))}${String(input.content ?? "").split("\n").length > 80 ? "\n…" : ""}</pre>`;
+  else if (!["read", "ls", "find", "grep"].includes(n)) html += `<pre class="wrap">${esc(JSON.stringify(input, null, 2).slice(0, 4000))}</pre>`;
+  const r = step.result;
+  if (r?.text && !(n === "edit" && r.status === "ok") && !(n === "write" && r.status === "ok")) html += `<pre class="wrap" style="${r.status === "error" ? "color:var(--bad)" : ""};margin-top:6px">${esc(r.text.slice(0, 8000))}</pre>`;
+  if (r?.text) html += hermesToolArtifacts(r.text);
+  return html || '<div class="muted" style="font-size:12px">No output.</div>';
+}
+
+export { buildBlocks, host, partialArgs, stepDetail, toolInfo };

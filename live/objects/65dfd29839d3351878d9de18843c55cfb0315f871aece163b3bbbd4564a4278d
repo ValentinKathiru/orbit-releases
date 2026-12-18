@@ -1,0 +1,86 @@
+// Approval guard: ask the user before a tool call that can damage the system or leak secrets.
+//
+// This is not a content filter. It never looks at what the user asks for; it only pauses on a short list of
+// actions that are hard to undo or that reach outside the project (recursive deletes, history rewrites, system
+// settings, piping downloads into a shell, credential files, writes outside the working folder). Those are the
+// actions a prompt-injected file or web page would try to trigger. The user answers in Orbit's approval card;
+// "no" blocks the call and tells the model why. Everything else runs exactly as before.
+import { readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
+import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
+// @ts-ignore plain JS helper shared with Orbit's tests
+import { executedPart, routineRecursiveDelete } from "./lib/delete-check.mjs";
+
+const RISKY_COMMANDS: [RegExp, string][] = [
+  [/\brm\s+(-[a-z]*r[a-z]*|--recursive)\b/i, "recursive delete"],
+  [/\bRemove-Item\b[^|;]*-Recurse\b/i, "recursive delete"],
+  [/\b(rmdir|rd)\s+\/s\b|\bdel\s+(\/[a-z]\s+)*\/s\b/i, "recursive delete"],
+  [/\bgit\s+push\b[^|;]*(--force\b|-f\b|--force-with-lease\b|--delete\b)/i, "force-push or remote branch delete"],
+  [/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s|branch\s+-D|filter-branch|filter-repo)\b/i, "discards git work"],
+  [/\b(curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(sh|bash|zsh|pwsh|powershell|iex|Invoke-Expression|python)\b/i, "runs a downloaded script"],
+  [/\b(Invoke-Expression|iex)\s*\(/i, "evaluates a string as code"],
+  [/\b(reg(\.exe)?\s+(add|delete|import)|Set-ItemProperty\s+[^|;]*HK(LM|CU):|New-ItemProperty\s+[^|;]*HK(LM|CU):)/i, "edits the Windows registry"],
+  [/\b(Set-ExecutionPolicy|bcdedit|diskpart|format\s+[a-z]:|mkfs|fdisk|shutdown|Restart-Computer|Stop-Computer)\b/i, "system-level change"],
+  [/\b(schtasks\s+\/create|New-ScheduledTask|Register-ScheduledTask|crontab\s+-|sc(\.exe)?\s+(create|delete|config)|New-Service)\b/i, "creates a scheduled task or service"],
+  [/\b(netsh\s+(advfirewall|firewall)|Set-NetFirewall|New-NetFirewallRule|Add-MpPreference|Set-MpPreference)\b/i, "changes firewall or antivirus settings"],
+  [/\b(takeown|icacls\s+[^|;]*\/grant|chmod\s+-R\s+777|chown\s+-R)\b/i, "changes file ownership or permissions broadly"],
+  [/\bsetx\b|\[Environment\]::SetEnvironmentVariable/i, "changes persistent environment variables"],
+  [/\b(npm|pnpm|yarn)\s+publish\b|\btwine\s+upload\b|\bcargo\s+publish\b/i, "publishes a package"],
+  [/\bdd\s+if=|>\s*\/dev\/sd[a-z]/i, "raw disk write"],
+  [/(\.ssh[\\/]|id_(rsa|ed25519|ecdsa)\b|\.aws[\\/]credentials|\.git-credentials|Login Data|Local State|\.npmrc|\.pypirc|auth\.json)/i, "touches credential files"],
+];
+
+const SECRET_PATH = /(\.ssh[\\/]|id_(rsa|ed25519|ecdsa)\b|\.aws[\\/]|\.git-credentials|Login Data|\.npmrc|\.pypirc|[\\/]auth\.json$)/i;
+
+// Orbit's permission mode for this thread (see workbench/ui/permissions.mjs), re-read at every call so a change in
+// the app applies to the next action: "manual" asks before every command and file change, "auto" only for the
+// risky ones below, "bypass" never asks. Without Orbit (no file) the guard works as auto.
+function permissionMode(): "manual" | "auto" | "bypass" {
+  const file = process.env.ORBIT_PERMISSION_FILE;
+  if (!file) return "auto";
+  try { const mode = JSON.parse(readFileSync(file, "utf8")).mode; return mode === "manual" || mode === "bypass" ? mode : "auto"; }
+  catch { return "auto"; }
+}
+// Commands that only look: manual mode lets these run without asking.
+const READ_ONLY_COMMAND = /^\s*(ls|pwd|cat|head|tail|wc|grep|rg|tree|stat|file|which|echo|du|df|git\s+(status|diff|log|show|branch|remote\s+-v))\b[^;&|<>`$]*$/;
+const findReadOnly = (c: string) => /^\s*find\b[^;&|<>`$]*$/.test(c) && !/\s-(delete|exec|execdir|ok|fprint)/.test(c);
+
+function inside(root: string, path: string) {
+  const rel = relative(resolve(root), resolve(path));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+export default function (pi: ExtensionAPI) {
+  const ask = async (ctx: any, title: string, detail: string) => {
+    if (!ctx.hasUI) return { block: true, reason: `${title}: needs the user's approval, and no one is available to approve it.` };
+    const ok = await ctx.ui.confirm(title, detail);
+    return ok ? undefined : { block: true, reason: `The user declined: ${title}. Do not retry it another way; ask what they want instead.` };
+  };
+
+  pi.on("tool_call", async (event, ctx) => {
+    const mode = permissionMode();
+    if (mode === "bypass") return;
+    if (isToolCallEventType("bash", event) || (event as any).toolName === "powershell") {
+      const full = String((event as any).input?.command ?? "");
+      const command = executedPart(full); // file contents written by a heredoc are data, not commands
+      const routine = routineRecursiveDelete(command, ctx.cwd ?? process.cwd());
+      const hit = RISKY_COMMANDS.find(([pattern, what]) => pattern.test(command) && !(routine && what === "recursive delete"));
+      if (hit) return ask(ctx, `Allow command (${hit[1]})?`, full.slice(0, 1500));
+      if (mode === "manual" && !READ_ONLY_COMMAND.test(full) && !findReadOnly(full)) return ask(ctx, "Run this command?", full.slice(0, 1500));
+      return;
+    }
+    if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
+      const raw = String((event as any).input?.path ?? (event as any).input?.file_path ?? "");
+      if (!raw) return;
+      const path = resolve(ctx.cwd ?? process.cwd(), raw.replace(/^~(?=[\\/])/, homedir()));
+      if (SECRET_PATH.test(path)) return ask(ctx, "Allow writing a credential file?", path);
+      if (!inside(ctx.cwd ?? process.cwd(), path) && !inside(tmpdir(), path)) return ask(ctx, "Allow writing outside the project folder?", path);
+      if (mode === "manual") return ask(ctx, isToolCallEventType("write", event) ? "Write this file?" : "Edit this file?", path);
+    }
+    if (isToolCallEventType("read", event)) {
+      const raw = String((event as any).input?.path ?? (event as any).input?.file_path ?? "");
+      if (raw && SECRET_PATH.test(raw)) return ask(ctx, "Allow reading a credential file?", raw);
+    }
+  });
+}

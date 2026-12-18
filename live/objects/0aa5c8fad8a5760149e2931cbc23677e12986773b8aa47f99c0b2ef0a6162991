@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Create a simple PDF report from a JSON spec. Deterministic; no network."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+try:
+    from reportlab.lib.pagesizes import LETTER
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.lib import colors
+except ImportError:
+    sys.exit("reportlab is not installed. Run scripts/ensure_env.sh first.")
+
+
+def build(spec: dict, out: Path) -> None:
+    styles = getSampleStyleSheet()
+    story = []
+    if spec.get("title"):
+        story.append(Paragraph(str(spec["title"]), styles["Title"]))
+        story.append(Spacer(1, 0.2 * inch))
+    if spec.get("subtitle"):
+        story.append(Paragraph(str(spec["subtitle"]), styles["Italic"]))
+        story.append(Spacer(1, 0.3 * inch))
+
+    for section in spec.get("sections", []):
+        if section.get("heading"):
+            story.append(Paragraph(str(section["heading"]), styles["Heading1"]))
+        for text in section.get("paragraphs", []):
+            story.append(Paragraph(str(text), styles["BodyText"]))
+            story.append(Spacer(1, 0.1 * inch))
+        for bullet in section.get("bullets", []):
+            story.append(Paragraph(f"&bull;&nbsp;{bullet}", styles["BodyText"]))
+        if section.get("table"):
+            table_spec = section["table"]
+            data = [list(table_spec.get("columns", []))] + [list(map(str, row)) for row in table_spec.get("rows", [])]
+            table = Table(data, hAlign="LEFT")
+            table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F4E79")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ]))
+            story.append(Spacer(1, 0.15 * inch))
+            story.append(table)
+        if section.get("pageBreak"):
+            story.append(PageBreak())
+        story.append(Spacer(1, 0.2 * inch))
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    document = SimpleDocTemplate(str(out), pagesize=LETTER, title=str(spec.get("title", "Report")))
+    document.build(story)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Create a PDF from a JSON spec.")
+    parser.add_argument("--spec", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    build(spec, Path(args.out))
+    print(f"wrote {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

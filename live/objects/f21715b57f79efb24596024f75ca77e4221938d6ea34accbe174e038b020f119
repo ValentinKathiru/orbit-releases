@@ -1,0 +1,276 @@
+"""Bounded readers for the pinned Hermes stores. No gateway/service/store initialization.
+
+Schema sources: hermes_state_common.py, hermes_cli/kanban_db.py,
+gateway/hosted_rooms.py, cron/jobs.py and tui_gateway/server.py spawn-tree snapshots.
+Only existing files under the explicit isolated home can be opened.
+"""
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+READ_ROOT = None
+
+
+def bounded_json(path, budget=2_000_000):
+    path = inside(path, READ_ROOT)
+    if path.stat().st_size > budget:
+        raise ValueError("Native file exceeds the bounded reader limit")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def inside(path, root):
+    resolved = Path(path).resolve()
+    resolved.relative_to(root)
+    return resolved
+
+
+def connect(path):
+    # mode=ro refuses missing stores; query_only forbids SQL writes even on an existing store.
+    path = inside(path, READ_ROOT)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def table_exists(conn, name):
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+
+def select_columns(conn, table, wanted):
+    known = {row[1] for row in conn.execute('PRAGMA table_info("' + table + '")')}
+    return ",".join('"' + key + '"' if key in known else 'NULL AS "' + key + '"' for key in wanted)
+
+
+SESSION_FIELDS = ("id", "source", "model", "parent_session_id", "started_at", "ended_at", "end_reason",
+                  "message_count", "tool_call_count", "title", "last_activity_at", "profile_name", "hidden", "archived")
+TASK_FIELDS = ("id", "title", "assignee", "status", "priority", "created_at", "started_at", "completed_at",
+               "current_run_id", "current_step_key", "workflow_template_id", "project_id")
+
+
+def session_rows(path, limit, session_id=None, include_hidden=False):
+    if not path.is_file():
+        return [], False
+    with connect(path) as conn:
+        if not table_exists(conn, "sessions"):
+            return [], False
+        columns = select_columns(conn, "sessions", SESSION_FIELDS)
+        known = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        where = " WHERE id=?" if session_id else " WHERE COALESCE(hidden,0)=0 AND COALESCE(archived,0)=0" if not include_hidden and {"hidden", "archived"} <= known else ""
+        order = "COALESCE(last_activity_at,ended_at,started_at)" if "last_activity_at" in known else "started_at"
+        rows = conn.execute(f"SELECT {columns} FROM sessions{where} ORDER BY {order} DESC LIMIT ?",
+                            (session_id, limit + 1) if session_id else (limit + 1,)).fetchall()
+        return [dict(row) for row in rows[:limit]], len(rows) > limit
+
+
+def message_rows(path, session_id, limit):
+    if not path.is_file():
+        return [], False
+    with connect(path) as conn:
+        if not table_exists(conn, "messages"):
+            return [], False
+        fields = ("id", "role", "content", "tool_call_id", "tool_calls", "tool_name", "timestamp", "finish_reason", "reasoning")
+        cols = select_columns(conn, "messages", fields)
+        active = " AND COALESCE(active,1)=1" if any(row[1] == "active" for row in conn.execute("PRAGMA table_info(messages)")) else ""
+        known = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        visible = " AND CASE WHEN json_valid(display_metadata) THEN COALESCE(json_extract(display_metadata,'$.model_only'),0)=0 ELSE 1 END" if "display_metadata" in known else ""
+        # SQL substr keeps multi-megabyte native tool results out of the response/process buffer.
+        cols = cols.replace('"content"', 'substr("content",1,2000) AS "content"').replace('"reasoning"', 'substr("reasoning",1,1000) AS "reasoning"')
+        cols = cols.replace('"tool_calls"', 'substr("tool_calls",1,16000) AS "tool_calls"')
+        rows = conn.execute(f"SELECT {cols} FROM messages WHERE session_id=? AND role IN ('user','assistant','tool'){active}{visible} ORDER BY id DESC LIMIT ?", (session_id, limit + 1)).fetchall()
+        return [dict(row) for row in reversed(rows[:limit])], len(rows) > limit
+
+
+def config_channels(home):
+    path = home / "config.yaml"
+    if not path.is_file():
+        return []
+    if path.stat().st_size > 1_000_000:
+        raise ValueError("Native profile config exceeds the reader limit")
+    import yaml
+    path = inside(path, READ_ROOT)
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError("Native profile config is malformed") from exc
+    if not isinstance(cfg, dict):
+        raise ValueError("Native profile config is not an object")
+    platforms = cfg.get("platforms", {}) if isinstance(cfg, dict) else {}
+    # Gateway config additionally recognizes the named platform blocks at top level.
+    names = {"telegram", "discord", "slack", "whatsapp", "signal", "matrix", "mattermost", "email", "api_server", "webhook"}
+    result = []
+    if isinstance(platforms, dict):
+        names |= set(platforms)
+    for name in sorted(names):
+        item = platforms.get(name, cfg.get(name)) if isinstance(platforms, dict) else cfg.get(name)
+        if isinstance(item, dict) and item:
+            result.append({"id": str(name), "enabled": item.get("enabled") is True, "configured": True, "running": None})
+    return result
+
+
+def trees(home, limit):
+    root = home / "spawn-trees"
+    if not root.is_dir():
+        return [], False
+    files = []
+    scan_limited = False
+    # Native layout is exactly one session directory, then JSON snapshot files.
+    for directory in root.iterdir():
+        if not directory.is_dir():
+            continue
+        inside(directory, home)
+        for path in directory.glob("*.json"):
+            if path.name != "_index.json":
+                inside(path, home)
+                files.append(path)
+                if len(files) >= 2000:
+                    scan_limited = True
+                    break
+        if scan_limited:
+            break
+    files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    rows = []
+    for path in files[:limit]:
+        data = bounded_json(path)
+        if not isinstance(data, dict):
+            continue
+        nodes = data.get("subagents")
+        rows.append({"key": str(path.relative_to(home)), "session_id": data.get("session_id"),
+                     "label": data.get("label"), "started_at": data.get("started_at"), "finished_at": data.get("finished_at"),
+                     "count": len(nodes) if isinstance(nodes, list) else 0})
+    return rows, scan_limited or len(files) > limit
+
+
+def jobs(home, limit):
+    path = home / "cron" / "jobs.json"
+    if not path.is_file():
+        return [], False
+    data = bounded_json(path)
+    rows = data.get("jobs", []) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise ValueError("Native cron store is not a jobs list")
+    fields = ("id", "job_id", "name", "enabled", "state", "next_run_at", "last_run_at", "last_status", "model", "provider")
+    out = []
+    for row in rows[:limit]:
+        if not isinstance(row, dict):
+            continue
+        clean = {key: row.get(key) for key in fields}
+        schedule = row.get("schedule")
+        clean["schedule"] = {key: schedule.get(key) for key in ("kind", "type", "expr", "display")} if isinstance(schedule, dict) else None
+        out.append(clean)
+    return out, len(rows) > limit
+
+
+def taskboards(home, limit):
+    rows, tasks, links = [], [], []
+    paths = [("default", home / "kanban.db")]
+    root = home / "kanban" / "boards"
+    if root.is_dir():
+        paths.extend((entry.name, inside(entry, home) / "kanban.db") for entry in root.iterdir() if entry.is_dir() and entry.name != "default")
+    truncated = False
+    for slug, path in paths:
+        if not path.is_file():
+            continue
+        inside(path, home)
+        with connect(path) as conn:
+            if not table_exists(conn, "tasks"):
+                continue
+            available = limit - len(tasks)
+            cols = select_columns(conn, "tasks", TASK_FIELDS)
+            found = conn.execute(f"SELECT {cols} FROM tasks ORDER BY created_at DESC LIMIT ?", (max(0, available) + 1,)).fetchall()
+            truncated |= len(found) > max(0, available)
+            tasks.extend({**dict(row), "board": slug} for row in found[:max(0, available)])
+            rows.append({"id": slug, "name": slug, "count": conn.execute("SELECT count(*) FROM tasks").fetchone()[0]})
+            if table_exists(conn, "task_links"):
+                cols = select_columns(conn, "task_links", ("parent_id", "child_id"))
+                links.extend({**dict(row), "board": slug} for row in conn.execute(f"SELECT {cols} FROM task_links LIMIT ?", (limit,)))
+    return {"boards": rows, "tasks": tasks, "links": links}, truncated
+
+
+def groups(home, limit):
+    path = home / "shared-state.db"
+    if not path.is_file():
+        return [], False
+    with connect(path) as conn:
+        if not table_exists(conn, "hosted_rooms"):
+            return [], False
+        fields = ("room_id", "name", "members_json", "created_at", "updated_at", "disbanded_at")
+        cols = select_columns(conn, "hosted_rooms", fields)
+        rows = conn.execute(f"SELECT {cols} FROM hosted_rooms ORDER BY updated_at DESC LIMIT ?", (limit + 1,)).fetchall()
+        out = []
+        for row in rows[:limit]:
+            clean = dict(row)
+            members = json.loads(clean.pop("members_json") or "[]")
+            if not isinstance(members, list):
+                raise ValueError("Native room members are not a list")
+            clean["members"] = []
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                safe = {key: member.get(key) for key in ("member_id", "profile", "handle", "display_name")}
+                target = member.get("target")
+                if isinstance(target, dict):
+                    # Only explicit local targets can become local bot ownership.
+                    safe["profile"] = target.get("profile") if target.get("kind") == "local" else None
+                clean["members"].append(safe)
+            out.append(clean)
+        return out, len(rows) > limit
+
+
+def main():
+    global READ_ROOT
+    request = json.load(sys.stdin)
+    home = Path(request["home"]).resolve()
+    READ_ROOT = home
+    profiles = request.get("profiles", [])
+    if not isinstance(profiles, list):
+        raise ValueError("Native profiles are not a list")
+    limit = min(500, max(1, int(request.get("limit", 100))))
+    out = {"sessions": [], "trees": [], "jobs": [], "groups": [], "tasks": [], "boards": [], "taskLinks": [], "channels": {}, "sources": []}
+    for profile in profiles[:64]:
+        name = profile["name"]
+        try:
+            path = inside(profile["path"], home)
+        except (ValueError, OSError):
+            out["sources"].append({"id": f"profile:{name}", "status": "error", "message": "Native profile path is outside the isolated Hermes home"})
+            continue
+        action = request.get("action", "overview")
+        if action == "session":
+            rows, trunc = session_rows(path / "state.db", 1, request["nativeId"])
+            messages, message_trunc = message_rows(path / "state.db", request["nativeId"], limit)
+            print(json.dumps({"sessions": rows, "messages": messages, "truncated": trunc or message_trunc})); return
+        if action == "tree":
+            tree = inside(path / request["key"], path / "spawn-trees")
+            print(json.dumps(bounded_json(tree))); return
+        for label, reader in (("sessions", lambda: session_rows(path / "state.db", limit, include_hidden=request.get("includeHidden") is True)), ("trees", lambda: trees(path, limit)), ("jobs", lambda: jobs(path, limit))):
+            try:
+                rows, trunc = reader()
+                out[label].extend({**row, "profile": name} for row in rows)
+                out["sources"].append({"id": f"{label}:{name}", "status": "ok" if rows else "empty", "count": len(rows), "truncated": trunc, "limit": limit})
+            except (OSError, ValueError, sqlite3.Error):
+                out["sources"].append({"id": f"{label}:{name}", "status": "error", "message": "Native store could not be read safely", "truncated": False})
+        try:
+            out["channels"][name] = config_channels(path)
+        except (OSError, ValueError):
+            out["sources"].append({"id": f"channels:{name}", "status": "error", "message": "Native channel configuration could not be read safely"})
+    for label, reader in (("taskboard", lambda: taskboards(home, limit)), ("groups", lambda: groups(home, limit))):
+        try:
+            data, trunc = reader()
+            if label == "taskboard":
+                out["tasks"], out["boards"], out["taskLinks"] = data["tasks"], data["boards"], data["links"]
+                count = len(data["tasks"])
+            else:
+                out["groups"] = data; count = len(data)
+            out["sources"].append({"id": label, "status": "ok" if count else "empty", "count": count, "truncated": trunc, "limit": limit})
+        except (OSError, ValueError, sqlite3.Error):
+            out["sources"].append({"id": label, "status": "error", "message": "Native store could not be read safely"})
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        print(json.dumps({"error": "Native record could not be read safely"}))
+        sys.exit(1)

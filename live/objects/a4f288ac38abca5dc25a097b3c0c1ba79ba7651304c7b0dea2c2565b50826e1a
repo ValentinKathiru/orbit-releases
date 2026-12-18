@@ -1,0 +1,73 @@
+// Full pinned upstream runtime; this module never starts Hermes or installs anything.
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { makePiEnvironment } from "../scripts/runtime-environment.mjs";
+import { DATA_DIR, EXTERNAL_DIR } from "./config.mjs";
+
+export const hermesPin = Object.freeze(JSON.parse(readFileSync(join(EXTERNAL_DIR, "hermes", "pin.json"), "utf8")));
+export const defaultHermesRuntimeRoot = DATA_DIR;
+
+export function hermesRuntimePaths(runtimeRoot = defaultHermesRuntimeRoot) {
+  const root = join(resolve(runtimeRoot), "hermes");
+  const venv = join(root, "venv");
+  return { root, source: join(root, "source"), home: join(root, "home"), venv,
+    command: join(venv, process.platform === "win32" ? "Scripts" : "bin", process.platform === "win32" ? "python.exe" : "python"),
+    manifest: join(root, "runtime.json") };
+}
+
+export function hermesRuntimeEnvironment({ runtimeRoot = defaultHermesRuntimeRoot, sourceEnvironment = process.env } = {}) {
+  const paths = hermesRuntimePaths(runtimeRoot);
+  const { env } = makePiEnvironment(sourceEnvironment);
+  // Global profile/env overrides would escape the isolated home or alter the pinned import tree.
+  for (const key of Object.keys(env)) {
+    if (/^(?:HERMES_|PI_|UV_|PYTHONPATH$|PYTHONHOME$|VIRTUAL_ENV$|NEMO_)/.test(key)) delete env[key];
+  }
+  return { ...env, HERMES_HOME: paths.home, HERMES_REVISION: hermesPin.revision,
+    VIRTUAL_ENV: paths.venv, PYTHONUNBUFFERED: "1", PYTHONNOUSERSITE: "1",
+    PATH: `${dirname(paths.command)}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}` };
+}
+
+export function verifyHermesSource(source) {
+  if (!existsSync(join(source, ".git"))) return "Hermes source checkout is missing.";
+  const git = (...args) => spawnSync("git", ["-C", source, ...args], { encoding: "utf8", timeout: 10000 });
+  const head = git("rev-parse", "HEAD");
+  if (head.status !== 0 || head.stdout.trim() !== hermesPin.revision) return `Hermes source must be pinned to ${hermesPin.revision}.`;
+  const status = git("status", "--porcelain", "--untracked-files=normal");
+  if (status.status !== 0 || status.stdout.trim()) return "Hermes source has local changes; preserve them and restore the pinned checkout before launching.";
+  for (const [file, sha] of Object.entries(hermesPin.sha256)) {
+    try {
+      if (createHash("sha256").update(readFileSync(join(source, file))).digest("hex") !== sha) return `Hermes ${file} does not match the pinned source.`;
+    } catch { return `Hermes ${file} is missing.`; }
+  }
+  if (!existsSync(join(source, "tui_gateway", "entry.py"))) return "Hermes gateway entry is missing.";
+  return null;
+}
+
+// Synchronous for SessionManager.start; returned env is the complete sanitized spawn environment.
+// Do not merge process.env over it. Provider login belongs in the isolated HERMES_HOME.
+export function resolveHermesRuntime({ runtimeRoot = defaultHermesRuntimeRoot } = {}) {
+  const paths = hermesRuntimePaths(runtimeRoot);
+  const runtime = { available: false, command: paths.command, args: ["-m", hermesPin.entryModule],
+    cwd: paths.source, env: hermesRuntimeEnvironment({ runtimeRoot }), reason: null,
+    revision: hermesPin.revision, release: hermesPin.release, packageVersion: hermesPin.packageVersion,
+    home: paths.home, runtimeRoot: resolve(runtimeRoot) };
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(paths.manifest, "utf8")); }
+  catch { return { ...runtime, reason: "Agents are not installed yet. Install them from the Agents page." }; }
+  if (manifest.status !== "ready" || manifest.revision !== hermesPin.revision || manifest.packageVersion !== hermesPin.packageVersion
+      || manifest.lockSha256 !== hermesPin.sha256["uv.lock"] || !hermesPin.extras.every((extra) => manifest.extras?.includes(extra))) {
+    return { ...runtime, reason: "Agents need an update. Reinstall them from the Agents page." };
+  }
+  const python = manifest.python?.version;
+  if (!Array.isArray(python) || python[0] !== 3 || python[1] < 11 || python[1] >= 14) {
+    return { ...runtime, reason: "Agents need a newer Python. Reinstall them from the Agents page." };
+  }
+  const sourceError = verifyHermesSource(paths.source);
+  if (sourceError) return { ...runtime, reason: sourceError };
+  try { accessSync(paths.command, constants.X_OK); }
+  catch { return { ...runtime, reason: "Part of the agent install is missing. Reinstall it from the Agents page." }; }
+  if (!existsSync(paths.home)) return { ...runtime, reason: "Part of the agent install is missing. Reinstall it from the Agents page." };
+  return { ...runtime, available: true, python: manifest.python, dependencyPolicy: hermesPin.optionalDependencyPolicy };
+}

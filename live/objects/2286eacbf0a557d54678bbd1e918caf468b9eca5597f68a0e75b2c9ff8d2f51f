@@ -1,0 +1,28 @@
+// Measured efficiency mechanisms for interactive Orbit threads.
+//
+// The benchmark runner enables SoL-Pi through a per-run sol-pi.json in its private agent dir. Orbit threads
+// share an agent dir (or use ~/.pi/agent), so writing that file would silently change every other session.
+// Instead the workbench decides per thread, from the measured per-model registry, and passes the decision in
+// ORBIT_EFFICIENCY (comma-separated: observationPack, actionFusion). Nothing is read from global config.
+//   observationPack — replaces large tool results that would be re-sent every turn with a placeholder plus
+//                     an `obs_recall` tool; the stored session keeps the full result.
+//   actionFusion    — lets edit/write carry a `then_run` command, saving the verify round-trip.
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_CONFIG } from "../../external/SoL-Pi-runtime/src/sol-pi/config.ts";
+import { registerConfiguredFeatures } from "../../external/SoL-Pi-runtime/src/sol-pi/index.ts";
+
+const flags = new Set((process.env.ORBIT_EFFICIENCY ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+
+export default function orbitEfficiency(pi: ExtensionAPI): void {
+  if (!flags.has("observationPack") && !flags.has("actionFusion")) return;
+  let initialized = false;
+  pi.on("session_start", () => {
+    if (initialized) return;
+    initialized = true;
+    registerConfiguredFeatures(pi, {
+      ...DEFAULT_CONFIG,
+      observationPack: flags.has("observationPack"),
+      actionFusion: flags.has("actionFusion"),
+    });
+  });
+}

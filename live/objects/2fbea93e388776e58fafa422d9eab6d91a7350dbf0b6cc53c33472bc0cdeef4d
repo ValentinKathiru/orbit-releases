@@ -1,0 +1,71 @@
+// Sticky, cost-ranked OpenRouter routing.
+//
+// The workbench ranks every OpenRouter host for each model by what a call actually costs *you* (your measured
+// mix of fresh input, cached input, and output) and writes the ranking to PI_PROVIDER_ROUTER. This extension:
+//   1. pins each session to one host the first time it calls a model (stored as a `provider-pin` entry in the
+//      session file, so it survives resume) — prompt caches are per host, so hopping hosts re-bills the whole
+//      context at full price;
+//   2. sends that host first with the ranked runners-up as fallbacks, so an outage degrades instead of failing;
+//   3. honours an explicit switch the user approved in the dashboard (router.sessions[file][model]);
+//   4. caps the requested output length, because Pi asks for the model's maximum (e.g. 384k) and OpenRouter
+//      silently drops cheaper hosts whose output limit is lower.
+import { readFileSync, statSync } from "node:fs";
+
+type Router = {
+  maxOutputTokens?: number;
+  models?: Record<string, { order?: string[] }>;
+  sessions?: Record<string, Record<string, string>>;
+};
+
+const routerPath = process.env.PI_PROVIDER_ROUTER;
+let cached: { mtime: number; data: Router | null } = { mtime: -1, data: null };
+
+function loadRouter(): Router | null {
+  if (!routerPath) return null;
+  try {
+    const mtime = statSync(routerPath).mtimeMs;
+    if (mtime !== cached.mtime) cached = { mtime, data: JSON.parse(readFileSync(routerPath, "utf8")) };
+  } catch {
+    cached = { mtime: -1, data: null };
+  }
+  return cached.data;
+}
+
+export default function (pi: any) {
+  pi.on("before_provider_request", (event: any, ctx: any) => {
+    const payload = event.payload;
+    if (!payload || typeof payload !== "object" || ctx.model?.provider !== "openrouter") return;
+    const router = loadRouter();
+    if (!router) return;
+    const next: any = { ...payload };
+    let changed = false;
+
+    const cap = router.maxOutputTokens ?? 65536;
+    for (const field of ["max_tokens", "max_completion_tokens"]) {
+      if (typeof next[field] === "number" && next[field] > cap) { next[field] = cap; changed = true; }
+    }
+
+    const modelId: string = ctx.model.id;
+    const order = router.models?.[modelId]?.order ?? [];
+    if (order.length) {
+      const entries: any[] = ctx.sessionManager?.getEntries?.() ?? [];
+      let pin: string | undefined;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const e = entries[i];
+        if (e.type === "custom" && e.customType === "provider-pin" && e.data?.model === modelId) { pin = e.data.host; break; }
+      }
+      const file: string | undefined = ctx.sessionManager?.getSessionFile?.();
+      const approved = file ? router.sessions?.[file]?.[modelId] : undefined;
+      if (approved && approved !== pin) {
+        pin = approved;
+        pi.appendEntry("provider-pin", { model: modelId, host: pin, at: Date.now(), reason: "switched" });
+      } else if (!pin) {
+        pin = order[0];
+        pi.appendEntry("provider-pin", { model: modelId, host: pin, at: Date.now(), reason: "cheapest" });
+      }
+      next.provider = { order: [pin, ...order.filter((h) => h !== pin)].slice(0, 4), allow_fallbacks: true };
+      changed = true;
+    }
+    return changed ? next : undefined;
+  });
+}

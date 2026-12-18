@@ -1,0 +1,76 @@
+// Read guard: makes read-scoping deterministic instead of probabilistic.
+//
+// The lab's largest source of token variance is the agent reading whole large files (then re-sending them
+// every later turn). Search tools only make scoped reads more likely. This guard acts on exactly one case:
+// a `read` with no offset/limit of a text file larger than GUARD_BYTES. It caps that read to roughly
+// SLICE_BYTES worth of lines and appends one line stating the file's real size and how to continue.
+// Scoped reads, small files, and images pass through untouched, so behaviour on normal work is unchanged.
+import { openSync, readSync, closeSync, statSync } from "node:fs";
+import { extname, isAbsolute, resolve } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export const GUARD_BYTES = 24 * 1024;
+export const SLICE_BYTES = 12 * 1024;
+const MIN_LINES = 80;
+const BINARY = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf"]);
+
+export function countLines(path: string, size: number): number {
+  const fd = openSync(path, "r");
+  const buffer = Buffer.allocUnsafe(1 << 16);
+  let lines = 0;
+  let last = 10;
+  try {
+    for (let read; (read = readSync(fd, buffer, 0, buffer.length, null)) > 0;) {
+      for (let i = 0; i < read; i += 1) if (buffer[i] === 10) lines += 1;
+      last = buffer[read - 1];
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return size > 0 && last !== 10 ? lines + 1 : lines;
+}
+
+// Returns the line limit to impose, or null when the read should pass through.
+export function guardFor(path: string, input: { offset?: number | null; limit?: number | null }) {
+  if (input.offset != null || input.limit != null) return null;
+  if (BINARY.has(extname(path).toLowerCase())) return null;
+  let size: number;
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return null;
+    size = stat.size;
+  } catch {
+    return null;
+  }
+  if (size <= GUARD_BYTES) return null;
+  const lines = countLines(path, size);
+  const limit = Math.max(MIN_LINES, Math.floor(SLICE_BYTES / Math.max(1, size / Math.max(1, lines))));
+  if (limit >= lines) return null;
+  return { limit, lines, size };
+}
+
+export default function readGuard(pi: ExtensionAPI): void {
+  const guarded = new Map<string, { limit: number; lines: number; size: number }>();
+
+  pi.on("tool_call", (event, ctx) => {
+    if (event.toolName !== "read") return;
+    const input = event.input as { path?: string; offset?: number | null; limit?: number | null };
+    if (typeof input.path !== "string") return;
+    const path = isAbsolute(input.path) ? input.path : resolve(ctx.cwd, input.path);
+    const guard = guardFor(path, input);
+    if (!guard) return;
+    input.limit = guard.limit;
+    guarded.set(event.toolCallId, guard);
+  });
+
+  pi.on("tool_result", (event) => {
+    const guard = guarded.get(event.toolCallId);
+    if (!guard) return;
+    guarded.delete(event.toolCallId);
+    if (event.isError) return;
+    const kib = Math.round(guard.size / 1024);
+    const note = `[read guard: file is ${guard.lines} lines / ${kib} KiB; showed lines 1-${guard.limit}. ` +
+      `Continue with offset=${guard.limit + 1}, use grep for specific content, or compute counts/aggregates with a script.]`;
+    return { content: [...event.content, { type: "text", text: note }] };
+  });
+}

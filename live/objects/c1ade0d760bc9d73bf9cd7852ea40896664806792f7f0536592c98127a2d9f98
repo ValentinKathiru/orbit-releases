@@ -1,0 +1,96 @@
+// Lab (developer) views.
+import { $, $$, ago, api, esc, fail, fmt, money, secs, short } from "./util.js";
+import { topbar } from "./router.js";
+import { renderTranscript } from "./thread-blocks.js";
+import { modal } from "./overlays.js";
+
+// ================= lab =================
+function LabView({ tab }) {
+  const tabs = [["overview", "Overview"], ["runs", "Runs"], ["models", "Models"], ["capabilities", "Capabilities"]];
+  topbar(`<div class="crumbs"><span class="title">Lab</span></div><span class="spacer"></span><span class="seg">${tabs.map(([k, l]) => `<button data-href="#/lab/${k}" class="${tab === k ? "on" : ""}">${l}</button>`).join("")}</span>`);
+  $("#view").innerHTML = '<div class="page"><div class="empty"><span class="spin"></span></div></div>';
+  Promise.all([api("/api/runs"), api("/api/registry"), api("/api/skills")]).then(([runs, registry, skills]) => {
+    const page = $("#view .page"); if (!page) return;
+    const benchmark = runs.filter((r) => r.kind !== "launch");
+    if (tab === "overview") page.innerHTML = labOverview(runs);
+    if (tab === "runs") page.innerHTML = labRuns(benchmark);
+    if (tab === "models") page.innerHTML = labModels(runs, registry);
+    if (tab === "capabilities") page.innerHTML = labCapabilities(skills);
+    $$("[data-run]", page).forEach((row) => (row.onclick = () => openRun(runs.find((r) => r.runId === row.dataset.run))));
+  }).catch(fail);
+  return {};
+}
+function labOverview(r) {
+  const verified = r.filter((x) => x.verificationPassed).length;
+  const avoided = r.reduce((s, x) => s + (x.tokensAvoided || 0), 0), packed = r.reduce((s, x) => s + (x.placeholders || 0), 0);
+  const cost = r.reduce((s, x) => s + (x.cost || 0), 0), cache = r.reduce((s, x) => s + (x.cacheRead || 0), 0);
+  return `<h1>Lab</h1><p class="sub">Token efficiency, run health, and what the measurements say about task shape.</p>
+    <div class="stats">
+      <div class="stat"><div class="k">Runs</div><div class="v">${fmt(r.length)}</div><div class="m">${new Set(r.map((x) => x.taskId)).size} distinct tasks</div></div>
+      <div class="stat"><div class="k">Verified</div><div class="v">${r.length ? Math.round((verified / r.length) * 100) : 0}%</div><div class="m">${verified} of ${r.length}</div></div>
+      <div class="stat"><div class="k">Tokens avoided</div><div class="v">${short(avoided)}</div><div class="m">${fmt(packed)} results packed</div></div>
+      <div class="stat"><div class="k">Cache reads</div><div class="v">${short(cache)}</div><div class="m">billed at a discount</div></div>
+      <div class="stat"><div class="k">Estimated cost</div><div class="v">${money(cost)}</div><div class="m">at catalog rates</div></div>
+    </div>
+    <div class="grid" style="grid-template-columns:1.4fr 1fr">
+      <div class="card flush"><div style="padding:14px 16px 4px"><h2>Recent runs</h2></div><div style="max-height:420px;overflow:auto"><table class="t"><thead><tr><th>Task</th><th>Model</th><th>Tokens</th><th>Result</th></tr></thead><tbody>
+        ${r.slice(0, 16).map((x) => `<tr class="click" data-run="${esc(x.runId)}"><td><code class="mono">${esc(x.taskId)}</code></td><td class="muted">${esc(x.model)}</td><td class="num">${fmt(x.tokens)}</td><td>${x.verificationPassed ? `<span class="pill ${x.quality === "excellent" ? "ok" : ""}">${esc(x.quality)}</span>` : '<span class="pill bad">fail</span>'}</td></tr>`).join("") || '<tr><td colspan="4" class="empty">No runs yet.</td></tr>'}
+      </tbody></table></div></div>
+      <div class="card"><h2>When efficiency-max pays off</h2><p class="muted" style="font-size:13px;margin:0 0 12px">It wins when large content is read and re-sent across turns, and costs extra on small or single-pass work.</p>
+        ${[["Multi-file / investigation", "−40…−85%", "ok"], ["Document synthesis", "−42%", "ok"], ["Frontend component edit", "−40%", "ok"], ["Single-pass extraction", "packing adds cost", "warn"], ["Trivial one-liner", "+29% overhead", "warn"]].map(([k, v, c]) => `<div class="row spread" style="padding:6px 0;border-bottom:1px solid var(--line)"><span style="font-size:13px">${k}</span><span class="pill ${c}">${v}</span></div>`).join("")}</div>
+    </div>`;
+}
+function labRuns(runs) {
+  return `<h1>Runs</h1><p class="sub">Every benchmark run with token, turn, and verification detail. Click a row for its diff.</p>
+    <div class="card flush"><div style="max-height:72vh;overflow:auto"><table class="t"><thead><tr><th>Task</th><th>Profile</th><th>Model</th><th>Tokens</th><th>In / out</th><th>Turns</th><th>Packed</th><th>Verify</th><th>Time</th><th>When</th></tr></thead><tbody>
+    ${runs.map((r) => `<tr class="click" data-run="${esc(r.runId)}"><td><code class="mono">${esc(r.taskId)}</code></td><td class="muted" title="${esc(r.profile)}">${esc(r.profile.length > 30 ? "…" + r.profile.slice(-28) : r.profile)}</td><td class="muted">${esc(r.model)}</td><td class="num">${fmt(r.tokens)}</td><td class="num muted">${short(r.input)} / ${short(r.output)}</td><td class="num">${fmt(r.turns)}</td><td class="num">${r.placeholders ? fmt(r.placeholders) : "—"}</td><td>${r.verificationPassed ? '<span class="pill ok">pass</span>' : '<span class="pill bad">fail</span>'}</td><td class="num muted">${secs(r.elapsedMs)}</td><td class="muted">${ago(r.startedAt)}</td></tr>`).join("")}
+    </tbody></table></div></div>`;
+}
+function labModels(runs, registry) {
+  const byProvider = {}, byTask = {};
+  for (const r of runs) { byProvider[r.provider] = (byProvider[r.provider] || 0) + r.tokens; byTask[r.taskId] = (byTask[r.taskId] || 0) + r.tokens; }
+  const colors = ["var(--accent)", "var(--ok)", "var(--warn)", "var(--bad)", "#a78bfa", "#22d3ee"];
+  const providers = Object.entries(byProvider).sort((a, b) => b[1] - a[1]);
+  const total = providers.reduce((s, [, v]) => s + v, 0) || 1;
+  const topTasks = Object.entries(byTask).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const maxTask = Math.max(1, ...topTasks.map((t) => t[1]));
+  const group = (f) => { const m = new Map(); for (const r of runs.filter(f)) { if (!m.has(r.taskId)) m.set(r.taskId, []); m.get(r.taskId).push(r.tokens); } return m; };
+  const eff = group((r) => r.profile.includes("efficiency-max")), base = group((r) => r.profile.includes("protocol") && !r.profile.includes("efficiency-max"));
+  const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+  const pairs = [...eff].filter(([t]) => base.has(t)).map(([t, v]) => ({ task: t, eff: avg(v), base: avg(base.get(t)) })).map((x) => ({ ...x, delta: x.eff / x.base - 1 })).sort((a, b) => a.delta - b.delta).slice(0, 8);
+  return `<h1>Models</h1><p class="sub">Measured per-model strategy and where the tokens went.</p>
+    <div class="grid cols-2" style="margin-bottom:14px">
+      <div class="card"><h2>Tokens by provider</h2><div class="bar" style="height:10px">${providers.map(([, v], i) => `<span style="width:${((v / total) * 100).toFixed(1)}%;background:${colors[i % colors.length]}"></span>`).join("")}</div>
+        ${providers.map(([k, v], i) => `<div class="brow"><div class="lbl"><span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${colors[i % colors.length]};margin-right:6px"></span>${esc(k)}</span><span class="num muted">${fmt(v)} · ${((v / total) * 100).toFixed(0)}%</span></div></div>`).join("")}</div>
+      <div class="card"><h2>Top tasks by tokens</h2>${topTasks.map(([t, v]) => `<div class="brow"><div class="lbl"><span class="ellipsis">${esc(t)}</span><span class="num muted">${fmt(v)}</span></div><div class="bar"><span style="width:${((v / maxTask) * 100).toFixed(1)}%;background:var(--accent)"></span></div></div>`).join("")}</div>
+    </div>
+    <div class="grid cols-2">
+      <div class="card"><h2>Efficiency-max vs baseline</h2>${pairs.map((r) => `<div class="row spread" style="padding:6px 0;border-bottom:1px solid var(--line);font-size:13px"><span class="ellipsis grow">${esc(r.task)}</span><span class="num muted">${fmt(Math.round(r.base))} → ${fmt(Math.round(r.eff))}</span><span class="pill ${r.delta < 0 ? "ok" : "warn"}">${r.delta >= 0 ? "+" : ""}${(r.delta * 100).toFixed(0)}%</span></div>`).join("") || '<p class="muted">Not enough paired runs.</p>'}</div>
+      <div class="card flush"><div style="padding:14px 16px 4px"><h2>Model registry</h2></div><table class="t"><thead><tr><th>Model</th><th>Strategy</th></tr></thead><tbody>
+        ${Object.entries(registry.models || {}).map(([id, i]) => `<tr><td><code class="mono">${esc(id)}</code><div class="muted" style="font-size:11.5px;white-space:normal;max-width:340px">${esc(i.evidence)}</div></td><td><span class="pill ${i.strategy === "effmax" ? "ok" : i.strategy === "unusable" ? "bad" : ""}">${esc(i.strategy)}</span></td></tr>`).join("")}
+      </tbody></table></div>
+    </div>`;
+}
+function labCapabilities(skills) {
+  return `<h1>Capabilities</h1><p class="sub">Skills load lazily: only the name and description sit in context, and the body loads when Orbit needs it. Type <code class="mono">/</code> in any composer to call one directly.</p>
+    <div class="grid cols-2">${skills.map((s) => `<div class="card"><div class="row spread"><code class="mono" style="color:var(--accent)">${esc(s.name)}</code><button class="copy" data-copy="/skill:${esc(s.name)} " data-label="Copy command">Copy command</button></div><div class="muted" style="font-size:13px;margin-top:6px">${esc(s.description)}</div></div>`).join("")}</div>
+    <div class="grid cols-2" style="margin-top:14px">
+      <div class="card"><h2>Safety model</h2><div class="kv" style="grid-template-columns:130px 1fr"><span class="k">Isolation</span><span>background tasks run in a worktree or copy</span><span class="k">Writes</span><span>external side effects require approval</span><span class="k">Web content</span><span>untrusted; injection is flagged</span><span class="k">Credentials</span><span>never logged</span><span class="k">Dashboard</span><span>localhost only; same-origin requests only</span></div></div>
+      <div class="card"><h2>Efficiency levers</h2><div class="kv" style="grid-template-columns:130px 1fr"><span class="k">Protocol</span><span>minimal execution prompt</span><span class="k">ObservationPack</span><span>packs re-sent large tool results</span><span class="k">Action Fusion</span><span>removes redundant turns</span><span class="k">Read scoping</span><span>search before read</span><span class="k">Routing</span><span>task-shape and tier aware</span></div></div>
+    </div>`;
+}
+async function openRun(run) {
+  if (!run) return;
+  modal({ title: run.taskId, wide: true, body: `<div class="kv" style="grid-template-columns:130px 1fr;margin-bottom:14px">
+      <span class="k">Run</span><code class="mono">${esc(run.runId)}</code><span class="k">Profile</span><span>${esc(run.profile)}</span>
+      <span class="k">Model</span><span>${esc(run.provider)} / ${esc(run.model)}</span><span class="k">Verification</span><span>${run.verificationPassed ? '<span class="pill ok">passed</span>' : '<span class="pill bad">failed</span>'} · quality ${esc(run.quality)}</span>
+      <span class="k">Tokens</span><span>${fmt(run.tokens)} — in ${fmt(run.input)} / out ${fmt(run.output)} / cache ${fmt(run.cacheRead)}</span>
+      <span class="k">Efficiency</span><span>${fmt(run.placeholders)} packed · ${fmt(run.tokensAvoided)} avoided · ${fmt(run.fusions)} fused</span></div>
+      <div id="run-extra"><span class="spin"></span></div>` });
+  const threadP = run.sessionFile ? api(`/api/thread?file=${encodeURIComponent(run.sessionFile)}`).catch(() => null) : Promise.resolve(null);
+  const th = await threadP;
+  const box = $("#run-extra");
+  if (box) box.innerHTML = th ? `<h2>Transcript</h2><div class="transcript" style="max-height:55vh;overflow:auto">${renderTranscript(th.messages, th.cwd)}</div>` : '<span class="muted">No transcript.</span>';
+}
+
+export { LabView };

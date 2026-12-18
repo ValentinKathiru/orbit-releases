@@ -1,0 +1,263 @@
+#!/usr/bin/env node
+// Coordinator — run a dependency-ordered plan of isolated subagents.
+//
+// The coordinator is deliberately thin: it schedules, isolates writers in git worktrees, gates on an
+// optional per-task verify command, and aggregates compact results. The intelligence stays in the plan
+// and in each subagent; orchestration is composition, not a second runtime.
+//
+// Dry-run is the default. Pass --execute to make model calls.
+//
+// Usage:
+//   coordinator.mjs run --plan PLAN.json [--execute] [--state-dir DIR] [--concurrency N] [--max-tokens N] [--json]
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const SUBAGENT = join(scriptDir, "subagent.mjs");
+const STATE = resolve(process.env.PI_HARNESS_ORCH_DIR ?? join(homedir(), ".pi-harness", "orchestrations"));
+
+function parse(args) {
+  const flags = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a.startsWith("--")) continue;
+    const key = a.slice(2);
+    if (i + 1 < args.length && !args[i + 1].startsWith("--")) flags[key] = args[++i];
+    else flags[key] = true;
+  }
+  return flags;
+}
+
+function usage(message) {
+  if (message) console.error(`coordinator: ${message}`);
+  console.error(`Usage: coordinator.mjs run --plan PLAN.json [--execute] [--state-dir DIR] [--concurrency N] [--max-tokens N] [--json]`);
+  process.exit(2);
+}
+
+function git(dir, args) {
+  return spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+}
+
+function validate(plan) {
+  if (!plan?.tasks?.length) throw new Error("plan has no tasks");
+  const ids = new Set();
+  for (const t of plan.tasks) {
+    if (!t.id || !t.prompt) throw new Error("every task needs id and prompt");
+    if (ids.has(t.id)) throw new Error(`duplicate task id: ${t.id}`);
+    ids.add(t.id);
+  }
+  for (const t of plan.tasks) {
+    for (const dep of t.dependsOn ?? []) if (!ids.has(dep)) throw new Error(`task '${t.id}' depends on unknown '${dep}'`);
+  }
+  // cycle detection
+  const visiting = new Set();
+  const visited = new Set();
+  const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+  const visit = (id) => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) throw new Error(`dependency cycle at '${id}'`);
+    visiting.add(id);
+    for (const dep of byId.get(id).dependsOn ?? []) visit(dep);
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const t of plan.tasks) visit(t.id);
+  return plan.tasks;
+}
+
+function waves(tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const depth = new Map();
+  const compute = (id) => {
+    if (depth.has(id)) return depth.get(id);
+    const deps = byId.get(id).dependsOn ?? [];
+    const d = deps.length ? Math.max(...deps.map(compute)) + 1 : 0;
+    depth.set(id, d);
+    return d;
+  };
+  const result = [];
+  for (const t of tasks) {
+    const d = compute(t.id);
+    (result[d] ??= []).push(t.id);
+  }
+  return result;
+}
+
+function runCommand(command, cwd, timeoutMs) {
+  const cmds = Array.isArray(command) ? command : [command];
+  return cmds.map((cmd) => {
+    const r = spawnSync("bash", ["-lc", cmd], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 });
+    return { command: cmd, exitCode: r.status, timedOut: r.signal === "SIGTERM", stderrTail: (r.stderr ?? "").split("\n").slice(-20).join("\n") };
+  });
+}
+
+function runSubagent(task, cwd, write, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    const args = [SUBAGENT, "run", "--prompt", task.prompt, "--cwd", cwd, "--label", task.id, "--json", "--timeout", String(timeoutMs)];
+    if (write) args.push("--write");
+    if (task.provider) args.push("--provider", task.provider);
+    if (task.model) args.push("--model", task.model);
+    if (task.thinking) args.push("--thinking", task.thinking);
+    if (task.tools) args.push("--tools", task.tools);
+    if (task.skills) args.push("--skills");
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("close", (code) => {
+      let parsed = null;
+      try { parsed = JSON.parse(out); } catch { /* keep raw */ }
+      resolvePromise({ code, result: parsed, raw: out, stderr: err });
+    });
+    child.on("error", (error) => resolvePromise({ code: null, result: null, raw: out, stderr: String(error) }));
+  });
+}
+
+async function executePlan(plan, opts) {
+  const tasks = validate(plan);
+  const orcId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 6)}`;
+  const orcDir = join(opts.stateDir, orcId);
+  mkdirSync(join(orcDir, "tasks"), { recursive: true });
+
+  const outcomes = new Map();
+  const active = new Map();
+  let spent = 0;
+
+  const depsOk = (t) => (t.dependsOn ?? []).every((d) => outcomes.get(d)?.status === "ok");
+  const depsFailed = (t) => (t.dependsOn ?? []).some((d) => outcomes.get(d) && outcomes.get(d).status !== "ok");
+
+  const runTask = async (task) => {
+    const taskDir = join(orcDir, "tasks", task.id);
+    mkdirSync(taskDir, { recursive: true });
+    const source = resolve(task.cwd ?? process.cwd());
+    const write = task.mode === "write";
+    const timeoutMs = (Number(task.timeout) > 0 ? Number(task.timeout) : 600) * 1000;
+    let cwd = source;
+    let worktree = null;
+
+    if (write) {
+      if (git(source, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
+        return { status: "failed", taskId: task.id, mode: "write", cwd: source, reason: `${source} is not a git repo; write tasks need an isolated worktree` };
+      }
+      worktree = join(orcDir, "worktrees", task.id);
+      mkdirSync(dirname(worktree), { recursive: true });
+      const head = git(source, ["rev-parse", "HEAD"]).stdout.trim();
+      const wt = git(source, ["worktree", "add", "--detach", worktree, head]);
+      if (wt.status !== 0) return { status: "failed", taskId: task.id, mode: "write", cwd: source, reason: `could not create worktree: ${wt.stderr.trim()}` };
+      cwd = worktree;
+    }
+
+    let outcome;
+    try {
+      const r = await runSubagent(task, cwd, write, timeoutMs);
+      const result = r.result ?? {};
+      const verify = task.verify ? runCommand(task.verify, cwd, timeoutMs) : [];
+      const verifyPassed = verify.every((v) => v.exitCode === 0 && !v.timedOut);
+      if (write) {
+        git(cwd, ["add", "-A"]);
+        const patch = git(cwd, ["diff", "--cached"]).stdout ?? "";
+        writeFileSync(join(taskDir, "patch.diff"), patch);
+      }
+      const tokens = result.usage?.totalTokens ?? 0;
+      spent += tokens;
+      const status = r.code === 0 && result.ok && (!task.verify || verifyPassed) ? "ok" : "failed";
+      outcome = {
+        status, taskId: task.id, mode: task.mode ?? "read", cwd: source, worktree,
+        answer: result.answer ?? "", tokens, turns: result.turns ?? 0, elapsedMs: result.elapsedMs ?? 0,
+        verify, verifyPassed: task.verify ? verifyPassed : null,
+        patchPath: write ? join(taskDir, "patch.diff") : null,
+        sessionDir: result.sessionDir, error: result.ok ? null : (r.stderr || "subagent did not complete"),
+      };
+    } catch (error) {
+      outcome = { status: "failed", taskId: task.id, mode: task.mode ?? "read", cwd: source, error: String(error) };
+    }
+    writeFileSync(join(taskDir, "result.json"), `${JSON.stringify(outcome, null, 2)}\n`);
+    outcomes.set(task.id, outcome);
+    return outcome;
+  };
+
+  const launch = (task) => {
+    if (opts.maxTokens && spent >= opts.maxTokens) {
+      outcomes.set(task.id, { status: "skipped", taskId: task.id, reason: `token budget ${opts.maxTokens} reached` });
+      return;
+    }
+    const p = runTask(task).finally(() => active.delete(task.id));
+    active.set(task.id, p);
+  };
+
+  while (outcomes.size < tasks.length) {
+    for (const task of tasks) {
+      if (active.has(task.id) || outcomes.has(task.id)) continue;
+      if (depsOk(task) && active.size < opts.concurrency) launch(task);
+    }
+    for (const task of tasks) {
+      if (active.has(task.id) || outcomes.has(task.id)) continue;
+      if (depsFailed(task)) outcomes.set(task.id, { status: "skipped", taskId: task.id, reason: "dependency failed" });
+    }
+    if (active.size === 0) break;
+    await Promise.race([...active.values()]);
+  }
+  // Any task still unresolved is unreachable (its dependency failed or was skipped).
+  for (const task of tasks) if (!outcomes.has(task.id)) outcomes.set(task.id, { status: "skipped", taskId: task.id, reason: "unresolved dependency" });
+
+  const ordered = tasks.map((t) => outcomes.get(t.id)).filter(Boolean);
+  const summary = {
+    orcId, goal: plan.goal ?? null, executedAt: new Date().toISOString(),
+    totals: {
+      tasks: tasks.length,
+      ok: ordered.filter((o) => o.status === "ok").length,
+      failed: ordered.filter((o) => o.status === "failed").length,
+      skipped: ordered.filter((o) => o.status === "skipped").length,
+      tokens: ordered.reduce((s, o) => s + (o.tokens ?? 0), 0),
+    },
+    tasks: ordered.map((o) => ({ id: o.taskId, status: o.status, mode: o.mode, tokens: o.tokens ?? 0, verifyPassed: o.verifyPassed, error: o.error })),
+    answers: Object.fromEntries(ordered.map((o) => [o.taskId, o.answer ?? ""])),
+  };
+  writeFileSync(join(orcDir, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  return { orcDir, summary };
+}
+
+function describe(plan, opts) {
+  const tasks = validate(plan);
+  const ws = waves(tasks);
+  return {
+    mode: "dry-run", modelRequest: false, goal: plan.goal ?? null,
+    concurrency: opts.concurrency, maxTokens: opts.maxTokens ?? null,
+    waves: ws, writeTasks: tasks.filter((t) => t.mode === "write").map((t) => t.id),
+    isolation: "write tasks get a detached git worktree; read tasks run in place",
+    tasks: tasks.map((t) => ({ id: t.id, mode: t.mode ?? "read", cwd: t.cwd ?? process.cwd(), dependsOn: t.dependsOn ?? [], verify: t.verify ?? null })),
+  };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] !== "run") usage(args[0] ? `unknown command '${args[0]}'` : null);
+  const flags = parse(args.slice(1));
+  if (!flags.plan) usage("--plan is required");
+  const plan = JSON.parse(readFileSync(resolve(flags.plan), "utf8"));
+  const opts = {
+    stateDir: resolve(flags["state-dir"] ?? STATE),
+    concurrency: Number(flags.concurrency) > 0 ? Number(flags.concurrency) : (Number(plan.concurrency) > 0 ? Number(plan.concurrency) : 3),
+    maxTokens: Number(flags["max-tokens"]) > 0 ? Number(flags["max-tokens"]) : (Number(plan.maxTokens) > 0 ? Number(plan.maxTokens) : null),
+  };
+  if (!flags.execute) {
+    console.log(JSON.stringify(describe(plan, opts), null, 2));
+    return 0;
+  }
+  const { orcDir, summary } = await executePlan(plan, opts);
+  writeFileSync(join(orcDir, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
+  if (flags.json) console.log(JSON.stringify({ orcDir, ...summary }, null, 2));
+  else {
+    console.log(`orchestration ${summary.orcId} (${summary.totals.ok} ok, ${summary.totals.failed} failed, ${summary.totals.skipped} skipped, ${summary.totals.tokens} tokens)`);
+    for (const t of summary.tasks) console.log(`  ${t.status === "ok" ? "✓" : t.status === "skipped" ? "–" : "✗"} ${t.id} [${t.mode}] ${t.tokens} tokens${t.verifyPassed === false ? " · VERIFY FAILED" : ""}${t.error ? ` · ${t.error}` : ""}`);
+    console.log(`  records: ${orcDir}`);
+  }
+  return summary.totals.failed === 0 ? 0 : 1;
+}
+
+main().then((code) => process.exit(code)).catch((error) => { console.error(`coordinator: ${error.message}`); process.exit(1); });

@@ -1,0 +1,66 @@
+// Orbit's log: one line per event in <data>/logs/orbit.log (rotated at 5 MB), mirrored to the console for warnings
+// and errors. Everything stays on this computer. Never log prompts, replies, memory or file contents: messages
+// passed here should describe what happened, not carry user data.
+//
+// ORBIT_LOG_LEVEL=debug|info|warn|error (default info).
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { LOG_DIR } from "./config.mjs";
+
+const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
+const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_MESSAGE = 2000;
+
+export function createLogger({ dir = LOG_DIR, file = "orbit.log", level = process.env.ORBIT_LOG_LEVEL, console: out = console } = {}) {
+  const threshold = LEVELS[String(level ?? "").toLowerCase()] ?? LEVELS.info;
+  const path = join(dir, file);
+  let ready = false;
+  const write = (line) => {
+    try {
+      if (!ready) { mkdirSync(dir, { recursive: true }); ready = true; }
+      if (existsSync(path) && statSync(path).size > MAX_BYTES) renameSync(path, `${path}.1`);
+      appendFileSync(path, line + "\n");
+    } catch { /* logging must never break the caller */ }
+  };
+  const emit = (name, message, error) => {
+    if (LEVELS[name] < threshold) return;
+    let text = String(message ?? "").replace(/\s+/g, " ").slice(0, MAX_MESSAGE);
+    if (error) text += ` | ${String(error?.message ?? error).replace(/\s+/g, " ").slice(0, MAX_MESSAGE)}`;
+    write(`${new Date().toISOString()} ${name.toUpperCase().padEnd(5)} ${text}`);
+    if (name === "error" || name === "warn") out[name]?.(`[orbit] ${text}`);
+  };
+  return {
+    path,
+    debug: (message, error) => emit("debug", message, error),
+    info: (message, error) => emit("info", message, error),
+    warn: (message, error) => emit("warn", message, error),
+    error: (message, error) => emit("error", message, error),
+    // A crash file with what is needed to understand a failure: stack, versions, platform. No user data.
+    crash(error, origin = "uncaughtException") {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const report = { at: new Date().toISOString(), origin, message: String(error?.message ?? error), stack: String(error?.stack ?? ""),
+        node: process.version, platform: process.platform, arch: process.arch, uptimeSeconds: Math.round(process.uptime()) };
+      try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, `crash-${stamp}.json`), JSON.stringify(report, null, 2)); } catch { /* best effort */ }
+      emit("error", `crash (${origin})`, error);
+      return report;
+    },
+  };
+}
+
+export const log = createLogger();
+
+// An Error carrying an HTTP status (and optional code/action/data) for the server's error handler.
+export function httpError(status, message, fields = {}) {
+  return Object.assign(new Error(message), { status, ...fields });
+}
+
+// Record a crash before the process ends. The process still exits with code 1, exactly as it would without this.
+export function installCrashHandlers(logger = log) {
+  const fatal = (origin) => (error) => {
+    logger.crash(error, origin);
+    console.error(error);
+    process.exit(1);
+  };
+  process.on("uncaughtException", fatal("uncaughtException"));
+  process.on("unhandledRejection", fatal("unhandledRejection"));
+}

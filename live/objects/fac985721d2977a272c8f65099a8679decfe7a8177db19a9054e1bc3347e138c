@@ -1,0 +1,85 @@
+// Safety refusals: a provider's safety filter declines a request (Anthropic's stop_reason "refusal", which
+// CLIProxyAPI turns into a 400 "claude refusal (cyber)", or OpenAI's finish_reason "content_filter").
+// Pi records these as an errored reply and drops it from the next request's context. Orbit then does what
+// Claude Code does: it moves the thread to the previous model of the same family and carries on with the
+// turn, says so in the thread, and only stops (with the provider's explanation) when no such model exists.
+
+// Anthropic's own wording varies by filter and model ("Cyber safeguards flagged this message", "This request
+// triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy").
+const REFUSAL = /\brefusal\b|safeguards flagged|refused to complete the request|content_filter|stopped with: sensitive|violative|blocked under .{0,40}usage policy/i;
+
+// The refusal in an assistant reply, or null. A refused connection ("ECONNREFUSED") is not a refusal.
+import { blendedPrice, modelFacts } from "./model-catalog.mjs";
+export function refusalOf(message) {
+  if (!message || message.role !== "assistant") return null;
+  const text = String(message.errorMessage ?? "");
+  if (message.stopReason !== "refusal" && !(message.stopReason === "error" && REFUSAL.test(text))) return null;
+  const category = text.match(/refusal \((\w+)\)/i)?.[1] ?? text.match(/"category"\s*:\s*"(\w+)"/)?.[1]
+    ?? text.match(/\b(cyber|bio|chem|csam)\b[^.]{0,20}(?:safeguards|content)/i)?.[1] ?? null;
+  const explanation = text.match(/(?:\)\s*:|explanation"\s*:\s*")\s*([^"]+?)(?:"|$)/)?.[1]?.trim() ?? null;
+  return { category: category ? category.toLowerCase() : null, explanation, raw: text };
+}
+
+// A model id split into its line ("opus", or "gemini|-pro") and version ([5, 5]). Dates are ignored, and
+// words after the version stay part of the line, so gpt-5-mini falls back to gpt-4-mini, never to gpt-4.
+export function modelParts(id) {
+  const name = String(id ?? "").toLowerCase().replace(/^.*\//, "");
+  const m = name.match(/^(.*?[a-z])[-_.]?(\d{1,3}(?:[-_.]\d{1,3}(?!\d))*)(?![\d])(?:[-_.]\d{8})?(.*)$/);
+  if (!m) return null;
+  return { family: m[1].replace(/^claude[-_.]?/, "") + (m[3] ? `|${m[3]}` : ""), version: m[2].split(/[-_.]/).map(Number) };
+}
+const compare = (a, b) => { for (let i = 0; i < Math.max(a.length, b.length); i += 1) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; } return 0; };
+
+// The model to carry on with after a refusal: from the same provider, the newest model released before `current`
+// in the same price tier (as capable, by what it costs: 0.8x to 1.6x), so quality holds. This is decided from
+// model-catalog.mjs prices and release dates, the same way for every provider. Only for models the catalog
+// doesn't know does it fall back to reading versions from the ids (the newest older version of the same name).
+export function fallbackModel(current, models = []) {
+  const ids = models.map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean);
+  const facts = modelFacts(current);
+  if (facts?.created) {
+    const price = blendedPrice(facts); let pick = null;
+    for (const id of ids) {
+      if (id === current) continue;
+      const f = modelFacts(id); const p = blendedPrice(f);
+      if (!f?.created || f.created >= facts.created || !p || p < price * 0.8 || p > price * 1.6 || !f.tools) continue;
+      if (!pick || f.created > pick.created) pick = { id, created: f.created };
+    }
+    return pick?.id ?? null;
+  }
+  const now = modelParts(current);
+  if (!now) return null;
+  let best = null;
+  for (const id of ids) {
+    const p = modelParts(id);
+    if (!p || p.family !== now.family || compare(p.version, now.version) >= 0) continue;
+    if (!best || compare(p.version, best.p.version) > 0) best = { id, p };
+  }
+  return best?.id ?? null;
+}
+
+const AREA = { cyber: "security", bio: "biology", chem: "chemistry" };
+const filterName = (category) => (AREA[category] ? `safety filter for ${AREA[category]} topics` : "safety filter");
+
+// The thread notice when Orbit moves to the fallback model.
+export function fallbackNotice({ provider, from, to, category }) {
+  const who = /anthropic|claude/i.test(`${provider} ${from}`) ? "Anthropic's" : "The provider's";
+  return `${who} ${filterName(category)} stopped ${from} on this request, so Orbit moved this thread to ${to} and carried on, as Claude Code does. You can switch the model back at any time.`;
+}
+
+// The thread notice when Relay's worker is refused and the user's own model takes the turn.
+export function handoffNotice({ provider, worker, lead, category }) {
+  const who = /anthropic|claude/i.test(`${provider} ${worker}`) ? "Anthropic's" : "The provider's";
+  return `${who} ${filterName(category)} stopped ${worker} on this request, so ${lead} is taking this turn.`;
+}
+
+// The thread notice when there is nothing to fall back to.
+export function stopNotice({ provider, model, category, explanation }) {
+  const who = /anthropic|claude/i.test(`${provider} ${model}`) ? "Anthropic's" : "The provider's";
+  const why = explanation ? ` It said: "${explanation.replace(/\s*https?:\S+/g, "").trim()}"` : "";
+  const link = category === "cyber" ? " Security teams can apply for Anthropic's Cyber Verification Program: https://support.claude.com/en/articles/14604842-cyber-verification-program" : "";
+  return `${who} ${filterName(category)} stopped ${model} on this request, and this provider has no other model in that family to try.${why} Try rewording the request or picking another model.${link}`;
+}
+
+// What the turn continues with on the fallback model. The refused reply is already left out of context.
+export const CONTINUE_PROMPT = "Your previous attempt at this turn did not go through. Carry on with my request above.";

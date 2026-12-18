@@ -1,0 +1,252 @@
+// Read-only Agents workspace over native Hermes records and Orbit-owned live sessions.
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { redactSecrets } from "./hermes-gateway.mjs";
+import { hermesPin } from "./hermes-runtime.mjs";
+
+const readerPath = join(dirname(fileURLToPath(import.meta.url)), "hermes-agents-reader.py");
+const ACTIVE = new Set(["working", "running", "queued", "ready", "idle", "waiting", "waiting_for_input"]);
+const finite = value => Number.isFinite(Number(value)) && value != null ? Number(value) : null;
+const timestamp = value => { if (value == null || value === "") return null; const n = finite(value); if (n == null) return typeof value === "string" && value ? value : null; const d = new Date(n < 100_000_000_000 ? n * 1000 : n); return Number.isFinite(d.getTime()) ? d.toISOString() : null; };
+const ownerId = profile => profile ? `hermes-profile:${encodeURIComponent(profile)}` : null;
+const runId = (type, profile, id) => `r:${Buffer.from(JSON.stringify([type, profile ?? null, String(id)])).toString("base64url")}`;
+const conversationFile = (profile, id) => profile && profile !== "default" ? `hermes:${encodeURIComponent(profile)}:${id}` : `hermes:${id}`;
+const conversationHref = file => file ? `#/t/${encodeURIComponent(file)}` : null;
+
+// Free-form native labels/results can contain pasted credentials. Configuration values and
+// tool arguments are excluded entirely; this masks common secret forms in bounded display text.
+export function agentsText(value, max = 1000) {
+  if (value == null) return "";
+  return String(value).replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/((?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|client[_ -]?secret|authorization)\s*[=:]\s*)["']?[^\s,"';}]+/gi, "$1[redacted]")
+    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g, "$1[redacted]@").slice(0, max);
+}
+const provenance = (kind, method) => ({ kind, method });
+const source = (id, status, message = null, extra = {}) => ({ id, label: id, status, message, truncated: false, ...extra });
+
+export async function readHermesAgentsNative(runtime, request) {
+  if (!runtime.available) throw new Error(runtime.reason ?? "Hermes runtime is unavailable");
+  return new Promise((resolve, reject) => {
+    const child = spawn(runtime.command, ["-I", readerPath], { cwd: runtime.cwd,
+      env: { ...runtime.env, PYTHONDONTWRITEBYTECODE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+    let output = "", settled = false;
+    const finish = (error, data) => { if (settled) return; settled = true; clearTimeout(timer); if (error) reject(error); else resolve(data); };
+    const timer = setTimeout(() => { child.kill("SIGTERM"); finish(new Error("Native Agents read exceeded its time limit")); }, 10000);
+    child.stdout.on("data", chunk => { output += chunk; if (Buffer.byteLength(output) > 8_000_000) { child.kill("SIGTERM"); finish(new Error("Native Agents read exceeded its size limit")); } });
+    child.stderr.on("data", () => {}); // Never expose native configuration/path diagnostics.
+    child.on("error", () => finish(new Error("Native Agents reader could not start")));
+    child.on("close", code => { try { const data = JSON.parse(output); finish(code === 0 && !data.error ? null : new Error("Native record could not be read safely"), data); } catch { finish(new Error("Native Agents reader returned an invalid record")); } });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({ home: runtime.home, ...request }));
+  });
+}
+
+// Keep native identities/parents and surface malformed graph references. Never fabricate nodes.
+export function agentsHierarchy(items, limit = 500) {
+  const nodes = [], byId = new Map(), warnings = [];
+  for (const item of items.slice(0, limit)) {
+    const id = String(item.id ?? item.subagent_id ?? "");
+    if (!id || byId.has(id)) { warnings.push("Duplicate or missing native agent identity omitted"); continue; }
+    const nativeParentId = item.parentId ?? item.parent_id ?? null;
+    const node = { id, parentId: nativeParentId == null || nativeParentId === "" ? null : String(nativeParentId),
+      nativeParentId: nativeParentId == null ? null : String(nativeParentId), title: agentsText(item.goal ?? item.title ?? id, 240),
+      status: agentsText(item.status ?? "unknown", 40), model: agentsText(item.model, 160) || null,
+      startedAt: timestamp(item.startedAt ?? item.started_at), updatedAt: timestamp(item.updatedAt ?? item.updated_at),
+      toolCount: finite(item.toolCount ?? item.tool_count), nativeSessionId: item.sessionId ?? item.session_id ?? null,
+      delegationId: item.delegationId ?? item.delegation_id ?? null,
+      provenance: provenance("native-subagent", "subagent.list / spawn-tree snapshot"), relationshipIssue: null };
+    nodes.push(node); byId.set(id, node);
+  }
+  for (const node of nodes) {
+    if (node.parentId && !byId.has(node.parentId)) { node.relationshipIssue = "orphan"; node.parentId = null; }
+    const seen = new Set([node.id]); let parent = node.parentId;
+    while (parent && byId.has(parent)) {
+      if (seen.has(parent)) { node.relationshipIssue = "cycle"; node.parentId = null; break; }
+      seen.add(parent); parent = byId.get(parent).parentId;
+    }
+  }
+  return { nodes, edges: nodes.filter(node => node.parentId).map(node => ({ parentId: node.parentId, childId: node.id, kind: "native-parent" })),
+    warnings, truncated: items.length > limit };
+}
+
+function savedRun(row) {
+  const status = row.ended_at ? row.end_reason === "error" ? "failed" : row.end_reason === "interrupted" ? "interrupted" : "ended" : "saved";
+  return { id: runId("session", row.profile, row.id), type: "session", engine: "hermes", nativeId: String(row.id),
+    title: agentsText(row.title || `${row.source || "Hermes"} session`, 240), status, recordStatus: "saved",
+    ownerId: ownerId(row.profile), profile: row.profile, parentId: row.parent_session_id ? runId("session", row.profile, row.parent_session_id) : null,
+    nativeParentId: row.parent_session_id ?? null, relationshipIssue: null,
+    conversationHref: conversationHref(conversationFile(row.profile, row.id)), startedAt: timestamp(row.started_at), updatedAt: timestamp(row.last_activity_at ?? row.ended_at ?? row.started_at),
+    messageCount: finite(row.message_count), toolCount: finite(row.tool_call_count), model: agentsText(row.model, 160) || null,
+    source: row.source ?? null, provenance: provenance("saved-native-session", "state.db sessions") };
+}
+
+function liveRun(row, owned) {
+  const profile = owned ? owned.profile || "default" : null, nativeId = row.session_key || row.id;
+  return { id: profile ? runId("session", profile, nativeId) : runId("live", null, row.id), type: "session", engine: "hermes", nativeId,
+    nativeLiveId: row.id, orbitId: owned?.id ?? null, title: agentsText(owned?.title || row.title || "Hermes session", 240),
+    status: agentsText(owned?.status ?? row.status ?? "unknown", 40), recordStatus: "active", ownerId: ownerId(profile), profile, parentId: null,
+    conversationHref: owned ? `#/l/${encodeURIComponent(owned.id)}` : null, startedAt: timestamp(row.started_at), updatedAt: timestamp(row.last_active),
+    messageCount: finite(row.message_count), toolCount: null, model: agentsText(row.model, 160) || null,
+    provenance: provenance("live-native-session", "session.active_list") };
+}
+
+function activityFromMessages(messages) {
+  const out = [];
+  for (const message of messages) {
+    if (!["user", "assistant", "tool"].includes(message.role)) continue;
+    const id = `message:${message.id}`;
+    let calls; try { calls = typeof message.tool_calls === "string" ? JSON.parse(message.tool_calls) : message.tool_calls; } catch {}
+    for (const call of Array.isArray(calls) ? calls : []) out.push({ id: `${id}:call:${call.id ?? out.length}`, at: timestamp(message.timestamp), kind: "tool", name: agentsText(call.function?.name ?? call.name, 80), text: "Tool call recorded by Hermes", status: "called" });
+    out.push({ id, at: timestamp(message.timestamp), kind: message.role === "tool" ? "tool" : "message", name: message.role === "tool" ? agentsText(message.tool_name, 80) : agentsText(message.role, 40),
+      text: agentsText(message.content, 2000), status: message.finish_reason ?? null });
+  }
+  return out;
+}
+
+function activityFromEvents(events) {
+  const out = [];
+  for (const entry of events) {
+    const event = entry.event ?? entry, p = event.payload ?? {}, type = event.type;
+    if (type === "tool_start" || type === "tool_end" || type === "tool.start" || type === "tool.complete") out.push({ id: `event:${event.seq ?? out.length}`, at: timestamp(event.at), kind: "tool", name: agentsText(event.name ?? p.name, 80), text: type === "tool_end" || type === "tool.complete" ? agentsText(event.text ?? p.result_text ?? p.summary) : "Tool call recorded by Hermes", status: type.endsWith("start") ? "called" : event.isError ? "failed" : "completed" });
+    else if (type === "message" && entry.message) out.push({ id: `event:${entry.seq ?? out.length}`, at: timestamp(entry.at), kind: "message", name: entry.message.role, text: agentsText((entry.message.parts ?? []).filter(part => part.kind === "text").map(part => part.text).join("\n"), 2000) });
+    else if (/^subagent\./.test(type ?? "")) out.push({ id: `event:${event.seq ?? out.length}`, at: timestamp(p.at ?? event.at), kind: "event", name: agentsText(type, 80), text: agentsText(p.text ?? p.goal ?? p.summary), status: p.status ?? null });
+  }
+  return out;
+}
+
+export class HermesAgentsWorkspace {
+  constructor({ sessions, runtimeRoot, nativeReader = readHermesAgentsNative, limit = 100, cacheMs = 2000 } = {}) {
+    Object.assign(this, { sessions, runtimeRoot, nativeReader, limit: Math.min(500, Math.max(1, limit)), cacheMs });
+    this.snapshot = null; this.pending = null;
+  }
+  async read(method, params = {}) { return this.sessions.hermes.gateway.rpc(method, params, 10000); }
+  async overview({ force = false } = {}) {
+    if (!force && this.snapshot && Date.now() - this.snapshotTime < this.cacheMs) return this.snapshot;
+    if (this.pending) return this.pending;
+    this.pending = this.buildOverview();
+    try { const data = await this.pending; this.snapshot = data; this.snapshotTime = Date.now(); return data; }
+    finally { this.pending = null; }
+  }
+  async buildOverview() {
+    const sources = [], runtime = this.sessions.hermes.gateway.runtime(), owned = this.sessions.list();
+    const result = { schemaVersion: 1, generatedAt: new Date().toISOString(), engine: "hermes", revision: hermesPin.revision,
+      roster: [], runs: [], tasks: [], jobs: [], groups: [], processes: [], boards: [], sources, limits: { perProfile: this.limit, profiles: 64, detailNodes: 500, detailActivity: 200 } };
+    result.runs.push(...owned.filter(row => row.engine === "pi").map(row => ({ id: runId("pi", null, row.id), type: "session", engine: "pi", nativeId: row.id, orbitId: row.id,
+      title: agentsText(row.title || row.name || "Pi session", 240), status: row.status, recordStatus: ACTIVE.has(row.status) ? "active" : "saved", ownerId: null, profile: null, parentId: null,
+      conversationHref: `#/l/${encodeURIComponent(row.id)}`, startedAt: timestamp(row.startedAt), updatedAt: timestamp(row.lastActivity), messageCount: row.messageCount ?? null, toolCount: null, provenance: provenance("orbit-session", "Orbit session manager") })));
+    if (!runtime.available) { sources.push(source("hermes-runtime", "unavailable", agentsText(runtime.reason))); this.profileRows = []; return result; }
+    const reads = await Promise.allSettled([this.read("profiles.list", { include_sessions: false }), this.read("session.active_list", {})]);
+    const profiles = reads[0].status === "fulfilled" ? (reads[0].value.profiles ?? []).slice(0, 64) : [];
+    this.profileRows = profiles.map(row => ({ name: row.name, path: row.path }));
+    sources.push(reads[0].status === "fulfilled" ? source("profiles", profiles.length ? "ok" : "empty", null, { count: profiles.length, truncated: (reads[0].value.profiles?.length ?? 0) > 64, limit: 64 }) : source("profiles", "error", "Native profiles could not be read"));
+    let native = {};
+    try { native = await this.nativeReader(runtime, { profiles: this.profileRows, limit: this.limit }); sources.push(...(native.sources ?? []).map(row => source(row.id, row.status, row.message, { count: row.count, limit: row.limit, truncated: Boolean(row.truncated) }))); }
+    catch { sources.push(source("native-stores", "error", "Native saved records could not be read")); }
+    const saved = (native.sessions ?? []).map(savedRun), registered = this.sessions.hermes.savedThreads?.() ?? [];
+    for (const row of saved) if (!registered.some(thread => thread.storedSessionId === row.nativeId && (thread.profile || "default") === row.profile)) row.conversationHref = null;
+    const runMap = new Map(saved.map(row => [row.id, row]));
+    if (reads[1].status === "fulfilled") {
+      const rows = reads[1].value.sessions ?? [];
+      for (const row of rows.slice(0, this.limit)) {
+        const s = owned.find(item => item.engine === "hermes" && item.hermesSessionId === row.id);
+        const live = liveRun(row, s), prior = runMap.get(live.id);
+        runMap.set(live.id, { ...prior, ...live, parentId: prior?.parentId ?? null, nativeParentId: prior?.nativeParentId ?? null, toolCount: prior?.toolCount ?? null });
+      }
+      sources.push(source("live-sessions", rows.length ? "ok" : "empty", null, { count: Math.min(rows.length, this.limit), limit: this.limit, truncated: rows.length > this.limit }));
+    } else sources.push(source("live-sessions", "error", "Native live sessions could not be read"));
+    const savedGraph = agentsHierarchy([...runMap.values()], runMap.size);
+    for (const node of savedGraph.nodes) { const row = runMap.get(node.id); row.parentId = node.parentId; row.relationshipIssue = node.relationshipIssue; }
+    for (const tree of native.trees ?? []) runMap.set(runId("delegation", tree.profile, tree.key), { id: runId("delegation", tree.profile, tree.key), type: "delegation", engine: "hermes", nativeId: tree.key,
+      title: agentsText(tree.label || "Recorded delegation", 240), status: "recorded", recordStatus: "saved", ownerId: ownerId(tree.profile), profile: tree.profile,
+      parentId: tree.session_id && runMap.has(runId("session", tree.profile, tree.session_id)) ? runId("session", tree.profile, tree.session_id) : null,
+      conversationHref: tree.session_id ? runMap.get(runId("session", tree.profile, tree.session_id))?.conversationHref ?? null : null,
+      startedAt: timestamp(tree.started_at), updatedAt: timestamp(tree.finished_at), messageCount: null, toolCount: null, agentCount: tree.count,
+      provenance: provenance("saved-delegation", "spawn-trees snapshot") });
+    result.runs.push(...runMap.values());
+    const botMode = reads[0].status === "fulfilled" && reads[0].value.bot_mode_protocol === true;
+    result.roster = profiles.map(row => {
+      const meta = row.ui_meta?.["hermes-bots"] ?? {}, active = result.runs.filter(run => run.profile === row.name && run.type === "session" && run.recordStatus === "active");
+      const channels = native.channels?.[row.name] ?? [];
+      return { id: ownerId(row.name), kind: botMode && row.role !== "setup" ? "bot" : "profile", engine: "hermes", profile: row.name, name: agentsText(meta.title || row.display_name || row.name, 120),
+        description: agentsText(meta.description || row.description, 500), status: active.some(run => ["working", "running"].includes(run.status)) ? "working" : active.length ? "ready" : "configured",
+        model: agentsText(row.model, 160) || null, provider: agentsText(row.provider, 100) || null,
+        groups: (Array.isArray(meta.groups) ? meta.groups : meta.group ? [meta.group] : []).map(item => agentsText(item, 120)).slice(0, 30),
+        sectionName: agentsText(meta.sectionName, 120) || null, configuredChannels: channels, connectionStatus: channels.length ? "configured" : "unconfigured",
+        gatewayRunning: null, activeRunCount: active.length, provenance: provenance("native-profile", "profiles.list(include_sessions:false)") };
+    });
+    result.jobs = (native.jobs ?? []).map(row => ({ id: runId("job", row.profile, row.job_id || row.id), type: "job", title: agentsText(row.name || "Scheduled job", 240), engine: "hermes", profile: row.profile, ownerId: ownerId(row.profile),
+      status: row.state || (row.enabled === false ? "disabled" : "scheduled"), enabled: row.enabled, schedule: agentsText(row.schedule?.display || row.schedule?.expr || row.schedule?.kind || row.schedule?.type, 160),
+      nextRunAt: timestamp(row.next_run_at), lastRunAt: timestamp(row.last_run_at), lastStatus: agentsText(row.last_status, 60) || null, running: null, conversationHref: null, provenance: provenance("native-cron-job", "cron/jobs.json") }));
+    result.tasks = (native.tasks ?? []).map(row => ({ id: runId("task", row.board, row.id), type: "task", nativeId: row.id, board: row.board, title: agentsText(row.title, 240), engine: "hermes", status: row.status,
+      profile: row.assignee ?? null, ownerId: result.roster.some(bot => bot.profile === row.assignee) ? ownerId(row.assignee) : null, priority: finite(row.priority), startedAt: timestamp(row.started_at), updatedAt: timestamp(row.completed_at ?? row.started_at ?? row.created_at),
+      nativeRunId: row.current_run_id, workflowTemplateId: row.workflow_template_id, currentStep: row.current_step_key, conversationHref: null, provenance: provenance("native-kanban-task", "kanban.db tasks") }));
+    result.boards = native.boards ?? [];
+    result.groups = (native.groups ?? []).map(row => ({ id: runId("group", null, row.room_id), nativeId: row.room_id, type: "group", title: agentsText(row.name, 240), engine: "hermes", status: row.disbanded_at ? "disbanded" : "recorded", running: null,
+      members: row.members.map(member => ({ id: agentsText(member.member_id, 120), name: agentsText(member.display_name || member.handle || member.profile, 120), profile: member.profile ?? null,
+        ownerId: result.roster.some(bot => bot.profile === member.profile) ? ownerId(member.profile) : null })),
+      updatedAt: timestamp(row.updated_at), conversationHref: null, provenance: provenance("native-hosted-room", "shared-state.db hosted_rooms") }));
+    return redactSecrets(result);
+  }
+  async detail(id) {
+    if (typeof id !== "string" || id.length > 4096) throw Object.assign(new Error("A valid Agents run id is required"), { status: 400 });
+    const overview = await this.overview(), run = overview.runs.find(row => row.id === id);
+    if (!run) throw Object.assign(new Error("Agents run not found"), { status: 404 });
+    const result = { schemaVersion: 1, generatedAt: new Date().toISOString(), run, nodes: [], edges: [], activity: [], tasks: [], sources: [], limits: { nodes: 500, activity: 200 }, relationshipWarnings: [] };
+    if (run.engine === "pi") {
+      const owned = this.sessions.pi.get(run.orbitId);
+      result.activity = activityFromEvents(owned?.events ?? []).slice(-200);
+      result.sources.push(source("pi-activity", result.activity.length ? "ok" : "empty", "Pi does not expose native Hermes delegation relationships")); return result;
+    }
+    const profile = this.profileRows?.find(row => row.name === run.profile), runtime = this.sessions.hermes.gateway.runtime();
+    if (!profile) { result.sources.push(source("native-detail", "unavailable", "The run's native profile is unavailable")); return result; }
+    if (run.type === "delegation") {
+      try {
+        const tree = await this.nativeReader(runtime, { profiles: [profile], action: "tree", key: run.nativeId, limit: 200 });
+        const graph = agentsHierarchy(Array.isArray(tree.subagents) ? tree.subagents : []);
+        result.nodes = graph.nodes.map(node => ({ ...node, conversationHref: node.nativeSessionId ? overview.runs.find(row => row.profile === run.profile && row.nativeId === node.nativeSessionId && row.type === "session")?.conversationHref ?? null : null }));
+        result.edges = graph.edges; result.relationshipWarnings = graph.warnings;
+        for (const item of (tree.subagents ?? []).slice(0, 500)) for (const entry of (item.stream ?? []).slice(-24)) result.activity.push({ id: `${item.id}:${result.activity.length}`, at: timestamp(entry.at), kind: ["tool", "thinking", "summary", "progress"].includes(entry.kind) ? entry.kind : "event", text: agentsText(entry.text), status: entry.isError ? "failed" : null, nodeId: item.id });
+        result.activity = result.activity.slice(-200); result.sources.push(source("saved-delegation", result.nodes.length ? "ok" : "empty", null, { truncated: graph.truncated, limit: 500, count: result.nodes.length }));
+      } catch { result.sources.push(source("saved-delegation", "error", "Native delegation snapshot could not be read")); }
+      return result;
+    }
+    try {
+      const saved = await this.nativeReader(runtime, { profiles: [profile], action: "session", nativeId: run.nativeId, limit: 200 });
+      result.activity = activityFromMessages(saved.messages ?? []);
+      result.sources.push(source("saved-activity", result.activity.length ? "ok" : "empty", null, { truncated: Boolean(saved.truncated), limit: 200, count: saved.messages?.length ?? 0 }));
+    } catch { result.sources.push(source("saved-activity", "error", "Native saved activity could not be read")); }
+    const s = run.orbitId ? this.sessions.hermes.get(run.orbitId) : null;
+    if (s && ACTIVE.has(run.status)) {
+      try { const native = await this.read("subagent.list", { session_id: run.nativeLiveId, ...(run.profile ? { profile: run.profile } : {}) }); const graph = agentsHierarchy(native.subagents ?? []); result.nodes = graph.nodes; result.edges = graph.edges; result.relationshipWarnings = graph.warnings; result.sources.push(source("live-subagents", graph.nodes.length ? "ok" : "empty", null, { truncated: graph.truncated, limit: 500, count: graph.nodes.length })); }
+      catch { result.sources.push(source("live-subagents", "error", "Native live subagents could not be read for this owned session")); }
+      // Durable rows are authoritative; append only buffer events newer than the saved rows.
+      const latest = Math.max(0, ...result.activity.map(entry => Date.parse(entry.at) || 0));
+      const liveActivity = activityFromEvents(s.events ?? []).filter(entry => !latest || (Date.parse(entry.at) || 0) > latest);
+      result.activity.push(...liveActivity);
+    }
+    const children = [], frontier = [run.id], seen = new Set(frontier), byParent = new Map();
+    for (const row of overview.runs) if (row.type === "session" && row.parentId) { const list = byParent.get(row.parentId) ?? []; list.push(row); byParent.set(row.parentId, list); }
+    let descendantTruncated = false;
+    for (let index = 0; index < frontier.length; index++) for (const row of byParent.get(frontier[index]) ?? []) {
+      if (seen.has(row.id)) continue;
+      if (children.length >= 499) { descendantTruncated = true; continue; }
+      seen.add(row.id); children.push(row); frontier.push(row.id);
+    }
+    const storedNodes = children.map(row => ({ id: row.id, parentId: row.parentId, nativeParentId: row.nativeParentId, title: row.title, status: row.status, model: row.model, startedAt: row.startedAt, updatedAt: row.updatedAt, toolCount: row.toolCount, conversationHref: row.conversationHref, provenance: row.provenance }));
+    if (storedNodes.length) {
+      result.nodes.unshift({ id: run.id, parentId: null, title: run.title, status: run.status, model: run.model, conversationHref: run.conversationHref, provenance: run.provenance });
+      result.edges.push(...storedNodes.map(node => ({ parentId: node.parentId, childId: node.id, kind: "native-session-parent" })));
+    }
+    result.nodes.push(...storedNodes);
+    if (result.nodes.length > 500) {
+      result.nodes = result.nodes.slice(0, 500); const ids = new Set(result.nodes.map(node => node.id));
+      result.edges = result.edges.filter(edge => ids.has(edge.parentId) && ids.has(edge.childId));
+      result.sources.push(source("detail-hierarchy", "ok", null, { truncated: true, limit: 500, count: result.nodes.length }));
+    }
+    if (descendantTruncated) result.sources.push(source("saved-descendants", "ok", null, { truncated: true, limit: 499, count: children.length }));
+    result.activity = result.activity.slice(-200);
+    return redactSecrets(result);
+  }
+}

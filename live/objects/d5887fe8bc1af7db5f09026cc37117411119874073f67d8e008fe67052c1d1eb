@@ -1,0 +1,122 @@
+// Private VPS transport and read-only service health. No tools or models are started here.
+import { spawn } from 'node:child_process';
+import { connect } from 'node:net';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { availableParallelism, freemem, totalmem } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { hermesPin } from './hermes-runtime.mjs';
+
+export const workerHostProtocol = 'orbit-worker-host';
+export const workerHostVersion = 1;
+const fail = (message, code = 'host_unavailable') => Object.assign(new Error(message), { code, status: 503 });
+
+export function validateSocketPath(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) !== path || Buffer.byteLength(path) > 100
+      || !/^\/[A-Za-z0-9_./-]+$/.test(path)) throw fail('The worker socket needs a short absolute path without spaces or traversal.', 'invalid_socket');
+  return path;
+}
+
+export function privateDirectory(path, { create = false, uid = process.getuid?.() } = {}) {
+  path = resolve(path);
+  for (let current = path; ; current = dirname(current)) {
+    if (existsSync(current) && lstatSync(current).isSymbolicLink()) throw fail('Worker host paths must not contain symlinks.', 'unsafe_path');
+    if (dirname(current) === current) break;
+  }
+  if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || (uid != null && stat.uid !== uid) || (stat.mode & 0o077)) {
+    throw fail('The worker host directory must be owned by this user with mode 0700.', 'unsafe_path');
+  }
+  return path;
+}
+
+const socketAlive = path => new Promise((accept, reject) => {
+  const socket = connect(path); let settled = false;
+  const finish = (error, alive) => { if (settled) return; settled = true; socket.destroy(); error ? reject(error) : accept(alive); };
+  socket.once('connect', () => finish(null, true));
+  socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? finish(null, false) : finish(error));
+  socket.setTimeout(500, () => finish(fail('The existing worker socket did not answer; preserve it and inspect its service.', 'socket_busy')));
+});
+
+// Never removes a symlink, ordinary file, another user's socket, or an active listener.
+export async function listenWorkerHost(server, path, { uid = process.getuid?.() } = {}) {
+  validateSocketPath(path); privateDirectory(dirname(path), { create: true, uid });
+  if (existsSync(path)) {
+    const before = lstatSync(path);
+    if (!before.isSocket() || before.uid !== uid || (before.mode & 0o077)) throw fail('Refusing to replace an unsafe worker socket.', 'unsafe_socket');
+    if (await socketAlive(path)) throw fail('A worker host is already listening on this socket.', 'socket_busy');
+    let current; try { current = lstatSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (current && (current.dev !== before.dev || current.ino !== before.ino || !current.isSocket() || current.uid !== uid)) throw fail('The worker socket changed during startup.', 'socket_busy');
+    if (current) unlinkSync(path);
+  }
+  await new Promise((accept, reject) => {
+    const error = reason => { server.off('listening', ready); reject(reason); };
+    const ready = () => { server.off('error', error); accept(); };
+    server.once('error', error); server.once('listening', ready); server.listen(path);
+  });
+  chmodSync(path, 0o600);
+  const owned = lstatSync(path);
+  if (!owned.isSocket() || owned.uid !== uid || (owned.mode & 0o077)) { server.close(); throw fail('Worker socket permissions could not be secured.', 'unsafe_socket'); }
+  const cleanup = () => { try { const current = lstatSync(path); if (current.isSocket() && current.dev === owned.dev && current.ino === owned.ino && current.uid === uid) unlinkSync(path); } catch {} };
+  server.once('close', cleanup);
+  return { path, close: cleanup };
+}
+
+export function runHealthCommand(command, args, { timeoutMs = 2000 } = {}) {
+  return new Promise(accept => {
+    let child, output = '', done = false;
+    const finish = ok => { if (done) return; done = true; clearTimeout(timer); accept({ ok, output }); };
+    const timer = setTimeout(() => { child?.kill('SIGTERM'); finish(false); }, timeoutMs);
+    try { child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch { finish(false); return; }
+    child.stdout.on('data', chunk => { output = (output + chunk).slice(-4096); });
+    child.stderr.on('data', () => {});
+    child.once('error', () => finish(false)); child.once('close', code => finish(code === 0));
+  });
+}
+
+export async function servicePersistence({ env = process.env, platform = process.platform, pid = process.pid, uid = process.getuid?.(), run = runHealthCommand } = {}) {
+  const configured = env.ORBIT_WORKER_HOST_PERSISTENT === '1';
+  const base = { configured, verified: false, manager: null, active: false, enabled: false, linger: false };
+  if (!configured || platform !== 'linux') return base;
+  const [service, user] = await Promise.all([
+    run('systemctl', ['--user', 'show', 'orbit-worker-host.service', '--property=ActiveState,UnitFileState,MainPID']),
+    run('loginctl', ['show-user', String(uid), '--property=Linger']),
+  ]);
+  const fields = Object.fromEntries(service.output.split('\n').map(line => line.split('=', 2)));
+  const active = service.ok && fields.ActiveState === 'active' && Number(fields.MainPID) === pid;
+  const enabled = service.ok && fields.UnitFileState === 'enabled';
+  const linger = user.ok && /^Linger=yes$/m.test(user.output);
+  return { configured, verified: Boolean(active && enabled && linger), manager: active ? 'systemd-user' : null, active, enabled, linger };
+}
+
+function readToolsReport(path) {
+  const missing = { status: 'unverified', scope: 'No browser, desktop, or model was started by this health check.',
+    browser: { dependenciesPresent: false, launchVerified: false }, desktop: { dependenciesPresent: false, launchVerified: false } };
+  if (!path) return missing;
+  try {
+    privateDirectory(dirname(path)); const stat = lstatSync(path);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > 16384) return missing;
+    const report = JSON.parse(readFileSync(path, 'utf8'));
+    return { ...missing, status: ['prerequisites-present', 'missing-prerequisites', 'unavailable'].includes(report.status) ? report.status : 'unverified',
+      checkedAt: typeof report.checkedAt === 'string' ? report.checkedAt.slice(0, 40) : null,
+      browser: { dependenciesPresent: report.browser?.dependenciesPresent === true, launchVerified: false },
+      desktop: { dependenciesPresent: report.desktop?.dependenciesPresent === true, launchVerified: false } };
+  } catch { return missing; }
+}
+
+export function createWorkerHostHealth({ runtimeRoot, projectRoot, hostId = process.env.ORBIT_WORKER_HOST_ID || 'local',
+  source = () => ({ hostId }), capabilities = () => ({}), env = process.env, platform = process.platform, persistence = servicePersistence } = {}) {
+  let cache = null, pending = null;
+  return async () => {
+    if (!cache || Date.now() - cache.at > 5000) {
+      pending ??= persistence({ env, platform }).then(value => { cache = { at: Date.now(), value }; }).finally(() => { pending = null; });
+      await pending;
+    }
+    const tools = readToolsReport(env.ORBIT_WORKER_HOST_TOOLS_REPORT || (env.ORBIT_WORKER_HOST_SOCKET ? join(dirname(env.ORBIT_WORKER_HOST_SOCKET), 'tools.json') : null));
+    return { protocol: workerHostProtocol, version: workerHostVersion, hostId, hermesRevision: hermesPin.revision,
+      platform, runtimeRoot: resolve(runtimeRoot), projectRoot: resolve(projectRoot), source: source(), persistence: cache.value,
+      capabilities: { ...capabilities(), alwaysOn: cache.value.verified, browser: tools.browser, desktop: tools.desktop }, tools,
+      resources: { cpus: availableParallelism(), memoryBytes: totalmem(), availableMemoryBytes: freemem() } };
+  };
+}

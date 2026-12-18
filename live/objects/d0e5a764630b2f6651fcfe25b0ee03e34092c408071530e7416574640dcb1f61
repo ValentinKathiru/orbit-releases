@@ -1,0 +1,84 @@
+import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
+
+export const HERMES_HOST_METHODS = Object.freeze(["terminal.read", "preview.read", "preview.act", "window.read", "tour"]);
+
+// One bounded, session-owned request path. The upstream runtime remains the agent loop; the broker
+// only waits for machine/UI facts or a fixed UI action from the window that owns that session.
+export class HermesHostBroker extends EventEmitter {
+  constructor({ timeoutMs = 8000 } = {}) {
+    super();
+    this.timeoutMs = timeoutMs;
+    this.pending = new Map();
+    this.closed = false;
+    this.handlers = Object.fromEntries(HERMES_HOST_METHODS.map(method => [method, (params, context = {}) => this.request(method, params, context)]));
+  }
+
+  request(method, params = {}, { requestId, signal } = {}) {
+    if (this.closed) return Promise.reject(new Error("Orbit host bridge is closed"));
+    if (!HERMES_HOST_METHODS.includes(method)) return Promise.reject(new Error("unsupported Orbit host method"));
+    if (typeof params.session_id !== "string" || !params.session_id) return Promise.reject(new Error("a host request must belong to a Hermes session"));
+    if (signal?.aborted) return Promise.resolve({ value: JSON.stringify({ success: false, error: "The upstream host request was cancelled." }) });
+    const id = requestId ?? "orbit-host-" + randomUUID();
+    const existing = this.pending.get(id);
+    if (existing) {
+      if (existing.request.method !== method || JSON.stringify(existing.request.params) !== JSON.stringify(params)) return Promise.reject(new Error("a host request id cannot be reused for a different action"));
+      return existing.promise;
+    }
+    const request = { id, method, params: structuredClone(params), nativeHost: true, title: "Orbit " + method,
+      message: "The agent requested this session's " + method + " bridge.", sensitive: false, at: Date.now() };
+    let resolveResult;
+    const promise = new Promise(resolve => { resolveResult = resolve; });
+    const timer = setTimeout(() => this.cancel(id, this.pending.get(id)?.clientId
+      ? "The owning window did not confirm this action. Its result is unknown; read the current page before retrying."
+      : "No owning Orbit window answered. Open the session and retry this host action."), this.timeoutMs);
+    const onAbort = () => this.cancel(id, "The upstream host request was cancelled.");
+    this.pending.set(id, { request, promise, resolve: resolveResult, timer, signal, onAbort });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.emit("request", request);
+    return promise;
+  }
+
+  snapshot(sessionId) {
+    return [...this.pending.values()].filter(entry => !sessionId || entry.request.params.session_id === sessionId).map(entry => structuredClone(entry.request));
+  }
+
+  claim(id, clientId) {
+    const entry = this.pending.get(id);
+    if (!entry) throw new Error("that host request is no longer pending");
+    if (typeof clientId !== "string" || !clientId || clientId.length > 160) throw new Error("a host claim needs a window client id");
+    if (entry.clientId) return { claimed: entry.clientId === clientId, execute: false };
+    entry.clientId = clientId;
+    return { claimed: true, execute: true };
+  }
+
+  answer(id, answer = {}) {
+    const entry = this.pending.get(id);
+    if (!entry) throw new Error("that host request is no longer pending");
+    if (entry.clientId && answer.clientId !== entry.clientId) throw new Error("only the window that claimed this host action may answer it");
+    if (answer.cancelled) { this.cancel(id, "The host request was dismissed."); return { ok: true }; }
+    const result = answer.result;
+    if (!result || typeof result.value !== "string") throw new Error("a host answer must contain JSON text under value");
+    let value;
+    try { value = JSON.parse(result.value); } catch { throw new Error("a host answer must contain valid JSON text"); }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("a host answer must describe an actual result or error");
+    this.pending.delete(id); clearTimeout(entry.timer); entry.signal?.removeEventListener("abort", entry.onAbort);
+    entry.resolve({ value: result.value });
+    this.emit("answered", { id, session_id: entry.request.params.session_id });
+    return { ok: true };
+  }
+
+  cancel(id, reason = "The upstream host request was cancelled.") {
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    this.pending.delete(id); clearTimeout(entry.timer); entry.signal?.removeEventListener("abort", entry.onAbort);
+    entry.resolve({ value: JSON.stringify({ success: false, error: reason }) });
+    this.emit("cancel", { id, reason, session_id: entry.request.params.session_id });
+    return true;
+  }
+
+  close() {
+    this.closed = true;
+    for (const id of [...this.pending.keys()]) this.cancel(id, "The Orbit host bridge disconnected.");
+  }
+}

@@ -1,0 +1,131 @@
+// Shared transcript handling for the dashboard: one message shape for saved session files, live RPC
+// events, and get_messages responses, so the page renders every source the same way.
+import { readFileSync, statSync } from "node:fs";
+import { stripBrief } from "./relay.mjs";
+
+const TEXT_LIMIT = 12000;
+
+function blockText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block?.type === "text").map((block) => block.text ?? "").join("\n");
+}
+
+function clip(text, limit = TEXT_LIMIT) {
+  const value = String(text ?? "");
+  return value.length > limit ? `${value.slice(0, limit)}\n… (${value.length - limit} more characters)` : value;
+}
+
+// Normalize any Pi AgentMessage into { role, parts, ... }. Returns null for messages the UI never shows.
+
+export function normalizeMessage(message) {
+  if (!message || !message.role || message.role === "system") return null;
+  const base = { role: message.role, timestamp: message.timestamp ?? null };
+
+  if (message.role === "toolResult") {
+    const images = Array.isArray(message.content) ? message.content.filter((b) => b?.type === "image") : [];
+    return { ...base, toolCallId: message.toolCallId, toolName: message.toolName, isError: Boolean(message.isError),
+      text: clip(blockText(message.content)), images: images.map((b) => ({ mimeType: b.mimeType, data: b.data })) };
+  }
+  if (message.role === "bashExecution") {
+    return { ...base, command: message.command, text: clip(message.output), exitCode: message.exitCode ?? null };
+  }
+  if (message.role === "compactionSummary" || message.role === "branchSummary") {
+    return { ...base, text: clip(message.summary, 4000), tokensBefore: message.tokensBefore ?? null };
+  }
+
+  const parts = [];
+  if (typeof message.content === "string") {
+    if (message.content) parts.push({ kind: "text", text: message.role === "user" ? stripBrief(message.content) : message.content });
+  } else if (Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block.type === "text" && block.text) parts.push({ kind: "text", text: message.role === "user" ? stripBrief(block.text) : block.text });
+      else if (block.type === "thinking" && (block.thinking || block.text)) parts.push({ kind: "thinking", text: block.thinking ?? block.text });
+      else if (block.type === "toolCall") parts.push({ kind: "tool", id: block.id, name: block.name, input: block.arguments ?? block.input ?? {} });
+      else if (block.type === "image") parts.push({ kind: "image", mimeType: block.mimeType, data: block.data });
+    }
+  }
+  if (message.role === "custom" && message.display === false) return null;
+  if (!parts.length && !message.errorMessage) return null;
+  return { ...base, parts, model: message.model ?? null, provider: message.provider ?? null,
+    usage: message.usage ?? null, stopReason: message.stopReason ?? null, errorMessage: message.errorMessage ?? null };
+}
+
+function readEntries(file) {
+  const entries = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try { entries.push(JSON.parse(line)); } catch { /* skip torn lines */ }
+  }
+  return entries;
+}
+
+// Walk the active branch (last entry back to the root) so abandoned branches do not interleave.
+function activeBranch(entries) {
+  const byId = new Map();
+  for (const entry of entries) if (entry.id) byId.set(entry.id, entry);
+  const last = [...entries].reverse().find((entry) => entry.id && entry.type !== "session");
+  const path = [];
+  const seen = new Set();
+  for (let entry = last; entry && !seen.has(entry.id); entry = entry.parentId ? byId.get(entry.parentId) : null) {
+    seen.add(entry.id);
+    path.push(entry);
+  }
+  return path.reverse();
+}
+
+const summaryCache = new Map();
+
+// Lightweight description of a session file, cached by mtime because some sessions are very large.
+export function summarizeSessionFile(file) {
+  let mtime = 0;
+  try { mtime = statSync(file).mtimeMs; } catch { return null; }
+  const cached = summaryCache.get(file);
+  if (cached && cached.mtime === mtime) return cached.value;
+
+  const entries = readEntries(file);
+  const header = entries[0];
+  if (header?.type !== "session" || !header.id) return null;
+  let name = null, model = null, provider = null, firstUser = null, lastUser = null, lastAssistant = null;
+  let messages = 0, tokens = 0, cost = 0;
+  for (const entry of entries) {
+    if (entry.type === "session_info") name = entry.name || null;
+    else if (entry.type === "model_change") { model = entry.modelId; provider = entry.provider; }
+    else if (entry.type === "message" && entry.message) {
+      const message = entry.message;
+      if (message.role === "user") {
+        const text = blockText(message.content).trim();
+        if (text) { firstUser ??= text; lastUser = text; }
+        messages += 1;
+      } else if (message.role === "assistant") {
+        messages += 1;
+        const text = blockText(message.content).trim();
+        if (text) lastAssistant = text;
+        tokens += message.usage?.totalTokens ?? 0;
+        cost += message.usage?.cost?.total ?? 0;
+      }
+    }
+  }
+  const value = {
+    id: header.id, file, cwd: header.cwd ?? null, timestamp: header.timestamp ?? null, mtime,
+    name, title: name || (firstUser ? firstUser.split("\n")[0].slice(0, 120) : "Untitled session"),
+    preview: (lastAssistant ?? lastUser ?? "").replace(/\s+/g, " ").slice(0, 200),
+    messages, tokens, cost, model, provider,
+  };
+  summaryCache.set(file, { mtime, value });
+  return value;
+}
+
+export function readTranscript(file) {
+  const entries = readEntries(file);
+  const messages = [];
+  for (const entry of activeBranch(entries)) {
+    if (entry.type === "message") {
+      const normalized = normalizeMessage(entry.message);
+      if (normalized) messages.push(normalized);
+    } else if (entry.type === "compaction") {
+      messages.push({ role: "compactionSummary", text: clip(entry.summary ?? "", 4000), tokensBefore: entry.tokensBefore ?? null });
+    }
+  }
+  return messages;
+}

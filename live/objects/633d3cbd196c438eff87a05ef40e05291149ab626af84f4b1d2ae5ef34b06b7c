@@ -1,0 +1,180 @@
+// Tool servers (MCP) Orbit installs for the user: a small gallery of known servers, each pinned to one version.
+//
+// A server is downloaded once, when it is added (or, for Orbit's two default servers, on first run), into its own
+// folder under ~/.orbit/mcp-servers/<id>/. From then on it starts from that folder with no network access needed:
+// Orbit never runs `npx -y` or `uvx`, which would fetch the newest release from the internet on every launch.
+// npm packages are installed with lifecycle scripts turned off. A packaged app can ship the default servers already
+// installed (ORBIT_BUNDLED_MCP_DIR); that folder is read first.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { BUNDLED_MCP_DIR, MCP_SERVERS_DIR, MEMORY_FILE } from "./config.mjs";
+
+const isWindows = process.platform === "win32";
+
+// Apps started from the Dock get a short PATH, so also look where uv, Homebrew and Node installers put things.
+const SEARCH_DIRS = [...(process.env.PATH ?? "").split(isWindows ? ";" : ":"),
+  join(homedir(), ".local", "bin"), join(homedir(), ".cargo", "bin"), "/opt/homebrew/bin", "/usr/local/bin"].filter(Boolean);
+export function findExecutable(cmd, dirs = SEARCH_DIRS) {
+  const names = isWindows ? [`${cmd}.exe`, `${cmd}.cmd`] : [cmd];
+  for (const dir of dirs) for (const name of names) if (existsSync(join(dir, name))) return join(dir, name);
+  return null;
+}
+
+// The gallery. `ask` lists what the person fills in when adding it: a folder (added as an argument), a secret
+// (an environment variable or a header) or plain text. `modes` are where it is on by default.
+// `kind`: npm or pypi (installed here), remote (a URL Orbit talks to over HTTP; nothing installed), native (a
+// server that ships inside Orbit and runs on Orbit's own Node; nothing installed).
+export const PRESETS = [
+  // Orbit Web (web-tools/web-server.mjs): Orbit's own search and page reader, plain Node, nothing to install.
+  { id: "web", name: "Web search and reading", blurb: "Search the web and read pages. Built into Orbit.", icon: "globe", kind: "native", entry: "web-tools/web-server.mjs", version: "1.1.0",
+    builtin: true, modes: { chat: true, code: true, agents: true } },
+  { id: "memory", name: "Memory", blurb: "Lets Orbit remember facts about you between chats.", icon: "brain", kind: "npm", pkg: "@modelcontextprotocol/server-memory", version: "2.2.3",
+    builtin: true, modes: { chat: true, code: false, agents: false }, env: () => ({ MEMORY_FILE_PATH: MEMORY_FILE }) },
+  { id: "fetch", name: "Read web pages", blurb: "Open a web page and read it as text.", icon: "link", kind: "pypi", pkg: "mcp-server-fetch", version: "2026.12.11", bin: "mcp-server-fetch",
+    modes: { chat: true, code: true, agents: true } },
+  { id: "files", name: "A folder of files", blurb: "Read and change files in one folder you pick.", icon: "folder", kind: "npm", pkg: "@modelcontextprotocol/server-filesystem", version: "2.4.3",
+    ask: [{ key: "folder", label: "Which folder?", type: "folder", arg: true }], modes: { chat: true, code: false, agents: true } },
+  { id: "browser", name: "Web browser", blurb: "Click around websites in a real browser window.", icon: "panel", kind: "npm", pkg: "@playwright/mcp", version: "0.0.87",
+    modes: { chat: true, code: true, agents: true } },
+  { id: "time", name: "Time and time zones", blurb: "The current time anywhere, and time zone math.", icon: "clock", kind: "pypi", pkg: "mcp-server-time", version: "2026.12.5", bin: "mcp-server-time",
+    modes: { chat: true, code: true, agents: true } },
+  { id: "github", name: "GitHub", blurb: "Issues, pull requests and code on GitHub.", icon: "branch", kind: "remote", url: "https://api.githubcopilot.com/mcp/",
+    ask: [{ key: "token", label: "GitHub token", type: "secret", header: "Authorization", prefix: "Bearer ", help: "Make one at github.com/settings/personal-access-tokens" }], modes: { chat: true, code: true, agents: true } },
+  { id: "notion", name: "Notion", blurb: "Search and edit your Notion pages.", icon: "file", kind: "npm", pkg: "@notionhq/notion-mcp-server", version: "2.6.2",
+    ask: [{ key: "token", label: "Notion integration token", type: "secret", env: "NOTION_TOKEN", help: "Make one at notion.so/my-integrations" }], modes: { chat: true, code: false, agents: true } },
+];
+export const presetById = (id) => PRESETS.find((p) => p.id === id) ?? null;
+
+const installDirs = (id) => [BUNDLED_MCP_DIR && join(BUNDLED_MCP_DIR, id), join(MCP_SERVERS_DIR, id)].filter(Boolean);
+const MANIFEST = "orbit-install.json";
+
+// How to start an installed server: { command, args, env } or null when it is not installed.
+const HERE = dirname(fileURLToPath(import.meta.url));
+export function installedLaunch(id) {
+  const native = PRESETS.find((p) => p.id === id && p.kind === "native");
+  if (native) return { command: process.execPath, args: [join(HERE, native.entry)], env: { ELECTRON_RUN_AS_NODE: "1" }, version: native.version };
+  for (const dir of installDirs(id)) {
+    let m;
+    try { m = JSON.parse(readFileSync(join(dir, MANIFEST), "utf8")); } catch { continue; }
+    const entry = resolve(dir, m.entry);
+    if (!existsSync(entry)) continue;
+    // Node scripts run with the Node that runs Orbit (inside Electron, as plain Node).
+    return m.runtime === "node"
+      ? { command: process.execPath, args: [entry], env: { ELECTRON_RUN_AS_NODE: "1" }, version: m.version }
+      : { command: entry, args: [], env: {}, version: m.version };
+  }
+  return null;
+}
+
+function run(command, args, { cwd, env, timeoutMs = 10 * 60_000 } = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, windowsHide: true, shell: isWindows && /\.(cmd|bat)$/i.test(command) });
+    let out = "";
+    const keep = (d) => { out = (out + d).slice(-4000); };
+    child.stdout.on("data", keep); child.stderr.on("data", keep);
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`${command} took too long`)); }, timeoutMs);
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    child.on("close", (code) => { clearTimeout(timer); code === 0 ? resolvePromise(out) : reject(new Error(out.trim().split("\n").slice(-3).join(" ") || `${command} failed (${code})`)); });
+  });
+}
+
+function npmBin(prefix, pkg) {
+  const pj = JSON.parse(readFileSync(join(prefix, "node_modules", ...pkg.split("/"), "package.json"), "utf8"));
+  const bin = typeof pj.bin === "string" ? pj.bin : Object.values(pj.bin ?? {})[0];
+  if (!bin) throw new Error(`${pkg} has no program to start`);
+  return join("node_modules", ...pkg.split("/"), bin);
+}
+
+// Install one gallery server (or reinstall a different version). Installs into a temporary folder and swaps it in,
+// so a failed download never breaks a working install.
+export async function installPreset(preset, { find = findExecutable } = {}) {
+  if (preset.kind === "remote") return null;
+  if (preset.kind === "native") return installedLaunch(preset.id);
+  const final = join(MCP_SERVERS_DIR, preset.id);
+  const tmp = `${final}.installing`;
+  rmSync(tmp, { recursive: true, force: true });
+  mkdirSync(tmp, { recursive: true });
+  try {
+    let manifest;
+    if (preset.kind === "npm") {
+      const npm = find("npm");
+      if (!npm) throw new Error("Node's npm is needed to add this tool. Install Node.js from nodejs.org, then try again.");
+      writeFileSync(join(tmp, "package.json"), JSON.stringify({ private: true }));
+      await run(npm, ["install", "--prefix", tmp, "--no-audit", "--no-fund", "--omit=dev", "--ignore-scripts", "--save-exact", `${preset.pkg}@${preset.version}`]);
+      manifest = { runtime: "node", entry: npmBin(tmp, preset.pkg) };
+    } else if (preset.kind === "pypi") {
+      const venv = join(tmp, ".venv");
+      const py = join(venv, isWindows ? "Scripts" : "bin", isWindows ? "python.exe" : "python");
+      const uv = find("uv");
+      if (uv) {
+        await run(uv, ["venv", "--quiet", venv]);
+        await run(uv, ["pip", "install", "--quiet", "--python", py, `${preset.pkg}==${preset.version}`]);
+      } else {
+        const python = find("python3") ?? find("python");
+        if (!python) throw new Error("Python 3 is needed to add this tool. Install it from python.org, then try again.");
+        await run(python, ["-m", "venv", venv]);
+        await run(py, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", `${preset.pkg}==${preset.version}`]);
+      }
+      manifest = { runtime: "exec", entry: join(".venv", isWindows ? "Scripts" : "bin", `${preset.bin}${isWindows ? ".exe" : ""}`) };
+    } else throw new Error(`unknown kind ${preset.kind}`);
+    writeFileSync(join(tmp, MANIFEST), JSON.stringify({ id: preset.id, pkg: preset.pkg, version: preset.version, installedAt: new Date().toISOString(), ...manifest }, null, 2));
+    rmSync(final, { recursive: true, force: true });
+    // A venv's scripts name the venv's absolute path, so a pypi venv must be built where it will live.
+    renameSync(tmp, final);
+    if (preset.kind === "pypi") await fixVenvPaths(final, tmp);
+    return installedLaunch(preset.id);
+  } catch (error) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+// Scripts in a moved venv still point at the old folder in their first line and in pyvenv.cfg; rewrite both.
+async function fixVenvPaths(dir, oldDir) {
+  const { readdirSync } = await import("node:fs");
+  const venv = join(dir, ".venv");
+  const binDir = join(venv, isWindows ? "Scripts" : "bin");
+  const swap = (file) => {
+    try {
+      const text = readFileSync(file, "latin1");
+      if (text.includes(oldDir)) writeFileSync(file, text.split(oldDir).join(dir), "latin1");
+    } catch { /* not a text file */ }
+  };
+  swap(join(venv, "pyvenv.cfg"));
+  if (!isWindows) for (const name of readdirSync(binDir)) swap(join(binDir, name));
+}
+
+export function uninstallPreset(id) { rmSync(join(MCP_SERVERS_DIR, id), { recursive: true, force: true }); }
+
+// The default servers (web search, memory) as MCP config entries, when installed. Not installed: left out, and
+// `missingDefaults()` says which ones first-run setup should install.
+export function defaultServers(launch = installedLaunch) {
+  const out = {};
+  for (const p of PRESETS.filter((x) => x.builtin)) {
+    const l = launch(p.id);
+    if (!l) continue;
+    if (p.id === "memory") { try { mkdirSync(dirname(MEMORY_FILE), { recursive: true }); } catch { /* the server reports it */ } }
+    out[p.id] = { command: l.command, args: l.args, env: { ...l.env, ...(p.env?.() ?? {}) } };
+  }
+  return out;
+}
+export const missingDefaults = (launch = installedLaunch) => PRESETS.filter((p) => p.builtin && !launch(p.id)).map((p) => p.id);
+
+// The mcp.json entry for a gallery server, given the person's answers (folder, token...).
+export function presetEntry(preset, answers = {}, launch = installedLaunch) {
+  const env = { ...(preset.env?.() ?? {}) }, headers = {}, args = [];
+  for (const q of preset.ask ?? []) {
+    const value = String(answers[q.key] ?? "").trim();
+    if (!value) throw Object.assign(new Error(`${q.label} is needed.`), { status: 400 });
+    if (q.arg) args.push(value);
+    if (q.env) env[q.env] = value;
+    if (q.header) headers[q.header] = `${q.prefix ?? ""}${value}`;
+  }
+  if (preset.kind === "remote") return { url: preset.url, ...(Object.keys(headers).length ? { headers } : {}), orbitPreset: preset.id };
+  const l = launch(preset.id);
+  if (!l) throw Object.assign(new Error(`${preset.name} is not installed yet.`), { status: 409 });
+  return { command: l.command, args: [...l.args, ...args], env: { ...l.env, ...env }, orbitPreset: preset.id };
+}

@@ -1,0 +1,61 @@
+// Context guard: keep a resumed session inside the target model's context window.
+//
+// Pi can compact when context grows during a session, but if the *stored* history already exceeds the
+// window, starting the session fails outright (the provider rejects the first request). This module
+// measures the stored history and, when it is too large for the chosen model, tells the caller how much
+// must be dropped so the session can start and then compact normally.
+import { existsSync, readFileSync, statSync } from "node:fs";
+
+// Rough token estimate for a JSONL session: ~4 chars/token on the serialized text. Deliberately a slight
+// over-estimate so we leave headroom rather than hit the provider limit exactly.
+export function estimateSessionTokens(file) {
+  if (!existsSync(file)) return 0;
+  let bytes = 0;
+  try { bytes = statSync(file).size; } catch { return 0; }
+  return Math.ceil(bytes / 4);
+}
+
+// Resolve a model id to its context window from Pi's model catalogue, if present.
+export function contextWindowFor(modelId, modelsStorePaths = []) {
+  if (!modelId) return null;
+  const bare = modelId.startsWith("openrouter/") ? modelId.slice("openrouter/".length) : modelId;
+  for (const path of modelsStorePaths) {
+    if (!existsSync(path)) continue;
+    try {
+      const store = JSON.parse(readFileSync(path, "utf8"));
+      const found = search(store, bare);
+      if (found) return { model: bare, window: found.contextWindow ?? null };
+    } catch { /* keep looking */ }
+  }
+  return null;
+}
+
+function search(node, id) {
+  if (Array.isArray(node)) {
+    for (const item of node) { const hit = search(item, id); if (hit) return hit; }
+    return null;
+  }
+  if (node && typeof node === "object") {
+    if (node.id === id && node.contextWindow) return node;
+    for (const value of Object.values(node)) { const hit = search(value, id); if (hit) return hit; }
+  }
+  return null;
+}
+
+// Decide whether a resume is safe, and what to do if not.
+//   safe:    history comfortably fits
+//   compact: history fits only if we leave little headroom (Pi should compact early)
+//   block:   history exceeds the window; starting will fail
+export function checkContextFit({ file, model, modelPaths = [], reserveRatio = 0.15 }) {
+  const tokens = estimateSessionTokens(file);
+  const resolved = contextWindowFor(model, modelPaths);
+  const window = resolved?.window ?? null;
+  if (!window) return { tokens, window: null, verdict: "unknown", headroom: null };
+  const reserve = Math.floor(window * reserveRatio);
+  const usable = window - reserve;
+  const headroom = usable - tokens;
+  let verdict = "safe";
+  if (tokens >= window) verdict = "block";
+  else if (tokens >= usable) verdict = "compact";
+  return { tokens, window, reserve, usable, headroom, verdict, model: resolved.model };
+}

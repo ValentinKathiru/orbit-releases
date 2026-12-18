@@ -1,0 +1,60 @@
+// Bash output guard: deterministic compaction of verbose command output.
+//
+// Test runs, builds, installs and deploys routinely print tens of KB the agent never needs, and that output is
+// then re-sent on every later turn. Asking the model to use `run-quiet` is followed only sometimes; this hook
+// makes it unconditional. When a bash result exceeds GUARD_BYTES, the full text is written to a log file and
+// the model receives the head, every failure-looking line, and the tail, plus the log path so it can read or
+// grep the rest. Results under GUARD_BYTES pass through untouched.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export const GUARD_BYTES = 8 * 1024;
+const HEAD = 10;
+const TAIL = 30;
+const MAX_FAILURES = 40;
+const CLIP = 300;
+const FAILURE = /error|fail|✗|✖|panic|exception|traceback|not ok|assert|denied|fatal|cannot|undefined|expected/i;
+
+const clip = (line: string) => (line.length > CLIP ? `${line.slice(0, CLIP)}…` : line);
+
+export function compact(text: string, logPath: string): string {
+  const lines = text.split("\n");
+  const head = lines.slice(0, HEAD);
+  const tailStart = Math.max(HEAD, lines.length - TAIL);
+  const tail = lines.slice(tailStart);
+  const seen = new Set<string>();
+  const failures: string[] = [];
+  let hidden = 0;
+  for (let i = HEAD; i < tailStart; i += 1) {
+    if (!FAILURE.test(lines[i])) continue;
+    const line = clip(lines[i].trim());
+    if (seen.has(line)) { hidden += 1; continue; }
+    seen.add(line);
+    if (failures.length < MAX_FAILURES) failures.push(`${i + 1}: ${line}`);
+    else hidden += 1;
+  }
+  const kib = Math.round(Buffer.byteLength(text, "utf8") / 1024);
+  return [
+    `[output guard: ${lines.length} lines / ${kib} KiB. Showing head, failure lines, tail. Full output: ${logPath} (read with offset or grep it)]`,
+    ...head.map(clip),
+    ...(failures.length ? [`--- failure lines (${failures.length}${hidden ? `, ${hidden} repeats/overflow hidden` : ""}) ---`, ...failures] : []),
+    `--- last ${tail.length} lines ---`,
+    ...tail.map(clip),
+  ].join("\n");
+}
+
+export default function bashGuard(pi: ExtensionAPI): void {
+  const dir = join(process.env.TMPDIR ?? tmpdir(), "orbit-logs");
+  pi.on("tool_result", (event) => {
+    if (event.toolName !== "bash") return;
+    const text = event.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n");
+    if (Buffer.byteLength(text, "utf8") <= GUARD_BYTES) return;
+    mkdirSync(dir, { recursive: true });
+    const logPath = join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${event.toolCallId.slice(-8)}.log`);
+    writeFileSync(logPath, text);
+    const images = event.content.filter((b) => b.type !== "text");
+    return { content: [{ type: "text", text: compact(text, logPath) }, ...images] };
+  });
+}

@@ -1,0 +1,58 @@
+---
+name: connectors
+description: "Google Calendar and Slack via scoped credentials: read, or send/create after explicit approval of the exact action. Only when a task needs calendar or chat data."
+license: MIT
+---
+
+# Connectors (calendar, messaging)
+
+External-service access is the **highest-trust** capability in the harness, because it touches real accounts.
+It is therefore **opt-in, read-first, and approval-gated**.
+
+## Principles
+
+1. **Off by default.** No connector is configured until the user sets credentials deliberately.
+2. **Scoped, least-privilege credentials.** A calendar reader does not get write scope; a chat reader does
+   not get send scope. Store tokens outside the repo, in the harness state directory.
+3. **Read before write, and never send without explicit approval.** Sending a message or creating an event
+   is an external side effect; it must be confirmed for the specific content.
+4. **No credential in prompts, logs, or transcripts.** The scripts read the token from an environment
+   variable or a file path; they never print it.
+
+## Status of each connector
+
+| Connector | Read | Write | Status |
+|---|---|---|---|
+| Google Calendar | planned | planned (approval-gated) | **not configured** |
+| Slack | planned | planned (approval-gated) | **not configured** |
+
+Both are **stubs with a defined contract** rather than live integrations. This is deliberate: adding a
+live connector before a real recurring workflow needs it would add credential surface for no measured
+benefit.
+
+## Adding a connector
+
+1. Create an OAuth app with the **minimum** scopes for the specific workflow.
+2. Store the refresh token at `~/.pi-harness/connectors/<name>.json` with mode `600`, **outside** the repo.
+3. Implement the read operation first; verify it against the user's own account.
+4. Add the write operation behind an explicit `--approve` flag that prints the exact payload before sending.
+5. Never log token values; log only the operation and its target.
+
+## Contract the scripts must satisfy
+
+```bash
+# read: never requires approval
+python3 scripts/connector.py --service calendar --op list-events --from 2026-09-24 --to 2026-09-25
+
+# write: prints payload and refuses unless --approve is passed
+python3 scripts/connector.py --service slack --op send --channel "#ops" --text "..." --approve
+```
+
+The harness will not implement a connector until the user requests the specific account and scopes.
+
+## Why this is a stub
+
+The Codex app ships live calendar and Slack connectors. Replicating them *properly* needs OAuth apps and
+the user's consent. A half-built connector that holds credentials but has no approved workflow would be
+exactly the kind of surface we are avoiding. **This is a documented, ready-to-fill contract, not a
+dependency.**

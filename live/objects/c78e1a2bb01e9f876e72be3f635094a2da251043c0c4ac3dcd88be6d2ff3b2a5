@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// Labelled run for the learned router: every benchmark task done twice, once by a cheap model alone and once by a
+// strong one, then judged blind. The pairs say, task by task, whether the cheap model was good enough, which is
+// what the router has to learn (learned-router.mjs). Output: rows the trainer reads with --log.
+//
+// Runs in Claude Code (`claude -p`), Anthropic's own app, signed in with the person's own Claude account: no proxy,
+// no base URL, no API key, so a Claude subscription is used where its terms allow. A plan's usage limit pauses the
+// run until the limit resets, then it carries on; it can be stopped and started again and skips finished work.
+//
+//   node workbench/scripts/label-run.mjs --tasks ~/Documents/Apps/orbit-bench/tasks.mjs --out ~/Documents/Apps/orbit-bench/labels \
+//     [--worker haiku] [--lead opus] [--judge sonnet] [--runs 1] [--only a,b] [--until 07:30] [--dry]
+//
+// --until HH:MM stops starting new tasks after that local time (so the Mac is free in the morning).
+import { spawnSync } from "node:child_process";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { taskFeatures } from "../ui/learned-router.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name, fallback = null) => { const i = args.indexOf(`--${name}`); return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : fallback; };
+const tasksFile = resolve(opt("tasks", ""));
+const out = resolve(opt("out", join(dirname(tasksFile), "labels")));
+const worker = opt("worker", "haiku"), lead = opt("lead", "opus"), judgeModel = opt("judge", "sonnet");
+const runs = Number(opt("runs", "1"));
+const only = opt("only") ? new Set(opt("only").split(",")) : null;
+const until = opt("until");
+const dry = args.includes("--dry");
+if (!existsSync(tasksFile)) { console.error("--tasks <path to tasks.mjs> is required"); process.exit(2); }
+mkdirSync(out, { recursive: true });
+const rowsFile = join(out, "pairs.jsonl"), outcomeDir = join(out, "outcomes"), logFile = join(out, "run.log");
+mkdirSync(outcomeDir, { recursive: true });
+const log = (line) => { const s = `${new Date().toISOString()} ${line}`; console.log(s); appendFileSync(logFile, `${s}\n`); };
+
+const { TASKS } = await import(pathToFileURL(tasksFile).href);
+const fixtures = join(dirname(tasksFile), "fixtures");
+
+// Claude Code with the person's own sign-in: strip anything that would send it elsewhere or bill an API key.
+const env = { ...process.env, NO_COLOR: "1", CI: "1" };
+for (const k of ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]) delete env[k];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pastUntil = () => {
+  if (!until) return false;
+  const [h, m] = until.split(":").map(Number); const now = new Date();
+  const stop = new Date(now); stop.setHours(h, m, 0, 0);
+  // A stop time earlier in the day than the start means tomorrow morning.
+  if (stop < started) stop.setDate(stop.getDate() + 1);
+  return now >= stop;
+};
+const started = new Date();
+
+// When the plan's limit is hit, Claude Code says so and when it resets. Wait until then (plus a minute), or half
+// an hour when it doesn't say.
+export function limitWait(text, now = Date.now()) {
+  const t = String(text ?? "");
+  if (!/usage limit|limit reached|hit your limit|rate limit|quota/i.test(t)) return 0;
+  const epoch = /\|(\d{10})\b/.exec(t);
+  if (epoch) return Math.max(60_000, Number(epoch[1]) * 1000 - now + 60_000);
+  return 30 * 60_000;
+}
+
+async function claude(prompt, { model, cwd, resume = false }) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const r = spawnSync("claude", ["-p", prompt, "--model", model, "--output-format", "json", "--dangerously-skip-permissions", ...(resume ? ["--continue"] : [])],
+      { cwd, env, encoding: "utf8", timeout: 20 * 60_000, maxBuffer: 1 << 26 });
+    let j = null; try { j = JSON.parse(r.stdout); } catch {}
+    const text = j?.result ?? `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
+    const wait = (j?.is_error || r.status) ? limitWait(text) : 0;
+    if (wait) { log(`usage limit: waiting ${Math.round(wait / 60000)} min`); await sleep(wait); continue; }
+    return { text: String(j?.result ?? ""), error: j?.is_error || r.status ? String(text).slice(0, 300) : null, usage: j?.usage ?? null, cost: j?.total_cost_usd ?? null, ms: j?.duration_ms ?? null, turns: j?.num_turns ?? null };
+  }
+  return { text: "", error: "usage limit did not reset", usage: null };
+}
+
+async function attempt(id, task, model) {
+  const cwd = mkdtempSync(join(tmpdir(), `label-${id}-`));
+  if (task.fixture) cpSync(join(fixtures, task.fixture), cwd, { recursive: true });
+  const answers = [], turns = [];
+  for (const [i, prompt] of task.prompts.entries()) {
+    const r = await claude(prompt, { model, cwd, resume: i > 0 });
+    answers.push(r.text); turns.push(r);
+    if (r.error && !r.text) break;
+  }
+  let verdict = null;
+  try { verdict = task.check ? task.check({ answers, cwd, tools: [] }) : null; } catch (e) { verdict = { pass: false, why: `check error ${e.message}` }; }
+  return { model, pass: verdict?.pass ?? null, why: verdict?.why ?? "", answers, turns: turns.map(({ text, ...t }) => t) };
+}
+
+const JUDGE = `You grade two answers to the same request, written by two assistants, A and B, shown in random order. Score each from 1 to 10 for how well it serves the person: correct, complete, follows every instruction, and as useful as it could be. Reply with JSON only: {"a": <score>, "b": <score>, "why": "<one sentence>"}`;
+async function judge(task, x, y) {
+  const flip = Math.random() < 0.5, [A, B] = flip ? [y, x] : [x, y];
+  const prompt = `${JUDGE}\n\nREQUEST (${task.prompts.length} turn${task.prompts.length > 1 ? "s" : ""}):\n${task.prompts.join("\n---\n")}\n\nANSWER A:\n${A.answers.join("\n---\n").slice(0, 12000)}\n\nANSWER B:\n${B.answers.join("\n---\n").slice(0, 12000)}`;
+  const r = await claude(prompt, { model: judgeModel, cwd: mkdtempSync(join(tmpdir(), "label-judge-")) });
+  try {
+    const j = JSON.parse(/\{[\s\S]*\}/.exec(r.text)[0]);
+    return flip ? { worker: Number(j.b), lead: Number(j.a), why: j.why } : { worker: Number(j.a), lead: Number(j.b), why: j.why };
+  } catch { return null; }
+}
+
+// The worker was good enough when it passed the task's own check (where there is one) and the judge scored it
+// within one point of the strong model.
+export const goodEnough = (w, scores) => (w.pass !== false) && scores != null && scores.worker >= scores.lead - 1;
+
+const done = new Set(existsSync(rowsFile) ? readFileSync(rowsFile, "utf8").split("\n").filter(Boolean).map((l) => { try { const r = JSON.parse(l); return `${r.task}#${r.run}`; } catch { return ""; } }) : []);
+const ids = Object.keys(TASKS).filter((id) => (!only || only.has(id)) && Array.isArray(TASKS[id].prompts));
+log(`label run: ${ids.length} tasks x ${runs}, worker ${worker}, lead ${lead}, judge ${judgeModel}${dry ? " (dry)" : ""}`);
+for (let run = 1; run <= runs; run += 1) {
+  for (const id of ids) {
+    if (done.has(`${id}#${run}`)) continue;
+    if (pastUntil()) { log(`stopping: past ${until}`); process.exit(0); }
+    if (dry) { log(`would run ${id}#${run}`); continue; }
+    const task = TASKS[id];
+    const w = await attempt(id, task, worker), l = await attempt(id, task, lead);
+    const scores = await judge(task, w, l);
+    const good = goodEnough(w, scores);
+    const row = { task: id, run, at: new Date().toISOString(), worker: w, lead: l, scores, good };
+    appendFileSync(rowsFile, `${JSON.stringify(row)}\n`);
+    // The same pair as an outcome-log turn, so the trainer reads it like real use (train-router.mjs --log).
+    const features = taskFeatures(task.prompts[0], { surface: task.kind === "code" ? "code" : "chat", priorTurns: 0, namedFiles: 0 });
+    appendFileSync(join(outcomeDir, `outcomes-${row.at.slice(0, 7)}.jsonl`), `${JSON.stringify({ v: 1, type: "turn", at: row.at, thread: `label-${id}-${run}`, turn: "1",
+      task: { surface: features.code_surface ? "code" : "chat", features }, route: { worker, lead, decision: "label", pair: { price_ratio: 0.2 } },
+      handoff: {}, review: { failed: good ? 0 : 1 }, tests: { last: w.pass === false ? false : null }, result: { status: "done", credit: "label" } })}\n`);
+    log(`${id}#${run}: worker ${w.pass} / lead ${l.pass}, judged ${scores ? `${scores.worker} vs ${scores.lead}` : "n/a"} -> ${good ? "good enough" : "needs the lead"}`);
+  }
+}
+log("label run finished");

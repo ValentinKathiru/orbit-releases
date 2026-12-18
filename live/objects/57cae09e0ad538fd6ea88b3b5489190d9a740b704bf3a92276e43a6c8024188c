@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Deterministic artifact verifier for DOCX/XLSX/PPTX/PDF/CSV/TSV/JSON/MD.
+
+Structural checks always run (standard library only). Visual rendering is attempted when a renderer is
+available and clearly reported as absent otherwise. Read-only: never modifies the artifact.
+
+Exit 0 = structural checks passed. Exit 1 = findings. Exit 2 = usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree
+
+OOXML_REQUIRED = {
+    ".docx": ("[Content_Types].xml", "word/document.xml"),
+    ".xlsx": ("[Content_Types].xml", "xl/workbook.xml"),
+    ".pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
+}
+# The part that carries the actual content differs per format. For xlsx and pptx the content is spread
+# across multiple parts, so we scan all of them rather than one "body" file.
+OOXML_BODY = {".docx": "word/document.xml"}
+OOXML_CONTENT_GLOBS = {
+    ".xlsx": ("xl/worksheets/",),
+    ".pptx": ("ppt/slides/",),
+}
+
+
+def find_renderer() -> str | None:
+    for name in ("soffice", "libreoffice"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def find_pdftoppm() -> str | None:
+    return shutil.which("pdftoppm")
+
+
+def check_ooxml(path: Path, findings: list[str]) -> dict:
+    info: dict = {"kind": "ooxml"}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+            for required in OOXML_REQUIRED[path.suffix]:
+                if required not in names:
+                    findings.append(f"{path.name}: missing required part {required}")
+            xml_parts = [n for n in names if n.endswith(".xml") or n.endswith(".rels")]
+            bad = 0
+            for name in xml_parts:
+                try:
+                    ElementTree.fromstring(archive.read(name))
+                except ElementTree.ParseError:
+                    bad += 1
+                    findings.append(f"{path.name}: XML part does not parse: {name}")
+            info["parts"] = len(names)
+            info["xml_parts"] = len(xml_parts)
+            info["xml_parse_errors"] = bad
+            if path.suffix == ".docx":
+                body = OOXML_BODY[".docx"]
+                if body in names:
+                    text = archive.read(body).decode("utf-8", "replace")
+                    if "<w:t" not in text and "<t>" not in text and "<p:sp>" not in text:
+                        findings.append(f"{path.name}: body appears empty (no text runs)")
+            else:
+                # xlsx/pptx content lives in multiple parts; require at least one non-empty content part.
+                prefixes = OOXML_CONTENT_GLOBS[path.suffix]
+                content_parts = [n for n in names if n.startswith(prefixes)]
+                if not content_parts:
+                    findings.append(f"{path.name}: no content parts found")
+                else:
+                    has_content = any(
+                        "<c " in archive.read(n).decode("utf-8", "replace")
+                        or "<v>" in archive.read(n).decode("utf-8", "replace")
+                        or "<p:sp>" in archive.read(n).decode("utf-8", "replace")
+                        or "<a:t>" in archive.read(n).decode("utf-8", "replace")
+                        for n in content_parts
+                    )
+                    if not has_content:
+                        findings.append(f"{path.name}: content parts appear empty")
+    except zipfile.BadZipFile:
+        findings.append(f"{path.name}: not a valid zip/OOXML container (file may be truncated)")
+    return info
+
+
+def check_pdf(path: Path, findings: list[str]) -> dict:
+    data = path.read_bytes()
+    info = {"kind": "pdf"}
+    if not data.startswith(b"%PDF-"):
+        findings.append(f"{path.name}: missing %PDF- header")
+    if b"%%EOF" not in data[-2048:]:
+        findings.append(f"{path.name}: missing %%EOF trailer (file may be truncated)")
+    info["bytes"] = len(data)
+    return info
+
+
+def check_delimited(path: Path, findings: list[str], delimiter: str) -> dict:
+    widths: set[int] = set()
+    rows = 0
+    with path.open(newline="", encoding="utf-8", errors="replace") as handle:
+        for row in csv.reader(handle, delimiter=delimiter):
+            rows += 1
+            widths.add(len(row))
+    if rows == 0:
+        findings.append(f"{path.name}: no data rows")
+    if len(widths) > 1:
+        findings.append(f"{path.name}: ragged rows (column counts seen: {sorted(widths)})")
+    return {"kind": "delimited", "rows": rows, "column_counts": sorted(widths)}
+
+
+def check_json(path: Path, findings: list[str]) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        findings.append(f"{path.name}: invalid JSON ({error})")
+        return {"kind": "json"}
+    return {"kind": "json", "top_level": type(value).__name__, "size": len(value) if hasattr(value, "__len__") else None}
+
+
+def check_markdown(path: Path, findings: list[str]) -> dict:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        findings.append(f"{path.name}: empty markdown")
+    if text.count("```") % 2:
+        findings.append(f"{path.name}: unterminated code fence")
+    return {"kind": "markdown", "bytes": len(text)}
+
+
+def render_check(path: Path, info: dict) -> None:
+    """Attempt a visual render and report honestly. Never emits a structural finding.
+
+    Rendering is a *separate* concern from structural validity: an artifact can be structurally sound yet
+    never visually inspected. We record that in `info`, and callers must not treat it as a structural
+    failure. Only renderable page-based formats are rendered.
+    """
+    renderable = path.suffix in OOXML_REQUIRED or path.suffix == ".pdf"
+    if not renderable:
+        info["visual"] = "not-applicable"
+        return
+    renderer = find_renderer()
+    pdftoppm = find_pdftoppm()
+    if path.suffix in OOXML_REQUIRED and not renderer:
+        info["visual"] = "NOT VERIFIED (install libreoffice/soffice to render)"
+        return
+    if path.suffix == ".pdf" and not pdftoppm:
+        info["visual"] = "NOT VERIFIED (install pdftoppm to render pages)"
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        outdir = Path(tmp)
+        try:
+            if path.suffix in OOXML_REQUIRED:
+                subprocess.run(
+                    [renderer, "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(path)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                )
+                produced = list(outdir.glob("*.pdf"))
+                if not produced:
+                    info["visual"] = "render failed (no PDF produced)"
+                    return
+                pdf = produced[0]
+            else:
+                pdf = path
+            if pdftoppm:
+                subprocess.run([pdftoppm, "-png", "-r", "80", str(pdf), str(outdir / "page")],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                pages = sorted(outdir.glob("page*.png"))
+                info["visual"] = f"rendered {len(pages)} page(s) to {outdir} — inspect for layout defects"
+            else:
+                info["visual"] = f"rendered to PDF at {pdf}; install pdftoppm for PNG pages"
+        except (subprocess.SubprocessError, OSError) as error:
+            info["visual"] = f"render failed ({error})"
+
+
+def acceptable_suffix(path: Path) -> bool:
+    return path.suffix.lower() in {".docx", ".xlsx", ".pptx", ".pdf", ".csv", ".tsv", ".json", ".md"}
+
+
+def verify(path: Path) -> tuple[list[str], dict]:
+    findings: list[str] = []
+    info: dict = {}
+    if not path.exists():
+        return [f"{path}: does not exist"], info
+    if path.stat().st_size == 0:
+        return [f"{path.name}: file is empty"], info
+    suffix = path.suffix.lower()
+    info["bytes"] = path.stat().st_size
+    if suffix in OOXML_REQUIRED:
+        info.update(check_ooxml(path, findings))
+    elif suffix == ".pdf":
+        info.update(check_pdf(path, findings))
+    elif suffix == ".csv":
+        info.update(check_delimited(path, findings, ","))
+    elif suffix == ".tsv":
+        info.update(check_delimited(path, findings, "\t"))
+    elif suffix == ".json":
+        info.update(check_json(path, findings))
+    elif suffix == ".md":
+        info.update(check_markdown(path, findings))
+    else:
+        findings.append(f"{path.name}: unsupported artifact type '{suffix}'")
+    if acceptable_suffix(path):
+        render_check(path, info)
+    return findings, info
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify a generated artifact before delivery.")
+    parser.add_argument("path", help="artifact file to verify")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable output")
+    args = parser.parse_args()
+
+    path = Path(args.path)
+    findings, info = verify(path)
+    ok = not findings
+
+    if args.json:
+        print(json.dumps({"path": str(path), "ok": ok, "findings": findings, "info": info}, indent=2))
+    else:
+        print(f"{path}: {'OK' if ok else 'FINDINGS'}")
+        for key, value in info.items():
+            print(f"  {key}: {value}")
+        for finding in findings:
+            print(f"  ! {finding}")
+        if not ok:
+            print("\nFix the findings and re-run. Layout-verified requires a renderer and a visual check.")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

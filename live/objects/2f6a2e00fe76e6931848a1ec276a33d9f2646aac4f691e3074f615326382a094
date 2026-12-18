@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Generic, bloat-free cloud/server connector.
+
+Instead of re-implementing AWS/Cloudflare/etc. APIs (and paying their schema cost every turn), this
+wraps the CLIs the user already has installed. Read operations run directly; operations that can mutate
+external state require an explicit --approve flag. Output is redacted, and every call is audit-logged
+without recording secret values or command output.
+
+Design rules:
+  * read-first, approval-gated writes, least surprise;
+  * no credential is ever printed, logged, or stored by this script;
+  * no network call is made by the script itself — only the provider CLI it execs;
+  * classification (read vs mutate) is best-effort and additive: unknown commands are treated as
+    mutating only when a known mutating verb appears, but every write still needs --approve.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("PI_HARNESS_STATE", str(Path.home() / ".pi-harness")))
+AUDIT = STATE / "audit" / "cloud-ops.jsonl"
+
+# Per-provider CLI + the verbs/subcommands that can change external state or leak data.
+PROVIDERS: dict[str, dict] = {
+    "aws": {
+        "bin": "aws",
+        "mutating": {
+            "create", "delete", "put", "update", "modify", "terminate", "stop", "start", "reboot",
+            "attach", "detach", "associate", "disassociate", "authorize", "revoke", "add", "remove",
+            "enable", "disable", "register", "deregister", "copy", "move", "sync", "restore", "rm",
+            "rb", "mb", "run-instances", "send", "publish", "deploy", "destroy", "purge", "apply",
+            "patch", "replace", "scale", "set", "import", "tag", "untag", "promote", "invoke",
+        },
+        "auth": lambda: (Path.home() / ".aws" / "credentials").exists()
+        or bool(os.environ.get("AWS_PROFILE") or os.environ.get("AWS_ACCESS_KEY_ID")
+                or os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE")),
+    },
+    "gcloud": {"bin": "gcloud", "mutating": {"create", "delete", "add", "remove", "set", "update",
+               "deploy", "apply", "import", "export", "enable", "disable", "restore", "reset"},
+               "auth": lambda: (Path.home() / ".config" / "gcloud" / "credentials.db").exists()},
+    "az": {"bin": "az", "mutating": {"create", "delete", "update", "set", "add", "remove", "deploy",
+           "invoke", "start", "stop", "restart", "purge", "restore", "import", "export"},
+           "auth": lambda: (Path.home() / ".azure" / "azureProfile.json").exists()},
+    "cloudflare": {"bin": "wrangler", "mutating": {"deploy", "publish", "delete", "create", "update",
+                   "put", "secret", "kv:bulk", "r2", "d1", "queues", "pages", "rollback", "tail"},
+                   "auth": lambda: (Path.home() / ".config" / ".wrangler" / "config" / "default.toml").exists()
+                   or bool(os.environ.get("CLOUDFLARE_API_TOKEN") or os.environ.get("CF_API_TOKEN"))},
+    "k8s": {"bin": "kubectl", "mutating": {"apply", "delete", "edit", "patch", "scale", "drain",
+            "cordon", "uncordon", "exec", "cp", "create", "replace", "set", "rollout", "annotate",
+            "label", "taint", "expose", "run", "autoscale", "attach", "port-forward", "proxy"},
+            "auth": lambda: (Path.home() / ".kube" / "config").exists()},
+    "docker": {"bin": "docker", "mutating": {"run", "exec", "rm", "rmi", "stop", "kill", "restart",
+               "start", "create", "build", "push", "pull", "login", "logout", "volume", "network",
+               "compose", "system"},
+               "auth": lambda: (Path.home() / ".docker" / "config.json").exists()},
+    "ssh": {"bin": "ssh", "mutating": set(), "auth": lambda: (Path.home() / ".ssh").exists(),
+            "always_approve": True},
+    "gh": {"bin": "gh", "mutating": {"create", "delete", "edit", "merge", "close", "reopen", "comment",
+           "review", "push", "set", "add", "remove", "fork", "clone", "release", "secret", "variable",
+           "run", "cancel", "rerun", "pr", "issue", "repo", "workflow", "api"},
+           "auth": lambda: (Path.home() / ".config" / "gh" / "hosts.yml").exists()},
+    "terraform": {"bin": "terraform", "mutating": {"apply", "destroy", "import", "taint", "untaint",
+                  "state", "force-unlock", "workspace"},
+                  "auth": lambda: True},
+    "vercel": {"bin": "vercel", "mutating": {"deploy", "env", "alias", "redeploy", "promote",
+               "rollback", "rm", "remove", "login", "link"},
+               "auth": lambda: (Path.home() / ".local" / "share" / "com.vercel.cli" / "auth.json").exists()
+               or (Path.home() / ".vercel" / "auth.json").exists()},
+    "fly": {"bin": "flyctl", "mutating": {"deploy", "destroy", "scale", "ssh", "secrets", "volumes",
+            "apps", "machine", "vm"},
+            "auth": lambda: (Path.home() / ".fly" / "config.yml").exists()
+            or bool(os.environ.get("FLY_API_TOKEN"))},
+}
+
+# Read commands we accept for ssh even without --approve, when --read-only is asserted.
+SSH_READ_OK = re.compile(
+    r"^\s*(ls|cat|head|tail|wc|uptime|df|du|free|top|ps|ss|netstat|ip|who|last|id|hostname|uname|"
+    r"date|journalctl|systemctl\s+(status|list-units|is-active)|docker\s+(ps|images|logs|inspect)|"
+    r"kubectl\s+get|nginx\s+-t|git\s+(status|log|diff)|grep|find|stat|env|printenv)\b"
+)
+
+REDACTIONS: list[tuple[str, re.Pattern[str]]] = [
+    ("aws_access_key", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws_secret", re.compile(r"(?i)aws_secret_access_key\s*[=:]\s*\S+")),
+    ("bearer", re.compile(r"(?i)authorization:\s*bearer\s+\S+")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("generic", re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|client[_-]?secret)\b\s*[=:]\s*[\"']?[^\s\"']+")),
+]
+
+
+def redact(text: str) -> str:
+    for name, pattern in REDACTIONS:
+        text = pattern.sub(f"[REDACTED:{name}]", text)
+    return text
+
+
+def classify(provider: str, command: list[str]) -> str:
+    spec = PROVIDERS[provider]
+    if provider == "ssh":
+        return "read" if SSH_READ_OK.search(" ".join(command)) else "write"
+    if spec.get("always_approve"):
+        return "write"
+    verbs = {tok.lower().split("=")[0] for tok in command if not tok.startswith("-")}
+    # remove the binary itself if the caller included it
+    verbs.discard(spec["bin"])
+    return "write" if verbs & spec["mutating"] else "read"
+
+
+def provider_status(name: str, spec: dict) -> dict:
+    return {
+        "provider": name,
+        "bin": spec["bin"],
+        "installed": shutil.which(spec["bin"]) is not None,
+        "credentials_present": bool(spec["auth"]()),
+    }
+
+
+def audit(record: dict) -> None:
+    AUDIT.parent.mkdir(parents=True, exist_ok=True)
+    existed = AUDIT.exists()
+    with AUDIT.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+    if not existed:
+        os.chmod(AUDIT, 0o600)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    rows = [provider_status(name, spec) for name, spec in sorted(PROVIDERS.items())]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print(f"{'provider':<12} {'cli':<10} {'installed':<10} credentials")
+        for row in rows:
+            print(f"{row['provider']:<12} {row['bin']:<10} {str(row['installed']):<10} "
+                  f"{'present' if row['credentials_present'] else 'not found'}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    provider = args.provider
+    spec = PROVIDERS[provider]
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    # Accept approval/modifier flags whether they were placed before or after the `--` separator.
+    for token, attr in (("--approve", "approve"), ("--read-only", "read_only"), ("--no-redact", "no_redact")):
+        if token in command:
+            while token in command:
+                command.remove(token)
+            setattr(args, attr, True)
+    if not command:
+        print("no command given (use: cloud.py run --provider P -- <args...>)", file=sys.stderr)
+        return 2
+    if not shutil.which(spec["bin"]):
+        print(f"provider CLI '{spec['bin']}' is not installed.", file=sys.stderr)
+        return 127
+
+    op_class = classify(provider, command)
+    if op_class == "write" and not args.approve:
+        print(f"refusing {provider} operation; it can change external state.", file=sys.stderr)
+        print(f"exact command: {spec['bin']} {' '.join(redact(t) for t in command)}", file=sys.stderr)
+        print("re-run with --approve after confirming the target and effect.", file=sys.stderr)
+        return 2
+
+    env = dict(os.environ)
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            [spec["bin"], *command],
+            cwd=args.cwd or None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+        )
+        out, err, code = proc.stdout, proc.stderr, proc.returncode
+    except subprocess.TimeoutExpired:
+        out, err, code = "", f"timed out after {args.timeout}s", 124
+    elapsed = int((time.time() - started) * 1000)
+
+    plain_out = out if args.no_redact else redact(out)
+    plain_err = err if args.no_redact else redact(err)
+    if plain_out:
+        sys.stdout.write(plain_out)
+        if not plain_out.endswith("\n"):
+            sys.stdout.write("\n")
+    if plain_err:
+        sys.stderr.write(plain_err)
+        if not plain_err.endswith("\n"):
+            sys.stderr.write("\n")
+
+    audit({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "provider": provider,
+        "class": op_class,
+        "approved": bool(args.approve),
+        "command": [spec["bin"], *[redact(t) for t in command]],
+        "cwd": args.cwd or os.getcwd(),
+        "exit": code,
+        "durationMs": elapsed,
+    })
+    return code
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    if not AUDIT.exists():
+        print("no audit log yet")
+        return 0
+    lines = AUDIT.read_text(encoding="utf-8").splitlines()
+    for line in lines[-args.limit:]:
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        print(f"{rec['ts']} {rec['provider']:<10} {rec['class']:<5} exit={rec['exit']} "
+              f"{'approved ' if rec['approved'] else ''}{' '.join(rec['command'])}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generic read-first cloud/server connector.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="show provider CLIs and credential presence (never values)")
+    p_list.add_argument("--json", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_run = sub.add_parser("run", help="run a provider CLI command")
+    p_run.add_argument("--provider", required=True, choices=sorted(PROVIDERS))
+    p_run.add_argument("--approve", action="store_true", help="required for mutating operations")
+    p_run.add_argument("--read-only", action="store_true", help="assert an ssh command is read-only")
+    p_run.add_argument("--no-redact", action="store_true", help="disable output redaction (use sparingly)")
+    p_run.add_argument("--timeout", type=int, default=120)
+    p_run.add_argument("--cwd")
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
+    p_run.set_defaults(func=cmd_run)
+
+    p_audit = sub.add_parser("audit", help="show the local audit log")
+    p_audit.add_argument("--limit", type=int, default=20)
+    p_audit.set_defaults(func=cmd_audit)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

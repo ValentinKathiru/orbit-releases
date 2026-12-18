@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+// Inter-session message bus — lets independent Orbit sessions pass work between each other.
+//
+// File-based, inspectable, zero-dependency. Each registered agent has an inbox; delivery appends a
+// message and advances a per-reader cursor. Messages are plain JSONL on disk, so the Orbit UI or a human
+// can read the same state.
+//
+// Usage:
+//   bus.mjs register --id ID --project PATH [--name N] [--role R]
+//   bus.mjs unregister --id ID
+//   bus.mjs list
+//   bus.mjs send --from FROM --to ID|project:PATH|all --message TEXT [--topic T] [--reply-to MSGID]
+//   bus.mjs recv --id ID [--peek] [--limit N] [--json]
+//   bus.mjs await --id ID [--timeout S] [--limit N]
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+
+const BUS = resolve(process.env.PI_HARNESS_BUS_DIR ?? join(homedir(), ".pi-harness", "bus"));
+const AGENTS = join(BUS, "agents");
+const INBOX = join(BUS, "inbox");
+const CURSORS = join(BUS, "cursors");
+const LOG = join(BUS, "log.jsonl");
+const MAX_MESSAGE_BYTES = 16384;
+
+function parse(args) {
+  const flags = {};
+  const pos = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a.startsWith("--")) { pos.push(a); continue; }
+    const key = a.slice(2);
+    if (i + 1 < args.length && !args[i + 1].startsWith("--")) flags[key] = args[++i];
+    else flags[key] = true;
+  }
+  return { flags, pos };
+}
+
+function usage(message) {
+  if (message) console.error(`bus: ${message}`);
+  console.error(`Usage:
+  bus.mjs register --id ID --project PATH [--name N] [--role R]
+  bus.mjs unregister --id ID
+  bus.mjs list
+  bus.mjs send --from FROM --to ID|project:PATH|all --message TEXT [--topic T] [--reply-to MSGID]
+  bus.mjs recv --id ID [--peek] [--limit N] [--json]
+  bus.mjs await --id ID [--timeout S] [--limit N]`);
+  process.exit(2);
+}
+
+function ensure() {
+  for (const dir of [BUS, AGENTS, INBOX, CURSORS]) mkdirSync(dir, { recursive: true });
+}
+
+function agentFile(id) { return join(AGENTS, `${id}.json`); }
+function inboxFile(id) { return join(INBOX, `${id}.jsonl`); }
+function cursorFile(id) { return join(CURSORS, `${id}.json`); }
+
+function readAgents() {
+  if (!existsSync(AGENTS)) return [];
+  return readdirSync(AGENTS).filter((f) => f.endsWith(".json")).map((f) => {
+    try { return JSON.parse(readFileSync(join(AGENTS, f), "utf8")); } catch { return null; }
+  }).filter(Boolean);
+}
+
+function readCursor(id) {
+  try { return JSON.parse(readFileSync(cursorFile(id), "utf8")).delivered ?? 0; } catch { return 0; }
+}
+
+function writeCursor(id, delivered) {
+  ensure();
+  writeFileSync(cursorFile(id), `${JSON.stringify({ id, delivered, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+}
+
+function readInbox(id) {
+  if (!existsSync(inboxFile(id))) return [];
+  return readFileSync(inboxFile(id), "utf8").split("\n").filter(Boolean).map((line) => {
+    try { return JSON.parse(line); } catch { return null; }
+  }).filter(Boolean);
+}
+
+function deliver(message, recipients) {
+  ensure();
+  appendFileSync(LOG, `${JSON.stringify(message)}\n`);
+  for (const id of recipients) appendFileSync(inboxFile(id), `${JSON.stringify(message)}\n`);
+  return recipients;
+}
+
+function resolveRecipients(target) {
+  const agents = readAgents();
+  if (target === "all" || target === "*") return agents.map((a) => a.id);
+  if (target.startsWith("project:")) {
+    const path = resolve(target.slice("project:".length));
+    return agents.filter((a) => a.project && resolve(a.project) === path).map((a) => a.id);
+  }
+  return agents.some((a) => a.id === target) ? [target] : [];
+}
+
+function cmdRegister(flags) {
+  if (!flags.id || !flags.project) usage("register requires --id and --project");
+  ensure();
+  const record = { id: flags.id, project: resolve(flags.project), name: flags.name ?? flags.id, role: flags.role ?? "session", registeredAt: new Date().toISOString() };
+  writeFileSync(agentFile(flags.id), `${JSON.stringify(record, null, 2)}\n`);
+  console.log(JSON.stringify(record));
+  return 0;
+}
+
+function cmdUnregister(flags) {
+  if (!flags.id) usage("unregister requires --id");
+  for (const path of [agentFile(flags.id)]) if (existsSync(path)) unlinkSync(path);
+  console.log(JSON.stringify({ unregistered: flags.id }));
+  return 0;
+}
+
+function cmdList() {
+  console.log(JSON.stringify(readAgents().map((a) => ({ ...a, pending: Math.max(0, readInbox(a.id).length - readCursor(a.id)) })), null, 2));
+  return 0;
+}
+
+function cmdSend(flags) {
+  if (!flags.from || !flags.to || typeof flags.message !== "string") usage("send requires --from, --to, and --message");
+  if (Buffer.byteLength(flags.message, "utf8") > MAX_MESSAGE_BYTES) usage(`message exceeds ${MAX_MESSAGE_BYTES} bytes`);
+  const recipients = resolveRecipients(flags.to);
+  if (recipients.length === 0) usage(`no registered agent matches '${flags.to}' (run: bus.mjs list)`);
+  const message = {
+    id: randomUUID().slice(0, 8),
+    from: flags.from,
+    to: recipients,
+    target: flags.to,
+    topic: flags.topic ?? null,
+    replyTo: flags["reply-to"] ?? null,
+    message: flags.message,
+    sentAt: new Date().toISOString(),
+  };
+  deliver(message, recipients);
+  console.log(JSON.stringify({ delivered: recipients, messageId: message.id }));
+  return 0;
+}
+
+function cmdRecv(flags) {
+  if (!flags.id) usage("recv requires --id");
+  const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 20;
+  const cursor = readCursor(flags.id);
+  const pending = readInbox(flags.id).slice(cursor);
+  const messages = pending.slice(0, limit);
+  if (!flags.peek && messages.length > 0) writeCursor(flags.id, cursor + messages.length);
+  if (flags.json) console.log(JSON.stringify({ id: flags.id, delivered: cursor, remaining: Math.max(0, pending.length - messages.length), messages }, null, 2));
+  else if (messages.length === 0) console.log(`(no new messages for ${flags.id})`);
+  else for (const m of messages) console.log(`[${m.sentAt}] ${m.from}${m.topic ? ` (${m.topic})` : ""}: ${m.message}`);
+  return 0;
+}
+
+async function cmdAwait(flags) {
+  if (!flags.id) usage("await requires --id");
+  const timeoutMs = (Number(flags.timeout) > 0 ? Number(flags.timeout) : 300) * 1000;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const before = readCursor(flags.id);
+    if (readInbox(flags.id).length > before) return cmdRecv(flags);
+    if (Date.now() > deadline) { console.log(`(timeout after ${Math.round(timeoutMs / 1000)}s)`); return 0; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+const commands = { register: cmdRegister, unregister: cmdUnregister, list: cmdList, send: cmdSend, recv: cmdRecv, await: cmdAwait };
+const command = process.argv[2];
+const run = commands[command];
+if (!run) usage(command ? `unknown command '${command}'` : null);
+const { flags } = parse(process.argv.slice(3));
+const code = run.length >= 1 && run.constructor.name === "AsyncFunction" ? await run(flags) : run(flags);
+process.exit(code ?? 0);

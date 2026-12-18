@@ -1,0 +1,26 @@
+// Hybrid logical clock for Orbit Link: a time stamp that sorts the same on every device even when their wall clocks
+// disagree. Format "<ms base36, 9>.<counter base36, 4>.<device id>": plain string order is time order, and the
+// device id breaks ties, so two devices never produce equal stamps.
+const pad = (n, w) => n.toString(36).padStart(w, "0");
+export const ZERO = "000000000.0000.";
+
+export function parse(stamp) {
+  const [ms, counter, device = ""] = String(stamp ?? "").split(".");
+  return { ms: parseInt(ms, 36) || 0, counter: parseInt(counter, 36) || 0, device };
+}
+
+export class Clock {
+  constructor(device, now = () => Date.now()) { Object.assign(this, { device, now, ms: 0, counter: 0 }); }
+  #stamp() { return `${pad(this.ms, 9)}.${pad(this.counter, 4)}.${this.device}`; }
+  // A stamp for a change made here.
+  tick() {
+    const wall = this.now();
+    if (wall > this.ms) { this.ms = wall; this.counter = 0; } else this.counter += 1;
+    return this.#stamp();
+  }
+  // Seeing another device's stamp moves this clock past it, so the next local change sorts after it.
+  observe(stamp) {
+    const r = parse(stamp);
+    if (r.ms > this.ms || (r.ms === this.ms && r.counter >= this.counter)) { this.ms = r.ms; this.counter = r.counter; }
+  }
+}

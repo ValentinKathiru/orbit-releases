@@ -1,0 +1,53 @@
+---
+name: scheduling
+description: "Recurring or deferred runs via launchd/cron around the harness launcher: \"every morning\", \"overnight\", \"in 2 hours\". One-off work: just do it."
+license: MIT
+---
+
+# Scheduling
+
+Runs the harness on a schedule without a running daemon: hand the schedule to the OS.
+
+## Why not a background service
+
+A resident scheduler process is bloat and a second thing to secure. The OS already has one. We write a
+single job file and let `launchd`/`cron` invoke `scripts/launch.mjs`.
+
+## Create a schedule
+
+```bash
+python3 scripts/schedule.py add \
+  --name nightly-report \
+  --project /absolute/path/to/repo \
+  --prompt "Recompute the daily metrics report and write report.md" \
+  --model openrouter/deepseek/deepseek-v4.1-flash \
+  --cron "0 2 * * *"
+```
+
+This writes a **user-level** launchd plist (macOS) or a crontab line (Linux) that runs:
+
+```
+node <lab>/scripts/launch.mjs --project <repo> --prompt "<prompt>" --model <model> --task-id <name>
+```
+
+## Inspect and remove
+
+```bash
+python3 scripts/schedule.py list
+python3 scripts/schedule.py remove --name nightly-report
+```
+
+## Safety rules enforced by the script
+
+- **User-level only.** No system daemons, no `sudo`.
+- **Explicit project path.** The job never runs against an unknown directory.
+- **No credentials in the job file.** The job inherits the harness's own isolated state; secrets are not
+  written into the plist/crontab.
+- **Logs are captured** to `~/.pi-harness/schedules/<name>.log` so a silent failure is still visible.
+- **Confirmation required.** `add` prints exactly what it will install and requires `--yes` to write.
+
+## Notes
+
+- Scheduled runs use the same isolated worktree + artifact pipeline as interactive runs.
+- Review outputs with `node scripts/artifacts.mjs list` after a scheduled run.
+- Quiet by default: nothing notifies unless you add a notification step yourself.

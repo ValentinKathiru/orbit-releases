@@ -1,0 +1,287 @@
+// Usage and cost from the providers themselves, so the dashboard shows what you are actually billed.
+//
+// - Codex (ChatGPT plan): the same usage endpoint the Codex app uses, via Pi's own OAuth login.
+// - OpenRouter: account credits, key spend, and the billed cost of each generation (Pi's local estimate
+//   uses catalog prices and can be off, so per-thread dollars are confirmed against /generation).
+//
+// - CLIProxyAPI (local proxy): each connected account's rate-limit windows, from its management API.
+//
+// Credentials come from `pi auth print-bearer-token` and never leave this process.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { resolvePi } from "./pi-bin.mjs";
+
+export class Billing {
+  constructor({ agentDirs, cachePath }) {
+    this.agentDirs = agentDirs;
+    this.cachePath = cachePath;
+    this.tokens = new Map();
+    this.usage = { at: 0, value: null, pending: null };
+    // Last good reading per provider, persisted, so a rate limit or restart never blanks a meter.
+    // It lives next to the cost cache. Older versions wrote it to the working directory on Windows (a `/`-only
+    // regex), so that copy is read once when the new one does not exist yet.
+    this.lastGoodPath = join(dirname(cachePath), "usage-last-good.json");
+    this.lastGood = readJson(this.lastGoodPath) ?? readJson("usage-last-good.json") ?? {};
+    this.costs = new Map(Object.entries(readJson(cachePath) ?? {}));
+    this.inflight = new Map();
+    this.dirty = false;
+  }
+
+  // Bearer token for a provider from whichever Pi agent dir is logged in. Pi refreshes expired tokens.
+  #token(provider) {
+    const cached = this.tokens.get(provider);
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached;
+    for (const dir of this.agentDirs) {
+      const auth = readJson(join(dir, "auth.json"));
+      if (!auth?.[provider]) continue;
+      const pi = resolvePi();
+      const result = spawnSync(pi.command, [...pi.prefix, "auth", "print-bearer-token", "--provider", provider],
+        { encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: dir }, timeout: 20000, windowsHide: true });
+      const token = result.status === 0 ? result.stdout.trim() : "";
+      if (token) {
+        const value = { token, accountId: auth[provider].accountId ?? null, at: Date.now() };
+        this.tokens.set(provider, value);
+        return value;
+      }
+    }
+    return null;
+  }
+
+  async #get(url, provider, extraHeaders = {}) {
+    const auth = this.#token(provider);
+    if (!auth) return { error: "not logged in" };
+    const headers = { authorization: `Bearer ${auth.token}`, ...extraHeaders };
+    if (provider === "openai-codex" && auth.accountId) headers["chatgpt-account-id"] = auth.accountId;
+    try {
+      const response = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+      if (response.status === 401) this.tokens.delete(provider);
+      if (!response.ok) return { error: `HTTP ${response.status}`, status: response.status };
+      return { data: await response.json() };
+    } catch (error) {
+      return { error: String(error.message ?? error) };
+    }
+  }
+
+  // Account-level usage for the sidebar. Cached for a minute; concurrent callers share one request.
+  async accountUsage() {
+    if (this.usage.value && Date.now() - this.usage.at < 60000) return this.usage.value;
+    if (this.usage.pending) return this.usage.pending;
+    this.usage.pending = (async () => {
+      const [codex, key, credits, claude, proxy] = await Promise.all([
+        this.#get("https://chatgpt.com/backend-api/wham/usage", "openai-codex", { "user-agent": "codex_cli_rs" }),
+        this.#get("https://openrouter.ai/api/v1/key", "openrouter"),
+        this.#get("https://openrouter.ai/api/v1/credits", "openrouter"),
+        this.#get("https://api.anthropic.com/api/oauth/usage", "anthropic", { "anthropic-beta": "oauth-2025-04-20" }),
+        proxyUsage(),
+      ]);
+      const claudeWindow = (w) => (w ? { usedPercent: w.utilization ?? null, resetAt: w.resets_at ? Date.parse(w.resets_at) : null } : null);
+      const window = (w) => (w ? { usedPercent: w.used_percent ?? null, windowSeconds: w.limit_window_seconds ?? null, resetAt: w.reset_at ? w.reset_at * 1000 : null } : null);
+      const rl = codex.data?.rate_limit;
+      // The longer window is the weekly limit; a shorter one (when the plan has it) is the 5-hour limit.
+      const windows = [window(rl?.primary_window), window(rl?.secondary_window)].filter(Boolean).sort((a, b) => (b.windowSeconds ?? 0) - (a.windowSeconds ?? 0));
+      const value = {
+        at: Date.now(),
+        codex: codex.data ? {
+          plan: codex.data.plan_type ?? null,
+          weekly: windows[0] ?? null,
+          short: windows[1] ?? null,
+          limitReached: Boolean(rl?.limit_reached),
+          resetsAvailable: codex.data.rate_limit_reset_credits?.available_count ?? null,
+          credits: codex.data.credits?.balance != null ? Number(codex.data.credits.balance) : null,
+        } : { error: codex.error },
+        openrouter: key.data || credits.data ? {
+          totalCredits: credits.data?.data?.total_credits ?? null,
+          totalUsage: credits.data?.data?.total_usage ?? null,
+          balance: credits.data?.data ? credits.data.data.total_credits - credits.data.data.total_usage : null,
+          today: key.data?.data?.usage_daily ?? null,
+          week: key.data?.data?.usage_weekly ?? null,
+          month: key.data?.data?.usage_monthly ?? null,
+          keyTotal: key.data?.data?.usage ?? null,
+        } : { error: key.error ?? credits.error },
+        claude: claude.data ? {
+          weekly: claudeWindow(claude.data.seven_day),
+          short: claudeWindow(claude.data.five_hour),
+          opus: claudeWindow(claude.data.seven_day_opus),
+        } : { error: claude.error },
+        proxy,
+      };
+      for (const key of ["codex", "openrouter", "claude"]) {
+        if (value[key] && !value[key].error) this.lastGood[key] = { ...value[key], at: Date.now() };
+        else if (this.lastGood[key]) value[key] = { ...this.lastGood[key], stale: true, staleReason: value[key]?.error ?? null };
+      }
+      try { writeFileSync(this.lastGoodPath, JSON.stringify(this.lastGood)); } catch { /* best effort */ }
+      this.usage = { at: Date.now(), value, pending: null };
+      return value;
+    })();
+    try { return await this.usage.pending; } finally { this.usage.pending = null; }
+  }
+
+  // Billed cost of one OpenRouter generation, cached on disk (generation costs never change).
+  async #generationCost(id) {
+    if (this.costs.has(id)) return this.costs.get(id);
+    if (this.inflight.has(id)) return this.inflight.get(id);
+    const promise = (async () => {
+      const result = await this.#get(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(id)}`, "openrouter");
+      const cost = result.data?.data?.total_cost;
+      if (typeof cost === "number") { this.costs.set(id, cost); this.dirty = true; return cost; }
+      return null; // not ready yet (OpenRouter publishes stats a few seconds after a response) — retry later
+    })();
+    this.inflight.set(id, promise);
+    try { return await promise; } finally { this.inflight.delete(id); }
+  }
+
+  #flush() {
+    if (!this.dirty) return;
+    this.dirty = false;
+    mkdirSync(dirname(this.cachePath), { recursive: true });
+    writeFileSync(this.cachePath, JSON.stringify(Object.fromEntries(this.costs)));
+  }
+
+  // Cost of a thread: billed OpenRouter dollars where confirmed, Pi's estimate for the rest, and a note when
+  // the thread ran on the ChatGPT subscription (no per-message dollars).
+  async threadCost(file, { budgetMs = 4000 } = {}) {
+    if (!file || !existsSync(file)) return { error: "no session file" };
+    const messages = [];
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.includes('"assistant"')) continue;
+      try {
+        const record = JSON.parse(line);
+        const m = record.message;
+        if (record.type === "message" && m?.role === "assistant") messages.push(m);
+      } catch { /* skip */ }
+    }
+    let confirmed = 0, estimate = 0, confirmedCount = 0, openrouterCount = 0, subscriptionCount = 0;
+    const missing = [];
+    for (const m of messages) {
+      if (m.provider === "openai-codex") { subscriptionCount += 1; continue; }
+      if (m.provider !== "openrouter") { estimate += m.usage?.cost?.total ?? 0; continue; }
+      // Replies cut off before the provider returned anything were never billed.
+      if (!m.usage?.totalTokens) continue;
+      openrouterCount += 1;
+      const known = m.responseId ? this.costs.get(m.responseId) : undefined;
+      if (typeof known === "number") { confirmed += known; confirmedCount += 1; }
+      else { estimate += m.usage?.cost?.total ?? 0; if (m.responseId) missing.push(m); }
+    }
+    // Look up what is missing, newest first, within a time budget; the rest fills in on the next request.
+    const deadline = Date.now() + budgetMs;
+    missing.reverse();
+    for (let i = 0; i < missing.length && Date.now() < deadline; i += 6) {
+      const batch = missing.slice(i, i + 6);
+      const costs = await Promise.all(batch.map((m) => this.#generationCost(m.responseId)));
+      batch.forEach((m, j) => {
+        if (typeof costs[j] === "number") { confirmed += costs[j]; confirmedCount += 1; estimate -= m.usage?.cost?.total ?? 0; }
+      });
+    }
+    this.#flush();
+    return {
+      total: confirmed + Math.max(0, estimate),
+      confirmed, estimate: Math.max(0, estimate),
+      confirmedCount, openrouterCount, subscriptionCount,
+      complete: confirmedCount >= openrouterCount,
+      subscriptionOnly: subscriptionCount > 0 && openrouterCount === 0,
+    };
+  }
+}
+
+// ---------- CLIProxyAPI ----------
+// The management key comes from ORBIT_CLIPROXY_MANAGEMENT_KEY or, on macOS, the Keychain item
+// "cliproxyapi-management". No key or no proxy running means no proxy tiles, never an error.
+const PROXY_URL = (process.env.ORBIT_CLIPROXY_URL || "http://127.0.0.1:8317").replace(/\/+$/, "");
+let proxyKey = { value: undefined, at: 0 };
+function proxyManagementKey() {
+  if (process.env.ORBIT_CLIPROXY_MANAGEMENT_KEY) return process.env.ORBIT_CLIPROXY_MANAGEMENT_KEY;
+  if (process.platform !== "darwin") return null;
+  if (proxyKey.value !== undefined && Date.now() - proxyKey.at < 10 * 60 * 1000) return proxyKey.value;
+  const result = spawnSync("security", ["find-generic-password", "-s", "cliproxyapi-management", "-w"], { encoding: "utf8", timeout: 5000 });
+  proxyKey = { value: result.status === 0 ? result.stdout.trim() || null : null, at: Date.now() };
+  return proxyKey.value;
+}
+
+async function proxyUsage() {
+  const key = proxyManagementKey();
+  if (!key) return null;
+  try {
+    const response = await fetch(`${PROXY_URL}/v8/management/credentials`, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return { error: `HTTP ${response.status}`, accounts: [] };
+    return { accounts: parseProxyCredentials(await response.json()) };
+  } catch {
+    return null; // proxy not running
+  }
+}
+
+// One account per credential file, with the rate-limit windows its upstream last reported.
+// Windows come from response headers CLIProxyAPI records per model, such as
+// Anthropic-Ratelimit-Unified-5h-Utilization (a 0-1 fraction) or X-Codex-Primary-Used-Percent (0-100).
+// The newest reading of each window across models wins.
+// A reading is only taken when a reply comes back through that account, so an idle account keeps its old
+// numbers. A window whose reset time has passed since that reading has started again: it shows 0% and is
+// marked resetSinceReading, rather than the old percentage with a reset time in the past.
+export function parseProxyCredentials(body, now = Date.now()) {
+  const files = Array.isArray(body?.files) ? body.files : [];
+  return files.map((f) => {
+    const id = String(f.id ?? f.name ?? "");
+    const provider = String(f.provider ?? f.type ?? id.split("-")[0] ?? "proxy").toLowerCase();
+    const windows = new Map();
+    for (const quota of Object.values(f.model_quotas ?? {})) {
+      const at = Date.parse(quota?.observed_at ?? "") || 0;
+      const signals = Object.fromEntries(Object.entries(quota?.signals ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+      for (const [k, v] of Object.entries(signals)) {
+        const m = k.match(/^(.*?)-(utilization|used-percent)$/);
+        if (!m) continue;
+        const raw = Number(v);
+        if (!Number.isFinite(raw)) continue;
+        const name = m[1].replace(/^(anthropic-ratelimit-unified|x-codex|x-ratelimit)-?/, "") || "overall";
+        const usedPercent = m[2] === "utilization" && raw <= 1 ? raw * 100 : raw;
+        const reset = Number(signals[`${m[1]}-reset`] ?? signals[`${m[1]}-reset-at`]);
+        const resetAt = Number.isFinite(reset) && reset > 0 ? (reset < 1e12 ? reset * 1000 : reset) : null;
+        const status = signals[`${m[1]}-status`] ?? null;
+        const prior = windows.get(name);
+        if (prior && at < prior.at) continue;
+        const resetSinceReading = resetAt != null && resetAt <= now;
+        windows.set(name, resetSinceReading
+          ? { name, usedPercent: 0, resetAt: null, status, at, resetSinceReading: true }
+          : { name, usedPercent, resetAt, status, at });
+      }
+    }
+    // Windows Orbit has no name for (Anthropic's "7d_oi", for one) are shown only once they count something.
+    for (const [name, w] of windows) if (windowOrder(name) === 2 && name !== "overall" && !(w.usedPercent > 0)) windows.delete(name);
+    const list = [...windows.values()].sort((a, b) => windowOrder(a.name) - windowOrder(b.name));
+    return {
+      id,
+      provider,
+      label: f.label ?? f.account ?? f.email ?? id,
+      plan: planName(f),
+      disabled: Boolean(f.disabled),
+      coolingDown: Array.isArray(f.cooldowns) && f.cooldowns.length > 0,
+      failed: Number(f.failed) || 0, // since the proxy started, not recent
+      ...recentRequests(f.recent_requests),
+      observedAt: Math.max(0, ...list.map((w) => w.at)) || null,
+      windows: list.map(({ at, ...w }) => w),
+      usedPercent: list.length ? Math.max(...list.map((w) => w.usedPercent)) : null,
+    };
+  });
+}
+// CLIProxyAPI keeps per-account request counts in 10-minute buckets, oldest first. The last six are the last hour.
+function recentRequests(buckets) {
+  const last = Array.isArray(buckets) ? buckets.slice(-6) : [];
+  return {
+    recentFailed: last.reduce((n, b) => n + (Number(b?.failed) || 0), 0),
+    recentRequests: last.reduce((n, b) => n + (Number(b?.failed) || 0) + (Number(b?.success) || 0), 0),
+  };
+}
+
+// A short plan name, so two accounts with the same email (say a Team seat and a personal Max plan) can be told apart.
+function planName(f) {
+  const org = String(f.organization_type ?? "").toLowerCase();
+  const tier = String(f.rate_limit_tier ?? "").toLowerCase();
+  const multiple = tier.match(/max_(\d+)x/)?.[1];
+  const base = org.includes("enterprise") ? "Enterprise" : org.includes("team") ? "Team" : org.includes("max") || multiple ? "Max" : org.includes("pro") ? "Pro" : null;
+  if (!base) return null;
+  return multiple && base !== "Pro" ? `${base} ${multiple}x` : base;
+}
+const windowOrder = (name) => ({ "5h": 0, primary: 0, "7d": 1, secondary: 1 }[name] ?? 2);
+
+function readJson(path) {
+  try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
+}

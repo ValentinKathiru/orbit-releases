@@ -1,0 +1,125 @@
+// Serve files the model made so the thread's Preview panel can show them (Claude-style artifacts).
+//
+// HTML and SVG are served with a CSP sandbox, so a generated page runs its scripts in an opaque origin and cannot
+// call Orbit's API or read other local files. Word, Excel and PowerPoint files are rendered to PDF with
+// LibreOffice (isolated profile, cached by path + size + mtime) because browsers cannot show them natively.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const TYPES = {
+  ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".svg": "image/svg+xml",
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+  ".pdf": "application/pdf",
+  ".md": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".csv": "text/plain; charset=utf-8", ".json": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8", ".py": "text/plain; charset=utf-8", ".js": "text/plain; charset=utf-8", ".ts": "text/plain; charset=utf-8",
+  ".css": "text/plain; charset=utf-8", ".mjs": "text/plain; charset=utf-8", ".tex": "text/plain; charset=utf-8", ".xml": "text/plain; charset=utf-8",
+  ".yaml": "text/plain; charset=utf-8", ".yml": "text/plain; charset=utf-8", ".sql": "text/plain; charset=utf-8", ".sh": "text/plain; charset=utf-8",
+  ".ps1": "text/plain; charset=utf-8",
+};
+export const OFFICE = new Set([".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".odp"]);
+const SECRET = /(\.ssh[\\/]|id_(rsa|ed25519|ecdsa)|\.aws[\\/]|\.git-credentials|Login Data|\.npmrc|\.pypirc|[\\/]\.env(\.|$)|[\\/]auth\.json$)/i;
+const SOFFICE = process.platform === "win32"
+  ? ["C:\\Program Files\\LibreOffice\\program\\soffice.com", "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.com"].find(existsSync)
+  : ["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/usr/bin/soffice", "/usr/local/bin/soffice"].find(existsSync);
+
+const within = (target, root) => { const t = target.toLowerCase(), r = resolve(root).toLowerCase().replace(/[\\/]+$/, ""); return t === r || t.startsWith(r + sep); };
+
+// Returns the resolved path when it is a previewable file under one of `roots`; throws otherwise.
+export function checkArtifact(path, roots, { allowMissing = false } = {}) {
+  const target = resolve(String(path ?? ""));
+  const ext = extname(target).toLowerCase();
+  if (!roots.some((root) => root && within(target, root))) throw Object.assign(new Error("This file is outside the folders Orbit can show."), { status: 403 });
+  if (SECRET.test(target)) throw Object.assign(new Error("credential files are never previewed"), { status: 403 });
+  if (!TYPES[ext] && !OFFICE.has(ext)) throw Object.assign(new Error(`Orbit can't preview ${ext || "this kind of"} files.`), { status: 415 });
+  const exists = existsSync(target) && statSync(target).isFile();
+  if (!exists && !allowMissing) throw Object.assign(new Error("This file was moved or deleted."), { status: 404 });
+  if (exists && statSync(target).size > 60 * 1024 * 1024) throw Object.assign(new Error("This file is too large to preview."), { status: 413 });
+  return { target, ext, office: OFFICE.has(ext), exists };
+}
+
+export function headersFor(ext) {
+  const headers = { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": "no-store", "x-content-type-options": "nosniff" };
+  // Generated pages run sandboxed: scripts work, but the page has no access to Orbit or to other files.
+  if (ext === ".html" || ext === ".htm" || ext === ".svg") headers["content-security-policy"] = "sandbox allow-scripts allow-modals allow-popups allow-forms; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'";
+  return headers;
+}
+
+// ---------- export ----------
+
+const EDGE = process.platform === "win32"
+  ? [`${process.env["ProgramFiles(x86)"]}\\Microsoft\\Edge\\Application\\msedge.exe`, `${process.env.ProgramFiles}\\Microsoft\\Edge\\Application\\msedge.exe`, `${process.env.ProgramFiles}\\Google\\Chrome\\Application\\chrome.exe`].find((p) => p && existsSync(p))
+  : ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
+
+function freeName(dir, base, ext) {
+  let target = join(dir, `${base}${ext}`);
+  for (let i = 2; existsSync(target); i += 1) target = join(dir, `${base} (${i})${ext}`);
+  return target;
+}
+
+const run = (command, args, ms = 120000) => new Promise((resolveRun, rejectRun) => {
+  const child = spawn(command, args, { stdio: "ignore", windowsHide: true });
+  const timer = setTimeout(() => child.kill(), ms);
+  child.on("error", (e) => { clearTimeout(timer); rejectRun(e); });
+  child.on("close", (code) => { clearTimeout(timer); resolveRun(code); });
+});
+
+// Export a previewed file next to the original. Web pages print through headless Edge/Chrome (best fidelity);
+// Office files go through LibreOffice; Markdown goes through the workbench's convert_document tool (`hub`).
+export async function exportArtifact(target, to, { cacheDir, hub }) {
+  const ext = extname(target).toLowerCase();
+  const dir = dirname(target), base = basename(target, extname(target));
+  to = String(to).toLowerCase();
+  if (!["pdf", "docx"].includes(to)) throw Object.assign(new Error("Export to pdf or docx."), { status: 400 });
+  if (to === "pdf" && [".html", ".htm", ".svg"].includes(ext)) {
+    if (!EDGE) throw new Error("Edge or Chrome is needed to print web pages to PDF.");
+    const out = freeName(dir, base, ".pdf");
+    await run(EDGE, ["--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--run-all-compositor-stages-before-draw", "--virtual-time-budget=4000", `--print-to-pdf=${out}`, pathToFileURL(target).href]);
+    if (!existsSync(out)) throw new Error("The browser could not print this page.");
+    return out;
+  }
+  if (to === "pdf" && OFFICE.has(ext)) {
+    const pdf = await officeToPdf(target, cacheDir);
+    const out = freeName(dir, base, ".pdf"); copyFileSync(pdf, out); return out;
+  }
+  if ([".md", ".txt"].includes(ext) || (to === "docx" && [".html", ".htm", ".odt", ".rtf", ".doc"].includes(ext))) {
+    if ([".md", ".txt"].includes(ext)) {
+      const out = freeName(dir, base, `.${to}`);
+      const { text, isError } = await hub.call("convert_document", { path: target, to, output_path: out });
+      if (isError || !existsSync(out)) throw new Error(text.slice(0, 300) || "conversion failed");
+      return out;
+    }
+    if (!SOFFICE) throw new Error("LibreOffice is needed for this conversion.");
+    const tmpDir = join(cacheDir, `export-${Date.now()}`); mkdirSync(tmpDir, { recursive: true });
+    const profile = pathToFileURL(join(cacheDir, "_lo-profile")).href;
+    await run(SOFFICE, [`-env:UserInstallation=${profile}`, "--headless", "--norestore", "--convert-to", "docx:MS Word 2007 XML", "--outdir", tmpDir, target]);
+    const made = join(tmpDir, `${base}.docx`);
+    if (!existsSync(made)) throw new Error("LibreOffice could not convert this file.");
+    const out = freeName(dir, base, ".docx"); copyFileSync(made, out); return out;
+  }
+  throw Object.assign(new Error(`Can't export ${ext || "this file"} to ${to}.`), { status: 415 });
+}
+
+const pending = new Map();
+export async function officeToPdf(target, cacheDir) {
+  if (!SOFFICE) throw Object.assign(new Error("LibreOffice is not installed, so Office files cannot be previewed"), { status: 501 });
+  const st = statSync(target);
+  const key = createHash("sha1").update(`${target}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
+  const outDir = join(cacheDir, key);
+  const base = target.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+  const pdf = join(outDir, `${base}.pdf`);
+  if (existsSync(pdf)) return pdf;
+  if (pending.has(pdf)) return pending.get(pdf);
+  mkdirSync(outDir, { recursive: true });
+  const profile = pathToFileURL(join(cacheDir, "_lo-profile")).href;
+  const job = new Promise((resolveJob, rejectJob) => {
+    const child = spawn(SOFFICE, [`-env:UserInstallation=${profile}`, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", outDir, target], { stdio: "ignore", windowsHide: true });
+    const timer = setTimeout(() => child.kill(), 120000);
+    child.on("error", (e) => { clearTimeout(timer); rejectJob(e); });
+    child.on("close", () => { clearTimeout(timer); existsSync(pdf) ? resolveJob(pdf) : rejectJob(new Error("LibreOffice could not render this file")); });
+  }).finally(() => pending.delete(pdf));
+  pending.set(pdf, job);
+  return job;
+}

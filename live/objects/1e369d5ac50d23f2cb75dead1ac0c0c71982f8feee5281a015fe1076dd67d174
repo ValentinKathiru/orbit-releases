@@ -1,0 +1,60 @@
+---
+name: artifact-verify
+description: "Verify Office and PDF deliverables (DOCX, XLSX, PPTX, PDF) before handing them over: structure check plus visual render. Plain text, CSV, JSON and code files: check them directly instead."
+license: MIT
+---
+
+# Artifact verification
+
+Deliverables must be checked **before** they are handed over. This skill runs a deterministic verifier and
+reports concrete problems. Prefer the script as a black box; do not read its source.
+
+## When to use
+
+Any time the output is a file the user will open: `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.csv`, `.tsv`,
+`.json`, or `.md`. This is the artifact analogue of running the test suite before saying a code change is
+done.
+
+## How to run
+
+```bash
+python3 scripts/verify_artifact.py <path> [--json]
+```
+
+Exit code `0` means the structural checks passed. Non-zero means something is wrong and must be fixed.
+`--json` prints machine-readable findings.
+
+## What it checks
+
+- **Universal**: file exists, non-empty, correct magic bytes / container shape, not truncated.
+- **DOCX / XLSX / PPTX** (all OOXML zips): valid zip, required parts present
+  (`[Content_Types].xml`, `word/document.xml` / `xl/workbook.xml` / `ppt/presentation.xml`), every XML part
+  parses (catches corrupt writes), and the document body is non-empty.
+- **PDF**: `%PDF-` header, `%%EOF` trailer, page-count sanity when a parser is available.
+- **CSV / TSV**: consistent column count across rows; flags ragged rows.
+- **JSON**: parses; reports top-level type and size.
+- **Markdown**: non-empty; flags unterminated code fences.
+
+## Visual verification (when available)
+
+Structural checks catch corruption, not layout. If a renderer is installed, the script also renders and
+reports the output path so the layout can be inspected:
+
+- DOCX/PPTX/XLSX → PDF via `soffice`/`libreoffice`, then PNG via `pdftoppm` if present.
+- PDF → PNG via `pdftoppm`.
+
+If no renderer is present, the script says so explicitly rather than pretending the layout is verified.
+**Never claim a document is visually correct when only structural checks ran.**
+
+## Handling findings
+
+1. Read the findings; each names the file and the specific defect.
+2. Fix the generator, then re-run the verifier.
+3. Treat "rendered but not visually inspected" as unfinished for layout-sensitive documents (reports,
+   decks, formatted sheets).
+
+## Notes
+
+- The verifier is dependency-light: it uses the Python standard library. Renderers are optional.
+- It never modifies the artifact. Read-only.
+- Output of a failed check is evidence to include in the task summary.

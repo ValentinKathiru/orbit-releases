@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// Bundle a run's deliverables into a single zip for handoff.
+// Usage: node scripts/export-deliverables.mjs --run-id RUN_ID [--out PATH]
+import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { basename, dirname, join, resolve, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const projectRoot = resolve(process.env.PI_LAB_PROJECT_ROOT ?? resolve(scriptDir, "..", "..", ".."));
+const runtimeRoot = resolve(process.env.PI_LAB_RUNTIME_ROOT ?? join(projectRoot, "work", "pi-efficiency-lab-runtime"));
+
+const args = process.argv.slice(2);
+const v = {};
+for (let i = 0; i < args.length; i += 1) {
+  if (!args[i].startsWith("--")) continue;
+  v[args[i].slice(2)] = args[i + 1];
+  i += 1;
+}
+if (!v["run-id"]) { console.error("Usage: node scripts/export-deliverables.mjs --run-id RUN_ID [--out PATH]"); process.exit(2); }
+
+function walk(directory, out = []) {
+  if (!existsSync(directory)) return out;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) walk(path, out);
+    else if (entry.isFile() && entry.name === "result.json") out.push(path);
+  }
+  return out;
+}
+
+const resultPath = walk(join(runtimeRoot, "runs")).find((p) => JSON.parse(readFileSync(p, "utf8")).runId === v["run-id"]);
+if (!resultPath) { console.error(`Run not found: ${v["run-id"]}`); process.exit(1); }
+const runDir = dirname(resultPath);
+const outPath = resolve(v.out ?? join(runDir, "deliverables.zip"));
+
+// Collect changed files from the patch plus known deliverables; same rule as artifacts.mjs.
+const changed = new Set();
+const patchPath = join(runDir, "changes.patch");
+if (existsSync(patchPath)) {
+  for (const line of readFileSync(patchPath, "utf8").split("\n")) {
+    const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    if (m) changed.add(m[2]);
+  }
+}
+const workspace = join(runDir, "workspace");
+const deliverableNames = ["summary.json", "deliverable.json", "deliverable.md", "report.md", "output.csv", "output.tsv", "report.pdf", "report.docx", "sheet.xlsx", "deck.pptx"];
+if (existsSync(workspace)) {
+  for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+    if (!entry.isDirectory() && deliverableNames.includes(entry.name)) changed.add(entry.name);
+  }
+}
+const files = [...changed].filter((name) => existsSync(join(workspace, name)));
+if (!files.length) { console.error("No deliverables found for this run."); process.exit(1); }
+
+const zip = spawnSync("zip", ["-j", outPath, ...files.map((f) => join(workspace, f))], { cwd: workspace, encoding: "utf8" });
+if (zip.status !== 0) { console.error(`zip failed: ${zip.stderr || zip.stdout}`); process.exit(1); }
+console.log(`Bundled ${files.length} deliverable(s) -> ${relative(projectRoot, outPath)}`);
+for (const f of files) console.log(`  - ${f}`);

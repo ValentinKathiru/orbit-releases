@@ -1,0 +1,39 @@
+// Resolve how to launch the Pi CLI.
+//
+// On macOS/Linux `pi` on PATH is a real executable. On Windows npm installs `pi.cmd`/`pi.ps1` shims, which
+// child_process.spawn cannot run without a shell (and a shell would mangle the JSON-RPC arguments). So on
+// Windows we find Pi's own entry script and run it with this Node binary instead.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+
+const ENTRY = join("@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+let cached = null;
+
+function globalRoots() {
+  const roots = [];
+  if (process.env.APPDATA) roots.push(join(process.env.APPDATA, "npm", "node_modules"));
+  try {
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    const root = execFileSync(npm, ["root", "-g"], { encoding: "utf8", timeout: 8000, shell: process.platform === "win32", windowsHide: true }).trim();
+    if (root) roots.push(root);
+  } catch {}
+  return roots;
+}
+
+// Returns { command, prefix } so callers spawn(command, [...prefix, ...args]).
+export function resolvePi() {
+  if (cached) return cached;
+  const override = process.env.PI_LAB_PI_BIN;
+  if (override) {
+    cached = /\.(c|m)?js$/i.test(override) ? { command: process.execPath, prefix: [override] } : { command: override, prefix: [] };
+    return cached;
+  }
+  if (process.platform === "win32") {
+    for (const root of globalRoots()) {
+      const entry = join(root, ENTRY);
+      if (existsSync(entry)) return (cached = { command: process.execPath, prefix: [entry] });
+    }
+  }
+  return (cached = { command: "pi", prefix: [] });
+}

@@ -1,0 +1,95 @@
+---
+name: doc-writer
+description: "Create/edit Word .docx, Excel .xlsx, PowerPoint .pptx: reports, memos, budgets, spreadsheets, decks. Not PDF (pdf-tools), LaTeX (latex) or standalone charts (visualize)."
+license: MIT
+---
+
+# Document writer (docx / xlsx / pptx)
+
+Create real Office documents from structured input, then **verify them** before delivery. Built on
+permissively licensed libraries (`python-docx`, `openpyxl`, `python-pptx`) in an isolated environment.
+
+## Setup (first use only)
+
+```bash
+scripts/ensure_env.sh
+```
+
+This creates an isolated `.venv` via `uv` and installs the three libraries. It does **not** touch system
+Python or install anything globally. Re-running is cheap and safe.
+
+## Creating documents
+
+```bash
+.venv/bin/python scripts/make_docx.py --spec build.json --out report.docx
+.venv/bin/python scripts/make_xlsx.py --spec build.json --out sheet.xlsx
+.venv/bin/python scripts/make_pptx.py --spec build.json --out deck.pptx
+```
+
+The `--spec` file is JSON describing content (see below). Using a spec keeps the model from writing large
+imperative scripts and makes regeneration deterministic.
+
+### DOCX spec
+
+```json
+{
+  "title": "Q3 Operations Review",
+  "subtitle": "Prepared for the leadership team",
+  "sections": [
+    { "heading": "Summary", "paragraphs": ["...", "..."] },
+    { "heading": "Results", "table": { "columns": ["Region", "Units"], "rows": [["North", 120], ["South", 95]] } },
+    { "heading": "Bullets", "bullets": ["First point", "Second point"] }
+  ]
+}
+```
+
+### XLSX spec
+
+```json
+{
+  "sheets": [
+    {
+      "name": "Sales",
+      "columns": ["Region", "Units", "Revenue"],
+      "rows": [["North", 120, 2040], ["South", 95, 1615]],
+      "formulas": { "B4": "=SUM(B2:B3)", "C4": "=SUM(C2:C3)" },
+      "currency_columns": ["C"]
+    }
+  ]
+}
+```
+
+**Rule: totals use formulas, never pre-computed values.** A spreadsheet must recalculate when inputs change.
+
+### PPTX spec
+
+```json
+{
+  "title": "Q3 Review",
+  "subtitle": "Operations",
+  "slides": [
+    { "title": "Summary", "bullets": ["Revenue up 12%", "Units flat"] },
+    { "title": "Next steps", "bullets": ["Expand North", "Hold South"] }
+  ]
+}
+```
+
+## Editing existing documents
+
+Prefer targeted edits over regeneration: use `scripts/edit_docx.py` (replace/append paragraphs, set table
+cells) or `scripts/edit_xlsx.py` (set cell values/formulas) so the rest of the file's formatting survives.
+
+## Verification (mandatory before delivery)
+
+```bash
+python3 ../artifact-verify/scripts/verify_artifact.py <output>
+```
+
+Structural checks always run. If LibreOffice is installed, the artifact is rendered so layout can be
+inspected. **Never claim a document is visually correct when only structural checks ran.**
+
+## Notes
+
+- The generators are deterministic given a spec; regenerate rather than hand-patching.
+- Files are written exactly where `--out` says. Nothing else is touched.
+- The scripts do not make network calls.

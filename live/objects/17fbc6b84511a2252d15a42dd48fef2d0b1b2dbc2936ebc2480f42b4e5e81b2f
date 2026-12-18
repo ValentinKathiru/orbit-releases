@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+// Control the Orbit app from an agent: projects, threads, background tasks, usage, theme.
+// Talks to the local workbench server (ORBIT_URL, default http://127.0.0.1:4587). Prints compact JSON.
+const BASE = (process.env.ORBIT_URL ?? "http://127.0.0.1:4587").replace(/\/$/, "");
+const [cmd, sub, ...rest] = process.argv.slice(2);
+
+function parse(args) {
+  const flags = {}, pos = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a.startsWith("--")) { pos.push(a); continue; }
+    const key = a.slice(2);
+    if (i + 1 < args.length && !args[i + 1].startsWith("--")) flags[key] = args[++i]; else flags[key] = true;
+  }
+  return { flags, pos };
+}
+
+async function api(path, body) {
+  const res = await fetch(BASE + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok || data?.error) throw new Error(data?.error ?? `HTTP ${res.status}`);
+  return data;
+}
+
+const out = (v) => console.log(JSON.stringify(v, null, 1));
+const overview = () => api("/api/overview");
+
+async function findProject(ref) {
+  if (!ref) throw new Error("project (name or path) is required");
+  const { projects } = await overview();
+  const hit = projects.find((p) => p.path === ref) ?? projects.find((p) => p.name?.toLowerCase() === ref.toLowerCase())
+    ?? projects.find((p) => p.name?.toLowerCase().includes(ref.toLowerCase()));
+  if (!hit) throw new Error(`no project matches "${ref}" (run: orbit projects)`);
+  return hit;
+}
+
+async function findThread(ref) {
+  const { threads } = await overview();
+  const hit = threads.find((t) => t.id === ref || t.file === ref || t.liveId === ref || t.id?.startsWith(ref));
+  if (!hit) throw new Error(`no thread matches "${ref}" (run: orbit threads)`);
+  return hit;
+}
+
+const slimThread = (t) => ({ id: t.id?.slice(0, 8), liveId: t.liveId ?? undefined, name: t.name ?? t.title?.slice(0, 70), status: t.status, project: t.project?.name ?? t.project, archived: t.archived || undefined });
+
+const commands = {
+  async status() {
+    const [o, usage] = await Promise.all([overview(), api("/api/usage").catch(() => null)]);
+    out({
+      projects: o.projects.filter((p) => !p.hidden).map((p) => `${p.name} (${p.kind}) ${p.path}`),
+      working: o.threads.filter((t) => ["working", "running", "starting"].includes(t.status)).map(slimThread),
+      tasks: o.tasks.filter((t) => !t.archived).slice(0, 8).map((t) => ({ id: t.id, status: t.status, prompt: t.prompt?.slice(0, 60) })),
+      usage: usage && { codexWeeklyPct: usage.codex?.weekly?.usedPercent, openrouterBalance: usage.openrouter?.balance, claudeWeeklyPct: usage.claude?.weekly?.usedPercent },
+    });
+  },
+  async projects() { out((await overview()).projects.map((p) => ({ name: p.name, kind: p.kind, path: p.path, pinned: p.pinned || undefined, hidden: p.hidden || undefined, threads: p.threads }))); },
+  async project() {
+    const { flags, pos } = parse(rest);
+    if (sub === "add") {
+      const path = pos[0];
+      if (!path) throw new Error("usage: orbit project add <folder> [--name N] [--kind engineering|business] [--pin] [--create]");
+      if (flags.create) (await import("node:fs")).mkdirSync(path, { recursive: true });
+      out(await api("/api/projects", { path, name: flags.name, kind: flags.kind, pinned: flags.pin ? true : undefined }));
+    } else if (sub === "set") {
+      const p = await findProject(pos[0]);
+      out(await api("/api/projects", { path: p.path, name: flags.name, kind: flags.kind,
+        pinned: flags.pin ? true : flags.unpin ? false : undefined, hidden: flags.hide ? true : flags.show ? false : undefined }));
+    } else if (sub === "remove") {
+      const p = await findProject(pos[0]);
+      out(await api("/api/projects", { path: p.path, remove: true }));
+    } else throw new Error("usage: orbit project add|set|remove …");
+  },
+  async threads() {
+    const { flags } = parse([sub, ...rest].filter(Boolean));
+    let list = (await overview()).threads;
+    if (flags.project) { const p = await findProject(flags.project); list = list.filter((t) => (t.project?.path ?? t.project) === p.path || t.cwd === p.path); }
+    if (!flags.all) list = list.filter((t) => !t.archived);
+    out(list.slice(0, Number(flags.limit ?? 15)).map(slimThread));
+  },
+  async thread() {
+    const { flags, pos } = parse(rest);
+    if (sub === "new") {
+      const prompt = pos.join(" ");
+      const cwd = flags.project ? (await findProject(flags.project)).path : undefined;
+      const [provider, model] = flags.model?.includes(":") ? flags.model.split(":") : [undefined, flags.model];
+      const s = await api("/api/threads", { cwd, name: flags.name, provider, model, thinking: flags.thinking });
+      if (prompt) await api("/api/live/prompt", { id: s.id, message: prompt });
+      out({ liveId: s.id, cwd: s.cwd, model: s.model, started: Boolean(prompt) });
+    } else if (sub === "send") {
+      const [id, ...words] = pos;
+      out(await api("/api/live/prompt", { id, message: words.join(" "), streamingBehavior: flags.now ? "steer" : "followUp" }));
+    } else if (["rename", "archive", "unarchive", "pin", "unpin"].includes(sub)) {
+      const t = await findThread(pos[0]);
+      const patch = sub === "rename" ? { name: pos.slice(1).join(" ") } : sub.endsWith("archive") ? { archived: sub === "archive" } : { pinned: sub === "pin" };
+      out(await api("/api/thread-meta", { file: t.file, ...patch }));
+    } else throw new Error("usage: orbit thread new|send|rename|archive|unarchive|pin|unpin …");
+  },
+  async tasks() { out((await overview()).tasks.filter((t) => !t.archived).slice(0, 15).map((t) => ({ id: t.id, status: t.status, project: t.project, prompt: t.prompt?.slice(0, 80) }))); },
+  async task() {
+    const { flags, pos } = parse(rest);
+    if (sub !== "new") throw new Error("usage: orbit task new --project P \"prompt\" [--model M]");
+    const p = await findProject(flags.project);
+    out(await api("/api/tasks", { project: p.path, prompt: pos.join(" "), model: flags.model }));
+  },
+  async usage() { out(await api("/api/usage")); },
+  async theme() { out(await api("/api/prefs", { theme: sub })); },
+  async models() { const m = await api("/api/models"); out({ default: m.defaultModel, models: m.models.map((x) => `${x.provider}:${x.id ?? x.model}`).slice(0, 40) }); },
+};
+
+const run = commands[cmd];
+if (!run) {
+  console.log("orbit status | projects | project add|set|remove | threads | thread new|send|rename|archive|pin | tasks | task new | usage | models | theme <id>");
+  process.exit(cmd ? 1 : 0);
+}
+run().catch((error) => { console.error(`orbit: ${error.message}`); process.exit(1); });

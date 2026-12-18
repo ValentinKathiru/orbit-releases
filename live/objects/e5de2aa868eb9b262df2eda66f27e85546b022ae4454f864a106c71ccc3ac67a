@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// Compile a Pi profile for a given model using the measured per-model efficiency strategy.
+// Usage:
+//   node scripts/per-model-profile.mjs <provider/model-id> [--out path] [--thinking low] [--variant baseline|effmax]
+// Reads profiles/per-model-defaults.json. Falls back to "baseline" with a warning for unknown models.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const labRoot = resolve(scriptDir, "..");
+const defaultsPath = join(labRoot, "profiles", "per-model-defaults.json");
+
+const args = process.argv.slice(2);
+const model = args[0];
+if (!model || model.startsWith("--")) {
+  console.error("Usage: node scripts/per-model-profile.mjs <provider/model-id> [--out path] [--thinking low] [--variant baseline|effmax]");
+  process.exit(2);
+}
+function opt(name, fallback) {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+}
+
+const registry = JSON.parse(readFileSync(defaultsPath, "utf8"));
+const entry = registry.models[model];
+if (!entry) {
+  console.error(`WARNING: ${model} is not in per-model-defaults.json. Emitting a conservative baseline profile.`);
+}
+if (entry?.strategy === "unusable") {
+  console.error(`WARNING: ${model} is marked UNUSABLE for agentic SWE by measured evidence. Not emitting a working profile.`);
+  process.exit(3);
+}
+
+const variant = opt("variant", entry?.strategy ?? "baseline");
+const thinking = opt("thinking", entry?.thinking ?? "low");
+// All currently-qualified models are reached through OpenRouter, whose model IDs themselves contain a
+// slash (e.g. "deepseek/deepseek-v4.1-flash"). The Pi --provider is therefore "openrouter" and the full
+// id is used as --model. Override with --provider for non-OpenRouter routes.
+const provider = opt("provider", "openrouter");
+const modelId = model;
+
+const slug = model.replace(/[^a-z0-9.]+/gi, "-");
+const profile = {
+  name: `permodel-${slug}-${variant}`,
+  description: `Per-model profile for ${model}; variant=${variant}; strategy from measured qualification.`,
+  provider,
+  model: modelId,
+  thinking,
+  cacheWarming: "off",
+  bare: true,
+  appendSystemPromptFile: "../prompts/minimal-execution-protocol.md",
+  timeoutMinutes: 30,
+  compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+};
+
+if (variant === "effmax") {
+  profile.tools = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+  profile.allowCombinedMechanisms = true;
+  profile.extensions = [{
+    id: "sol-pi",
+    path: "../external/SoL-Pi-runtime/src/sol-pi/index.ts",
+    revision: "1559b5cb12c72da4a485bc50fe326586b216fb19",
+  }];
+  profile.solPiConfig = {
+    version: 1,
+    actionFusion: true,
+    observationPack: true,
+    evidencePreservingReducer: false,
+    onlineContextCompact: false,
+  };
+}
+
+const outPath = opt("out", join(labRoot, "profiles", `${profile.name}.json`));
+// Profiles generated outside the read-only code tree retain its exact prompt/extension paths.
+if (resolve(dirname(outPath)) !== join(labRoot, "profiles")) {
+  profile.appendSystemPromptFile = resolve(labRoot, "prompts", "minimal-execution-protocol.md");
+  for (const extension of profile.extensions ?? []) extension.path = resolve(labRoot, "profiles", extension.path);
+}
+writeFileSync(outPath, `${JSON.stringify(profile, null, 2)}\n`);
+console.log(`Wrote ${outPath}`);
+console.log(`  model=${model} variant=${variant} thinking=${thinking}`);
+if (entry) console.log(`  evidence: ${entry.evidence}`);

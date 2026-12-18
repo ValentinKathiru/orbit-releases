@@ -1,0 +1,93 @@
+// Sign in with Hugging Face: OAuth with PKCE for a public app (no secret), asking for the `inference-api` scope,
+// which lets Orbit call Hugging Face's Inference Providers on the person's account.
+// Docs: https://huggingface.co/docs/hub/oauth
+//
+// Hugging Face needs the app registered once (huggingface.co/settings/applications/new, no secret, redirect
+// http://127.0.0.1/auth/hf/callback; any port is accepted on loopback). Its client id is public, not a secret: Orbit's
+// own app is below, and ORBIT_HF_CLIENT_ID can point a copy of Orbit at a different one.
+//
+// The access token becomes the provider's key (in the Keychain, like a pasted key). When Hugging Face also returns a
+// refresh token, Orbit renews the key before it runs out.
+import { createHash, randomBytes } from "node:crypto";
+
+export const HF_CLIENT_ID = process.env.ORBIT_HF_CLIENT_ID || "b5ba3fad-2705-4908-830f-8a081508075e";
+const AUTHORIZE = "https://huggingface.co/oauth/authorize";
+const TOKEN = "https://huggingface.co/oauth/token";
+const SLUG = "my-huggingface";
+const SECRET = "my-huggingface-signin";
+
+export class HuggingFaceSignIn {
+  constructor({ providers, port, clientId = HF_CLIENT_ID, fetchImpl = fetch }) {
+    this.providers = providers;
+    this.port = port;
+    this.clientId = clientId;
+    this.fetch = fetchImpl;
+    this.pending = new Map();
+  }
+  available() { return Boolean(this.clientId); }
+
+  start() {
+    if (!this.clientId) throw Object.assign(new Error("Hugging Face sign-in isn't set up in this copy of Orbit. Paste a Hugging Face key instead."), { status: 400 });
+    const verifier = randomBytes(32).toString("base64url");
+    const state = randomBytes(16).toString("base64url");
+    const redirect = `http://127.0.0.1:${this.port}/auth/hf/callback`;
+    for (const [k, v] of this.pending) if (Date.now() - v.at > 30 * 60 * 1000) this.pending.delete(k);
+    this.pending.set(state, { verifier, redirect, at: Date.now(), result: null });
+    const q = new URLSearchParams({ client_id: this.clientId, redirect_uri: redirect, response_type: "code", scope: "openid profile inference-api", state,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+    return { url: `${AUTHORIZE}?${q}`, state };
+  }
+
+  poll(state) {
+    const p = this.pending.get(state);
+    if (!p) return { done: true, error: "That sign-in expired. Try again." };
+    if (!p.result) return { done: false };
+    this.pending.delete(state);
+    return { done: true, ...p.result };
+  }
+
+  // Returns { ok, error } for the page shown in the browser tab.
+  async callback(query) {
+    const p = this.pending.get(query.get("state") ?? "");
+    if (!p) return { ok: false, error: "That sign-in expired. Go back to Orbit and try again." };
+    try {
+      if (query.get("error")) throw new Error(query.get("error") === "access_denied" ? "You cancelled the sign-in." : "Hugging Face did not finish the sign-in. Try again.");
+      const t = await this.#token({ grant_type: "authorization_code", code: query.get("code") ?? "", redirect_uri: p.redirect, client_id: this.clientId, code_verifier: p.verifier });
+      if (!String(t.scope ?? "inference-api").includes("inference-api")) throw new Error("Allow “Make calls to Inference Providers” so Orbit can use your account.");
+      const r = await this.providers.add({ kind: "huggingface", key: t.access_token, via: "signin" });
+      this.#keep(t);
+      p.result = { ok: true, provider: r.provider };
+    } catch (error) {
+      p.result = { ok: false, error: error.message };
+    }
+    return p.result;
+  }
+
+  async #token(form) {
+    let res;
+    try { res = await this.fetch(TOKEN, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" }, body: new URLSearchParams(form), signal: AbortSignal.timeout(20000) }); }
+    catch { throw new Error("Could not reach Hugging Face. Check your internet connection."); }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.access_token) throw Object.assign(new Error("Hugging Face did not accept the sign-in. Try again."), { code: body.error ?? "failed" });
+    return body;
+  }
+
+  #keep(t) {
+    const exp = t.expires_in ? Date.now() + Number(t.expires_in) * 1000 : null;
+    this.providers.setSecret(SECRET, JSON.stringify({ refresh: t.refresh_token ?? null, exp }));
+  }
+
+  // Run every few minutes: renews the key shortly before it runs out, when Hugging Face gave a refresh token.
+  async refreshIfNeeded() {
+    if (!this.clientId || !this.providers.list().some((p) => p.slug === SLUG && p.via === "signin")) return false;
+    let saved;
+    try { saved = JSON.parse(this.providers.getSecret(SECRET) ?? "null"); } catch { return false; }
+    if (!saved?.refresh || !saved.exp || saved.exp - 20 * 60 * 1000 > Date.now()) return false;
+    const t = await this.#token({ grant_type: "refresh_token", refresh_token: saved.refresh, client_id: this.clientId });
+    this.providers.updateKey(SLUG, t.access_token);
+    this.#keep({ ...t, refresh_token: t.refresh_token ?? saved.refresh });
+    return true;
+  }
+
+  signOut() { this.providers.removeSecret(SECRET); }
+}

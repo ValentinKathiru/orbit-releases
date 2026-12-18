@@ -1,0 +1,231 @@
+// Orbit Web's text work, kept apart from the server so it can be tested: turning HTML into readable text,
+// picking the passages of a page that answer what the model is looking for, and reading search results.
+
+const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "–", mdash: "—", hellip: "…", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", copy: "©", reg: "®", trade: "™", middot: "·", bull: "•", times: "×", deg: "°", euro: "€", pound: "£", yen: "¥", cent: "¢", laquo: "«", raquo: "»", shy: "" };
+export function decodeEntities(s) {
+  return String(s).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === "#") { const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); try { return Number.isFinite(n) ? String.fromCodePoint(n) : m; } catch { return m; } }
+    return NAMED[e.toLowerCase()] ?? m;
+  });
+}
+
+// A tag, with quoted attribute values that may themselves contain ">" (Wikipedia's data-mw, for one).
+const TAG = /<(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+const stripTags = (s) => decodeEntities(String(s).replace(TAG, "")).replace(/\s+/g, " ").trim();
+const dropBlocks = (html, tags) => tags.reduce((h, t) => h.replace(new RegExp(`<${t}\\b[\\s\\S]*?<\\/${t}\\s*>`, "gi"), " "), html);
+
+// The page's readable text. Navigation, scripts and page furniture go; the main content keeps its structure as
+// light Markdown (headings, list items, table rows, code blocks), which models read well and which is compact.
+export function extractPage(html, url = "") {
+  // Script, style and similar bodies go first: they may hold "<" and quotes that would confuse tag matching.
+  let h = dropBlocks(String(html).replace(/<!--[\s\S]*?-->/g, " "), ["script", "style", "noscript", "template", "svg"]);
+  // Every tag reduced to its name (plus the two attributes used below), so attribute values holding "<" or ">"
+  // cannot break the steps after this one. Script and style bodies are left as they are and dropped next.
+  h = h.replace(TAG, (tag) => {
+    const m = tag.match(/^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)/);
+    if (!m) return tag.startsWith("<!") ? " " : tag;
+    if (m[1]) return `</${m[2].toLowerCase()}>`;
+    const keep = [/\brole\s*=\s*["']?main/i.test(tag) ? ' role="main"' : "", /\s(hidden\b|aria-hidden\s*=\s*["']?true)/i.test(tag) ? " hidden" : "",
+      /^<meta/i.test(tag) && /property\s*=\s*["']og:title/i.test(tag) ? ` content="${(tag.match(/content\s*=\s*"([^"]*)"|content\s*=\s*'([^']*)'/i)?.slice(1).find(Boolean) ?? "").replace(/"/g, "")}" property="og:title"` : ""].join("");
+    return `<${m[2].toLowerCase()}${keep}>`;
+  });
+  const title = stripTags(h.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? h.match(/<meta content="([^"]*)" property="og:title">/)?.[1] ?? "");
+  h = dropBlocks(h, ["head", "iframe", "canvas", "button", "select"]);
+  // The main region when the page marks one and it holds real content; otherwise the whole body minus furniture.
+  const main = h.match(/<main\b[\s\S]*?<\/main>/i)?.[0] ?? h.match(/<article\b[\s\S]*?<\/article>/i)?.[0] ?? h.match(/<[a-z]+[^>]+role=["']main["'][\s\S]*$/i)?.[0];
+  if (main && stripTags(main).length > 400) h = main;
+  else h = dropBlocks(h, ["nav", "header", "footer", "aside", "form"]);
+  h = h.replace(/<([a-z][a-z0-9-]*)[^>]* hidden>[\s\S]*?<\/\1>/gi, (m) => (m.length < 2000 ? " " : m));
+  // Link lists (language pickers, menus, "related" rails): long lists whose items are nearly all short links.
+  h = h.replace(/<(ul|ol)>((?:(?!<\/?\1>)[\s\S])*)<\/\1>/g, (list, _, body) => {
+    const items = body.split(/<li[^>]*>/).slice(1);
+    if (items.length < 8) return list;
+    const linky = items.filter((it) => { const all = stripTags(it); const linked = stripTags((it.match(/<a[^>]*>[\s\S]*?<\/a>/g) ?? []).join(" ")); return all.length < 40 && linked.length >= all.length * 0.8; }).length;
+    return linky >= items.length * 0.8 ? " " : list;
+  });
+  // Code blocks are kept verbatim, so they come out first and go back in at the end.
+  const pres = [];
+  h = h.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_, body) => { pres.push(decodeEntities(body.replace(/<br\s*\/?>/gi, "\n").replace(TAG, ""))); return `\n\u0000P${pres.length - 1}\u0000\n`; });
+  h = h
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t) => `\n\n${"#".repeat(Number(n))} ${stripTags(t)}\n\n`)
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<tr\b[^>]*>/gi, "\n| ").replace(/<\/t[dh]>/gi, " | ")
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, t) => `\`${stripTags(t)}\``)
+    .replace(/<(br|hr)\b[^>]*>/gi, "\n")
+    .replace(/<\/?(p|div|section|article|main|ul|ol|table|thead|tbody|blockquote|dl|dt|dd|figure|figcaption|details|summary)\b[^>]*>/gi, "\n\n")
+    .replace(TAG, "");
+  let text = decodeEntities(h)
+    .replace(/[ \t\f\v ]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^[-|\s]*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  text = text.replace(/\u0000P(\d+)\u0000/g, (_, i) => `\`\`\`\n${pres[Number(i)].replace(/\n+$/, "")}\n\`\`\``);
+  return { title, text, url };
+}
+
+// A slice of the text that ends on a paragraph break, with a note on how to read on.
+export function pageSlice(text, start, limit) {
+  const s = Math.max(0, Math.min(start, text.length));
+  if (text.length - s <= limit) return (s ? `[continuing from character ${s}]\n\n` : "") + text.slice(s);
+  let end = s + limit;
+  const para = text.lastIndexOf("\n\n", end);
+  if (para > s + limit * 0.6) end = para;
+  return `${s ? `[continuing from character ${s}]\n\n` : ""}${text.slice(s, end)}\n\n[${text.length - end} more characters; call fetch_content again with start_index=${end} to read on, or pass focus to get only the parts you need]`;
+}
+
+const STOP = new Set("the a an and or of to in on for with by from at as is are was were be been it its this that these those what which who how why when where does do did can could should would will about into than then there their them they you your we our not no yes all any".split(" "));
+const terms = (s) => [...new Set(String(s).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}._-]*/gu) ?? [])].filter((w) => w.length > 2 && !STOP.has(w) || /^\d/.test(w));
+
+// Focused reading: the passages that match `focus`, best first until the budget, then put back in page order.
+// Each passage keeps the heading it sits under, so a number or claim is never shown without its context.
+// Scoring is plain term overlap weighted by how rare a term is on the page (rare words say more), plus a
+// bonus for passages under a matching heading. Returns null when nothing on the page matches.
+export function focusPassages(text, focus, { budget = 12000 } = {}) {
+  const want = terms(focus);
+  if (!want.length) return null;
+  const blocks = []; let heading = ""; let at = 0;
+  for (const part of String(text).split(/\n{2,}/)) {
+    const pos = text.indexOf(part, at); at = pos >= 0 ? pos + part.length : at;
+    if (/^#{1,6} /.test(part)) { heading = part; continue; }
+    if (part.trim()) blocks.push({ text: part, heading, pos: pos >= 0 ? pos : at });
+  }
+  if (!blocks.length) return null;
+  const low = blocks.map((b) => b.text.toLowerCase()); const heads = blocks.map((b) => b.heading.toLowerCase());
+  const df = Object.fromEntries(want.map((w) => [w, low.filter((t) => t.includes(w)).length]));
+  const idf = (w) => Math.log(1 + blocks.length / (1 + df[w]));
+  const scored = blocks.map((b, i) => {
+    let s = 0;
+    for (const w of want) { if (low[i].includes(w)) s += idf(w) * (1 + Math.min(2, (low[i].split(w).length - 2) * 0.25)); if (heads[i].includes(w)) s += idf(w) * 0.5; }
+    return { ...b, i, score: s / Math.sqrt(1 + b.text.length / 600) };
+  }).filter((b) => b.score > 0).sort((a, b) => b.score - a.score);
+  if (!scored.length) return null;
+  const picked = []; let used = 0;
+  for (const b of scored) {
+    const cost = b.text.length + b.heading.length + 30;
+    if (used + cost > budget && picked.length) continue;
+    picked.push(b); used += cost;
+    if (used > budget) break;
+  }
+  picked.sort((a, b) => a.i - b.i);
+  const out = []; let lastHeading = null;
+  for (const b of picked) {
+    if (b.heading && b.heading !== lastHeading) out.push(b.heading);
+    lastHeading = b.heading;
+    out.push(`${b.text}`);
+  }
+  return `[${picked.length} of ${blocks.length} passages on this page match "${String(focus).slice(0, 80)}"; call again without focus to read it all]\n\n${out.join("\n\n")}`;
+}
+
+// Results from DuckDuckGo's HTML or Lite pages: real links only (its redirect unwrapped, ads dropped).
+export function parseDuckResults(html) {
+  const out = []; const seen = new Set();
+  const unwrap = (href) => {
+    let u = decodeEntities(href);
+    if (u.startsWith("//")) u = "https:" + u;
+    try { const p = new URL(u, "https://duckduckgo.com"); if (p.hostname.endsWith("duckduckgo.com") && p.searchParams.get("uddg")) u = p.searchParams.get("uddg"); else if (p.hostname.endsWith("duckduckgo.com")) return null; else u = p.href; } catch { return null; }
+    return /^https?:\/\//.test(u) ? u : null;
+  };
+  const add = (href, title, snippet) => {
+    const url = unwrap(href); if (!url || seen.has(url)) return;
+    seen.add(url); out.push({ title: stripTags(title) || url, url, snippet: stripTags(snippet ?? "") });
+  };
+  // html.duckduckgo.com
+  const re = /<a[^>]+class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>([\s\S]*?)(?=<a[^>]+class=["'][^"']*result__a|$)/gi;
+  for (const m of html.matchAll(re)) add(m[1], m[2], m[3].match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|td)>/i)?.[1]);
+  // lite.duckduckgo.com
+  if (!out.length) {
+    const lite = /<a[^>]+href=["']([^"']+)["'][^>]*class=["']result-link["'][^>]*>([\s\S]*?)<\/a>([\s\S]*?)(?=class=["']result-link|$)/gi;
+    for (const m of html.matchAll(lite)) add(m[1], m[2], m[3].match(/class=["']result-snippet["'][^>]*>([\s\S]*?)<\/td>/i)?.[1]);
+  }
+  return out;
+}
+
+// ---------- getting past thin pages ----------
+// A page often holds no readable text of its own: the content sits in an embedded PDF viewer, an iframe, behind a
+// "PDF" link, or is drawn by JavaScript. These helpers find where the real content is, so the reader can follow it.
+
+// Whether extracted text is too thin to be the page's content (a shell, a cookie wall, a "turn on JavaScript").
+export function isThin(text) {
+  const t = String(text ?? "");
+  const words = (t.match(/[\p{L}]{3,}/gu) ?? []).length;
+  if (words < 120) return true;
+  return words < 400 && /enable javascript|javascript (is )?(required|disabled)|turn on javascript|checking your browser|verify you are (a )?human|just a moment/i.test(t);
+}
+
+// Whether a page reply is a block, not content (bot walls and their usual status codes).
+export const isBlocked = (status, text = "") => [401, 403, 406, 429, 451, 503].includes(status) || /request (could not be satisfied|blocked)|access denied|are you a robot|captcha|confirm you are (a )?human|complete the security check|verify (that )?you are (a )?human|unusual traffic/i.test(String(text).slice(0, 3000));
+
+const attr = (tag, name) => decodeEntities(tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"))?.slice(1).find((v) => v != null) ?? "");
+// Links inside an Internet Archive copy point back into the archive; the original address is the one to read.
+const absolute = (href, base) => { try { const u = new URL(decodeEntities(href).trim(), base); return /^https?:$/.test(u.protocol) ? u.href.replace(/^https?:\/\/web\.archive\.org\/web\/\d+[a-z_]*\/(?=https?:)/i, "") : null; } catch { return null; } };
+
+// Where a page's full text may be, best first: the scholarly full-text metadata publishers add for indexers,
+// embedded documents (iframe, embed, object, PDF viewers that take ?file=), alternate PDF links, then links
+// whose address or text says PDF or full text. Each is { url, why }.
+export function fullTextLinks(html, base) {
+  const h = String(html ?? "");
+  const out = []; const seen = new Set([String(base).replace(/#.*$/, "")]);
+  const add = (href, why) => {
+    const u = href && absolute(href, base);
+    if (!u || seen.has(u.replace(/#.*$/, ""))) return;
+    seen.add(u.replace(/#.*$/, "")); out.push({ url: u, why });
+  };
+  for (const tag of h.match(/<meta\b[^>]*>/gi) ?? []) {
+    const name = attr(tag, "name") || attr(tag, "property");
+    if (/^(citation_pdf_url|eprints\.document_url|bepress_citation_pdf_url)$/i.test(name)) add(attr(tag, "content"), "the page's full-text PDF");
+    else if (/^citation_fulltext_html_url$/i.test(name)) add(attr(tag, "content"), "the page's full-text page");
+  }
+  for (const tag of h.match(/<(?:iframe|embed|object|frame)\b[^>]*>/gi) ?? []) {
+    const src = attr(tag, "src") || attr(tag, "data");
+    if (!src || /^(about:|javascript:|data:)/i.test(src) || /youtube|vimeo|googletagmanager|doubleclick|recaptcha|facebook|twitter/i.test(src)) continue;
+    const file = src.match(/[?&](?:file|url|src|pdf)=([^&#]+)/i)?.[1];
+    if (file) add(decodeURIComponent(file), "the document in the page's viewer");
+    add(src, "an embedded document");
+  }
+  for (const tag of h.match(/<link\b[^>]*>/gi) ?? []) if (/application\/pdf/i.test(attr(tag, "type"))) add(attr(tag, "href"), "the page's PDF version");
+  for (const m of h.matchAll(/<a\b([^>]*)>([\s\S]{0,300}?)<\/a>/gi)) {
+    const href = attr(`<a ${m[1]}>`, "href"); const text = m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!href || /^(#|mailto:|javascript:)/i.test(href)) continue;
+    if (/(polic(y|ies)|terms|privacy|refund|cookie|brochure|media-?kit)[^/]*\.pdf/i.test(href)) continue;
+    if (/\.pdf([?#]|$)/i.test(href) || /\/pdf\//i.test(href) || /^(download )?(the )?(full[- ]text|pdf|download pdf|view pdf|read pdf)\b/i.test(text)) add(href, "a PDF or full-text link on the page");
+    if (out.length >= 30) break;
+  }
+  // a viewer address the page builds in script, e.g. pdfUrl: "https://cdn/x.pdf"
+  for (const m of h.matchAll(/["'](https?:\/\/[^"'\s]+?\.pdf(?:\?[^"'\s]*)?)["']/gi)) { if (/(polic(y|ies)|terms|privacy|refund|cookie)[^/]*\.pdf/i.test(m[1])) continue; add(m[1], "a PDF the page loads"); if (out.length >= 40) break; }
+  // A page about one paper often lists other copies of it: those that name its author or title words go first.
+  const key = scholarKey(h);
+  if (key.words.length) {
+    const score = (u) => { const t = decodeURIComponent(u.url).toLowerCase(); return (key.authors.some((a) => t.includes(a)) ? 2 : 0) + key.words.filter((w) => t.includes(w)).length; };
+    const meta = out.filter((x) => /the page's/.test(x.why)), rest = out.filter((x) => !/the page's/.test(x.why));
+    rest.sort((a, b) => score(b) - score(a));
+    return [...meta, ...rest].slice(0, 8);
+  }
+  return out.slice(0, 8);
+}
+
+// The title and author surnames scholarly pages declare for indexers (citation_title, citation_author).
+export function scholarKey(html) {
+  const metas = String(html ?? "").match(/<meta\b[^>]*>/gi) ?? [];
+  const val = (re) => metas.filter((t) => re.test(attr(t, "name") || attr(t, "property"))).map((t) => attr(t, "content")).filter(Boolean);
+  const declared = val(/^(citation_title|dc\.title)$/i)[0];
+  // Without indexer metadata, the page title minus site furniture ("(PDF) …(1993) | Author | 9448 Citations").
+  const title = declared ?? decodeEntities(String(html ?? "").match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? val(/^og:title$/i)[0] ?? "")
+    .replace(/^\s*\((pdf|html)\)\s*/i, "").split(/\s+[|–—]\s+|\s+-\s+(?=[A-Z][\w ]{2,40}$)/)[0].replace(/\(\d{4}\)\s*$/, "").trim();
+  if (!declared && title.split(/\s+/).length < 4) return { title: "", authors: [], words: [] };
+  // Names in the page title ("Title | Steven L. Heston | …") count as authors when no metadata names them.
+  const titleNames = (String(html ?? "").match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "").split(/\s+[|–—]\s+/).slice(1)
+    .filter((seg) => /^([A-Z][\p{L}.'-]*\s+){1,3}[A-Z][\p{L}'-]+$/u.test(seg.trim()));
+  const authors = [...val(/^(citation_author|dc\.creator)$/i), ...titleNames].map((a) => (a.includes(",") ? a.split(",")[0] : a.split(/\s+/).pop()).toLowerCase().replace(/[^\p{L}-]/gu, "")).filter((a) => a.length > 2);
+  const words = (title.toLowerCase().match(/[\p{L}]{5,}/gu) ?? []).filter((w) => !/^(about|which|their|there|these|those|under|using|based|within|between|applications?)$/.test(w));
+  return { title, authors: [...new Set(authors)].slice(0, 4), words: [...new Set(words)].slice(0, 8) };
+}
+
+// A DOI named by the address or the page's metadata (lets the reader look for an open copy elsewhere).
+export function doiOf(html, url = "") {
+  const fromUrl = decodeURIComponent(String(url)).match(/\b(10\.\d{4,9}\/[^\s?#&"'<>]+)/)?.[1];
+  const meta = (String(html ?? "").match(/<meta\b[^>]*>/gi) ?? []).find((t) => /\b(citation_doi|dc\.identifier|prism\.doi|doi)\b/i.test(attr(t, "name") || attr(t, "property")) && /10\.\d{4,9}\//.test(attr(t, "content")));
+  const doi = fromUrl ?? (meta ? attr(meta, "content").match(/10\.\d{4,9}\/\S+/)?.[0] : null);
+  return doi ? doi.replace(/[.,;)]+$/, "") : null;
+}

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Minimal, fixed-verb macOS computer control.
+
+Read operations run freely; mutating operations require --approve and print their exact effect.
+Requires Accessibility (control) and Screen Recording (screenshots); never bypasses permissions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+MAC = sys.platform == "darwin"
+
+
+def run_osascript(script: str) -> tuple[int, str, str]:
+    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=30)
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def run_cmd(command: list[str]) -> tuple[int, str, str]:
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def accessibility_ok() -> bool:
+    code, _, err = run_osascript('tell application "System Events" to get name of first process')
+    return code == 0 and "assistive access" not in err
+
+
+def screen_recording_ok() -> bool:
+    code, _, _ = run_cmd(["screencapture", "-x", "/tmp/.pi-perm-check.png"])
+    ok = code == 0
+    if ok:
+        Path("/tmp/.pi-perm-check.png").unlink(missing_ok=True)
+    return ok
+
+
+def require_accessibility() -> bool:
+    if accessibility_ok():
+        return True
+    print("Accessibility permission is required and not granted.", file=sys.stderr)
+    print("Grant it to your terminal app in:", file=sys.stderr)
+    print("  System Settings > Privacy & Security > Accessibility", file=sys.stderr)
+    return False
+
+
+def cmd_check(_args) -> int:
+    if not MAC:
+        print("computer-control is macOS only.", file=sys.stderr)
+        return 1
+    acc = accessibility_ok()
+    rec = screen_recording_ok()
+    print(json.dumps({"accessibility": acc, "screen_recording": rec}, indent=2))
+    if not acc or not rec:
+        print("\nMissing permissions can be granted in System Settings > Privacy & Security.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_apps(_args) -> int:
+    if not require_accessibility():
+        return 1
+    _, out, _ = run_osascript('tell application "System Events" to get name of every process whose background only is false')
+    print(out.replace(", ", "\n"))
+    return 0
+
+
+def cmd_frontmost(_args) -> int:
+    if not require_accessibility():
+        return 1
+    code, out, err = run_osascript(
+        'tell application "System Events" to tell (first process whose frontmost is true) to get name'
+    )
+    print(out if code == 0 else err)
+    return 0 if code == 0 else 1
+
+
+def cmd_windows(args) -> int:
+    if not require_accessibility():
+        return 1
+    script = f'''tell application "System Events" to tell process "{args.app}"
+set output to ""
+repeat with w in windows
+  set output to output & (name of w) & " | " & (position of w as string) & " | " & (size of w as string) & linefeed
+end repeat
+return output
+end tell'''
+    code, out, err = run_osascript(script)
+    if code != 0:
+        print(err, file=sys.stderr)
+        return 1
+    print(out)
+    return 0
+
+
+def cmd_screenshot(args) -> int:
+    if not screen_recording_ok():
+        print("Screen Recording permission is required for screenshots.", file=sys.stderr)
+        print("Grant it in System Settings > Privacy & Security > Screen Recording.", file=sys.stderr)
+        return 1
+    command = ["screencapture", "-x"]
+    if args.window:
+        command.append("-o")
+    command.append(args.out)
+    code, _, err = run_cmd(command)
+    if code != 0:
+        print(err, file=sys.stderr)
+        return 1
+    print(f"wrote {args.out}")
+    return 0
+
+
+def cmd_ui(args) -> int:
+    if not require_accessibility():
+        return 1
+    script = f'''tell application "System Events" to tell process "{args.app}"
+set output to ""
+repeat with e in (entire contents of window 1)
+  try
+    set output to output & (class of e as string) & " :: " & (description of e as string) & linefeed
+  end try
+end repeat
+return output
+end tell'''
+    code, out, err = run_osascript(script)
+    if code != 0:
+        print(err, file=sys.stderr)
+        return 1
+    print(out[:4000])
+    return 0
+
+
+def guarded(args, description: str, action) -> int:
+    print(f"plan: {description}")
+    if args.dry_run:
+        print("(dry run; not executed)")
+        return 0
+    if not args.approve:
+        print("refusing: mutating actions require --approve", file=sys.stderr)
+        return 2
+    if not require_accessibility():
+        return 1
+    code, out, err = action()
+    if code != 0:
+        print(err or out, file=sys.stderr)
+        return 1
+    if out:
+        print(out)
+    return 0
+
+
+def cmd_activate(args) -> int:
+    return guarded(args, f"activate {args.app}", lambda: run_osascript(f'tell application "{args.app}" to activate'))
+
+
+def cmd_click(args) -> int:
+    script = f'''tell application "System Events" to tell process "{args.app}"
+set frontmost to true
+click at {{{args.x}, {args.y}}}
+end tell'''
+    return guarded(args, f"click at ({args.x},{args.y}) in {args.app}", lambda: run_osascript(script))
+
+
+def cmd_type(args) -> int:
+    escaped = args.text.replace('\\', '\\\\').replace('"', '\\"')
+    script = f'tell application "System Events" to keystroke "{escaped}"'
+    return guarded(args, f'type "{args.text[:40]}"', lambda: run_osascript(script))
+
+
+def cmd_key(args) -> int:
+    script = f"tell application \"System Events\" to key code {args.code}"
+    return guarded(args, f"key code {args.code}", lambda: run_osascript(script))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Minimal macOS computer control.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("check")
+    sub.add_parser("apps")
+    sub.add_parser("frontmost")
+
+    windows = sub.add_parser("windows"); windows.add_argument("--app", required=True)
+    ui = sub.add_parser("ui"); ui.add_argument("--app", required=True)
+
+    screenshot = sub.add_parser("screenshot"); screenshot.add_argument("--out", required=True); screenshot.add_argument("--window", action="store_true")
+
+    for name in ("activate", "click", "type", "key"):
+        p = sub.add_parser(name)
+        p.add_argument("--approve", action="store_true")
+        p.add_argument("--dry-run", action="store_true")
+        if name in ("activate", "click"):
+            p.add_argument("--app", required=True)
+        if name == "click":
+            p.add_argument("--x", type=int, required=True); p.add_argument("--y", type=int, required=True)
+        if name == "type":
+            p.add_argument("--text", required=True)
+        if name == "key":
+            p.add_argument("--code", type=int, required=True)
+
+    args = parser.parse_args()
+    handlers = {
+        "check": cmd_check, "apps": cmd_apps, "frontmost": cmd_frontmost,
+        "windows": cmd_windows, "ui": cmd_ui, "screenshot": cmd_screenshot,
+        "activate": cmd_activate, "click": cmd_click, "type": cmd_type, "key": cmd_key,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

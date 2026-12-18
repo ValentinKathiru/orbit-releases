@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Generate a self-contained HTML chart or flow diagram from a JSON spec.
+
+No external dependencies and no network access: the output embeds its own renderer.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+PALETTE = ["#2563EB", "#059669", "#D97706", "#DC2626", "#7C3AED", "#0891B2"]
+
+# Raw chart renderer. Kept as a plain string (not an f-string) so JS braces are untouched.
+CHART_JS = r"""
+const labels = __LABELS__;
+const series = __SERIES__;
+const type = __TYPE__;
+const palette = __PALETTE__;
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const pad = 50;
+const max = Math.max(1, ...series.flatMap(s => s.values.map(Number)));
+const plotW = W - pad * 2, plotH = H - pad * 2;
+ctx.clearRect(0, 0, W, H);
+ctx.font = '12px system-ui';
+if (type === 'pie') {
+  const values = series[0].values.map(Number);
+  const total = values.reduce((a, b) => a + b, 0) || 1;
+  let a0 = -Math.PI / 2;
+  const cx = W / 2, cy = H / 2, r = Math.min(plotW, plotH) / 2 - 10;
+  values.forEach((v, i) => {
+    const a1 = a0 + (v / total) * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, a0, a1); ctx.closePath();
+    ctx.fillStyle = palette[i % palette.length]; ctx.fill();
+    a0 = a1;
+  });
+  labels.forEach((l, i) => {
+    ctx.fillStyle = palette[i % palette.length];
+    ctx.fillRect(90, 10 + i * 16, 12, 12);
+    ctx.fillStyle = '#111';
+    ctx.fillText(l, 110, 21 + i * 16);
+  });
+} else {
+  ctx.strokeStyle = '#888';
+  ctx.beginPath();
+  ctx.moveTo(pad, pad); ctx.lineTo(pad, H - pad); ctx.lineTo(W - pad, H - pad); ctx.stroke();
+  const groups = labels.length || 1;
+  const slot = plotW / groups;
+  series.forEach((s, si) => {
+    ctx.fillStyle = palette[si % palette.length];
+    ctx.strokeStyle = palette[si % palette.length];
+    const barW = (slot * 0.7) / series.length;
+    const pts = [];
+    s.values.forEach((raw, i) => {
+      const v = Number(raw);
+      const h = (v / max) * plotH;
+      const x = pad + i * slot + slot * 0.15 + si * barW;
+      const y = H - pad - h;
+      if (type === 'line' || type === 'scatter') {
+        pts.push([pad + i * slot + slot / 2, y]);
+        ctx.beginPath(); ctx.arc(pad + i * slot + slot / 2, y, 3, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillRect(x, y, barW, h);
+      }
+    });
+    if ((type === 'line' || type === 'scatter') && pts.length) {
+      ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+      pts.slice(1).forEach(p => ctx.lineTo(p[0], p[1]));
+      ctx.stroke();
+    }
+  });
+  ctx.fillStyle = '#111';
+  labels.forEach((l, i) => ctx.fillText(l, pad + i * slot + 4, H - pad + 16));
+}
+"""
+
+
+def esc(value: object) -> str:
+    return (str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def chart_script(spec: dict) -> str:
+    data = spec.get("data", {})
+    labels = json.dumps(data.get("labels", []))
+    series = json.dumps(data.get("series", []))
+    chart_type = json.dumps(spec.get("type", "bar"))
+    template = CHART_JS
+    template = template.replace("__LABELS__", labels)
+    template = template.replace("__SERIES__", series)
+    template = template.replace("__TYPE__", chart_type)
+    template = template.replace("__PALETTE__", json.dumps(PALETTE))
+    return template
+
+
+def flow_html(spec: dict) -> str:
+    steps = spec.get("steps", [])
+    boxes = "".join(
+        f'<div class="step" style="border-color:{PALETTE[i % len(PALETTE)]}">{esc(step)}'
+        + (f'<span class="arrow">→</span>' if i < len(steps) - 1 else "")
+        + "</div>"
+        for i, step in enumerate(steps)
+    )
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(spec.get('title','Flow'))}</title>
+<style>body{{font-family:system-ui;margin:2rem}}.flow{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}
+.step{{border:2px solid;border-radius:8px;padding:12px 16px;display:flex;align-items:center;gap:8px}}
+.arrow{{margin-left:8px;color:#666}}</style></head>
+<body><h1>{esc(spec.get('title','Flow'))}</h1><div class="flow">{boxes}</div></body></html>"""
+
+
+def chart_html(spec: dict) -> str:
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(spec.get('title','Chart'))}</title>
+<style>body{{font-family:system-ui;margin:2rem}}canvas{{max-width:100%;border:1px solid #eee;border-radius:8px}}</style></head>
+<body><h1>{esc(spec.get('title','Chart'))}</h1>
+<canvas id="c" width="720" height="420"></canvas>
+<script>{chart_script(spec)}</script></body></html>"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate a self-contained HTML visual from a spec.")
+    parser.add_argument("--spec", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    html = flow_html(spec) if spec.get("type") == "flow" else chart_html(spec)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html, encoding="utf-8")
+    print(f"wrote {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

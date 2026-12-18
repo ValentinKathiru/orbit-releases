@@ -1,0 +1,89 @@
+// Text out of documents, for the read tool: Word, Excel and PowerPoint files are zip archives of XML and are read here
+// with no dependencies; PDFs use the system's text layer reader (PDFKit on macOS, pdftotext elsewhere). A model that
+// reads a binary file gets thousands of useless tokens that then ride along in every later turn, so every engine read
+// goes through here.
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import { inflateRawSync } from "node:zlib";
+
+export const DOCUMENT_KINDS = new Set([".pdf", ".docx", ".xlsx", ".pptx"]);
+
+// The entries of a zip archive that `want` accepts, as { name: Buffer }.
+export function unzip(buf, want) {
+  const out = new Map();
+  let end = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) if (buf.readUInt32LE(i) === 0x06054b50) { end = i; break; }
+  if (end < 0) throw new Error("not a zip archive");
+  let p = buf.readUInt32LE(end + 16);
+  for (let n = buf.readUInt16LE(end + 10); n > 0; n -= 1) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(p + 10), size = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28), extraLen = buf.readUInt16LE(p + 30), commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.toString("utf8", p + 46, p + 46 + nameLen);
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!want(name)) continue;
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    out.set(name, method === 0 ? data : inflateRawSync(data));
+  }
+  return out;
+}
+
+const ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const decode = (s) => s.replace(/&(#x?[0-9a-f]+|amp|lt|gt|quot|apos);/gi, (_, e) => (e[0] === "#" ? String.fromCodePoint(/^#x/i.test(e) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : ENTITY[e.toLowerCase()]));
+const strip = (xml) => decode(xml.replace(/<[^>]+>/g, ""));
+const byNumber = (a, b) => Number(a.match(/(\d+)\.xml$/)?.[1] ?? 0) - Number(b.match(/(\d+)\.xml$/)?.[1] ?? 0);
+const paragraphs = (xml, tag) => strip(xml.replace(/<[wa]:tab\/>/g, "\t").replace(/<[wa]:br\/>/g, "\n").replace(new RegExp(`</${tag}>`, "g"), "\n")).replace(/\n{3,}/g, "\n\n").trim();
+
+export function docxText(buf) {
+  const files = unzip(buf, (n) => /^word\/(document|footnotes|endnotes)\.xml$/.test(n));
+  return ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"].filter((n) => files.has(n)).map((n) => paragraphs(files.get(n).toString("utf8"), "w:p")).filter(Boolean).join("\n\n");
+}
+
+export function pptxText(buf) {
+  const files = unzip(buf, (n) => /^ppt\/(slides|notesSlides)\/(slide|notesSlide)\d+\.xml$/.test(n));
+  return [...files.keys()].filter((n) => n.startsWith("ppt/slides/")).sort(byNumber).map((name, i) => {
+    const notes = files.get(name.replace("slides/slide", "notesSlides/notesSlide"));
+    const note = notes ? paragraphs(notes.toString("utf8"), "a:p") : "";
+    return `--- slide ${i + 1} ---\n${paragraphs(files.get(name).toString("utf8"), "a:p")}${note ? `\n[notes] ${note}` : ""}`;
+  }).join("\n\n");
+}
+
+export function xlsxText(buf) {
+  const files = unzip(buf, (n) => n === "xl/sharedStrings.xml" || n === "xl/workbook.xml" || /^xl\/worksheets\/sheet\d+\.xml$/.test(n));
+  const shared = [...(files.get("xl/sharedStrings.xml")?.toString("utf8") ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) => strip(m[1]));
+  const names = [...(files.get("xl/workbook.xml")?.toString("utf8") ?? "").matchAll(/<sheet [^>]*name="([^"]*)"/g)].map((m) => decode(m[1]));
+  return [...files.keys()].filter((n) => n.startsWith("xl/worksheets/")).sort(byNumber).map((name, i) => {
+    const rows = [...files.get(name).toString("utf8").matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)].map((row) => {
+      const cells = [];
+      for (const c of row[1].matchAll(/<c ([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+        const ref = c[1].match(/r="([A-Z]+)\d+"/)?.[1] ?? "";
+        const col = [...ref].reduce((acc, ch) => acc * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+        const type = c[1].match(/t="(\w+)"/)?.[1];
+        const v = (c[2] ?? "").match(/<v>([\s\S]*?)<\/v>/)?.[1];
+        const value = type === "s" ? shared[Number(v)] ?? "" : type === "inlineStr" ? strip(c[2] ?? "") : decode(v ?? "");
+        if (col >= 0) cells[col] = value; else cells.push(value);
+      }
+      return Array.from(cells, (x) => x ?? "").join("\t");
+    });
+    return `--- sheet ${i + 1}${names[i] ? `: ${names[i]}` : ""} (${rows.length} rows) ---\n${rows.join("\n")}`;
+  }).join("\n\n");
+}
+
+export function pdfText(path) {
+  if (process.platform === "darwin") {
+    return execFileSync("osascript", ["-l", "JavaScript", "-e", `ObjC.import("PDFKit"); const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(${JSON.stringify(path)})); d ? ObjC.unwrap(d.string) : ""`], { encoding: "utf8", timeout: 30000, maxBuffer: 1 << 26 });
+  }
+  return execFileSync("pdftotext", ["-layout", path, "-"], { encoding: "utf8", timeout: 30000, maxBuffer: 1 << 26 });
+}
+
+// The text of a document file, or throws.
+export function documentText(path) {
+  const ext = extname(path).toLowerCase();
+  if (ext === ".pdf") return pdfText(path);
+  const buf = readFileSync(path);
+  const text = ext === ".docx" ? docxText(buf) : ext === ".pptx" ? pptxText(buf) : xlsxText(buf);
+  return text.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n");
+}

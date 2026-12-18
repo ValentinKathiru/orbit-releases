@@ -1,0 +1,60 @@
+// Per-thread efficiency strategy, read from the measured per-model registry (profiles/per-model-defaults.json).
+//
+// effmax   = search tools + ObservationPack + Action Fusion (measured −60% on large real tasks for strong models)
+//            + read guard (caps unscoped reads of large files: measured −39%/−55% on top of effmax)
+//            bash guard (compacts >8 KiB command output) is opt-in via ORBIT_BASH_GUARD=1: its trial was inconclusive
+// baseline = Pi defaults (models where effmax regressed completion)
+// Unknown models get baseline: a strategy is adopted only from measured runs.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { HARNESS_DIR, MODEL_REGISTRY } from "./config.mjs";
+
+export const registryPath = MODEL_REGISTRY;
+export const efficiencyExtension = join(HARNESS_DIR, "extensions", "orbit-efficiency.ts");
+export const readGuardExtension = join(HARNESS_DIR, "extensions", "read-guard.ts");
+export const bashGuardExtension = join(HARNESS_DIR, "extensions", "bash-guard.ts");
+// obs_recall must be allowlisted: --tools filters extension tools too, and ObservationPack placeholders tell the
+// model to call it.
+const EFFMAX_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "obs_recall"];
+
+function loadRegistry(path) {
+  try { return JSON.parse(readFileSync(path, "utf8")).models ?? {}; } catch { return {}; }
+}
+
+// Registry keys are "vendor/model" (OpenRouter ids); the subscription route names the same model without the
+// vendor ("gpt-6-luna"). A provider-qualified key ("openai-codex:gpt-6-luna") wins over the bare model id,
+// because the same model can behave differently across routes.
+export function lookupModel(models, provider, model) {
+  if (!model) return null;
+  if (provider && models[`${provider}:${model}`]) return models[`${provider}:${model}`];
+  // Unqualified vendor/model entries were measured on OpenRouter. Do not transfer their evidence to
+  // another route (including an unknown Anthropic model with a coincidentally matching id).
+  if (provider && provider !== "openrouter") return null;
+  if (models[model]) return models[model];
+  const tail = model.split("/").pop();
+  const matches = Object.keys(models).filter((key) => !key.includes(":") && key.split("/").pop() === tail);
+  return matches.length === 1 ? models[matches[0]] : null;
+}
+
+// Evidence text can change without changing a process's installed tools. Only the actual startup
+// configuration requires a reload; an opt-in guard change is included even when the strategy is unchanged.
+export function sameEfficiency(left, right) {
+  const signature = (value) => JSON.stringify([value.strategy, value.args,
+    Object.entries(value.env).sort(([a], [b]) => a.localeCompare(b))]);
+  return signature(left) === signature(right);
+}
+
+export function efficiencyFor({ provider, model, registry = registryPath, bashGuard = process.env.ORBIT_BASH_GUARD === "1" } = {}) {
+  const entry = lookupModel(loadRegistry(registry), provider, model);
+  // ORBIT_EFFICIENCY_STRATEGY forces a strategy for every model (measurements and troubleshooting).
+  const forced = ["effmax", "baseline"].includes(process.env.ORBIT_EFFICIENCY_STRATEGY) ? process.env.ORBIT_EFFICIENCY_STRATEGY : null;
+  const strategy = forced ?? (entry?.strategy === "effmax" ? "effmax" : "baseline");
+  if (strategy !== "effmax" || !existsSync(efficiencyExtension)) return { strategy: "baseline", args: [], env: {}, evidence: entry?.evidence ?? null };
+  return {
+    strategy,
+    args: ["--tools", EFFMAX_TOOLS.join(","), "--extension", efficiencyExtension, "--extension", readGuardExtension,
+      ...(bashGuard ? ["--extension", bashGuardExtension] : [])],
+    env: { ORBIT_EFFICIENCY: "observationPack,actionFusion" },
+    evidence: entry?.evidence ?? null,
+  };
+}

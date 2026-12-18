@@ -1,0 +1,199 @@
+// Scheduled and background jobs on Orbit's own loop (replaces the Hermes cron gateway).
+// A job is a saved prompt plus where and how to run it. Each run opens a normal Chat or Code thread,
+// so its work, approvals and result show up like any other thread; a run that needs an approval waits
+// there ("needs you") instead of acting on its own.
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+
+const DAYS = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+const MIN = 60_000;
+const RUN_HISTORY = 20;
+
+// ---------- schedules ----------
+
+function field(text, lo, hi, names = null) {
+  const set = new Set();
+  for (const part of String(text).toLowerCase().split(",")) {
+    const [range, stepText] = part.split("/");
+    const step = stepText ? Number(stepText) : 1;
+    const value = (v) => (names && v in names ? names[v] : Number(v));
+    let [a, b] = range === "*" ? [lo, hi] : range.split("-").map(value);
+    if (b === undefined) b = stepText ? hi : a;
+    if (![a, b, step].every(Number.isInteger) || a < lo || b > hi || a > b || step < 1) throw new Error(`"${text}" is not a valid schedule field`);
+    for (let v = a; v <= b; v += step) set.add(v);
+  }
+  return set;
+}
+
+export function parseCron(expr) {
+  const parts = String(expr).trim().split(/\s+/);
+  if (parts.length !== 5) throw new Error("A cron schedule has five fields: minute hour day month weekday");
+  const [m, h, dom, mon, dow] = parts;
+  const days = field(dow, 0, 7, DAYS);
+  if (days.has(7)) { days.delete(7); days.add(0); }
+  return { minute: field(m, 0, 59), hour: field(h, 0, 23), dom: field(dom, 1, 31), month: field(mon, 1, 12), dow: days,
+    anyDom: dom === "*", anyDow: dow === "*" };
+}
+
+const clock = (text) => {
+  const m = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i.exec(String(text).trim());
+  if (!m) throw new Error(`"${text}" is not a time of day`);
+  let h = Number(m[1]); const min = Number(m[2] ?? 0);
+  if (m[3]) h = (h % 12) + (/pm/i.test(m[3]) ? 12 : 0);
+  if (h > 23 || min > 59) throw new Error(`"${text}" is not a time of day`);
+  return { h, min };
+};
+
+// Accepts plain phrases ("every 30m", "every day at 9:00", "weekdays at 8:30", "mondays at 9am",
+// "once at 2026-12-20T09:00"), shortcuts (@hourly, @daily, @weekly) and five-field cron.
+export function parseSchedule(text) {
+  const t = String(text ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!t) throw new Error("Give a schedule, like \"every day at 9:00\"");
+  const short = { "@hourly": "0 * * * *", "@daily": "0 9 * * *", "@weekly": "0 9 * * 1", hourly: "0 * * * *", daily: "0 9 * * *", weekly: "0 9 * * 1" };
+  if (short[t]) return { cron: short[t], text: t };
+  let m = /^every (\d+) ?(m|min|mins|minutes?|h|hr|hrs|hours?)$/.exec(t);
+  if (m) {
+    const every = Number(m[1]) * (m[2].startsWith("h") ? 60 : 1);
+    if (every < 5) throw new Error("The shortest interval is 5 minutes");
+    return { every, text: t };
+  }
+  m = /^once (?:at|on) (.+)$/.exec(t);
+  if (m) { const at = new Date(m[1].replace(" ", "T")); if (!Number.isFinite(at.getTime())) throw new Error(`"${m[1]}" is not a date`); return { at: at.toISOString(), text: t }; }
+  m = /^(every day|daily|weekdays|weekends|(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*s?(?:,? (?:and )?)?)+) at (.+)$/.exec(t);
+  if (m) {
+    const { h, min } = clock(m[2]);
+    let dow = "*";
+    if (m[1] === "weekdays") dow = "1-5";
+    else if (m[1] === "weekends") dow = "0,6";
+    else if (!/^(every day|daily)$/.test(m[1])) dow = [...m[1].matchAll(/(mon|tue|wed|thu|fri|sat|sun)/g)].map((d) => DAYS[d[1]]).join(",");
+    return { cron: `${min} ${h} * * ${dow}`, text: t };
+  }
+  parseCron(t); // throws a readable error if it is not cron either
+  return { cron: t, text: t };
+}
+
+function cronMatches(c, d) {
+  if (!c.month.has(d.getMonth() + 1) || !c.hour.has(d.getHours()) || !c.minute.has(d.getMinutes())) return false;
+  const dom = c.dom.has(d.getDate()), dow = c.dow.has(d.getDay());
+  return c.anyDom && c.anyDow ? true : c.anyDom ? dow : c.anyDow ? dom : dom || dow;
+}
+
+// Next run strictly after `after` (local time), or null when the schedule has none left.
+export function nextRun(schedule, after = new Date()) {
+  const from = new Date(after);
+  if (schedule.at) { const at = new Date(schedule.at); return at > from ? at : null; }
+  if (schedule.every) return new Date(from.getTime() + schedule.every * MIN);
+  const c = parseCron(schedule.cron);
+  const d = new Date(from); d.setSeconds(0, 0); d.setMinutes(d.getMinutes() + 1);
+  const limit = from.getTime() + 400 * 24 * 60 * MIN;
+  while (d.getTime() < limit) {
+    if (!c.month.has(d.getMonth() + 1)) { d.setMonth(d.getMonth() + 1, 1); d.setHours(0, 0, 0, 0); continue; }
+    const dayOk = c.anyDom && c.anyDow ? true : c.anyDom ? c.dow.has(d.getDay()) : c.anyDow ? c.dom.has(d.getDate()) : c.dom.has(d.getDate()) || c.dow.has(d.getDay());
+    if (!dayOk) { d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); continue; }
+    if (!c.hour.has(d.getHours())) { d.setHours(d.getHours() + 1, 0, 0, 0); continue; }
+    if (cronMatches(c, d)) return d;
+    d.setMinutes(d.getMinutes() + 1);
+  }
+  return null;
+}
+
+// ---------- the job store and ticker ----------
+
+export class Jobs {
+  // `engine` needs start(options) -> session with id and ready, prompt(id, {message}), get(id), stop(id).
+  constructor({ file, engine, defaults = () => ({}), now = () => new Date(), log = () => {} }) {
+    this.file = file; this.engine = engine; this.defaults = defaults; this.now = now; this.log = log;
+    this.jobs = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).jobs ?? [] : [];
+    this.active = new Map(); // job id -> { threadId, startedAt }
+    this.timer = null;
+  }
+
+  #save() {
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ version: 1, jobs: this.jobs }, null, 2));
+    renameSync(tmp, this.file);
+  }
+
+  #find(id) { const job = this.jobs.find((j) => j.id === id); if (!job) throw Object.assign(new Error("No such job"), { status: 404 }); return job; }
+
+  view(job) {
+    const live = this.active.get(job.id);
+    let status = job.enabled ? "scheduled" : "paused";
+    if (live) {
+      const s = this.engine.get(live.threadId);
+      status = s?.uiRequests?.size ? "waiting_for_approval" : "running";
+    } else if (!job.schedule || (job.schedule.at && !job.nextRun)) status = job.runs?.[0]?.status === "failed" ? "failed" : job.runs?.length ? "done" : "scheduled";
+    return { ...job, status, threadId: live?.threadId ?? job.runs?.[0]?.threadId ?? null };
+  }
+
+  list() { return this.jobs.map((j) => this.view(j)); }
+
+  create(input = {}) {
+    const prompt = String(input.prompt ?? "").trim();
+    if (!prompt) throw Object.assign(new Error("A job needs something to do"), { status: 400 });
+    const schedule = input.schedule ? parseSchedule(input.schedule) : null; // no schedule: a one-off background run
+    const d = this.defaults();
+    const job = { id: randomUUID().slice(0, 8), name: String(input.name ?? "").trim().slice(0, 120) || prompt.split("\n")[0].slice(0, 60),
+      prompt, kind: input.kind === "code" || (input.kind !== "chat" && input.cwd) ? "code" : "chat", cwd: input.cwd || d.cwd || null,
+      model: input.model || d.model || null, thinking: input.thinking || "medium", schedule, enabled: true,
+      createdAt: this.now().toISOString(), nextRun: null, runs: [] };
+    job.nextRun = schedule ? nextRun(schedule, this.now())?.toISOString() ?? null : null;
+    this.jobs.push(job); this.#save();
+    if (!schedule) this.run(job.id).catch((e) => this.log(`job ${job.id}: ${e.message}`));
+    return this.view(job);
+  }
+
+  update(id, patch = {}) {
+    const job = this.#find(id);
+    if (patch.name !== undefined) job.name = String(patch.name).trim().slice(0, 120) || job.name;
+    if (patch.prompt !== undefined) { const p = String(patch.prompt).trim(); if (p) job.prompt = p; }
+    for (const k of ["model", "thinking", "cwd", "kind"]) if (patch[k] !== undefined) job[k] = patch[k] || null;
+    if (patch.schedule !== undefined) job.schedule = patch.schedule ? parseSchedule(patch.schedule) : null;
+    if (patch.enabled !== undefined) job.enabled = Boolean(patch.enabled);
+    job.nextRun = job.enabled && job.schedule ? nextRun(job.schedule, this.now())?.toISOString() ?? null : null;
+    this.#save();
+    return this.view(job);
+  }
+
+  remove(id) { this.#find(id); this.jobs = this.jobs.filter((j) => j.id !== id); this.#save(); return { ok: true }; }
+
+  async run(id) {
+    const job = this.#find(id);
+    if (this.active.has(id)) throw Object.assign(new Error("This job is already running"), { status: 409 });
+    const startedAt = this.now().toISOString();
+    const s = this.engine.start({ engine: "local", origin: "job", kind: job.kind, cwd: job.cwd ?? undefined, model: job.model ?? undefined, thinking: job.thinking,
+      name: `${job.name} · ${new Date(startedAt).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` });
+    const record = { threadId: s.id, startedAt, status: "running" };
+    this.active.set(id, record);
+    job.runs = [record, ...(job.runs ?? [])].slice(0, RUN_HISTORY);
+    this.#save();
+    const finish = (status, error = null) => {
+      this.active.delete(id);
+      Object.assign(record, { status, endedAt: this.now().toISOString(), ...(error ? { error: String(error).slice(0, 300) } : {}) });
+      this.#save();
+    };
+    try {
+      await s.ready;
+      await this.engine.prompt(s.id, { message: job.prompt });
+      await this.engine.get(s.id)?.running;
+      const last = [...(this.engine.get(s.id)?.display ?? [])].reverse().find((m) => m.role === "assistant");
+      finish(last?.stopReason === "error" ? "failed" : "done", last?.errorMessage);
+    } catch (error) { finish("failed", error.message); }
+    return record;
+  }
+
+  // Runs every job that is due. A job missed while Orbit was closed runs once on the next tick, not once per miss.
+  tick() {
+    const now = this.now();
+    for (const job of this.jobs) {
+      if (!job.enabled || !job.schedule || !job.nextRun || this.active.has(job.id)) continue;
+      if (new Date(job.nextRun) > now) continue;
+      job.nextRun = nextRun(job.schedule, now)?.toISOString() ?? null;
+      this.#save();
+      this.run(job.id).catch((e) => this.log(`job ${job.id}: ${e.message}`));
+    }
+  }
+
+  startTicker(ms = 30_000) { this.stopTicker(); this.timer = setInterval(() => this.tick(), ms); this.timer.unref?.(); this.tick(); }
+  stopTicker() { if (this.timer) clearInterval(this.timer); this.timer = null; }
+}

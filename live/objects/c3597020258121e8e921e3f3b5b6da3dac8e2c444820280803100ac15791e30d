@@ -1,0 +1,236 @@
+// Cost router: ranks OpenRouter hosts per model by what a call costs *you*, keeps sessions on the host they
+// started on, and tells you when switching one would actually pay for itself.
+//
+// Price per call = fresh input × prompt price + cached input × cache-read price + output × completion price,
+// using the medians of your own recent calls for that model (a coding agent re-sends a large cached context,
+// so the cache-read price usually dominates). Hosts are eligible only if they support tools, fit the
+// context and output the harness uses, are up, and are not 4-bit quantized (quality floor).
+//
+// A pinned session is never moved automatically: switching hosts loses the prompt cache, so the first call on
+// the new host re-bills the whole context. An alert is raised only when that one-time cost is repaid within a
+// modest number of calls (`breakEvenCalls`), or when the pinned host has become ineligible.
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const DAY = 24 * 60 * 60 * 1000;
+const DEFAULT_PROFILE = { input: 3000, cacheRead: 120000, output: 900, context: 123000 };
+const median = (xs) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+
+export class CostRouter {
+  constructor({ path, sessionRoots, modelsFiles, maxOutputTokens = 65536, minContext = 262144 }) {
+    this.path = path;
+    this.sessionRoots = sessionRoots;
+    this.modelsFiles = modelsFiles; // Pi models.json files kept in sync, so terminal sessions also start cheap
+    this.state = readJson(path) ?? {};
+    this.state.maxOutputTokens ??= maxOutputTokens;
+    this.state.minContext ??= minContext;
+    this.state.policy ??= { excludeQuantizations: ["fp4", "int4"], minUptime: 95, switchPayback: 150, minSavings: 0.15 };
+    // Hosts OpenRouter refuses for this account (e.g. data-policy guardrails); learned from routing errors.
+    this.state.policy.blockedHosts ??= { deepseek: "blocked by your OpenRouter data-policy settings" };
+    this.state.models ??= {};
+    this.state.sessions ??= {};
+    this.state.dismissed ??= {};
+    this.scanning = null;
+  }
+
+  #save() { writeFileSync(this.path, JSON.stringify(this.state, null, 2)); }
+
+  // Recent assistant calls per OpenRouter model, plus the host each session is pinned to.
+  #recentUsage(days = 7) {
+    const since = Date.now() - days * DAY;
+    const byModel = new Map();
+    const pins = [];
+    for (const root of this.sessionRoots) {
+      if (!existsSync(root)) continue;
+      for (const group of readdirSync(root, { withFileTypes: true })) {
+        if (!group.isDirectory()) continue;
+        for (const name of readdirSync(join(root, group.name))) {
+          if (!name.endsWith(".jsonl")) continue;
+          const file = join(root, group.name, name);
+          try { if (statSync(file).mtimeMs < since) continue; } catch { continue; }
+          const pinByModel = {};
+          let lastAt = 0;
+          const lastContext = {};
+          for (const line of readFileSync(file, "utf8").split("\n")) {
+            if (!line.includes('"assistant"') && !line.includes("provider-pin")) continue;
+            let record; try { record = JSON.parse(line); } catch { continue; }
+            if (record.type === "custom" && record.customType === "provider-pin") { pinByModel[record.data?.model] = record.data?.host; continue; }
+            const m = record.message;
+            if (record.type !== "message" || m?.role !== "assistant" || m.provider !== "openrouter" || !m.usage?.totalTokens) continue;
+            lastAt = Math.max(lastAt, m.timestamp ?? 0);
+            lastContext[m.model] = (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0);
+            if ((m.timestamp ?? 0) < since) continue;
+            if (!byModel.has(m.model)) byModel.set(m.model, []);
+            byModel.get(m.model).push(m.usage);
+          }
+          for (const [model, host] of Object.entries(pinByModel)) pins.push({ file, model, host, lastAt, context: lastContext[model] ?? null });
+        }
+      }
+    }
+    return { byModel, pins };
+  }
+
+  #profile(usages) {
+    if (!usages?.length) return { ...DEFAULT_PROFILE, calls: 0, measured: false };
+    const input = median(usages.map((u) => u.input ?? 0));
+    const cacheRead = median(usages.map((u) => u.cacheRead ?? 0));
+    return { input, cacheRead, output: median(usages.map((u) => u.output ?? 0)), context: input + cacheRead, calls: usages.length, measured: true };
+  }
+
+  #priceCall(endpoint, profile) {
+    const p = endpoint.pricing ?? {};
+    const prompt = Number(p.prompt ?? 0), completion = Number(p.completion ?? 0);
+    const cache = p.input_cache_read != null ? Number(p.input_cache_read) : prompt; // no cache support: full price
+    return profile.input * prompt + profile.cacheRead * cache + profile.output * completion + Number(p.request ?? 0);
+  }
+
+  #eligible(endpoint) {
+    const policy = this.state.policy;
+    const reasons = [];
+    const host = String(endpoint.tag ?? endpoint.provider_name ?? "").split("/")[0];
+    if (policy.blockedHosts?.[host]) reasons.push(policy.blockedHosts[host]);
+    if (!(endpoint.supported_parameters ?? []).includes("tools")) reasons.push("no tool calling");
+    if ((endpoint.context_length ?? 0) < this.state.minContext) reasons.push("context too small");
+    if (endpoint.max_completion_tokens != null && endpoint.max_completion_tokens < this.state.maxOutputTokens) reasons.push("output limit too small");
+    if (policy.excludeQuantizations.includes(String(endpoint.quantization ?? "").toLowerCase())) reasons.push(`${endpoint.quantization} quantization`);
+    if (endpoint.uptime_last_30m != null && endpoint.uptime_last_30m < policy.minUptime) reasons.push(`uptime ${Math.round(endpoint.uptime_last_30m)}%`);
+    if (endpoint.status != null && endpoint.status < 0) reasons.push("host reports errors");
+    return reasons;
+  }
+
+  // Rank hosts for every OpenRouter model used recently (plus any extra ids), then refresh alerts.
+  async scan({ extraModels = [] } = {}) {
+    if (this.scanning) return this.scanning;
+    this.scanning = (async () => {
+      const { byModel, pins } = this.#recentUsage();
+      const ids = new Set([...byModel.keys(), ...extraModels.filter(Boolean)]);
+      for (const id of ids) {
+        try {
+          const response = await fetch(`https://openrouter.ai/api/v1/models/${id}/endpoints`, { signal: AbortSignal.timeout(20000) });
+          if (!response.ok) continue;
+          const endpoints = (await response.json()).data?.endpoints ?? [];
+          const profile = this.#profile(byModel.get(id));
+          const hosts = endpoints.map((e) => ({
+            host: String(e.tag ?? e.provider_name ?? "").split("/")[0],
+            name: e.provider_name, quantization: e.quantization ?? null,
+            perCall: this.#priceCall(e, profile),
+            missCost: profile.context * Number(e.pricing?.prompt ?? 0), // first call after switching: whole context at full price
+            prices: { prompt: Number(e.pricing?.prompt ?? 0), cacheRead: e.pricing?.input_cache_read != null ? Number(e.pricing.input_cache_read) : null, completion: Number(e.pricing?.completion ?? 0) },
+            uptime: e.uptime_last_30m ?? null, excluded: this.#eligible(e),
+          })).filter((h) => h.host);
+          // One entry per host (some list several endpoints); keep the cheapest eligible variant.
+          const best = new Map();
+          for (const h of hosts) {
+            const prev = best.get(h.host);
+            if (!prev || (prev.excluded.length && !h.excluded.length) || (!!prev.excluded.length === !!h.excluded.length && h.perCall < prev.perCall)) best.set(h.host, h);
+          }
+          const ranked = [...best.values()].sort((a, b) => (a.excluded.length - b.excluded.length) || a.perCall - b.perCall);
+          const previous = this.state.models[id];
+          this.state.models[id] = {
+            order: ranked.filter((h) => !h.excluded.length).slice(0, 4).map((h) => h.host),
+            ranked: ranked.slice(0, 12), profile, scannedAt: Date.now(),
+            previousBest: previous?.order?.[0] ?? null,
+          };
+        } catch { /* keep the previous ranking for this model */ }
+      }
+      this.state.alerts = this.#alerts(pins);
+      this.state.scannedAt = Date.now();
+      this.#save();
+      this.#syncModelsFiles();
+      return this.summary();
+    })();
+    try { return await this.scanning; } finally { this.scanning = null; }
+  }
+
+  // Sessions whose pinned host is now clearly worse, where switching pays back quickly (or the host is gone).
+  #alerts(pins) {
+    const policy = this.state.policy;
+    const alerts = [];
+    const latest = new Map();
+    for (const pin of pins) {
+      const approved = this.state.sessions[pin.file]?.[pin.model];
+      const key = `${pin.file}\u0000${pin.model}`;
+      latest.set(key, { ...pin, host: approved ?? pin.host });
+    }
+    for (const pin of latest.values()) {
+      if (Date.now() - pin.lastAt > 3 * DAY) continue; // only sessions you are still using
+      const model = this.state.models[pin.model];
+      if (!model?.ranked?.length) continue;
+      const current = model.ranked.find((h) => h.host === pin.host);
+      const bestHost = model.ranked.find((h) => !h.excluded.length);
+      if (!bestHost || bestHost.host === pin.host) continue;
+      const context = pin.context ?? model.profile.context;
+      const scale = model.profile.context ? context / model.profile.context : 1;
+      const currentCall = current ? current.perCall * scale : null;
+      const bestCall = bestHost.perCall * scale;
+      const switchCost = context * bestHost.prices.prompt;
+      const gone = !current || current.excluded.length > 0;
+      const savings = currentCall != null ? currentCall - bestCall : null;
+      const breakEven = savings > 0 ? Math.ceil(switchCost / savings) : null;
+      const worthIt = gone || (savings > 0 && savings / currentCall >= policy.minSavings && breakEven <= policy.switchPayback);
+      const id = `${pin.file}|${pin.model}|${bestHost.host}`;
+      if (!worthIt || this.state.dismissed[id]) continue;
+      alerts.push({ id, file: pin.file, model: pin.model, pinned: pin.host, best: bestHost.host, bestName: bestHost.name,
+        reason: gone ? (current ? `${pin.host} is no longer eligible (${current.excluded.join(", ")})` : `${pin.host} no longer serves this model`) : "cheaper host available",
+        currentCall, bestCall, savingsPct: currentCall ? (savings / currentCall) * 100 : null, switchCost, breakEven });
+    }
+    return alerts;
+  }
+
+  // Terminal Pi sessions do not load the extension, so keep their static routing on the current ranking too.
+  #syncModelsFiles() {
+    for (const file of this.modelsFiles) {
+      const config = readJson(file) ?? {};
+      config.providers ??= {}; config.providers.openrouter ??= {}; config.providers.openrouter.modelOverrides ??= {};
+      let changed = false;
+      for (const [id, model] of Object.entries(this.state.models)) {
+        if (!model.order?.length) continue;
+        const override = config.providers.openrouter.modelOverrides[id] ??= {};
+        override.compat ??= {};
+        const routing = { order: model.order, allow_fallbacks: true };
+        if (JSON.stringify(override.compat.openRouterRouting) !== JSON.stringify(routing)) { override.compat.openRouterRouting = routing; changed = true; }
+      }
+      if (changed) writeFileSync(file, JSON.stringify(config, null, 2));
+    }
+  }
+
+  approveSwitch({ file, model, host }) {
+    (this.state.sessions[file] ??= {})[model] = host;
+    this.state.alerts = (this.state.alerts ?? []).filter((a) => !(a.file === file && a.model === model));
+    this.#save();
+    return { ok: true };
+  }
+
+  dismiss(id) {
+    this.state.dismissed[id] = Date.now();
+    this.state.alerts = (this.state.alerts ?? []).filter((a) => a.id !== id);
+    this.#save();
+    return { ok: true };
+  }
+
+  setPolicy(patch) {
+    Object.assign(this.state.policy, patch.policy ?? {});
+    if (patch.maxOutputTokens) this.state.maxOutputTokens = patch.maxOutputTokens;
+    this.#save();
+    return this.scan();
+  }
+
+  pinFor(file, model) {
+    if (this.state.sessions[file]?.[model]) return this.state.sessions[file][model];
+    if (!file || !existsSync(file)) return null;
+    let host = null;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.includes("provider-pin")) continue;
+      try { const r = JSON.parse(line); if (r.customType === "provider-pin" && r.data?.model === model) host = r.data.host; } catch { /* skip */ }
+    }
+    return host;
+  }
+
+  summary() {
+    return { scannedAt: this.state.scannedAt ?? null, policy: this.state.policy, maxOutputTokens: this.state.maxOutputTokens,
+      models: Object.fromEntries(Object.entries(this.state.models).map(([id, m]) => [id, { order: m.order, ranked: m.ranked, profile: m.profile, scannedAt: m.scannedAt }])),
+      alerts: this.state.alerts ?? [] };
+  }
+}
+
+function readJson(path) { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } }
