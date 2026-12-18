@@ -1,0 +1,461 @@
+// Code hosts a person links to Orbit so it can list, clone, pull and push their repositories: GitHub, GitLab,
+// Bitbucket, Azure DevOps, Codeberg, and the self-hosted kinds (GitHub Enterprise, GitLab, Gitea/Forgejo, Bitbucket
+// Data Center, or any other Git server over HTTPS).
+//
+// These links are not sign-in identities. Signing in to Orbit with GitHub ties one GitHub login to one Orbit account
+// (the account service enforces that). A repository link is only a token kept on this computer, so any number of
+// Orbit accounts, on any number of computers, can link the same GitHub account, and one Orbit can link several
+// accounts on the same host (work and personal).
+//
+// Privacy: tokens never leave this computer except to the host they belong to. They are kept like model keys (the
+// Keychain on a Mac, else a file only this user can read inside Orbit's data folder), and Orbit's account server never
+// sees them. The list of links (host, login, name) is in repos.json next to providers.json.
+//
+// Two ways to link:
+// - Sign in (device flow): Orbit shows a short code, the person approves it on the host's own site, and the host hands
+//   the token straight to this computer. No secret and no callback server is involved, so it works for a desktop app.
+//   Offered where Orbit has a registered app id (GitHub, GitLab.com).
+// - Paste a token: works for every host. Orbit links to the host's token page with the right permissions filled in.
+//
+// Git itself gets the token through a credential helper that asks this Orbit (see gitHelper below), so the token is
+// never written into a repository's config or remote URL, and unlinking takes effect at once.
+import { randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+
+// App ids for the sign-in flow. They are public (device flow has no secret); empty means "paste a token" only.
+// ORBIT_GITHUB_REPO_CLIENT_ID / ORBIT_GITLAB_REPO_CLIENT_ID override them.
+export const APP_IDS = {
+  github: process.env.ORBIT_GITHUB_REPO_CLIENT_ID ?? "Ov23liQZPmNuwOxsWaap", // GitHub OAuth App "Orbit repositories" (Device Flow on, no secret)
+  gitlab: process.env.ORBIT_GITLAB_REPO_CLIENT_ID ?? "",
+};
+
+const trimBase = (url) => String(url ?? "").trim().replace(/\/+$/, "");
+const httpsBase = (raw) => {
+  let s = trimBase(raw);
+  if (!s) throw new Error("Enter the server's address, like https://git.example.com.");
+  if (!/^[a-z]+:\/\//i.test(s)) s = `https://${s}`;
+  const u = new URL(s);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname))) throw new Error("Use an https:// address. Orbit won't send a token over plain http.");
+  return trimBase(`${u.origin}${u.pathname}`);
+};
+
+// Every host a person can link. `kind` picks the API adapter below; `base` is fixed for the cloud hosts and asked for
+// (self: true) on self-hosted ones. tokenUrl opens the host's token page with the needed permissions picked; the window
+// fills in {base} and {org}.
+export const HOSTS = {
+  github: { label: "GitHub", kind: "github", base: "https://github.com", group: "popular", signIn: "github",
+    tokenUrl: "https://github.com/settings/tokens/new?scopes=repo,read:org,workflow&description=Orbit",
+    tokenHelp: "Classic token with the repo, read:org and workflow scopes. Fine-grained tokens work too." },
+  gitlab: { label: "GitLab", kind: "gitlab", base: "https://gitlab.com", group: "popular", signIn: "gitlab",
+    tokenUrl: "{base}/-/user_settings/personal_access_tokens?name=Orbit&scopes=api,read_repository,write_repository",
+    tokenHelp: "Personal access token with the api, read_repository and write_repository scopes." },
+  bitbucket: { label: "Bitbucket", kind: "bitbucket", base: "https://bitbucket.org", group: "popular", needsEmail: true,
+    tokenUrl: "https://id.atlassian.com/manage-profile/security/api-tokens",
+    tokenHelp: "Choose \"Create API token with scopes\", pick Bitbucket, and give it read:user, read:workspace, read:repository and write:repository." },
+  azure: { label: "Azure DevOps", kind: "azure", base: "https://dev.azure.com", group: "popular", needsOrg: true,
+    tokenUrl: "https://dev.azure.com/{org}/_usersSettings/tokens",
+    tokenHelp: "Personal access token with Code (Read & write) for your organization." },
+  codeberg: { label: "Codeberg", kind: "gitea", base: "https://codeberg.org", group: "more",
+    tokenUrl: "{base}/user/settings/applications",
+    tokenHelp: "Access token with read:user and read/write repository permissions." },
+  "github-enterprise": { label: "GitHub Enterprise Server", kind: "github", self: true, group: "self",
+    tokenUrl: "{base}/settings/tokens/new?scopes=repo,read:org,workflow&description=Orbit",
+    tokenHelp: "Personal access token with the repo, read:org and workflow scopes." },
+  "gitlab-self": { label: "GitLab (self-managed)", kind: "gitlab", self: true, group: "self",
+    tokenUrl: "{base}/-/user_settings/personal_access_tokens?name=Orbit&scopes=api,read_repository,write_repository",
+    tokenHelp: "Personal access token with the api, read_repository and write_repository scopes." },
+  gitea: { label: "Gitea or Forgejo", kind: "gitea", self: true, group: "self",
+    tokenUrl: "{base}/user/settings/applications",
+    tokenHelp: "Access token with read:user and read/write repository permissions." },
+  "bitbucket-dc": { label: "Bitbucket Data Center", kind: "bitbucketdc", self: true, group: "self",
+    tokenUrl: "{base}/plugins/servlet/access-tokens/manage",
+    tokenHelp: "HTTP access token with Repository write permission." },
+  other: { label: "Other Git server", kind: "plain", self: true, group: "self", needsUser: true,
+    tokenUrl: null,
+    tokenHelp: "Your username and a token or password for Git over HTTPS. Orbit can't list repositories here, so clone by address." },
+};
+
+// ---------- the APIs ----------
+// Each adapter: `headers(conn, token)`, `who(...)` -> { login, name, avatar }, `list(...)` -> repositories, and the
+// username Git should send with the token over HTTPS.
+const repo = (r) => ({ fullName: r.fullName, name: r.fullName.split("/").pop(), private: Boolean(r.private), description: r.description || "",
+  cloneUrl: r.cloneUrl, webUrl: r.webUrl || null, defaultBranch: r.defaultBranch || null, updatedAt: r.updatedAt || null });
+const MAX_REPOS = 500;
+
+const ADAPTERS = {
+  github: {
+    api: (c) => (c.base === "https://github.com" ? "https://api.github.com" : `${c.base}/api/v3`),
+    headers: (c, t) => ({ authorization: `Bearer ${t}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" }),
+    async who(c, t, get) { const u = await get(`${this.api(c)}/user`); return { login: u.login, name: u.name || u.login, avatar: u.avatar_url || null }; },
+    async list(c, t, get) {
+      const out = [];
+      for (let page = 1; out.length < MAX_REPOS; page++) {
+        const rows = await get(`${this.api(c)}/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page=${page}`);
+        out.push(...rows.map((r) => repo({ fullName: r.full_name, private: r.private, description: r.description, cloneUrl: r.clone_url, webUrl: r.html_url, defaultBranch: r.default_branch, updatedAt: r.pushed_at })));
+        if (rows.length < 100) break;
+      }
+      return out;
+    },
+    gitUser: (c) => c.login || "x-access-token",
+  },
+  gitlab: {
+    headers: (c, t) => ({ authorization: `Bearer ${t}` }),
+    async who(c, t, get) { const u = await get(`${c.base}/api/v4/user`); return { login: u.username, name: u.name || u.username, avatar: u.avatar_url || null }; },
+    async list(c, t, get) {
+      const out = [];
+      for (let page = 1; out.length < MAX_REPOS; page++) {
+        const rows = await get(`${c.base}/api/v4/projects?membership=true&archived=false&order_by=last_activity_at&per_page=100&page=${page}`);
+        out.push(...rows.map((r) => repo({ fullName: r.path_with_namespace, private: r.visibility !== "public", description: r.description, cloneUrl: r.http_url_to_repo, webUrl: r.web_url, defaultBranch: r.default_branch, updatedAt: r.last_activity_at })));
+        if (rows.length < 100) break;
+      }
+      return out;
+    },
+    gitUser: () => "oauth2",
+  },
+  bitbucket: {
+    headers: (c, t) => ({ authorization: c.email ? `Basic ${Buffer.from(`${c.email}:${t}`).toString("base64")}` : `Bearer ${t}` }),
+    async who(c, t, get) { const u = await get("https://api.bitbucket.org/2.0/user"); return { login: u.username || u.nickname, name: u.display_name || u.username, avatar: u.links?.avatar?.href || null }; },
+    async list(c, t, get) {
+      const out = [];
+      let next = "https://api.bitbucket.org/2.0/repositories?role=member&sort=-updated_on&pagelen=100";
+      while (next && out.length < MAX_REPOS) {
+        const page = await get(next);
+        out.push(...(page.values ?? []).map((r) => repo({ fullName: r.full_name, private: r.is_private, description: r.description,
+          cloneUrl: (r.links?.clone ?? []).find((l) => l.name === "https")?.href?.replace(/^https:\/\/[^@/]+@/, "https://"), webUrl: r.links?.html?.href, defaultBranch: r.mainbranch?.name, updatedAt: r.updated_on })));
+        next = page.next || null;
+      }
+      return out;
+    },
+    gitUser: () => "x-bitbucket-api-token-auth",
+  },
+  bitbucketdc: {
+    headers: (c, t) => ({ authorization: `Bearer ${t}` }),
+    async who(c, t, get, raw) {
+      const r = await raw(`${c.base}/rest/api/latest/repos?limit=1`);
+      const login = r.headers.get("x-ausername");
+      return { login: login || "token", name: login || "Access token", avatar: null };
+    },
+    async list(c, t, get) {
+      const out = [];
+      for (let start = 0; out.length < MAX_REPOS;) {
+        const page = await get(`${c.base}/rest/api/latest/repos?limit=100&start=${start}`);
+        out.push(...(page.values ?? []).map((r) => repo({ fullName: `${r.project?.key ?? ""}/${r.slug}`, private: !r.public, description: r.description,
+          cloneUrl: (r.links?.clone ?? []).find((l) => l.name === "http")?.href?.replace(/^(https?:\/\/)[^@/]+@/, "$1"), webUrl: r.links?.self?.[0]?.href })));
+        if (page.isLastPage !== false) break;
+        start = page.nextPageStart;
+      }
+      return out;
+    },
+    gitUser: (c) => c.login || "x-token-auth",
+  },
+  azure: {
+    org: (c) => `https://dev.azure.com/${encodeURIComponent(c.org)}`,
+    headers: (c, t) => ({ authorization: `Basic ${Buffer.from(`:${t}`).toString("base64")}` }),
+    async who(c, t, get) {
+      const d = await get(`${this.org(c)}/_apis/connectionData`);
+      const u = d.authenticatedUser ?? {};
+      if (!u.id || !u.descriptor || /anonymous/i.test(u.providerDisplayName ?? "")) throw Object.assign(new Error("Azure DevOps didn't accept that token for this organization."), { status: 400, errorCode: "ORB-REPO-01" });
+      return { login: u.properties?.Account?.$value || u.providerDisplayName, name: u.providerDisplayName || c.org, avatar: null };
+    },
+    async list(c, t, get) {
+      const d = await get(`${this.org(c)}/_apis/git/repositories?api-version=7.1`);
+      return (d.value ?? []).filter((r) => !r.isDisabled).map((r) => repo({ fullName: `${r.project?.name ?? ""}/${r.name}`, private: r.project?.visibility !== "public",
+        description: r.project?.description, cloneUrl: String(r.remoteUrl || "").replace(/^https:\/\/[^@/]+@/, "https://"), webUrl: r.webUrl, defaultBranch: String(r.defaultBranch || "").replace(/^refs\/heads\//, ""),
+        updatedAt: r.project?.lastUpdateTime })).slice(0, MAX_REPOS);
+    },
+    gitUser: () => "orbit",
+  },
+  gitea: {
+    headers: (c, t) => ({ authorization: `token ${t}` }),
+    async who(c, t, get) { const u = await get(`${c.base}/api/v1/user`); return { login: u.login, name: u.full_name || u.login, avatar: u.avatar_url || null }; },
+    async list(c, t, get) {
+      const out = [];
+      for (let page = 1; out.length < MAX_REPOS; page++) {
+        const rows = await get(`${c.base}/api/v1/user/repos?limit=50&page=${page}`);
+        out.push(...rows.map((r) => repo({ fullName: r.full_name, private: r.private, description: r.description, cloneUrl: r.clone_url, webUrl: r.html_url, defaultBranch: r.default_branch, updatedAt: r.updated_at })));
+        if (rows.length < 50) break;
+      }
+      return out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    },
+    gitUser: (c) => c.login || "oauth2",
+  },
+  plain: {
+    headers: () => ({}),
+    async who(c) { return { login: c.user, name: c.user, avatar: null }; },
+    async list() { return []; },
+    gitUser: (c) => c.user,
+  },
+};
+
+// The sign-in (OAuth device flow) endpoints. Both answer RFC 8628 errors: authorization_pending, slow_down,
+// expired_token, access_denied.
+const DEVICE = {
+  github: { label: "GitHub", code: "https://github.com/login/device/code", token: "https://github.com/login/oauth/access_token", scope: "repo read:org workflow" },
+  gitlab: { label: "GitLab", code: "https://gitlab.com/oauth/authorize_device", token: "https://gitlab.com/oauth/token", scope: "api read_repository write_repository" },
+};
+
+const hostOf = (url) => { try { return new URL(url).host.toLowerCase(); } catch { return ""; } };
+
+export class Repos {
+  constructor({ metaPath, secrets, fetchImpl = fetch, gitBin = "git", appIds = APP_IDS, now = () => Date.now() }) {
+    this.metaPath = metaPath;
+    this.secrets = secrets; // { get(name), set(name, value), remove(name) }: the Keychain or a private file
+    this.fetch = fetchImpl;
+    this.git = gitBin;
+    this.appIds = appIds;
+    this.now = now;
+    this.flows = new Map();
+    this.jobs = new Map();
+    this.cache = new Map(); // connection id -> { at, repos }
+  }
+
+  // ---------- stored links ----------
+  #read() { try { const d = JSON.parse(readFileSync(this.metaPath, "utf8")); d.connections ??= {}; return d; } catch { return { connections: {} }; } }
+  #write(d) {
+    mkdirSync(dirname(this.metaPath), { recursive: true });
+    const tmp = `${this.metaPath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(d, null, 2), { mode: 0o600 });
+    renameSync(tmp, this.metaPath);
+  }
+  #secretName(id) { return `repo-${id}`; }
+  #token(id) {
+    const raw = this.secrets.get(this.#secretName(id));
+    if (!raw) return null;
+    try { const v = JSON.parse(raw); return v && typeof v === "object" ? v : { token: raw }; } catch { return { token: raw }; }
+  }
+
+  // What the app shows: every host (and whether sign-in is offered) and every link, without tokens.
+  status() {
+    const hosts = Object.entries(HOSTS).map(([id, h]) => ({ id, label: h.label, group: h.group, self: Boolean(h.self), needsEmail: Boolean(h.needsEmail), needsOrg: Boolean(h.needsOrg), needsUser: Boolean(h.needsUser),
+      signIn: Boolean(h.signIn && this.appIds[h.signIn]), tokenUrl: h.tokenUrl ? h.tokenUrl.replace("{base}", h.base ?? "{base}") : null, tokenHelp: h.tokenHelp, base: h.base ?? null }));
+    return { hosts, connections: this.list() };
+  }
+  list() {
+    return Object.values(this.#read().connections).sort((a, b) => a.at - b.at).map((c) => ({ id: c.id, host: c.host, label: HOSTS[c.host]?.label ?? c.host,
+      base: c.base, org: c.org ?? null, login: c.login, name: c.name, avatar: c.avatar ?? null, via: c.via, at: c.at, server: hostOf(c.base) }));
+  }
+  get(id) { return this.#read().connections[id] ?? null; }
+
+  // ---------- calling a host ----------
+  async #call(conn, url, secret, { raw = false } = {}) {
+    const a = ADAPTERS[HOSTS[conn.host].kind];
+    const res = await this.fetch(url, { headers: { "user-agent": "Orbit", accept: "application/json", ...a.headers(conn, secret.token) }, signal: AbortSignal.timeout(20_000) });
+    if (res.status === 401 || res.status === 403) {
+      const err = new Error(`${HOSTS[conn.host].label} didn't accept the token${res.status === 403 ? " (it may be missing a permission)" : ""}.`);
+      throw Object.assign(err, { status: 400, errorCode: "ORB-REPO-01" });
+    }
+    if (!res.ok) throw Object.assign(new Error(`${HOSTS[conn.host].label} answered ${res.status}.`), { status: 502 });
+    if (raw) return res;
+    // Azure DevOps answers a bad token with its sign-in page (HTML, status 203) rather than 401.
+    if (res.status === 203 || /text\/html/i.test(res.headers?.get?.("content-type") ?? "")) throw Object.assign(new Error(`${HOSTS[conn.host].label} didn't accept the token.`), { status: 400, errorCode: "ORB-REPO-01" });
+    return res.json();
+  }
+  async #fresh(conn) {
+    let secret = this.#token(conn.id);
+    if (!secret?.token) throw Object.assign(new Error("This link has no token on this computer any more. Link it again."), { status: 400, errorCode: "ORB-REPO-02" });
+    // GitLab sign-in tokens last two hours and come with a refresh token.
+    if (secret.refresh && secret.expiresAt && secret.expiresAt - this.now() < 5 * 60_000 && HOSTS[conn.host].signIn && this.appIds[HOSTS[conn.host].signIn]) {
+      const d = DEVICE[HOSTS[conn.host].signIn];
+      const res = await this.fetch(d.token, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: secret.refresh, client_id: this.appIds[HOSTS[conn.host].signIn] }), signal: AbortSignal.timeout(20_000) });
+      const t = await res.json().catch(() => ({}));
+      if (!res.ok || !t.access_token) throw Object.assign(new Error(`${d.label} sign-in has expired. Link it again.`), { status: 400, errorCode: "ORB-REPO-02" });
+      secret = this.#tokens(t);
+      this.secrets.set(this.#secretName(conn.id), JSON.stringify(secret));
+    }
+    return secret;
+  }
+  #tokens(t) { return { token: t.access_token, ...(t.refresh_token ? { refresh: t.refresh_token } : {}), ...(t.expires_in ? { expiresAt: this.now() + Number(t.expires_in) * 1000 } : {}) }; }
+
+  // ---------- linking ----------
+  // Paste a token: check it with the host, read who it belongs to, then keep it.
+  async addToken({ host, token, base, org, email, user } = {}) {
+    const h = HOSTS[host];
+    if (!h) throw Object.assign(new Error("Unknown code host."), { status: 400 });
+    token = String(token ?? "").trim();
+    if (!token) throw Object.assign(new Error("Paste a token first."), { status: 400 });
+    const conn = { host, base: h.self ? httpsBase(base) : h.base };
+    if (h.needsOrg) { conn.org = String(org ?? "").trim().replace(/^https:\/\/dev\.azure\.com\//i, "").replace(/\/.*$/, ""); if (!conn.org) throw Object.assign(new Error("Enter your Azure DevOps organization name."), { status: 400 }); }
+    if (h.needsEmail && email) conn.email = String(email).trim();
+    if (h.needsUser) { conn.user = String(user ?? "").trim(); if (!conn.user) throw Object.assign(new Error("Enter the username Git should use."), { status: 400 }); }
+    return this.#save(conn, { token }, "token");
+  }
+  async #save(conn, secret, via) {
+    const a = ADAPTERS[HOSTS[conn.host].kind];
+    const get = (url) => this.#call(conn, url, secret), raw = (url) => this.#call(conn, url, secret, { raw: true });
+    const who = await a.who(conn, secret.token, get, raw);
+    const d = this.#read();
+    // Linking the same login on the same server again replaces its token instead of adding a second row.
+    const same = Object.values(d.connections).find((c) => c.host === conn.host && c.base === conn.base && (c.org ?? null) === (conn.org ?? null) && c.login === who.login);
+    const id = same?.id ?? randomBytes(6).toString("hex");
+    d.connections[id] = { ...conn, id, login: who.login, name: who.name, avatar: who.avatar, via, at: same?.at ?? this.now() };
+    this.secrets.set(this.#secretName(id), JSON.stringify(secret));
+    this.#write(d);
+    this.cache.delete(id);
+    return { connection: this.list().find((c) => c.id === id) };
+  }
+  remove(id) {
+    const d = this.#read();
+    if (!d.connections[id]) return { ok: true };
+    delete d.connections[id];
+    this.#write(d);
+    try { this.secrets.remove(this.#secretName(id)); } catch { /* already gone */ }
+    this.cache.delete(id);
+    return { ok: true };
+  }
+
+  // Sign in with the host's device flow. start() gives the code to show; poll() is called by the app every few
+  // seconds until the person approves (or the code runs out).
+  async signInStart({ host }) {
+    const h = HOSTS[host], appId = h?.signIn && this.appIds[h.signIn];
+    if (!appId) throw Object.assign(new Error(`Sign-in isn't available for ${h?.label ?? "this host"} yet. Paste a token instead.`), { status: 400 });
+    const d = DEVICE[h.signIn];
+    const res = await this.fetch(d.code, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ client_id: appId, scope: d.scope }), signal: AbortSignal.timeout(20_000) });
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok || !r.device_code) throw Object.assign(new Error(`${d.label} didn't start the sign-in${r.error ? ` (${r.error})` : ""}.`), { status: 502 });
+    const flow = randomBytes(12).toString("hex");
+    this.flows.set(flow, { host, device: r.device_code, interval: Number(r.interval ?? 5), until: this.now() + Number(r.expires_in ?? 900) * 1000, next: 0 });
+    return { flow, userCode: r.user_code, url: r.verification_uri_complete || r.verification_uri, interval: Number(r.interval ?? 5), expiresIn: Number(r.expires_in ?? 900) };
+  }
+  async signInPoll({ flow }) {
+    const f = this.flows.get(flow);
+    if (!f) return { state: "expired" };
+    if (this.now() > f.until) { this.flows.delete(flow); return { state: "expired" }; }
+    if (this.now() < f.next) return { state: "pending", interval: f.interval };
+    f.next = this.now() + f.interval * 1000;
+    const h = HOSTS[f.host], d = DEVICE[h.signIn];
+    const res = await this.fetch(d.token, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ client_id: this.appIds[h.signIn], device_code: f.device, grant_type: "urn:ietf:params:oauth:grant-type:device_code" }), signal: AbortSignal.timeout(20_000) });
+    const t = await res.json().catch(() => ({}));
+    if (t.access_token) {
+      this.flows.delete(flow);
+      const out = await this.#save({ host: f.host, base: h.base }, this.#tokens(t), "signin");
+      return { state: "done", ...out };
+    }
+    if (t.error === "authorization_pending") return { state: "pending", interval: f.interval };
+    if (t.error === "slow_down") { f.interval = Number(t.interval ?? f.interval + 5); f.next = this.now() + f.interval * 1000; return { state: "pending", interval: f.interval }; }
+    this.flows.delete(flow);
+    if (t.error === "access_denied") return { state: "denied" };
+    if (t.error === "expired_token") return { state: "expired" };
+    return { state: "failed", error: t.error_description || t.error || `${d.label} answered ${res.status}.` };
+  }
+
+  // ---------- repositories ----------
+  async repositories(id, { refresh = false } = {}) {
+    const conn = this.get(id);
+    if (!conn) throw Object.assign(new Error("That link was removed."), { status: 404 });
+    const hit = this.cache.get(id);
+    if (hit && !refresh && this.now() - hit.at < 5 * 60_000) return { repos: hit.repos };
+    const secret = await this.#fresh(conn);
+    const repos = await ADAPTERS[HOSTS[conn.host].kind].list(conn, secret.token, (url) => this.#call(conn, url, secret));
+    this.cache.set(id, { at: this.now(), repos });
+    return { repos };
+  }
+
+  // The link that fits a clone address: the one named, else the only link on that server.
+  #forUrl(url, id) {
+    if (id) return this.get(id);
+    const host = hostOf(url);
+    const fits = Object.values(this.#read().connections).filter((c) => hostOf(c.base) === host || (c.host === "github" && host === "github.com") || (c.host === "bitbucket" && host === "bitbucket.org") || (c.host === "azure" && (host === "dev.azure.com" || host.endsWith(".visualstudio.com"))));
+    if (fits.length <= 1) return fits[0] ?? null;
+    // Several accounts on one server: prefer the one whose login or organization is in the path.
+    const path = (() => { try { return decodeURIComponent(new URL(url).pathname).toLowerCase(); } catch { return ""; } })();
+    return fits.find((c) => (c.org && path.startsWith(`/${c.org.toLowerCase()}/`)) || (c.login && path.startsWith(`/${String(c.login).toLowerCase()}/`))) ?? fits[0];
+  }
+
+  // Git asks for a password (through the helper below). Answers with the token of the link for that repository, or
+  // nothing, in which case Git goes on to ask the person as usual. `input` is Git's own credential format.
+  async credential(input) {
+    const q = Object.fromEntries(String(input ?? "").split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+    if (q.protocol !== "https" && q.protocol !== "http") return "";
+    const url = `${q.protocol}://${q.host}/${q.path ?? ""}`;
+    const conn = this.#forUrl(url, q.connection || null);
+    const asked = String(q.host ?? "").toLowerCase();
+    const sameServer = conn && (hostOf(conn.base) === asked || (conn.host === "azure" && (asked === "dev.azure.com" || asked.endsWith(".visualstudio.com"))));
+    if (!sameServer) return "";
+    let secret;
+    try { secret = await this.#fresh(conn); } catch { return ""; }
+    return `username=${ADAPTERS[HOSTS[conn.host].kind].gitUser(conn)}\npassword=${secret.token}\n`;
+  }
+
+  // ---------- cloning ----------
+  // Clones in the background; the app follows it with job(). The new repository asks this Orbit for its token from
+  // then on (gitHelper), so the agent's git pull/push works without the token being written anywhere in it.
+  clone({ url, dest, connection = null, helper }) {
+    url = String(url ?? "").trim();
+    const local = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(url); // a Git server on this computer
+    if (!/^https:\/\/[^\s]+$/i.test(url) && !local && !/^(git@|ssh:\/\/)[^\s]+$/i.test(url)) throw Object.assign(new Error("Paste the repository's https:// address."), { status: 400 });
+    if (/^https?:\/\/[^/]*@/i.test(url)) throw Object.assign(new Error("Leave the token out of the address. Orbit adds it for you."), { status: 400 });
+    dest = resolve(String(dest ?? ""));
+    if (existsSync(dest) && readdirSafe(dest).length) throw Object.assign(new Error(`${dest} already exists and isn't empty. Pick another folder.`), { status: 400 });
+    const conn = /^https?:\/\//i.test(url) ? this.#forUrl(url, connection) : null;
+    const id = randomBytes(8).toString("hex");
+    const job = { id, url, dest, state: "running", progress: 0, phase: "Starting", error: null, connection: conn?.id ?? null };
+    this.jobs.set(id, job);
+    mkdirSync(dirname(dest), { recursive: true });
+    const args = [...(conn ? ["-c", `orbit.connection=${conn.id}`, ...helperArgs(helper)] : []), "clone", "--progress", url, dest];
+    const child = spawn(this.git, args, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" }, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    let tail = "";
+    child.stderr.on("data", (chunk) => {
+      tail = (tail + chunk).slice(-4000);
+      const m = String(chunk).match(/(Receiving objects|Resolving deltas|Counting objects|Compressing objects|Updating files):\s+(\d+)%/g);
+      if (m) { const last = m.at(-1).match(/^(.*?):\s+(\d+)%/); job.phase = last[1]; job.progress = last[1] === "Receiving objects" ? Number(last[2]) * 0.8 : last[1] === "Resolving deltas" || last[1] === "Updating files" ? 80 + Number(last[2]) * 0.2 : job.progress; }
+    });
+    child.on("error", (error) => { job.state = "failed"; job.error = error.code === "ENOENT" ? "Git isn't installed on this computer." : error.message; });
+    child.on("close", async (code) => {
+      if (job.state === "failed") return;
+      if (code !== 0) {
+        job.state = "failed";
+        job.error = /Authentication failed|could not read Username|403|401/i.test(tail) ? "The host didn't accept the link's token for this repository." : (tail.trim().split("\n").filter((l) => /fatal|error/i.test(l)).at(-1) || `git clone stopped (${code}).`).replace(/^fatal:\s*/, "");
+        return;
+      }
+      try { if (conn) await useHelper(this.git, dest, conn.id, helper); } catch { /* the clone is fine; pushes will just ask */ }
+      job.progress = 100; job.phase = "Done"; job.state = "done";
+    });
+    return { job: id, dest };
+  }
+  job(id) { const j = this.jobs.get(id); if (!j) throw Object.assign(new Error("Unknown clone."), { status: 404 }); return j; }
+
+  // Point a repository already on this computer at a link (for folders added before linking).
+  async attach({ path, connection, helper }) {
+    if (!this.get(connection)) throw Object.assign(new Error("That link was removed."), { status: 404 });
+    if (!existsSync(join(path, ".git"))) throw Object.assign(new Error("That folder isn't a Git repository."), { status: 400 });
+    await useHelper(this.git, path, connection, helper);
+    return { ok: true };
+  }
+}
+
+function readdirSafe(dir) { try { return readdirSync(dir); } catch { return []; } }
+
+// The credential helper Git runs: it reads this Orbit's per-launch token from its private file and asks the running
+// Orbit for the password (POST /api/repos/git-credential). When Orbit isn't running it answers nothing and Git falls
+// back to asking. Git runs "!" helpers through sh, which Git for Windows ships too. `helper` = { port, tokenFile }.
+export function gitHelper({ port, tokenFile }) {
+  const file = String(tokenFile).replace(/\\/g, "/").replace(/'/g, "");
+  return `!f(){ test "$1" = get || exit 0; t=$(cat '${file}' 2>/dev/null) || exit 0; c=$(git config --get orbit.connection); { cat; echo "connection=$c"; } | curl -sf --max-time 8 -H "x-orbit-token: $t" -H "content-type: application/json" --data-binary @- http://127.0.0.1:${Number(port)}/api/repos/git-credential; }; f`;
+}
+const helperArgs = (helper) => ["-c", "credential.helper=", "-c", `credential.helper=${gitHelper(helper)}`];
+
+function run(git, args, cwd) {
+  return new Promise((ok, no) => {
+    const child = spawn(git, args, { cwd, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    let err = "";
+    child.stderr.on("data", (c) => (err += c));
+    child.on("error", no);
+    child.on("close", (code) => (code === 0 ? ok() : no(new Error(err.trim() || `git ${args[0]} failed`))));
+  });
+}
+// In the repository's own config: forget other helpers for it (so a different account saved in the system keychain
+// can't win), then ask Orbit, for the link named in orbit.connection.
+async function useHelper(git, dir, id, helper) {
+  await run(git, ["config", "--local", "orbit.connection", id], dir);
+  await run(git, ["config", "--local", "--unset-all", "credential.helper"], dir).catch(() => {});
+  await run(git, ["config", "--local", "--add", "credential.helper", ""], dir);
+  await run(git, ["config", "--local", "--add", "credential.helper", gitHelper(helper)], dir);
+}
+
+// A folder name for a clone: the repository's own name.
+export const cloneFolderName = (url) => basename(String(url).replace(/\/+$/, "").replace(/\.git$/i, "")).replace(/[^\w.-]+/g, "-") || "repository";

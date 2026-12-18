@@ -1,0 +1,231 @@
+// Settings > Repositories: link code hosts (GitHub, GitLab, Bitbucket, Azure DevOps, Codeberg, self-hosted ones),
+// and clone a repository into a project. The server side is repos.mjs; tokens never come back to this window.
+import { IS_MAC, $, $$, ago, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { logo } from "./logos.js";
+import { S, refresh } from "./state.js";
+import { chooseFolderDialog, modal } from "./overlays.js";
+
+const spin = (label) => `<span class="spin"></span>${label}`;
+const mark = (host, size = 16, label = "") => logo(host === "azure" ? "azure" : host, size, label || "A");
+const how = (c) => `${esc(c.login || c.name)}${c.server && !/^(github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|dev\.azure\.com)$/.test(c.server) ? ` · ${esc(c.server)}` : ""}${c.org ? ` · ${esc(c.org)}` : ""} · ${c.via === "signin" ? "Signed in" : "Token"}`;
+let status = null, signedInGitHub = null;
+// The GitHub this Orbit account signs in with (Settings > Profile). It shows up here by itself, ready to link: GitHub
+// asks once for repository access, and that token comes straight to this computer (Orbit's server never holds one).
+const load = async () => {
+  const [repos, sec] = await Promise.all([api("/api/repos"), api("/api/link/security").catch(() => null)]);
+  signedInGitHub = sec?.linked?.github ? { login: sec.logins?.github ?? null } : null;
+  return (status = repos);
+};
+const githubSuggestion = () => {
+  if (!signedInGitHub) return null;
+  const mine = (status?.connections ?? []).filter((c) => c.host === "github");
+  if (signedInGitHub.login ? mine.some((c) => c.login?.toLowerCase() === signedInGitHub.login.toLowerCase()) : mine.length) return null;
+  return signedInGitHub;
+};
+
+function reposPaneHtml(card, head) {
+  return head("Repositories", "Link GitHub, GitLab and other code hosts so Orbit can clone, pull and push your repositories.")
+    + card("Linked accounts", `Tokens stay on this computer${IS_MAC ? " in your Keychain" : ""}. Orbit's servers never see them.`, '<div id="rp-list"><p class="s-hint">Loading…</p></div>',
+      `<span class="s-hint grow">You can link several accounts on the same host.</span><button class="btn sm" id="rp-clone">${icon("download", 14)}Clone a repository</button><button class="btn sm primary" id="rp-add">${icon("plus", 14)}Link an account</button>`)
+    + `<div id="rp-link-card" class="s-card hidden"><header><h3>Link an account</h3><p>Pick where your code lives.</p></header><div class="s-card-b" id="rp-link"></div></div>`;
+}
+
+function suggestionHtml() {
+  const g = githubSuggestion();
+  if (!g) return "";
+  return `<div class="ob-row rp-suggest"><span class="ob-mark">${mark("github", 16)}</span>
+    <div class="grow"><b>${esc(g.login || "Your GitHub")} <span class="rp-host">GitHub</span></b><span>From your Orbit sign-in. Allow repository access to clone, pull and push.</span></div>
+    <button class="btn sm primary" data-suggest="github">Allow access</button></div>`;
+}
+function listHtml() {
+  const rows = suggestionHtml() + (status?.connections ?? []).map((c) => `<div class="ob-row" data-id="${esc(c.id)}"><span class="ob-mark">${mark(c.host, 16, c.label)}</span>
+    <div class="grow"><b>${esc(c.name || c.login)} <span class="rp-host">${esc(c.label)}</span></b><span>${how(c)}</span></div>
+    <button class="btn sm ghost" data-browse="${esc(c.id)}">Repositories</button><button class="btn sm ghost" data-unlink="${esc(c.id)}">Unlink</button></div>`).join("");
+  return rows ? `<div class="ob-list">${rows}</div>` : `<div class="rp-empty">${icon("branch", 18)}<div><b>Nothing linked yet</b><span>Link an account to see your repositories here and clone them in one click.</span></div></div>`;
+}
+
+function wireReposPane(root, { route } = {}) {
+  const box = $("#rp-list", root);
+  if (!box) return;
+  const cardEl = $("#rp-link-card", root);
+  const paint = () => {
+    if (!box.isConnected) return;
+    box.innerHTML = listHtml();
+    $$("[data-unlink]", box).forEach((b) => (b.onclick = async () => {
+      const c = status.connections.find((x) => x.id === b.dataset.unlink);
+      if (!confirm(`Unlink ${c.label} (${c.login})? Orbit forgets its token on this computer. Repositories you cloned stay, but pushing will ask for a password until you link it again.`)) return;
+      try { await api("/api/repos/remove", { id: c.id }); await load(); paint(); toast(`${c.label} unlinked`); } catch (x) { fail(x); }
+    }));
+    $$("[data-browse]", box).forEach((b) => (b.onclick = () => cloneRepoDialog({ connection: b.dataset.browse })));
+    const sg = $("[data-suggest]", box);
+    if (sg) sg.onclick = () => openLink("github", true);
+  };
+  const openLink = (host, start) => {
+    cardEl.classList.remove("hidden");
+    mountLink($("#rp-link", root), { host, start, onLinked: async () => { cardEl.classList.add("hidden"); await load(); paint(); } });
+    cardEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  load().then(paint).catch(fail);
+  $("#rp-clone", root).onclick = () => cloneRepoDialog();
+  $("#rp-add", root).onclick = () => openLink(null, false);
+  if (route?.sub === "add") $("#rp-add", root).click();
+}
+
+// ---------- linking ----------
+// Pick a host, then sign in (where the host offers it to Orbit) or paste a token.
+function mountLink(el, { onLinked, host: preset = null, start = false }) {
+  let host = null, busy = false, error = "", flow = null, timer = null;
+  const stop = () => { clearTimeout(timer); timer = null; flow = null; };
+  const paint = () => {
+    if (!el.isConnected) { stop(); return; }
+    const hosts = status?.hosts ?? [];
+    const count = (id) => (status?.connections ?? []).filter((c) => c.host === id).length;
+    const tile = (h) => `<button class="ob-kind ${h.id === host?.id ? "on" : ""}${count(h.id) ? " done" : ""}" data-host="${h.id}">${mark(h.id, 18, h.label)}<span class="ob-label">${esc(h.label.replace(/ \(.*\)$/, ""))}</span>${count(h.id) ? `<span class="rp-n">${count(h.id)}</span>` : ""}</button>`;
+    const pick = `<div class="ob-kinds rp-kinds">${hosts.filter((h) => h.group !== "self").map(tile).join("")}</div>
+      <div class="ob-sep"><span>self-hosted</span></div><div class="ob-kinds rp-kinds">${hosts.filter((h) => h.group === "self").map(tile).join("")}</div>`;
+    let form = "";
+    if (flow) {
+      form = `<div class="rp-device"><p>Enter this code on ${esc(host.label)}:</p><div class="rp-code">${esc(flow.userCode)}</div>
+        <div class="row"><button class="btn primary" data-act="open">${icon("external", 14)}Copy code and open ${esc(host.label)}</button><button class="btn ghost" data-act="cancel">Cancel</button></div>
+        <p class="s-hint">${spin("Waiting for you to approve…")}</p></div>`;
+    } else if (host) {
+      const field = (id, label, ph, type = "text", hint = "") => `<div class="ob-field"><label for="${id}">${label}</label><input id="${id}" type="${type}" autocomplete="off" spellcheck="false" placeholder="${esc(ph)}">${hint ? `<p class="ob-muted">${hint}</p>` : ""}</div>`;
+      form = `${host.signIn ? `<button class="btn outline block" data-act="signin">${mark(host.id, 16)}Continue with ${esc(host.label)}</button><p class="ob-muted ob-center">Approve Orbit on ${esc(host.label)}'s own site. Nothing to copy.</p><div class="ob-sep"><span>or paste a token</span></div>` : ""}
+        ${host.self ? field("rp-base", "Server address", "https://git.example.com") : ""}
+        ${host.needsOrg ? field("rp-org", "Organization", "contoso", "text", "The name after dev.azure.com/ in your address.") : ""}
+        ${host.needsEmail ? field("rp-email", "Atlassian account email", "you@example.com", "email") : ""}
+        ${host.needsUser ? field("rp-user", "Username", "you") : ""}
+        <div class="ob-field"><label for="rp-token">${host.needsUser ? "Token or password" : "Token"}</label><input id="rp-token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste it here">
+          <p class="ob-muted">${esc(host.tokenHelp)}${host.tokenUrl ? ` <a href="#" data-act="token-page">Create one</a>` : ""}</p></div>
+        <button class="btn primary block" data-act="save" ${busy ? "disabled" : ""}>${busy ? spin("Checking") : count(host.id) ? `Link another ${esc(host.label)} account` : `Link ${esc(host.label)}`}</button>`;
+    }
+    el.innerHTML = `<div class="ob-connect rp-connect">${pick}${form}${error ? `<div class="ob-alert bad">${icon("alert", 15)}<span>${esc(error)}</span></div>` : ""}</div>`;
+    $$("[data-host]", el).forEach((b) => (b.onclick = () => { stop(); host = hosts.find((h) => h.id === b.dataset.host); error = ""; paint(); ($("#rp-base", el) || $("#rp-org", el) || $("#rp-email", el) || $("#rp-user", el) || $("#rp-token", el))?.focus(); }));
+    const act = (name, fn) => { const b = $(`[data-act="${name}"]`, el); if (b) b.onclick = fn; };
+    act("token-page", (e) => {
+      e.preventDefault();
+      const base = $("#rp-base", el)?.value.trim().replace(/\/+$/, "");
+      const org = $("#rp-org", el)?.value.trim();
+      if (host.tokenUrl.includes("{base}") && !base) { error = "Enter the server address first."; paint(); return; }
+      if (host.tokenUrl.includes("{org}") && !org) { error = "Enter your organization first."; paint(); return; }
+      window.open(host.tokenUrl.replace("{base}", /^https?:\/\//.test(base ?? "") ? base : `https://${base}`).replace("{org}", encodeURIComponent(org ?? "")), "_blank");
+    });
+    act("save", async () => {
+      const input = { host: host.id, token: $("#rp-token", el).value, base: $("#rp-base", el)?.value, org: $("#rp-org", el)?.value, email: $("#rp-email", el)?.value, user: $("#rp-user", el)?.value };
+      busy = true; error = ""; paint();
+      try { const r = await api("/api/repos/token", input); toast(`Linked ${r.connection.label} as ${r.connection.login}`); host = null; busy = false; await onLinked(); }
+      catch (x) { busy = false; error = x.message; paint(); }
+    });
+    act("signin", async () => {
+      error = "";
+      try { flow = await api("/api/repos/signin/start", { host: host.id }); paint(); poll(); }
+      catch (x) { error = x.message; paint(); }
+    });
+    act("open", async () => { try { await navigator.clipboard.writeText(flow.userCode); toast("Code copied"); } catch { /* shown on screen */ } window.open(flow.url, "_blank"); });
+    act("cancel", () => { stop(); paint(); });
+  };
+  const poll = () => {
+    const mine = flow;
+    timer = setTimeout(async () => {
+      if (flow !== mine || !el.isConnected) return;
+      try {
+        const r = await api("/api/repos/signin/poll", { flow: mine.flow });
+        if (flow !== mine) return;
+        if (r.state === "pending") { mine.interval = r.interval ?? mine.interval; poll(); return; }
+        stop();
+        if (r.state === "done") { toast(`Linked ${r.connection.label} as ${r.connection.login}`); host = null; await onLinked(); return; }
+        error = r.state === "denied" ? "Sign-in was cancelled on the site." : r.state === "expired" ? "The code ran out. Try again." : r.error || "Sign-in didn't finish.";
+        paint();
+      } catch (x) { stop(); error = x.message; paint(); }
+    }, Math.max(2, mine.interval ?? 5) * 1000);
+  };
+  (status ? Promise.resolve() : load()).then(() => {
+    host = preset ? status.hosts.find((h) => h.id === preset) ?? null : null;
+    paint();
+    // From the "Allow access" row: straight to GitHub's approval when sign-in is available.
+    if (start && host?.signIn) $('[data-act="signin"]', el)?.click();
+    else if (host) $("#rp-token", el)?.focus();
+  }).catch(fail);
+}
+
+// ---------- cloning ----------
+// Pick a repository from a linked account (or paste an address), choose where it goes, clone it, and open it as a
+// project.
+function cloneRepoDialog({ connection = null, onCloned } = {}) {
+  let conns = [], current = connection, repos = [], loading = false, query = "", error = "", picked = null, parent = null, job = null;
+  const m = modal({ title: "Clone a repository", wide: true, body: '<div id="rc-body" class="rc"></div>' });
+  const el = $("#rc-body", m.el);
+  const home = S.home || "";
+  const sep = home.includes("\\") ? "\\" : "/";
+  parent = `${home}${sep}Documents${sep}Repositories`;
+  const folderName = (url) => String(url).replace(/\/+$/, "").replace(/\.git$/i, "").split("/").pop().replace(/[^\w.-]+/g, "-") || "repository";
+  const loadRepos = async (refresh = false) => {
+    if (!current) { repos = []; paint(); return; }
+    loading = true; error = ""; paint();
+    try { repos = (await api("/api/repos/list", { id: current, refresh })).repos; } catch (x) { repos = []; error = x.message; }
+    loading = false; paint();
+  };
+  const paint = () => {
+    if (!el.isConnected) return;
+    if (job) {
+      const pct = Math.round(job.progress || 0);
+      el.innerHTML = `<div class="rc-job"><b>${job.state === "failed" ? "Clone didn't finish" : job.state === "done" ? "Cloned" : `Cloning ${esc(folderName(job.url))}`}</b>
+        <span class="s-hint">${esc(job.state === "failed" ? job.error : job.dest)}</span>
+        ${job.state === "failed" ? `<div class="row"><button class="btn" data-act="back">Back</button></div>` : `<div class="ob-progress"><span style="width:${pct}%"></span></div><span class="s-hint">${esc(job.phase || "")}${pct ? ` · ${pct}%` : ""}</span>`}</div>`;
+      const back = $('[data-act="back"]', el); if (back) back.onclick = () => { job = null; paint(); };
+      return;
+    }
+    const q = query.trim().toLowerCase();
+    const shown = repos.filter((r) => !q || `${r.fullName} ${r.description}`.toLowerCase().includes(q)).slice(0, 200);
+    const accounts = conns.length ? `<div class="rc-accounts">${conns.map((c) => `<button class="rc-acct ${c.id === current ? "on" : ""}" data-conn="${esc(c.id)}" title="${esc(`${c.label}: ${c.login}`)}">${mark(c.host, 14, c.label)}<span>${esc(c.login || c.name)}</span></button>`).join("")}</div>` : "";
+    const gs = githubSuggestion();
+    const list = !conns.length && gs ? `<div class="rp-empty">${mark("github", 18)}<div><b>Your GitHub is one step away</b><span>You sign in to Orbit with GitHub${gs.login ? ` as ${esc(gs.login)}` : ""}. <a href="#/settings/repos" data-act="link">Allow repository access</a> to pick from your repositories here.</span></div></div>`
+      : !conns.length ? `<div class="rp-empty">${icon("branch", 18)}<div><b>No accounts linked</b><span>Paste an address below, or <a href="#/settings/repos/add" data-act="link">link GitHub, GitLab and others</a> to pick from your repositories.</span></div></div>`
+      : loading ? `<p class="s-hint rc-pad">${spin("Loading repositories…")}</p>`
+        : `<div class="rc-list">${shown.map((r) => `<button class="rc-repo ${picked?.cloneUrl === r.cloneUrl ? "on" : ""}" data-url="${esc(r.cloneUrl)}"><span class="grow"><b>${esc(r.fullName)}</b>${r.description ? `<span>${esc(r.description)}</span>` : ""}</span>${r.private ? `<span class="pill">${icon("lock", 11)}Private</span>` : ""}${r.updatedAt ? `<span class="rc-ago">${esc(ago(Date.parse(r.updatedAt)))}</span>` : ""}</button>`).join("") || `<p class="s-hint rc-pad">${q ? "No repository by that name." : "No repositories on this account."}</p>`}</div>`;
+    const target = picked ? `${parent}${sep}${folderName(picked.cloneUrl)}` : "";
+    el.innerHTML = `${accounts}
+      ${conns.length ? `<div class="ob-search rc-search">${icon("search", 14)}<input id="rc-q" placeholder="Search repositories" autocomplete="off" spellcheck="false" value="${esc(query)}"><button class="icon-btn" data-act="reload" title="Refresh">${icon("refresh", 14)}</button></div>` : ""}
+      ${list}
+      <div class="ob-field"><label for="rc-url">Or clone by address</label><input id="rc-url" placeholder="https://github.com/owner/repo.git" autocomplete="off" spellcheck="false" value="${esc(picked && !repos.some((r) => r.cloneUrl === picked.cloneUrl) ? picked.cloneUrl : "")}"></div>
+      <div class="rc-dest"><span class="s-hint grow">${picked ? `Into <b>${esc(target)}</b>` : "Pick a repository or paste its address."}</span><button class="btn sm" data-act="where" ${picked ? "" : "disabled"}>${icon("folder", 14)}Change folder</button><button class="btn sm primary" data-act="go" ${picked ? "" : "disabled"}>Clone</button></div>
+      ${error ? `<div class="ob-alert bad">${icon("alert", 15)}<span>${esc(error)}</span></div>` : ""}`;
+    $$("[data-conn]", el).forEach((b) => (b.onclick = () => { current = b.dataset.conn; picked = null; query = ""; loadRepos(); }));
+    $$("[data-url]", el).forEach((b) => (b.onclick = () => { picked = { cloneUrl: b.dataset.url }; paint(); }));
+    const qi = $("#rc-q", el); if (qi) qi.oninput = () => { query = qi.value; const pos = qi.selectionStart; paint(); const n = $("#rc-q", el); n.focus(); n.setSelectionRange(pos, pos); };
+    const ui = $("#rc-url", el); ui.onchange = () => { const v = ui.value.trim(); picked = v ? { cloneUrl: v, typed: true } : null; paint(); };
+    ui.onkeydown = (e) => { if (e.key === "Enter") ui.onchange(); };
+    const act = (name, fn) => { const b = $(`[data-act="${name}"]`, el); if (b) b.onclick = fn; };
+    act("reload", () => loadRepos(true));
+    act("link", () => m.close());
+    act("where", () => chooseFolderDialog({ title: "Clone into", note: "The repository gets its own folder inside the one you pick.", confirm: "Clone here", start: parent, onPick: (p) => { parent = p; paint(); } }));
+    act("go", async () => {
+      error = "";
+      try {
+        const r = await api("/api/repos/clone", { url: picked.cloneUrl, dest: target, connection: picked.typed ? null : current });
+        job = { state: "running", progress: 0, url: picked.cloneUrl, dest: r.dest }; paint();
+        while (job.state === "running") {
+          await new Promise((ok) => setTimeout(ok, 600));
+          if (!el.isConnected) return;
+          job = await api(`/api/repos/clone?id=${encodeURIComponent(r.job)}`); paint();
+        }
+        if (job.state !== "done") return;
+        await api("/api/projects", { path: job.dest, kind: "engineering", pinned: false });
+        await refresh();
+        toast(`Cloned ${folderName(job.url)}`);
+        m.close();
+        if (onCloned) onCloned(job.dest); else location.hash = `#/p/${encodeURIComponent(job.dest)}`;
+      } catch (x) { job = null; error = x.message; paint(); }
+    });
+  };
+  load().then((s) => {
+    conns = s.connections;
+    if (!current || !conns.some((c) => c.id === current)) current = conns[0]?.id ?? null;
+    paint(); loadRepos();
+  }).catch((x) => { error = x.message; paint(); });
+  paint();
+  return m;
+}
+
+export { cloneRepoDialog, reposPaneHtml, wireReposPane };
