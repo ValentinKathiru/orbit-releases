@@ -1,0 +1,208 @@
+// Preview panel for artifacts (files a thread made).
+import { $, IS_MAC, api, debounce, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { md } from "./markdown.js";
+import { S } from "./state.js";
+import { popover } from "./pickers.js";
+import { paintThreadChrome } from "./timeline.js";
+import { inspEmpty, paintInspector } from "./inspector.js";
+import { threadAttachments } from "./attachments.js";
+
+// ---------- preview (artifacts) ----------
+// Files a thread created or edited, shown inline: pages and SVG run sandboxed, Office files render via LibreOffice.
+const PREVIEW_EXT = /\.(html?|svg|png|jpe?g|gif|webp|bmp|pdf|md|txt|csv|json|docx?|odt|rtf|xlsx?|ods|pptx?|odp|py|js|mjs|ts|css|tex|xml|ya?ml|sql|sh|ps1)$/i;
+const PREVIEW_PATH_RE = /(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private|var)\/)[^\s"'<>|*?`]+?\.(?:html?|svg|png|jpe?g|gif|webp|pdf|md|csv|docx?|odt|rtf|xlsx?|ods|pptx?|odp)\b/g;
+const READ_ONLY_TOOL = /^(read|ls|grep|find|glob|read_file|read_document|document_info|find_files|search_documents|open_file|tool_search|search|fetch|fetch_content|web_search|read_graph|search_nodes|open_nodes|read_skill|search_past_chats|read_past_chat|search_project_files)$/i;
+const REVEAL_LABEL = IS_MAC ? "Show in Finder" : /Win/.test(navigator.platform || navigator.userAgent) ? "Show in Explorer" : "Show in folder";
+// Files written by a list of tool steps ({ name, input, result }), newest last.
+function artifactsFromSteps(steps, cwd) {
+  const seen = new Map();
+  const sepOf = (p) => (p.includes("\\") ? "\\" : "/");
+  const abs = (p) => (/^([a-z]:[\\/]|\/|\\\\)/i.test(p) ? p : cwd ? `${cwd}${sepOf(cwd)}${p.replace(/^\.[\\/]/, "")}` : null);
+  const add = (p) => {
+    if (typeof p !== "string") return;
+    const clean = p.trim().replace(/[.,;:)]+$/, "");
+    if (!clean || clean.length > 400 || /\n/.test(clean) || !PREVIEW_EXT.test(clean)) return;
+    const full = abs(clean); if (!full) return;
+    const key = full.toLowerCase().replace(/\//g, "\\");
+    seen.delete(key); seen.set(key, { path: full, name: full.split(/[\\/]/).pop() });
+  };
+  for (const st of steps) {
+    if (READ_ONLY_TOOL.test(String(st.name || "").split("__").pop())) continue;
+    if (st.result && st.result.status !== "ok") continue;
+    for (const [k, v] of Object.entries(st.input || {})) if (/path|file|output|dest|target|save/i.test(k)) add(v);
+    const text = String(st.result?.text || "").slice(0, 20000);
+    for (const hit of text.match(PREVIEW_PATH_RE) || []) add(hit);
+    for (const line of text.match(/files? (?:created|changed|written|saved)[^:\n]*:[^\n]+/gi) || []) for (const name of line.split(":").slice(1).join(":").split(/,\s*/)) add(name);
+  }
+  return [...seen.values()];
+}
+const ARTIFACT_KIND = (name) => {
+  const e = (name.match(/\.([^.]+)$/)?.[1] || "").toLowerCase();
+  return /^html?$/.test(e) ? ["Web page", "globe"] : e === "svg" || /^(png|jpe?g|gif|webp|bmp)$/.test(e) ? ["Image", "image"] : e === "pdf" ? ["PDF", "file"]
+    : /^(docx?|odt|rtf)$/.test(e) ? ["Document", "file"] : /^(xlsx?|ods|csv)$/.test(e) ? ["Spreadsheet", "table"] : /^(pptx?|odp)$/.test(e) ? ["Slides", "stack"]
+    : e === "md" ? ["Markdown", "file"] : ["Code", "code"];
+};
+function renderArtifactCards(turn, cwd) {
+  if (!S.thread) return "";
+  const steps = [...turn.work, ...(turn.lead ? [turn.lead] : [])].filter((b) => b.type === "group").flatMap((b) => b.steps);
+  const arts = artifactsFromSteps(steps, cwd ?? S.thread.cwd);
+  if (!arts.length) return "";
+  return `<div class="art-cards">${arts.slice(-6).map((a) => { const [label, ico] = ARTIFACT_KIND(a.name); return `<button class="art-card" data-open-artifact="${esc(a.path)}" title="${esc(a.path)}"><span class="art-ico">${icon(ico, 18)}</span><span class="art-txt"><b class="ellipsis">${esc(a.name)}</b><span>${label} · Open preview</span></span></button>`; }).join("")}</div>`;
+}
+function openArtifact(path) {
+  const t = S.thread; if (!t) return;
+  t.previewPath = path; t.previewVersion = null;
+  S.inspectorOpen = true; store.set("inspector", true);
+  S.inspectorTab = "preview"; store.set("inspectorTab", "preview");
+  $("#app").classList.add("inspector-open"); $("#inspector").classList.remove("hidden");
+  paintThreadChrome(); paintInspector();
+}
+function threadArtifacts(t) {
+  const results = new Map(t.tools || []);
+  for (const m of t.messages || []) if (m.role === "toolResult" && !results.has(m.toolCallId)) results.set(m.toolCallId, { status: m.isError ? "error" : "ok", text: m.text });
+  const steps = [];
+  for (const m of t.messages || []) for (const p of m.parts || []) if (p.kind === "tool") steps.push({ name: p.name, input: p.input, result: results.get(p.id) });
+  const list = artifactsFromSteps(steps, t.cwd);
+  for (const extra of t.extraArtifacts || []) if (!list.some((a) => a.path.toLowerCase() === extra.path.toLowerCase())) list.push(extra);
+  // Files the person attached can be previewed too; they are listed after what this chat made.
+  const made = list.reverse();
+  for (const f of threadAttachments(t).reverse()) if (!made.some((a) => a.path.toLowerCase() === f.path.toLowerCase())) made.push(f);
+  return made;
+}
+const artifactUrl = (path, extra = "") => `/api/artifact?path=${encodeURIComponent(path)}${extra}`;
+const whenShort = (ms) => new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+function paintPreview(t, body, arts) {
+  if (!arts.length) {
+    $("#app").classList.remove("inspector-wide");
+    body.innerHTML = inspEmpty("image", "Nothing to preview yet", "Files you attach, and pages, documents, spreadsheets, slides, charts and images Orbit makes, open here.");
+    body.dataset.showing = ""; return;
+  }
+  if (!t.previewPath || !arts.some((a) => a.path === t.previewPath)) { t.previewPath = arts[0].path; t.previewVersion = null; }
+  $("#app").classList.add("inspector-wide");
+  const path = t.previewPath, name = path.split(/[\\/]/).pop(), ext = (name.match(/\.[^.]+$/)?.[0] || "").toLowerCase();
+  // One status request tells us whether the file still exists and which versions Orbit kept.
+  const info = t.versionCache?.[path] ?? null; // { exists, versions } | null while loading
+  const showing = `${path}|${t.previewNonce || 0}|${arts.length}|${t.previewVersion || ""}|${info ? `${info.exists}:${info.versions.length}` : "?"}`;
+  if (body.dataset.showing === showing) return;
+  body.dataset.showing = showing;
+  if (!info) {
+    body.innerHTML = `<div class="pv">${previewBar(t, arts, path, name, null)}<div class="pv-frame pv-state"><span class="spin"></span></div></div>`;
+    wirePreviewBar(t, body, arts, path, name, ext, null);
+    api(`/api/artifact/versions?path=${encodeURIComponent(path)}`)
+      .then((r) => { (t.versionCache ??= {})[path] = { exists: r.exists !== false, versions: r.versions || [] }; })
+      .catch((error) => { (t.versionCache ??= {})[path] = { exists: false, versions: [], error: error.message }; })
+      .finally(() => { if (S.thread === t) paintInspector(); });
+    return;
+  }
+  const versions = info.versions;
+  const viewingOld = Boolean(t.previewVersion);
+  const vIndex = viewingOld ? versions.findIndex((v) => v.id === t.previewVersion) : versions.length - 1;
+  const vparam = viewingOld ? `&version=${encodeURIComponent(t.previewVersion)}` : "";
+  const src = artifactUrl(path, `&v=${t.previewNonce || 0}${vparam}`);
+  const office = /^\.(docx?|odt|rtf|xlsx?|ods|pptx?|odp)$/.test(ext);
+  const missing = !info.exists && !viewingOld;
+  const banner = viewingOld && vIndex >= 0 && vIndex < versions.length - 1
+    ? `<div class="pv-old">${icon("clock", 13)}<span>Earlier version from ${esc(whenShort(versions[vIndex].at))}</span><span class="spacer"></span>${info.exists ? '<button class="btn sm" id="pv-restore">Restore this version</button>' : ""}<button class="btn sm ghost" id="pv-latest">Back to latest</button></div>` : "";
+  body.innerHTML = `<div class="pv">${previewBar(t, arts, path, name, info)}${banner}
+    <div class="pv-frame" id="pv-frame">${missing
+      ? `<div class="pv-state">${icon("file", 28)}<b>${esc(name)} isn't there anymore</b><span>It was moved, renamed or deleted after Orbit made it.${versions.length ? " Orbit kept a copy you can still open." : ""}</span>${versions.length ? '<button class="btn sm" id="pv-open-kept">Open the kept copy</button>' : ""}</div>`
+      : '<div class="pv-state"><span class="spin"></span><span>' + (office ? "Rendering with LibreOffice…" : "Loading…") + "</span></div>"}</div></div>`;
+  wirePreviewBar(t, body, arts, path, name, ext, info);
+  const kept = $("#pv-open-kept", body); if (kept) kept.onclick = () => { t.previewVersion = versions.at(-1).id; paintInspector(); };
+  const latest = $("#pv-latest", body); if (latest) latest.onclick = () => { t.previewVersion = null; paintInspector(); };
+  const restore = $("#pv-restore", body);
+  if (restore) restore.onclick = async () => {
+    try { const { versions: v } = await api("/api/artifact/restore", { path, id: t.previewVersion }); t.versionCache[path] = { exists: true, versions: v }; t.previewVersion = null; t.previewNonce = (t.previewNonce || 0) + 1; toast("Restored. The version it replaced is kept too."); paintInspector(); } catch (error) { fail(error); }
+  };
+  if (missing) return;
+  // Check the file loads before showing it, so a problem reads as a sentence instead of a raw error page.
+  const frameBox = $("#pv-frame", body);
+  const showError = (message) => { if (frameBox.isConnected) frameBox.innerHTML = `<div class="pv-state">${icon("alert", 24)}<b>Can't show this file</b><span>${esc(message)}</span><a class="btn sm" href="${artifactUrl(path, `&download=1${vparam}`)}">Download it instead</a></div>`; };
+  fetch(src).then(async (r) => {
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `The server answered ${r.status}.`);
+    if (!frameBox.isConnected) return;
+    if (/^\.(html?|svg)$/.test(ext) || ext === ".pdf" || office) {
+      // Isolation for pages comes from the server's `Content-Security-Policy: sandbox` header (opaque origin, no
+      // Orbit API access). A sandbox attribute on the iframe as well left the frame blank in Chromium/Electron.
+      frameBox.innerHTML = `<iframe src="${src}" title="${esc(name)}"></iframe>`;
+    } else if (/^\.(png|jpe?g|gif|webp|bmp)$/.test(ext)) {
+      frameBox.innerHTML = `<div class="pv-img"><img src="${src}" alt="${esc(name)}"></div>`;
+    } else {
+      const text = await r.text();
+      frameBox.innerHTML = `<div class="pv-text">${ext === ".md" ? `<div class="md">${md(text)}</div>` : `<pre>${esc(text.length > 400000 ? text.slice(0, 400000) + "\n…" : text)}</pre>`}</div>`;
+    }
+  }).catch((error) => showError(error.message));
+}
+
+// The Preview toolbar: which file, which version, and three plain actions (Open, Download, Export) plus "More".
+function previewBar(t, arts, path, name, info) {
+  const versions = info?.versions ?? [];
+  const vIndex = t.previewVersion ? versions.findIndex((v) => v.id === t.previewVersion) : versions.length - 1;
+  const ext = (name.match(/\.[^.]+$/)?.[0] || "").toLowerCase();
+  const canExport = info?.exists !== false && /^\.(html?|svg|md|txt|docx?|odt|rtf|xlsx?|ods|pptx?|odp)$/.test(ext);
+  const usable = info && (info.exists || t.previewVersion);
+  return `<div class="pv-bar">
+      <button class="chip pv-pick" id="pv-pick" title="${esc(path)}">${icon(ARTIFACT_KIND(name)[1], 14)}<span class="ellipsis">${esc(name)}</span>${arts.length > 1 ? `<span class="pv-count">${arts.length} files</span>` : ""}${icon("chevron", 12)}</button>
+      ${versions.length > 1 ? `<button class="chip pv-ver" id="pv-ver" title="Orbit keeps every version of this file">${icon("clock", 13)}Version ${vIndex + 1} of ${versions.length}</button>` : ""}
+      <span class="spacer"></span>
+      ${usable ? `<a class="btn sm ghost" id="pv-open" href="${artifactUrl(path, `&v=${t.previewNonce || 0}${t.previewVersion ? `&version=${encodeURIComponent(t.previewVersion)}` : ""}`)}" target="_blank" rel="noopener" title="Open it full size in a new window">${icon("external", 14)}Open</a>
+      <a class="btn sm ghost" href="${artifactUrl(path, `&download=1${t.previewVersion ? `&version=${encodeURIComponent(t.previewVersion)}` : ""}`)}" title="Save a copy to your Downloads folder">${icon("download", 14)}Download</a>` : ""}
+      ${canExport ? `<button class="btn sm ghost" id="pv-export" title="Save a PDF or Word copy next to the file">${icon("share", 14)}Export</button>` : ""}
+      <button class="icon-btn" id="pv-more" title="More">${icon("more", 16)}</button>
+    </div>`;
+}
+function wirePreviewBar(t, body, arts, path, name, ext, info) {
+  const versions = info?.versions ?? [];
+  $("#pv-pick", body).onclick = (e) => popover(e.currentTarget, {
+    width: 380,
+    render: () => `<div class="og">Files from this chat</div>${arts.map((a) => `<div class="op" data-value="${esc(a.path)}"><span class="check">${a.path === path ? "✓" : ""}</span>${icon(ARTIFACT_KIND(a.name)[1], 14)}<span class="ellipsis">${esc(a.name)}</span><span class="d">${a.shared ? "Shared by you" : esc(ARTIFACT_KIND(a.name)[0])}</span></div>`).join("")}`,
+    onPick: (value) => { t.previewPath = value; t.previewVersion = null; paintInspector(); },
+  });
+  const ver = $("#pv-ver", body);
+  if (ver) ver.onclick = (e) => popover(e.currentTarget, {
+    width: 300,
+    render: () => `<div class="og">Versions of ${esc(name)}</div>${[...versions].reverse().map((v, i) => { const n = versions.length - i; const current = (t.previewVersion || versions.at(-1).id) === v.id; return `<div class="op" data-value="${esc(v.id)}"><span class="check">${current ? "✓" : ""}</span><span>Version ${n}${n === versions.length ? " (latest)" : ""}</span><span class="d">${esc(whenShort(v.at))}</span></div>`; }).join("")}`,
+    onPick: (value) => { t.previewVersion = value === versions.at(-1).id && info?.exists ? null : value; paintInspector(); },
+  });
+  const exp = $("#pv-export", body);
+  if (exp) exp.onclick = (e) => popover(e.currentTarget, {
+    width: 260,
+    render: () => `<div class="og">Save a copy next to the file as</div>${ext !== ".pdf" ? `<div class="op" data-value="pdf"><span class="check"></span>${icon("file", 14)}PDF</div>` : ""}${/^\.(md|txt|html?|odt|rtf|doc)$/.test(ext) ? `<div class="op" data-value="docx"><span class="check"></span>${icon("file", 14)}Word document (.docx)</div>` : ""}`,
+    onPick: async (to) => {
+      toast(`Exporting ${name} as ${to === "pdf" ? "PDF" : "Word"}…`);
+      try {
+        const out = await api("/api/artifact/export", { path, to });
+        (t.extraArtifacts ??= []).push({ path: out.path, name: out.name });
+        t.previewPath = out.path; t.previewVersion = null; toast(`Saved ${out.name} next to the original`); paintInspector();
+      } catch (error) { fail(error); }
+    },
+  });
+  $("#pv-more", body).onclick = (e) => popover(e.currentTarget, {
+    width: 240,
+    render: () => `<div class="op" data-value="reload"><span class="check"></span>${icon("refresh", 14)}Reload preview</div>${info?.exists ? `<div class="op" data-value="reveal"><span class="check"></span>${icon("folder", 14)}${REVEAL_LABEL}</div><div class="op" data-value="copy"><span class="check"></span>${icon("copy", 14)}Copy file path</div>` : ""}`,
+    onPick: (v) => {
+      if (v === "reload") { t.previewNonce = (t.previewNonce || 0) + 1; if (t.versionCache) delete t.versionCache[path]; paintInspector(); }
+      if (v === "reveal") api("/api/reveal", { path }).catch(fail);
+      if (v === "copy") navigator.clipboard?.writeText(path).then(() => toast("Path copied")).catch(fail);
+    },
+  });
+}
+// After a tool finishes: refresh the Preview, and when a live turn just made a new file, open it (like Claude's
+// artifacts). Replayed history only records what exists, so reopening a thread doesn't pop anything open.
+let previewFresh = false;
+const repaintPreviewDebounced = debounce(() => {
+  const t = S.thread; if (!t) return;
+  const arts = threadArtifacts(t);
+  const known = t.knownArtifacts ?? new Set();
+  const fresh = arts.filter((a) => !a.shared && !known.has(a.path.toLowerCase()));
+  t.knownArtifacts = new Set(arts.map((a) => a.path.toLowerCase()));
+  if (t.versionCache) for (const a of arts) delete t.versionCache[a.path]; // an edit may have made a new version
+  const live = previewFresh; previewFresh = false;
+  if (live && fresh.length && window.innerWidth > 900) { openArtifact(fresh[0].path); return; }
+  if (live && arts.some((a) => a.path === t.previewPath)) t.previewNonce = (t.previewNonce || 0) + 1; // reload an edited file
+  if (S.inspectorTab === "preview") paintInspector(); else if ($("#insp-preview-n")) $("#insp-preview-n").textContent = arts.length ? String(arts.length) : "";
+}, 400);
+function repaintPreviewSoon(fresh = false) { if (fresh) previewFresh = true; repaintPreviewDebounced(); }
+
+export { ARTIFACT_KIND, REVEAL_LABEL, openArtifact, paintPreview, renderArtifactCards, repaintPreviewSoon, threadArtifacts };
