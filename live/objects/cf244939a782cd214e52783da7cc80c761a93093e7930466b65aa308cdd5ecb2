@@ -1,0 +1,175 @@
+// Silent failures: things that go wrong without an error. They are reported quietly (nothing is shown to the person)
+// through reportShown(), with the same scrubbing as every error report (error-codes.js, error-reports.mjs).
+//
+//   ORB-APP-09  a request to Orbit's server still hasn't answered after 60 s
+//   ORB-APP-10  a loading spinner never went away (90 s)
+//   ORB-APP-11  a button was clicked twice and nothing happened either time (a dead button)
+//   ORB-APP-12  the window froze for 3 s or more
+//   ORB-APP-13  a script, style sheet or image of the window failed to load
+//   ORB-APP-15  a large part of the window is a drag area (on a Mac it swallows clicks); the shell (desktop/electron/
+//               reporting.cjs) also catches the case the page can't see: no pointer events reach the page at all
+//   ORB-APP-16  a click landed on something covering a button and nothing happened, twice
+//   ORB-APP-22  the browser blocked part of Orbit from loading or running (a content security policy violation)
+//
+// A report says where (the screen and a short path of the element's ids and classes, never its text) and nothing typed.
+import { reportShown } from "./util.js";
+
+const SLOW_REQUEST_MS = 60_000;
+const STUCK_SPINNER_MS = 90_000;
+const DEAD_CLICK_MS = 1500;
+const MAX_PER_KIND = 5; // per page load, so one bad screen can't flood the reports
+const sent = new Map();
+let activity = 0; // bumps on any response to a click: DOM change, a request the click started, new screen
+let clickWindowUntil = 0; // requests started this soon after a click count as its response (not background polling)
+
+// The screen, without ids: "#/thread/abc123" -> "#/thread/:id".
+const screen = () => (location.hash || "#/").split("?")[0].replace(/\/[^/]*\d[^/]*/g, "/:id").slice(0, 60);
+// "div#cap-detail > div.empty > span.spin": tag, id and up to two classes per level, three levels.
+function describe(el) {
+  const parts = [];
+  for (let n = el, i = 0; n && n.nodeType === 1 && n !== document.body && i < 4; n = n.parentElement, i += 1) {
+    let p = n.tagName.toLowerCase();
+    if (n.id && !/\d{3,}/.test(n.id)) p += `#${n.id}`;
+    const classes = [...n.classList].filter((c) => !/\d{3,}/.test(c)).slice(0, 2);
+    if (classes.length) p += `.${classes.join(".")}`;
+    parts.unshift(p);
+    if (n.id) break;
+  }
+  return parts.join(" > ").slice(0, 160);
+}
+function quiet(errorCode, message, extra = {}) {
+  const key = `${errorCode}|${extra.key ?? message}`;
+  const kind = [...sent.keys()].filter((k) => k.startsWith(errorCode)).length;
+  if (sent.has(key) || kind >= MAX_PER_KIND) return;
+  sent.set(key, true);
+  reportShown(Object.assign(new Error(message), { name: extra.name ?? "SilentFailure", errorCode, route: extra.route }), { where: "ui-watch" });
+}
+
+// ---------- requests that hang ----------
+// Every fetch to Orbit's own /api/, except the long-lived streams, is timed.
+const STREAMS = /\/api\/(live\/stream|task-stream|errors\/report)/;
+const realFetch = window.fetch.bind(window);
+window.fetch = (input, init) => {
+  const url = typeof input === "string" ? input : input?.url ?? "";
+  const method = (init?.method ?? input?.method ?? "GET").toUpperCase();
+  const path = (() => { try { const u = new URL(url, location.href); return u.origin === location.origin ? u.pathname : null; } catch { return null; } })();
+  if (performance.now() < clickWindowUntil) activity += 1;
+  const timer = path?.startsWith("/api/") && !STREAMS.test(path)
+    ? setTimeout(() => quiet("ORB-APP-09", `No answer after ${SLOW_REQUEST_MS / 1000}s from ${method} ${path} on ${screen()}`, { key: `${method} ${path}`, route: `${method} ${path}`, name: "SlowRequest" }), SLOW_REQUEST_MS)
+    : null;
+  return realFetch(input, init).finally(() => { if (timer) clearTimeout(timer); });
+};
+
+// ---------- spinners that never stop ----------
+// Loading placeholders only: a spinner beside a running step or a live reply can rightly spin for minutes.
+const LOADING_SPINNERS = ".empty > .spin, .pv-state > .spin, button > .spin, .acct-skel .spin, .cp-index .spin";
+const firstSeen = new WeakMap();
+setInterval(() => {
+  if (document.hidden) return;
+  const now = Date.now();
+  for (const el of document.querySelectorAll(LOADING_SPINNERS)) {
+    if (!el.offsetParent) continue;
+    if (/download/i.test(el.parentElement?.textContent ?? "")) continue; // first-time downloads can take minutes
+    const since = firstSeen.get(el) ?? now;
+    firstSeen.set(el, since);
+    if (now - since > STUCK_SPINNER_MS) quiet("ORB-APP-10", `Still loading after ${Math.round((now - since) / 1000)}s on ${screen()}: ${describe(el.parentElement ?? el)}`, { key: `${screen()} ${describe(el.parentElement ?? el)}`, name: "StuckSpinner" });
+  }
+}, 5000);
+
+// ---------- buttons that do nothing ----------
+// After a click, any change to the page's elements (not just text ticking over), a request or a new screen counts as
+// a response. Two clicks on the same control with no response at all is a dead button.
+new MutationObserver((records) => {
+  for (const r of records) {
+    if (r.type === "attributes" && r.attributeName === "style") continue;
+    if (r.type === "childList" && [...r.addedNodes, ...r.removedNodes].every((n) => n.nodeType === 3)) continue;
+    if (r.target?.closest?.(".o-tip")) continue;
+    activity += 1; return;
+  }
+}).observe(document.documentElement, { subtree: true, childList: true, attributes: true });
+addEventListener("hashchange", () => { activity += 1; });
+addEventListener("copy", () => { activity += 1; });
+const deadClicks = new WeakMap();
+const INTERACTIVE = "button, [role=button], a[href], [role=tab], [role=menuitem], summary, input, select, textarea, label";
+// A click on something that isn't a control, with a control right under it: an invisible layer may be covering it.
+function coveredControl(ev) {
+  if (!Number.isFinite(ev.clientX) || (ev.clientX === 0 && ev.clientY === 0)) return null; // keyboard "clicks"
+  const stack = document.elementsFromPoint(ev.clientX, ev.clientY);
+  const top = stack[0];
+  if (!top || top.closest(INTERACTIVE)) return null;
+  const under = stack.slice(1).find((n) => n.matches(INTERACTIVE) && !n.contains(top) && !top.contains(n));
+  return under && !under.disabled ? { under, top } : null;
+}
+document.addEventListener("click", (ev) => {
+  if (ev.target?.matches?.("input[type=file]")) { activity += 1; return; } // a file picker opened: the OS shows it, not the page
+  const el = ev.target.closest?.("button, [role=button], a[href], [role=tab], [role=menuitem], summary");
+  if (!el) {
+    const cover = coveredControl(ev);
+    if (!cover) return;
+    clickWindowUntil = performance.now() + 150;
+    const before = activity;
+    setTimeout(() => {
+      if (activity !== before || !cover.under.isConnected) { deadClicks.delete(cover.under); return; }
+      const n = (deadClicks.get(cover.under) ?? 0) + 1;
+      deadClicks.set(cover.under, n);
+      if (n >= 2) quiet("ORB-APP-16", `Clicks on ${screen()} hit ${describe(cover.top)} covering ${describe(cover.under)}`, { key: `${screen()} ${describe(cover.under)}`, name: "CoveredControl" });
+    }, DEAD_CLICK_MS);
+    return;
+  }
+  if (el.disabled || el.getAttribute("aria-disabled") === "true") return;
+  // Picking what is already picked rightly does nothing.
+  if (el.matches(".on, .active, .selected, [aria-pressed=true], [aria-selected=true], [aria-current]:not([aria-current=false])")) return;
+  if (el.matches("a[target=_blank], a[href^='mailto:'], a[href^='http'], a[download]")) return; // leaves the window
+  clickWindowUntil = performance.now() + 150;
+  const before = activity;
+  setTimeout(() => {
+    if (activity !== before || !el.isConnected) { deadClicks.delete(el); return; }
+    const n = (deadClicks.get(el) ?? 0) + 1;
+    deadClicks.set(el, n);
+    if (n >= 2) quiet("ORB-APP-11", `No response to clicks on ${screen()}: ${describe(el)}`, { key: `${screen()} ${describe(el)}`, name: "DeadClick" });
+  }, DEAD_CLICK_MS);
+}, true);
+
+// ---------- a frozen window ----------
+try {
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) if (e.duration >= 3000) quiet("ORB-APP-12", `The window froze for ${(e.duration / 1000).toFixed(1)}s on ${screen()}`, { key: screen(), name: "Freeze" });
+  }).observe({ type: "longtask", buffered: true });
+} catch { /* not supported here */ }
+
+// ---------- parts of the window that failed to load ----------
+addEventListener("error", (ev) => {
+  const el = ev.target;
+  if (!el || el === window || !(el instanceof Element)) return;
+  const src = el.getAttribute("src") || el.getAttribute("href") || "";
+  if (!src || /^(data|blob):/.test(src) || /^https?:/.test(src) && !src.startsWith(location.origin)) return;
+  quiet("ORB-APP-13", `${el.tagName.toLowerCase()} failed to load: ${src.split(/[?#]/)[0].replace(location.origin, "").replace(/^\/+/, "")}`, { key: src, name: "LoadFailed" });
+}, true);
+
+// ---------- drag areas that swallow clicks ----------
+// On a Mac, a -webkit-app-region: drag area moves the window instead of passing clicks to the page. Only the thin
+// strip at the top should be one. Points across the window are checked; most of it being draggable is a bug.
+function dragAt(x, y) {
+  for (let n = document.elementFromPoint(x, y); n && n.nodeType === 1; n = n.parentElement) {
+    const r = getComputedStyle(n).getPropertyValue("-webkit-app-region").trim();
+    if (r === "drag") return n;
+    if (r === "no-drag") return null;
+  }
+  return null;
+}
+function checkDrag() {
+  if (document.hidden || innerWidth < 200 || innerHeight < 200) return;
+  const found = [];
+  for (const fx of [0.2, 0.5, 0.8]) for (const fy of [0.3, 0.55, 0.8]) { const d = dragAt(innerWidth * fx, innerHeight * fy); if (d) found.push(d); }
+  if (found.length >= 3) quiet("ORB-APP-15", `${found.length} of 9 points across the window are drag areas on ${screen()}: ${describe(found[0])}`, { key: `${screen()} ${describe(found[0])}`, name: "DragRegion" });
+}
+setTimeout(checkDrag, 3000);
+setInterval(checkDrag, 20_000);
+
+// ---------- parts blocked by the browser ----------
+addEventListener("securitypolicyviolation", (ev) => {
+  const blocked = String(ev.blockedURI || "inline").replace(location.origin, "").split(/[?#]/)[0].slice(0, 80);
+  quiet("ORB-APP-22", `Blocked by ${ev.effectiveDirective}: ${blocked}`, { key: `${ev.effectiveDirective} ${blocked}`, name: "Blocked" });
+});
+
+export { describe, screen, coveredControl, dragAt };
