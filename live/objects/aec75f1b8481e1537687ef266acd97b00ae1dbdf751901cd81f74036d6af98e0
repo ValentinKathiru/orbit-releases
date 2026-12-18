@@ -1,0 +1,396 @@
+// Orbit's sign-in: one full-window screen over the particle world, used at start (an account is required), from
+// Settings when signed out, and for the first-launch alpha notice.
+//
+// Ways in, all ending in the same place: Google, GitHub, a passkey (those three finish in the browser), an emailed
+// code, or email + password (sign-up proves the email with a code; "forgot password" sets a new one with a code).
+// Then the two-step code if the account has it on, then (first device) the recovery code, or (a later device) the
+// approval screen. The service may offer fewer options (an older one: only the email code); only offered ones show.
+//
+// Errors show inline next to what the person did; a toast would sit behind this screen.
+import * as util from "./util.js";
+import { icon } from "./icons.js";
+import { mountWorld } from "./auth-world.js";
+
+const { $, $$, api, esc } = util;
+const ALPHA_VERSION = "2026-12";
+const SUPPORT = "support@orbitharness.ai";
+const TERMS = "https://orbitharness.ai/terms", PRIVACY = "https://orbitharness.ai/privacy";
+const MAIL_FROM = "sign-in@orbitharness.ai";
+const RESEND_AFTER = 30;
+const PW_MIN = 10;
+
+const GOOGLE = '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
+const GITHUB = '<svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>';
+const PASSKEY = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21v-1a6 6 0 0 1 9.5-4.9"/><circle cx="18" cy="13" r="2.5"/><path d="M18 15.5V21l1.5-1.2L18 18.6"/></svg>';
+const BRAND = '<svg width="22" height="22" viewBox="0 0 40 40" fill="none" aria-hidden="true"><circle cx="20" cy="20" r="7" fill="currentColor"/><ellipse cx="20" cy="20" rx="17" ry="6.5" stroke="url(#ag-g)" stroke-width="2" transform="rotate(-24 20 20)"/><defs><linearGradient id="ag-g" x1="0" y1="0" x2="40" y2="40"><stop stop-color="#5cdbff"/><stop offset=".5" stop-color="#a878ff"/><stop offset="1" stop-color="#ff85c7"/></linearGradient></defs></svg>';
+
+// A button that shows a spinner while `work` runs.
+async function busy(button, work, label = "") {
+  if (!button) return work();
+  const was = button.innerHTML;
+  button.disabled = true;
+  button.innerHTML = `<span class="ag-spin"></span>${label}`;
+  try { return await work(); } finally { if (button.isConnected) { button.disabled = false; button.innerHTML = was; } }
+}
+
+// How strong a new password looks: 0..4, with a word. The service has the final say.
+function strength(pw) {
+  if (!pw) return { n: 0, word: "" };
+  if (pw.length < PW_MIN) return { n: 1, word: `${PW_MIN - pw.length} more character${PW_MIN - pw.length === 1 ? "" : "s"}` };
+  const kinds = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(pw)).length + (/\s/.test(pw) ? 1 : 0);
+  const n = pw.length >= 16 || kinds >= 3 ? (pw.length >= 20 ? 4 : 3) : 2;
+  return { n, word: ["", "", "Okay", "Strong", "Very strong"][n] };
+}
+
+const field = (id, label, input, extra = "") => `<div class="ag-field"><div class="ag-label"><label for="${id}">${label}</label>${extra}</div>${input}</div>`;
+const pwInput = (id, { autocomplete = "current-password", placeholder = "" } = {}) => `<div class="ag-pw"><input id="${id}" type="password" autocomplete="${autocomplete}" placeholder="${placeholder}" spellcheck="false"><button type="button" class="ag-peek" data-peek="${id}" aria-label="Show password" title="Show password">${icon("eye", 16)}</button></div>`;
+const legal = () => `<p class="ag-legal">By continuing you agree to Orbit's <a href="${TERMS}" target="_blank" rel="noopener">Terms</a> and <a href="${PRIVACY}" target="_blank" rel="noopener">Privacy Policy</a>.</p>`;
+
+/**
+ * Opens the screen. Resolves with the account status once the person is through (or null if they closed it).
+ *   steps: which parts to run: { alpha: true } shows the alpha notice first; { signIn: false } skips sign-in.
+ *   closable: a close button (from Settings; never at start when an account is required).
+ */
+function openAuth({ alpha = false, signIn = true, closable = false } = {}) {
+  return new Promise((resolve) => {
+    const root = document.createElement("div");
+    root.className = "ag";
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", "Sign in to Orbit");
+    root.innerHTML = `<div class="ag-nebula" aria-hidden="true"></div>
+      <header class="ag-top"><span class="ag-brand">${BRAND}Orbit<span class="ag-tag">Alpha</span></span>${closable ? `<button class="ag-x" data-close aria-label="Close" title="Close (Esc)">${icon("x", 16)}</button>` : ""}</header>
+      <main class="ag-main"><section class="ag-card" aria-live="polite"></section></main>
+      <footer class="ag-foot"><a href="${TERMS}" target="_blank" rel="noopener">Terms</a><a href="${PRIVACY}" target="_blank" rel="noopener">Privacy</a><a href="mailto:${SUPPORT}">Help</a></footer>`;
+    document.body.append(root);
+    const world = mountWorld(root);
+    const card = $(".ag-card", root);
+    let methods = { emailCode: true }, poller = null, timer = null, prefill = "";
+    api("/api/link/methods").then((m) => { methods = m; if (screen === "start") show(start, last); }).catch(() => {});
+
+    let screen = "", last = {};
+    const stop = () => { clearInterval(timer); clearTimeout(poller); poller = null; };
+    const finish = (value) => {
+      stop(); document.removeEventListener("keydown", onKey);
+      root.classList.add("leaving");
+      setTimeout(() => { world.destroy(); root.remove(); }, 420);
+      resolve(value);
+    };
+    const onKey = (e) => { if (e.key === "Escape" && closable) finish(null); };
+    document.addEventListener("keydown", onKey);
+    $("[data-close]", root)?.addEventListener("click", () => finish(null));
+
+    // ---------- helpers ----------
+    // A plain hint (a field left empty), a confirmation (ok), or a real failure with its Orbit code, ref and the
+    // support line (from util.js once error codes are in; a plain support line before that).
+    const err = (message, ok = false, error = null) => {
+      const el = $(".ag-err", card);
+      if (!el) return;
+      if (!message) { el.hidden = true; return; }
+      el.className = `ag-err${ok ? " ok" : ""}`;
+      let foot = "";
+      if (error && util.describeError && util.errorFooterHtml) { const d = util.describeError(error); message = d.message || message; foot = `<div class="err-details">${util.errorFooterHtml(d)}</div>`; }
+      else if (error) foot = `<small>Keeps happening? Email <a href="mailto:${SUPPORT}">${SUPPORT}</a></small>`;
+      el.innerHTML = `${icon(ok ? "check" : "alert", 15)}<div><span>${esc(message)}</span>${foot}</div>`;
+      util.wireErrorDetails?.(el);
+      el.hidden = false;
+    };
+    const failed = (error) => {
+      util.reportShown?.(error);
+      err(error?.message || String(error), false, error);
+      card.classList.remove("shake"); void card.offsetWidth; card.classList.add("shake");
+    };
+    function show(fn, args = {}, shape) {
+      stop();
+      screen = fn.name; last = args;
+      card.classList.remove("in"); void card.offsetWidth;
+      fn(args);
+      card.classList.add("in");
+      if (shape) world.shape(shape);
+      $$("[data-peek]", card).forEach((b) => (b.onclick = () => { const i = $(`#${b.dataset.peek}`, card); const on = i.type === "password"; i.type = on ? "text" : "password"; b.setAttribute("aria-label", on ? "Hide password" : "Show password"); }));
+      $$("[data-go]", card).forEach((b) => (b.onclick = (e) => { e.preventDefault(); const to = b.dataset.go; const email = $("#ag-email", card)?.value?.trim(); if (email) prefill = email; ({ signin: () => show(start, { mode: "signin" }, "planet"), signup: () => show(start, { mode: "signup" }, "planet"), reset: () => show(reset, {}, "lock") })[to](); }));
+      (card.querySelector("[autofocus]") ?? card.querySelector("input:not([type=checkbox]), button.ag-primary"))?.focus();
+    }
+
+    // ---------- 1. alpha notice (first launch) ----------
+    function alphaNotice() {
+      card.innerHTML = `<div class="ag-head"><span class="ag-kicker">Before you start</span><h1>Orbit is in alpha</h1>
+        <p>You're one of the first people using it. Thank you. A few honest things first:</p></div>
+        <ul class="ag-points">
+          <li>${icon("alert", 16)}<div><b>Expect bugs and rough edges</b><span>Things will break, look odd or change between updates. Updates arrive on their own.</span></div></li>
+          <li>${icon("lock", 16)}<div><b>Your work stays on your computer</b><span>Chats and files never leave it. Your account only syncs settings, end-to-end encrypted.</span></div></li>
+          <li>${icon("mail", 16)}<div><b>Tell us when something goes wrong</b><span>Every error shows a code. If one keeps happening, email <a href="mailto:${SUPPORT}">${SUPPORT}</a> with it.</span></div></li>
+        </ul>
+        <label class="ag-check"><input type="checkbox" id="ag-ok"><span>I understand Orbit is early, unfinished software</span></label>
+        <button class="ag-primary" id="ag-go" disabled>Let's go ${icon("arrowRight", 16)}</button>
+        <p class="ag-legal">See the <a href="${TERMS}" target="_blank" rel="noopener">Terms</a>, which say more about alpha software.</p>`;
+      const ok = $("#ag-ok", card), go = $("#ag-go", card);
+      ok.onchange = () => (go.disabled = !ok.checked);
+      go.onclick = async () => {
+        await api("/api/prefs", { alphaSeen: ALPHA_VERSION }).catch(() => {});
+        world.burst();
+        if (signIn) show(start, { mode: "signin" }, "planet"); else finish(true);
+      };
+    }
+
+    // ---------- 2. start: sign in or create an account ----------
+    function start({ mode = "signin", password = false } = {}) {
+      const up = mode === "signup", m = methods;
+      const usePw = m.password && (password || up);
+      const providers = [m.google && ["google", GOOGLE, "Google"], m.github && ["github", GITHUB, "GitHub"]].filter(Boolean);
+      card.innerHTML = `<div class="ag-head"><h1>${up ? "Create your Orbit account" : "Sign in to Orbit"}</h1>
+          <p>${up ? "Free. Your chats and files stay on this computer." : "Welcome back. New here? Any option below also creates your account."}</p></div>
+        ${providers.length || m.passkey ? `<div class="ag-sso">
+          ${providers.map(([id, svg, name]) => `<button class="ag-btn" data-sso="${id}">${svg}<span>${up ? "Sign up" : "Continue"} with ${name}</span></button>`).join("")}
+          ${m.passkey && !up ? `<button class="ag-btn" data-sso="passkey">${PASSKEY}<span>Sign in with a passkey</span></button>` : ""}
+        </div><div class="ag-or"><span>or</span></div>` : ""}
+        <form class="ag-form" novalidate>
+          ${field("ag-email", "Email", `<input id="ag-email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com" value="${esc(prefill)}">`)}
+          ${usePw ? field("ag-pw", up ? "Password <i>optional</i>" : "Password", pwInput("ag-pw", up ? { autocomplete: "new-password", placeholder: `At least ${PW_MIN} characters` } : {}),
+            up ? "" : '<a href="#" class="ag-link" data-go="reset">Forgot password?</a>') : ""}
+          ${up && usePw ? '<div class="ag-meter" hidden><span></span><em></em></div><p class="ag-hint">Leave it empty to sign in with a code we email you each time.</p>' : ""}
+          <p class="ag-err" role="alert" hidden></p>
+          <button class="ag-primary" type="submit">${up ? "Create account" : usePw ? "Sign in" : "Continue with email"}</button>
+          ${!up && m.password ? `<button type="button" class="ag-link center" data-toggle>${usePw ? "Email me a sign-in code instead" : "Use a password instead"}</button>` : ""}
+        </form>
+        ${legal()}
+        <p class="ag-switch">${up ? 'Already have an account? <a href="#" data-go="signin">Sign in</a>' : m.password ? 'New to Orbit? <a href="#" data-go="signup">Create an account</a>' : ""}</p>`;
+      const f = $("form", card), email = $("#ag-email", card), pw = $("#ag-pw", card);
+      if (!prefill) email.setAttribute("autofocus", ""); else pw?.setAttribute("autofocus", "");
+      email.oninput = () => err("");
+      if (up && pw) {
+        const meter = $(".ag-meter", card);
+        pw.oninput = () => { err(""); const s = strength(pw.value); meter.hidden = !pw.value; meter.dataset.n = s.n; $("em", meter).textContent = s.word; };
+      }
+      $("[data-toggle]", card)?.addEventListener("click", () => { prefill = email.value.trim(); show(start, { mode, password: !usePw }); });
+      $$("[data-sso]", card).forEach((b) => (b.onclick = () => browser(b.dataset.sso, b)));
+      f.onsubmit = async (e) => {
+        e.preventDefault();
+        const addr = email.value.trim(); prefill = addr;
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) { err("Enter your full email address, like name@example.com."); email.focus(); return; }
+        const button = $(".ag-primary", f);
+        if (!up && usePw) {
+          if (!pw.value) { err("Enter your password."); pw.focus(); return; }
+          try { await busy(button, async () => after(await api("/api/link/password", { email: addr, password: pw.value })), "Signing in…"); }
+          catch (error) { failed(error); pw.select(); }
+          return;
+        }
+        const newPassword = up && pw?.value ? pw.value : null;
+        if (newPassword && newPassword.length < PW_MIN) { err(`Use at least ${PW_MIN} characters, or leave the password empty.`); pw.focus(); return; }
+        try { await busy(button, () => api("/api/link/signin", { email: addr }), "Sending code…"); show(code, { email: addr, newPassword, purpose: up ? "signup" : "signin" }, "lock"); }
+        catch (error) { failed(error); }
+      };
+    }
+
+    // ---------- forgot password ----------
+    function reset() {
+      card.innerHTML = `<button class="ag-back" data-go="signin">${icon("arrowLeft", 14)}Back</button>
+        <div class="ag-head"><h1>Reset your password</h1><p>We'll email you a code. Then you choose a new password.</p></div>
+        <form class="ag-form" novalidate>
+          ${field("ag-email", "Email", `<input id="ag-email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com" value="${esc(prefill)}" autofocus>`)}
+          <p class="ag-err" role="alert" hidden></p>
+          <button class="ag-primary" type="submit">Send reset code</button>
+        </form>`;
+      const f = $("form", card), email = $("#ag-email", card);
+      f.onsubmit = async (e) => {
+        e.preventDefault();
+        const addr = email.value.trim(); prefill = addr;
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) { err("Enter your full email address, like name@example.com."); return; }
+        try { await busy($(".ag-primary", f), () => api("/api/link/signin", { email: addr }), "Sending code…"); show(code, { email: addr, purpose: "reset" }, "lock"); }
+        catch (error) { failed(error); }
+      };
+    }
+
+    // ---------- six boxes for a code (email code, two-step code) ----------
+    function digitsHtml(label) {
+      return `<div class="ag-otp" role="group" aria-label="${label}">${[0, 1, 2, 3, 4, 5].map((i) => `<input class="ag-digit" inputmode="numeric" autocomplete="${i ? "off" : "one-time-code"}" maxlength="1" aria-label="Digit ${i + 1}"${i ? "" : " autofocus"}>`).join("")}</div>`;
+    }
+    function wireDigits(onFull) {
+      const digits = $$(".ag-digit", card), value = () => digits.map((d) => d.value).join("");
+      const fill = (from, text) => {
+        const chars = String(text).replace(/\D/g, "").slice(0, 6 - from).split("");
+        chars.forEach((c, k) => (digits[from + k].value = c));
+        digits[Math.min(from + chars.length, 5)].focus();
+        if (value().length === 6) onFull(value());
+      };
+      digits.forEach((d, i) => {
+        d.oninput = () => { err(""); const v = d.value.replace(/\D/g, ""); d.value = ""; if (v) fill(i, v); };
+        d.onkeydown = (e) => {
+          if (e.key === "Backspace" && !d.value && i) { digits[i - 1].value = ""; digits[i - 1].focus(); e.preventDefault(); }
+          else if (e.key === "ArrowLeft" && i) digits[i - 1].focus();
+          else if (e.key === "ArrowRight" && i < 5) digits[i + 1].focus();
+        };
+        d.onpaste = (e) => { e.preventDefault(); fill(i, e.clipboardData.getData("text")); };
+        d.onfocus = () => d.select();
+      });
+      return { value, clear: () => { digits.forEach((d) => (d.value = "")); digits[0].focus(); } };
+    }
+
+    // ---------- 3. the emailed code ----------
+    function code({ email, newPassword = null, purpose = "signin" }) {
+      const resetting = purpose === "reset";
+      card.innerHTML = `<button class="ag-back" data-go="${resetting ? "reset" : purpose === "signup" ? "signup" : "signin"}">${icon("arrowLeft", 14)}Use a different email</button>
+        <div class="ag-head"><span class="ag-mailicon">${icon("mail", 20)}</span><h1>Check your email</h1><p>We sent a 6-digit code to <b>${esc(email)}</b>. It works for 10 minutes.</p></div>
+        <form class="ag-form" novalidate>
+          ${digitsHtml("6-digit code from the email")}
+          ${resetting ? field("ag-pw", "New password", pwInput("ag-pw", { autocomplete: "new-password", placeholder: `At least ${PW_MIN} characters` })) + '<div class="ag-meter" hidden><span></span><em></em></div>' : ""}
+          <p class="ag-err" role="alert" hidden></p>
+          <button class="ag-primary" type="submit">${resetting ? "Set password and sign in" : purpose === "signup" ? "Verify email" : "Sign in"}</button>
+          <div class="ag-row"><button type="button" class="ag-link" id="ag-resend"></button></div>
+        </form>
+        <p class="ag-hint center">Not there? Check spam or promotions. It comes from ${MAIL_FROM}.</p>`;
+      const f = $("form", card), resend = $("#ag-resend", card), pw = $("#ag-pw", card);
+      if (pw) { const meter = $(".ag-meter", card); pw.oninput = () => { err(""); const s = strength(pw.value); meter.hidden = !pw.value; meter.dataset.n = s.n; $("em", meter).textContent = s.word; }; }
+      const submit = async () => {
+        const c = digits.value();
+        if (c.length !== 6) { err("Enter all 6 digits from the email."); return; }
+        const np = resetting ? pw.value : newPassword;
+        if (resetting && np.length < PW_MIN) { err(`Choose a new password of at least ${PW_MIN} characters.`); pw.focus(); return; }
+        try { await busy($(".ag-primary", f), async () => after(await api("/api/link/verify", { email, code: c, ...(np ? { newPassword: np } : {}) })), "Checking…"); }
+        catch (error) { failed(error); if (!/password|character/i.test(error.message)) digits.clear(); }
+      };
+      const digits = wireDigits(() => { if (!resetting || pw.value) submit(); else pw.focus(); });
+      f.onsubmit = (e) => { e.preventDefault(); submit(); };
+      let left = RESEND_AFTER;
+      const tick = () => { resend.disabled = left > 0; resend.innerHTML = left > 0 ? `Send a new code in ${left}s` : `${icon("refresh", 13)}Send a new code`; left -= 1; };
+      tick(); timer = setInterval(() => { if (!root.isConnected) return stop(); tick(); }, 1000);
+      resend.onclick = async () => {
+        err("");
+        try { await busy(resend, () => api("/api/link/signin", { email }), "Sending…"); left = RESEND_AFTER; tick(); err(`New code sent to ${email}`, true); }
+        catch (error) { failed(error); }
+      };
+    }
+
+    // ---------- 4. two-step code ----------
+    function mfa({ ticket }) {
+      let backup = false;
+      const paint = () => {
+        card.innerHTML = `<div class="ag-head"><span class="ag-mailicon">${icon("shield", 20)}</span><h1>Two-step verification</h1>
+            <p>${backup ? "Enter one of the backup codes you saved when you turned this on. Each works once." : "Enter the 6-digit code from your authenticator app."}</p></div>
+          <form class="ag-form" novalidate>
+            ${backup ? field("ag-bk", "Backup code", '<input id="ag-bk" autocomplete="off" spellcheck="false" placeholder="xxxxx-xxxxx" autofocus>') : digitsHtml("6-digit code from your authenticator app")}
+            <p class="ag-err" role="alert" hidden></p>
+            <button class="ag-primary" type="submit">Verify</button>
+            <button type="button" class="ag-link center" data-flip>${backup ? "Use your authenticator app" : "Use a backup code"}</button>
+          </form>
+          <p class="ag-hint center">Lost both? Email <a href="mailto:${SUPPORT}">${SUPPORT}</a> from your account's address.</p>`;
+        const f = $("form", card);
+        const submit = async (value) => {
+          try { await busy($(".ag-primary", f), async () => after(await api("/api/link/mfa", { ticket, code: value })), "Checking…"); }
+          catch (error) { failed(error); if (/start (signing in )?again|took too long/i.test(error.message)) setTimeout(() => show(start, { mode: "signin" }, "planet"), 1800); else if (!backup) digits.clear(); }
+        };
+        const digits = backup ? null : wireDigits(submit);
+        f.onsubmit = (e) => { e.preventDefault(); submit(backup ? $("#ag-bk", card).value : digits.value()); };
+        $("[data-flip]", card).onclick = () => { backup = !backup; paint(); (card.querySelector("[autofocus]"))?.focus(); };
+      };
+      paint();
+    }
+
+    // ---------- 5. Google, GitHub, passkey: in the browser ----------
+    async function browser(kind, button) {
+      err("");
+      let r;
+      try { r = await busy(button, () => api("/api/link/browser", { kind })); }
+      catch (error) { return failed(error); }
+      window.open(r.url, "_blank");
+      show(waiting, { kind, ...r }, "orbits");
+    }
+    function waiting({ kind, url, id }) {
+      const name = { google: "Google", github: "GitHub", passkey: "your passkey" }[kind];
+      card.innerHTML = `<div class="ag-head"><span class="ag-pulse"></span><h1>Finish in your browser</h1>
+          <p>${kind === "passkey" ? "Your browser opened orbitharness.ai. Use your fingerprint, face, device PIN or security key there." : `Sign in with ${name} in the browser tab that just opened.`} Orbit carries on by itself.</p></div>
+        <p class="ag-err" role="alert" hidden></p>
+        <div class="ag-two"><button class="ag-btn" id="ag-again">${icon("external", 15)}Open it again</button><button class="ag-btn ghost" data-go="signin">Cancel</button></div>`;
+      $("#ag-again", card).onclick = () => window.open(url, "_blank");
+      const until = Date.now() + 15 * 60_000;
+      const poll = async () => {
+        if (!root.isConnected || screen !== "waiting") return;
+        try {
+          const s = await api("/api/link/browser/poll", { id });
+          if (screen !== "waiting") return;
+          if (s.pending) { if (Date.now() < until) poller = setTimeout(poll, 1500); else err("This took too long. Try again."); return; }
+          after(s);
+        } catch (error) { if (screen === "waiting") failed(error); }
+      };
+      poller = setTimeout(poll, 1500);
+    }
+
+    // ---------- after the person proved who they are ----------
+    async function after(s) {
+      if (s?.mfa) return show(mfa, { ticket: s.ticket }, "lock");
+      const rc = await api("/api/link/recovery-code").catch(() => ({}));
+      if (rc.code) return show(recovery, { code: rc.code, status: s }, "key");
+      if (s?.device?.status === "pending") return show(approve, { status: s }, "network");
+      done(s);
+    }
+
+    // ---------- 6. first device: the recovery code ----------
+    function recovery({ code: rc, status }) {
+      card.innerHTML = `<div class="ag-head"><span class="ag-kicker">One more thing</span><h1>Save your recovery code</h1>
+          <p>If you ever lose every computer you use Orbit on, this code is the only way back into your synced settings. Orbit can't see it or reset it.</p></div>
+        <div class="ag-code"><code>${esc(rc)}</code></div>
+        <div class="ag-two"><button class="ag-btn" id="ag-copy">${icon("copy", 15)}Copy</button><button class="ag-btn" id="ag-dl">${icon("download", 15)}Download</button></div>
+        <label class="ag-check"><input type="checkbox" id="ag-saved"><span>I've saved it somewhere safe, like a password manager</span></label>
+        <button class="ag-primary" id="ag-go" disabled>Continue</button>`;
+      $("#ag-copy", card).onclick = () => navigator.clipboard?.writeText(rc).then(() => { $("#ag-copy", card).innerHTML = `${icon("check", 15)}Copied`; });
+      $("#ag-dl", card).onclick = () => {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([`Orbit recovery code\n\n${rc}\n\nAccount: ${status?.email ?? ""}\nKeep this private. It unlocks your synced Orbit settings on a new computer.\n`], { type: "text/plain" }));
+        a.download = "orbit-recovery-code.txt"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      };
+      const ok = $("#ag-saved", card), go = $("#ag-go", card);
+      ok.onchange = () => (go.disabled = !ok.checked);
+      go.onclick = async () => { await api("/api/link/recovery-code/seen", {}).catch(() => {}); done(status); };
+    }
+
+    // ---------- 7. a later device: approve it from one already signed in ----------
+    function approve({ status }) {
+      const c = status.device.code;
+      card.innerHTML = `<div class="ag-head"><span class="ag-kicker">Signed in as ${esc(status.email)}</span><h1>Approve this computer</h1>
+          <p>So your settings can sync to it, approve it from a computer you already use: Settings › Profile, then check it shows this code.</p></div>
+        <div class="ag-pair">${esc(c).split("").map((ch) => (ch === "-" ? "<i></i>" : `<span>${ch}</span>`)).join("")}</div>
+        <p class="ag-wait"><span class="ag-spin dim"></span>Waiting for approval…</p>
+        <details class="ag-more"><summary>No other computer at hand? Use your recovery code</summary>
+          <form class="ag-form" novalidate><input id="ag-rc" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" spellcheck="false"><button class="ag-btn" type="submit">Approve with recovery code</button></form></details>
+        <p class="ag-err" role="alert" hidden></p>
+        <button class="ag-primary ghost" id="ag-later">Continue without syncing for now</button>`;
+      $("#ag-later", card).onclick = () => done(status);
+      $("form", card).onsubmit = async (e) => {
+        e.preventDefault();
+        try { await busy($("button", e.target), async () => done(await api("/api/link/recover", { code: $("#ag-rc", card).value }))); } catch (error) { failed(error); }
+      };
+      const check = async () => {
+        if (screen !== "approve") return;
+        try { const s = await api("/api/link/refresh", {}); if (s.device?.status === "trusted") return done(s); } catch { /* keep waiting */ }
+        poller = setTimeout(check, 4000);
+      };
+      poller = setTimeout(check, 4000);
+    }
+
+    // ---------- 8. in ----------
+    function done(s) {
+      show(() => {
+        card.innerHTML = `<div class="ag-head ag-done"><span class="ag-tick">${icon("check", 22)}</span><h1>You're in</h1><p>${esc(s?.email ?? "")}</p></div>`;
+      }, {}, "chat");
+      world.burst();
+      setTimeout(() => finish(s ?? true), 1100);
+    }
+    Object.defineProperty(done, "name", { value: "done" });
+
+    if (alpha) show(alphaNotice, {}, "planet");
+    else show(start, { mode: "signin" }, "planet");
+  });
+}
+
+// At start: the alpha notice on first launch, and the sign-in screen when an account is required and nobody is
+// signed in. Resolves once Orbit can carry on.
+async function requireAccount() {
+  let s, prefs;
+  try { [s, prefs] = await Promise.all([api("/api/link"), api("/api/prefs").catch(() => ({}))]); } catch { return; }
+  const alpha = prefs?.alphaSeen !== ALPHA_VERSION;
+  const signIn = Boolean(s.required && !s.signedIn);
+  if (!alpha && !signIn) return;
+  await openAuth({ alpha, signIn });
+}
+
+export { ALPHA_VERSION, SUPPORT, openAuth, requireAccount };
