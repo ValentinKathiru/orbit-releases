@@ -1,0 +1,285 @@
+// Orbit's side of the Link relay (cloud/link-relay.mjs): which of the person's computers are online, messages between
+// them, and the writer leases that decide which computer runs and changes a workspace. Remote control, chat sync and
+// hand-off are built on this (docs/link.md, "Remote control").
+//
+// Everything sent is encrypted on this computer with a key derived from the account's sync key; the relay only sees
+// ciphertext, a short kind, the sender and the recipients. The sender's id and the kind are bound into the encryption,
+// so the relay can't relabel a message. Payloads over 1 KB are compressed first.
+//
+// One stream (server-sent events over HTTPS) stays open while Orbit runs: messages are pushed, nothing polls. A stream
+// that goes quiet (a sleeping laptop, a dead Wi-Fi) is noticed by a watchdog and reopened with backoff. Messages sent
+// while offline wait in an outbox on disk and go out on reconnect, so nothing typed is lost.
+import { createHmac } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { aead, b64, syncKeys, unaead } from "./crypto.mjs";
+
+export const RENEW_EVERY = 30_000;
+const COMPRESS_OVER = 1024;
+const BACKOFF = [1000, 2000, 5000, 10_000, 30_000];
+const OUTBOX_MAX = 2000;
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+
+// ---------- message encryption ----------
+const relayAad = (epoch, kind, from) => `relay\0${epoch}\0${kind}\0${from}`;
+export function sealMessage(access, kind, data) {
+  const plain = Buffer.from(JSON.stringify(data ?? null));
+  const z = plain.length > COMPRESS_OVER;
+  const payload = Buffer.concat([Buffer.from(z ? "z" : "p"), z ? deflateRawSync(plain) : plain]);
+  return `${access.epoch}.${aead(syncKeys(access.key).relay, payload, relayAad(access.epoch, kind, access.device))}`;
+}
+export function openMessage(access, msg) {
+  const dot = msg.body.indexOf("."), epoch = Number(msg.body.slice(0, dot));
+  if (epoch !== access.epoch) throw new Error(`sealed with key ${epoch}, this computer has ${access.epoch}`);
+  const p = unaead(syncKeys(access.key).relay, msg.body.slice(dot + 1), relayAad(epoch, msg.kind, msg.from));
+  const body = p.subarray(1);
+  return JSON.parse((p[0] === 0x7a ? inflateRawSync(body) : body).toString("utf8"));
+}
+// A workspace's id on the relay: an HMAC of this computer's own name for it, so the relay never sees project names
+// and every computer of the account arrives at the same id for the same workspace.
+export const workspaceId = (access, local) => b64(createHmac("sha256", syncKeys(access.key).workspace).update(String(local)).digest().subarray(0, 24));
+
+// ---------- server-sent events ----------
+async function* events(body) {
+  const decoder = new TextDecoder();
+  let buffer = "", event = "message", data = [], id = null;
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).replace(/\r$/, "");
+      buffer = buffer.slice(nl + 1);
+      if (line === "") { if (data.length) yield { event, data: data.join("\n"), id }; event = "message"; data = []; id = null; continue; }
+      if (line.startsWith(":")) { yield { event: "ping" }; continue; }
+      const colon = line.indexOf(":"), field = colon < 0 ? line : line.slice(0, colon), value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (field === "event") event = value; else if (field === "data") data.push(value); else if (field === "id") id = value;
+    }
+  }
+}
+
+export class RelayClient extends EventEmitter {
+  // access() -> { url, token, device, epoch, key, names } or null (LinkClient.relayAccess). dir holds relay.json.
+  constructor({ access, dir, fetchImpl = fetch, now = () => Date.now(), log = () => {}, renewEvery = RENEW_EVERY, backoff = BACKOFF, quietMs = null }) {
+    super();
+    Object.assign(this, { accessOf: access, dir, fetch: fetchImpl, now, log, renewEvery, backoff, quietMs });
+    this.file = join(dir, "relay.json");
+    let saved = {};
+    try { if (existsSync(this.file)) saved = JSON.parse(readFileSync(this.file, "utf8")); } catch { saved = {}; }
+    this.handled = Number(saved.handled ?? 0) || 0;  // highest message id already handled (the relay may resend after a lost ack)
+    this.outbox = Array.isArray(saved.outbox) ? saved.outbox : [];
+    this.connected = false; this.running = false; this.stopReason = null;
+    this.presenceMap = new Map();   // device id -> { online, lastSeen }
+    this.leaseMap = new Map();      // workspace id -> { device, epoch, expires }
+    this.held = new Map();          // workspace id -> { local, epoch, renewed }
+    this.names = new Map();         // workspace id -> local name, for the ones this computer asked about
+    this.sendQueue = [];
+  }
+
+  #save() {
+    mkdirSync(this.dir, { recursive: true });
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ handled: this.handled, outbox: this.outbox }), { mode: 0o600 });
+    renameSync(tmp, this.file);
+  }
+
+  async #call(method, path, body) {
+    const access = this.accessOf();
+    if (!access) throw fail(409, "This computer isn't linked to your other computers.", "not_linked");
+    const r = await this.fetch(`${access.url}${path}`, { method, headers: { authorization: `Bearer ${access.token}`, "content-type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20_000) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(fail(r.status, data.error || `The relay answered ${r.status}.`, data.code), { lease: data.lease });
+    return data;
+  }
+
+  // ---------- the stream ----------
+  start() {
+    if (this.running) return this;
+    this.running = true; this.stopReason = null;
+    this.#loop();
+    this.renewTimer = setInterval(() => this.renew(), this.renewEvery); this.renewTimer.unref?.();
+    return this;
+  }
+  async stop({ release = true } = {}) {
+    this.running = false;
+    clearInterval(this.renewTimer); clearTimeout(this.ackTimer); clearTimeout(this.sendTimer);
+    if (this.ackPending) await this.#ack();
+    if (release) await this.releaseAll().catch(() => {});
+    this.abort?.abort();
+    this.#setConnected(false);
+  }
+  #setConnected(v) { if (this.connected !== v) { this.connected = v; this.emit("status", this.status()); } }
+
+  async #loop() {
+    let attempt = 0;
+    while (this.running) {
+      const access = this.accessOf();
+      if (!access) { this.running = false; this.stopReason = "not_linked"; this.#setConnected(false); return; }
+      try { await this.#connect(access); attempt = 0; }
+      catch (error) {
+        if (!this.running) return;
+        if ([401, 402, 403].includes(error.status)) { this.running = false; this.stopReason = error.code ?? "refused"; this.log(`link relay: ${error.message}`); this.#setConnected(false); return; }
+        if (error.name !== "AbortError") this.log(`link relay: ${error.message}`);
+      }
+      this.#setConnected(false);
+      if (!this.running) return;
+      const wait = this.backoff[Math.min(attempt++, this.backoff.length - 1)];
+      await new Promise((res) => { this.wakeUp = res; setTimeout(res, wait).unref?.(); });
+    }
+  }
+  // Reconnect at once (the computer just woke up, or the network came back).
+  nudge() { this.abort?.abort(); this.wakeUp?.(); }
+
+  async #connect(access) {
+    this.abort = new AbortController();
+    const r = await this.fetch(`${access.url}/v1/relay/stream`, { headers: { authorization: `Bearer ${access.token}`, accept: "text/event-stream" }, signal: this.abort.signal });
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw fail(r.status, d.error || `The relay answered ${r.status}.`, d.code); }
+    let quiet = this.quietMs ?? 75_000, heard = this.now();
+    const watchdog = setInterval(() => { if (this.now() - heard > quiet) { this.log("link relay: stream went quiet; reconnecting"); this.abort.abort(); } }, Math.min(5000, quiet / 3));
+    watchdog.unref?.();
+    try {
+      for await (const e of events(r.body)) {
+        heard = this.now();
+        if (e.event === "ping") continue;
+        const data = JSON.parse(e.data);
+        if (e.event === "hello") {
+          if (!this.quietMs) quiet = (data.ping ?? 25_000) * 2 + 10_000;
+          this.leaseTtl = data.leaseTtl;
+          this.presenceMap = new Map(data.presence.map((p) => [p.id, { online: p.online, lastSeen: p.lastSeen }]));
+          this.leaseMap = new Map(data.leases.map((l) => [l.workspace, l]));
+          // Taken over while this computer was away: stop writing there.
+          for (const [id, h] of [...this.held]) { const l = this.leaseMap.get(id); if (l && (l.device !== access.device || l.epoch !== h.epoch)) this.#lost(id, l); }
+        } else if (e.event === "msg") this.#receive(access, data);
+        else if (e.event === "ready") { this.#setConnected(true); this.#flush(); this.emit("presence", this.presence()); }
+        else if (e.event === "presence") { this.presenceMap.set(data.id, { online: data.online, lastSeen: data.lastSeen }); this.emit("presence", this.presence()); }
+        else if (e.event === "lease") this.#leaseEvent(access, data);
+        else if (e.event === "end") throw fail(401, data.error || "Signed out.", data.code);
+      }
+    } finally { clearInterval(watchdog); }
+  }
+
+  #receive(access, msg) {
+    if (msg.id <= this.handled) return; // already handled before a lost ack
+    try {
+      const data = openMessage(access, msg);
+      this.emit("message", { id: msg.id, from: msg.from, fromName: access.names?.[msg.from] ?? null, kind: msg.kind, at: msg.at, data });
+    } catch (error) { this.log(`link relay: message ${msg.id} (${msg.kind}) skipped: ${error.message}`); }
+    this.handled = msg.id; this.ackPending = true;
+    clearTimeout(this.ackTimer);
+    this.ackTimer = setTimeout(() => this.#ack(), 300); this.ackTimer.unref?.();
+  }
+  async #ack() {
+    this.ackPending = false;
+    this.#save();
+    await this.#call("POST", "/v1/relay/ack", { upTo: this.handled }).catch((error) => this.log(`link relay: ack failed: ${error.message}`));
+  }
+
+  // ---------- sending ----------
+  // Sends to every other computer of the account (to: "all") or to some of them. Encrypted now; if this computer is
+  // offline it waits in the outbox (on disk) and goes on reconnect. Sends made in the same moment share one request.
+  send(kind, data, { to = "all" } = {}) {
+    const access = this.accessOf();
+    if (!access) throw fail(409, "This computer isn't linked to your other computers.", "not_linked");
+    const item = { kind, to, body: sealMessage(access, kind, data) };
+    return new Promise((resolve) => {
+      this.sendQueue.push({ item, resolve });
+      clearTimeout(this.sendTimer);
+      this.sendTimer = setTimeout(() => this.#sendNow(), 15); this.sendTimer.unref?.();
+    });
+  }
+  async #sendNow() {
+    const batch = this.sendQueue.splice(0, 100);
+    if (!batch.length) return;
+    if (this.sendQueue.length) { this.sendTimer = setTimeout(() => this.#sendNow(), 0); this.sendTimer.unref?.(); }
+    try {
+      const r = await this.#call("POST", "/v1/relay/send", { messages: batch.map((b) => b.item) });
+      batch.forEach((b, i) => b.resolve({ sent: true, ...r.sent[i] }));
+    } catch (error) {
+      if (error.status && error.status < 500 && error.status !== 507 && error.status !== 409) { batch.forEach((b) => b.resolve({ sent: false, error: error.message })); return; }
+      this.outbox.push(...batch.map((b) => b.item));
+      if (this.outbox.length > OUTBOX_MAX) { this.log(`link relay: outbox full; dropped ${this.outbox.length - OUTBOX_MAX} oldest`); this.outbox.splice(0, this.outbox.length - OUTBOX_MAX); }
+      this.#save();
+      batch.forEach((b) => b.resolve({ sent: false, queued: true }));
+    }
+  }
+  async #flush() {
+    while (this.outbox.length && this.connected) {
+      const batch = this.outbox.slice(0, 100), access = this.accessOf();
+      // Sealed under an older key (a computer was removed meanwhile): the others can't open it any more.
+      const fresh = batch.filter((m) => access && m.body.startsWith(`${access.epoch}.`));
+      try { if (fresh.length) await this.#call("POST", "/v1/relay/send", { messages: fresh }); }
+      catch (error) { this.log(`link relay: outbox not sent yet: ${error.message}`); return; }
+      this.outbox.splice(0, batch.length); this.#save();
+    }
+  }
+
+  // ---------- presence ----------
+  presence() {
+    const access = this.accessOf();
+    return [...this.presenceMap].filter(([id]) => id !== access?.device).map(([id, p]) => ({ id, name: access?.names?.[id] ?? null, ...p }));
+  }
+
+  // ---------- leases ----------
+  // One writer per workspace. acquire() returns { held: true, lease } or { held: false, lease } when another computer
+  // holds it (force takes it only if that computer is offline). While held, the lease is renewed every renewEvery;
+  // when it's lost (taken over after this computer went quiet, or renewals failed for longer than the lease lasts),
+  // "lease-lost" fires and this computer must stop writing to that workspace.
+  async acquire(local, { force = false } = {}) {
+    const access = this.accessOf();
+    if (!access) throw fail(409, "This computer isn't linked to your other computers.", "not_linked");
+    const id = workspaceId(access, local);
+    this.names.set(id, local);
+    try {
+      const { lease } = await this.#call("POST", "/v1/relay/lease", { workspace: id, op: "acquire", force });
+      this.held.set(id, { local, epoch: lease.epoch, renewed: this.now() });
+      this.leaseMap.set(id, lease);
+      return { held: true, lease: this.#view(lease) };
+    } catch (error) {
+      if (error.code === "lease_held") return { held: false, lease: this.#view(error.lease), online: Boolean(this.presenceMap.get(error.lease?.device)?.online) };
+      throw error;
+    }
+  }
+  async release(local) {
+    const access = this.accessOf(); if (!access) return;
+    const id = workspaceId(access, local), h = this.held.get(id);
+    if (!h) return;
+    this.held.delete(id);
+    await this.#call("POST", "/v1/relay/lease", { workspace: id, op: "release", epoch: h.epoch });
+  }
+  // Before sleeping or quitting: let every workspace go cleanly, so another computer can carry on without waiting.
+  async releaseAll() { await Promise.all([...this.held.values()].map((h) => this.release(h.local).catch(() => {}))); }
+  holds(local) { const access = this.accessOf(); return Boolean(access && this.held.has(workspaceId(access, local))); }
+  leaseOf(local) { const access = this.accessOf(); if (!access) return null; const l = this.leaseMap.get(workspaceId(access, local)); return l ? this.#view(l) : null; }
+
+  #view(l) {
+    if (!l) return null;
+    const access = this.accessOf(), live = l.device && l.expires > this.now();
+    return { device: live ? l.device : null, name: live ? access?.names?.[l.device] ?? null : null, mine: Boolean(live && l.device === access?.device), epoch: l.epoch, online: Boolean(live && this.presenceMap.get(l.device)?.online) };
+  }
+  #lost(id, lease) { const h = this.held.get(id); if (!h) return; this.held.delete(id); this.emit("lease-lost", { workspace: h.local, lease: this.#view(lease) }); }
+  #leaseEvent(access, l) {
+    this.leaseMap.set(l.workspace, l);
+    const h = this.held.get(l.workspace);
+    if (h && (l.device !== access.device || l.epoch !== h.epoch)) this.#lost(l.workspace, l);
+    this.emit("lease", { workspace: this.names.get(l.workspace) ?? null, lease: this.#view(l) });
+  }
+  async renew() {
+    for (const [id, h] of [...this.held]) {
+      try {
+        const { lease } = await this.#call("POST", "/v1/relay/lease", { workspace: id, op: "renew", epoch: h.epoch });
+        h.renewed = this.now(); this.leaseMap.set(id, lease);
+      } catch (error) {
+        if (error.code === "lease_lost") this.#lost(id, error.lease);
+        // Unreachable for longer than a lease lasts: another computer may have taken over. Stop writing.
+        else if (this.now() - h.renewed > (this.leaseTtl ?? 90_000)) this.#lost(id, null);
+      }
+    }
+  }
+
+  status() {
+    return { connected: this.connected, stopped: this.running ? null : this.stopReason, computers: this.presence(), outbox: this.outbox.length,
+      holding: [...this.held.values()].map((h) => h.local) };
+  }
+}
