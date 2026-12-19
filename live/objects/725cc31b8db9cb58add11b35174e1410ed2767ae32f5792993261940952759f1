@@ -1,0 +1,93 @@
+// Orbit Link hand-off (remote control step 3): one computer works in a chat at a time, and the work follows the person.
+//
+// A turn holds the chat's writer lease (relay-client.mjs) from its first step to its last; an idle chat holds none, so
+// any computer can simply continue it (chat sync has already brought it over). Typing in a chat whose turn is running
+// on another computer asks that computer to hand over: it stops at the next step (never in the middle of a tool),
+// sends its last changes, lets the lease go and says so; this computer then takes the lease and carries on with the
+// person's message. If that computer is offline, this one takes over at once and says so. If it doesn't answer in
+// time (a long command is running there), the message goes to it instead and lands at its next step, so nothing
+// typed is lost and nothing waits silently.
+const WAIT_MS = 45_000;
+
+export class Handoff {
+  constructor({ relay, chatSync, local, log = () => {}, waitMs = WAIT_MS }) {
+    Object.assign(this, { relay, chatSync, local, log, waitMs });
+    this.waiting = new Map(); // chat id -> resolve(), while this computer waits for another to hand over
+    this.askers = new Map();  // chat id -> device ids waiting for this computer to hand over
+    local.turnGate = (s, input) => this.gate(s, input);
+    local.onTurnEnd = (s, status) => { this.ended(s, status).catch((error) => this.log(`link: hand-off: ${error.message}`)); };
+    relay.on("message", (m) => this.#receive(m).catch((error) => this.log(`link: hand-off: ${error.message}`)));
+    relay.on("lease-lost", ({ workspace, lease }) => {
+      const id = /^chat:(.+)$/.exec(workspace ?? "")?.[1];
+      if (id && this.local.requestMove(id)) {
+        const s = this.local.get(id);
+        if (s) this.local.notice(s, `${lease?.name ?? "Another of your computers"} took over this chat. It stops here and carries on there.`, "warning");
+      }
+    });
+  }
+  static workspace(id) { return `chat:${id}`; }
+
+  async gate(s, { text = null } = {}) {
+    if (!this.relay.running || !this.relay.connected) return { ok: true }; // not linked, or offline: work here
+    const ws = Handoff.workspace(s.id);
+    let r = await this.relay.acquire(ws);
+    if (r.held) return { ok: true };
+    const holder = r.lease?.device, name = r.lease?.name ?? "your other computer";
+    if (!r.online) {
+      r = await this.relay.acquire(ws, { force: true });
+      if (r.held) { this.local.notice(s, `${name} went offline in the middle of this chat. Carrying on here from its last step.`, "warning"); return { ok: true }; }
+    }
+    // Working there right now: ask it to hand over at its next step.
+    this.local.notice(s, `Moving this chat here from ${name}…`);
+    const handed = new Promise((resolve) => { this.waiting.set(s.id, resolve); setTimeout(() => resolve(false), this.waitMs).unref?.(); });
+    await this.relay.send("chat.handoff", { id: s.id }, { to: [holder] });
+    const ok = await handed;
+    this.waiting.delete(s.id);
+    if (ok) {
+      r = await this.relay.acquire(ws);
+      if (!r.held && !r.online) r = await this.relay.acquire(ws, { force: true });
+      if (r.held) { this.local.notice(s, `Moved here from ${name}.`); return { ok: true }; }
+    }
+    // It didn't let go in time (a long command is running there): the message goes to it instead.
+    if (text) {
+      await this.relay.send("chat.steer", { id: s.id, text }, { to: [holder] });
+      this.local.notice(s, `${name} is in the middle of a long step, so your message went to it. It reads it at its next step.`);
+      return { ok: false, steered: true };
+    }
+    this.local.notice(s, `${name} is still working in this chat. Try again in a moment.`, "warning");
+    return { ok: false };
+  }
+
+  // A turn ended here: send its last changes, let the chat go, and tell whoever asked for it.
+  async ended(s, status) {
+    if (!this.relay.running) return;
+    await this.chatSync.flush().catch(() => {});
+    await this.relay.release(Handoff.workspace(s.id)).catch(() => {});
+    const askers = this.askers.get(s.id) ?? [];
+    this.askers.delete(s.id);
+    if (askers.length) await this.relay.send("chat.handed", { id: s.id, status }, { to: askers });
+  }
+
+  async #receive(m) {
+    const id = String(m.data?.id ?? "");
+    if (!id) return;
+    if (m.kind === "chat.handoff") {
+      if (this.local.requestMove(id)) {
+        (this.askers.get(id) ?? this.askers.set(id, []).get(id)).push(m.from);
+        const s = this.local.get(id);
+        if (s) this.local.notice(s, `Moving to ${m.fromName ?? "your other computer"}. It carries on there after this step.`);
+      } else {
+        // Not working in it (any more): everything is already sent, so it can go at once.
+        await this.chatSync.flush().catch(() => {});
+        await this.relay.release(Handoff.workspace(id)).catch(() => {});
+        await this.relay.send("chat.handed", { id, status: "idle" }, { to: [m.from] });
+      }
+    } else if (m.kind === "chat.handed") this.waiting.get(id)?.(true);
+    else if (m.kind === "chat.steer") {
+      if (this.local.steerFromRemote(id, m.data.text)) return;
+      // The turn ended before the message arrived: it starts the next turn here instead, so it is never lost.
+      const s = this.local.get(id) ?? this.local.start({ resumeFile: `local:${id}` });
+      await this.local.prompt(s.id, { message: m.data.text });
+    }
+  }
+}
