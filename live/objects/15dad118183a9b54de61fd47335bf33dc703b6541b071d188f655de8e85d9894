@@ -1,0 +1,111 @@
+// Savings: how much less each turn cost than running the chat's own lead model alone, kept on this computer.
+//
+// Orbit shows people what it saves them, in their own numbers. The comparison is deliberately conservative and uses
+// only public list prices, so it never overstates and never explains how Relay splits the work:
+//
+//   spent    what the turn cost at list price, every model call included (Relay's own checks too)
+//   baseline what the lead model would have charged for the work that other models did instead:
+//            - tokens a cheaper (or local) worker handled, priced at the lead's list price, counted at
+//              WORKER_SHARE because a stronger model often needs fewer tokens for the same work
+//            - text Orbit's local reader condensed before a cloud model read it (about 4 characters a token),
+//              at the lead's input price
+//            plus what the lead itself actually spent on the turn's own work
+//   saved    baseline - spent, never below 0
+//
+// A turn whose lead has no known price (a local model, an unpriced custom model) saves nothing here: there is no
+// honest number to compare against. People on a Claude or ChatGPT subscription pay no per-token price; for them the
+// same figure is the "API value" of what Orbit kept off their plan's limits, and the UI words it that way.
+//
+// Only totals are kept: per day (90 days), per month, per chat (the most recent 2000) and all time. No words, no
+// model names, no paths. The file is never sent anywhere.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { costOf } from "./outcomes.mjs";
+
+export const WORKER_SHARE = 0.75;
+const CHARS_PER_TOKEN = 4;
+const MAX_THREADS = 2000;
+const MAX_DAYS = 90;
+const round = (n) => Math.round(n * 1e6) / 1e6;
+
+// { spent, baseline, saved } in dollars for one finished turn record (outcomes.mjs TurnOutcome.finish), or null
+// when it can't be priced honestly.
+export function savingsOf(record, { price = costOf } = {}) {
+  if (!record || record.type !== "turn" || typeof record.cost !== "number") return null;
+  const lead = record.route?.lead;
+  if (!lead || record.task?.local) return null;
+  // Price per token of the lead, from a 1M-token probe (null for an unknown or free model).
+  const inPrice = price(lead, { input: 1e6, output: 0 }), outPrice = price(lead, { input: 0, output: 1e6 });
+  if (!(inPrice > 0) && !(outPrice > 0)) return null;
+  const usage = record.usage ?? {};
+  const spent = record.cost;
+  let baseline = typeof usage.lead?.cost === "number" ? usage.lead.cost : 0;
+  const w = usage.worker;
+  if (w && (w.input || w.output || w.cacheRead || w.cacheWrite)) {
+    const atLead = price(lead, { input: w.input ?? 0, output: w.output ?? 0, cacheRead: w.cacheRead ?? 0, cacheWrite: w.cacheWrite ?? 0 });
+    if (typeof atLead === "number") baseline += atLead * WORKER_SHARE;
+  }
+  const r = record.reader;
+  if (r?.inChars > r?.outChars) baseline += ((r.inChars - r.outChars) / CHARS_PER_TOKEN) * (inPrice / 1e6);
+  return { spent: round(spent), baseline: round(baseline), saved: round(Math.max(0, baseline - spent)) };
+}
+
+const empty = () => ({ saved: 0, spent: 0, baseline: 0, turns: 0 });
+const add = (into, s) => { into.saved = round(into.saved + s.saved); into.spent = round(into.spent + s.spent); into.baseline = round(into.baseline + s.baseline); into.turns += 1; return into; };
+
+export class SavingsLedger {
+  constructor({ file, clock = () => new Date() }) {
+    this.file = file;
+    this.clock = clock;
+    this.data = null;
+  }
+
+  #load() {
+    if (this.data) return this.data;
+    try { this.data = JSON.parse(readFileSync(this.file, "utf8")); } catch { this.data = null; }
+    if (!this.data || this.data.v !== 1) this.data = { v: 1, since: null, total: empty(), months: {}, days: {}, threads: {} };
+    return this.data;
+  }
+
+  #save() {
+    try {
+      mkdirSync(dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.data));
+      renameSync(tmp, this.file);
+    } catch { /* savings are a nicety; a failed write never breaks a turn */ }
+  }
+
+  // Adds one finished turn. Returns its savings, or null when it had none to count.
+  turn(record) {
+    const s = savingsOf(record);
+    if (!s) return null;
+    const d = this.#load(), at = new Date(record.at ?? this.clock()), day = at.toISOString().slice(0, 10), month = day.slice(0, 7);
+    d.since ??= at.toISOString();
+    add(d.total, s);
+    add((d.months[month] ??= empty()), s);
+    add((d.days[day] ??= empty()), s);
+    if (record.thread) {
+      const t = (d.threads[record.thread] ??= { ...empty(), at: null });
+      add(t, s); t.at = at.toISOString();
+    }
+    const days = Object.keys(d.days).sort();
+    for (const k of days.slice(0, Math.max(0, days.length - MAX_DAYS))) delete d.days[k];
+    const threads = Object.entries(d.threads);
+    if (threads.length > MAX_THREADS) for (const [id] of threads.sort((a, b) => String(a[1].at).localeCompare(String(b[1].at))).slice(0, threads.length - MAX_THREADS)) delete d.threads[id];
+    this.#save();
+    return s;
+  }
+
+  // Totals for the UI: all time, this calendar month, the last 7 days, and one chat when asked.
+  summary({ thread = null } = {}) {
+    const d = this.#load(), now = this.clock();
+    const month = now.toISOString().slice(0, 7);
+    const weekStart = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+    const week = Object.entries(d.days).filter(([k]) => k >= weekStart).reduce((w, [, v]) => ({ saved: round(w.saved + v.saved), spent: round(w.spent + v.spent), baseline: round(w.baseline + v.baseline), turns: w.turns + v.turns }), empty());
+    const pick = ({ saved, spent, baseline, turns }) => ({ saved, spent, baseline, turns });
+    return { since: d.since, total: pick(d.total), month: pick(d.months[month] ?? empty()), week, ...(thread ? { thread: pick(d.threads[thread] ?? empty()) } : {}) };
+  }
+
+  clear() { this.data = { v: 1, since: null, total: empty(), months: {}, days: {}, threads: {} }; this.#save(); }
+}
