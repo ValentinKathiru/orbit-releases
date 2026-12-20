@@ -1,0 +1,368 @@
+// The local model library: the newest and best open models a person can run on this computer, from Hugging Face.
+//
+// Where the data comes from (all public Hugging Face Hub endpoints, the same ones its own website uses):
+// - Models: /api/models?filter=gguf, sorted by trending, downloads and newest. Each comes with its licence, base model,
+//   architecture and parameter count. Searching asks the Hub directly, so anything on it can be found.
+// - Files: /api/models/<repo>/tree/main lists every GGUF with its size and SHA-256, so Orbit can choose the quality
+//   level (quant) that fits this computer and check the download.
+// - Quality: Hugging Face's official benchmark leaderboards (/api/datasets/<benchmark>/leaderboard), the results model
+//   makers publish on the Hub. A model's score is the average, over the benchmarks it has results for, of its result
+//   as a share of the 90th-percentile result on that benchmark, so one inflated entry can't set the scale. Quantized
+//   and fine-tuned copies show the score of the model they are made from, and say so.
+// - What runs: only architectures that the llama.cpp build Orbit ships (LLAMA_PIN) can load are listed, read from that
+//   build's own source (src/llama-arch.cpp), so a new model family shows up as soon as Orbit's engine supports it.
+//
+// Nothing here is specific to one model or family: every rule reads what the Hub says about a model.
+// The list is refreshed at most once a day and kept in ORBIT_HOME/cache, so the Hub sees a handful of requests a day
+// (anonymous use allows 500 every 5 minutes). A Hugging Face key, when the person connected one, is sent along.
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+export const HF = "https://huggingface.co";
+// "author/name" as the Hub writes it; never "." or ".." (the name becomes a folder on disk).
+export const validRepo = (repo) => /^[\w.-]+\/[\w.-]+$/.test(String(repo ?? "")) && !String(repo).split("/").some((p) => /^\.+$/.test(p));
+const DAY = 86_400_000;
+// General benchmarks (knowledge, reasoning, instructions, coding, agentic work, maths). Only ones Hugging Face lists as
+// official are used, so a benchmark that loses that status drops out on its own.
+export const BENCHMARKS = [
+  ["Idavidrein/gpqa", "GPQA Diamond"], ["TIGER-Lab/MMLU-Pro", "MMLU-Pro"], ["cais/hle", "Humanity's Last Exam"],
+  ["allenai/IFBench_test", "IFBench"], ["SWE-bench/SWE-bench_Verified", "SWE-bench Verified"], ["ScaleAI/SWE-bench_Pro", "SWE-bench Pro"],
+  ["harborframework/terminal-bench-2.1", "Terminal-Bench 2.1"], ["harborframework/terminal-bench-2.0", "Terminal-Bench 2.0"],
+  ["harborframework/terminal-bench", "Terminal-Bench"], ["datacurve/deep-swe", "DeepSWE"], ["MMMU/MMMU_Pro", "MMMU-Pro"],
+  ["MathArena/aime_2026", "AIME 2026"], ["MathArena/hmmt_feb_2026", "HMMT 2026"],
+];
+const CHAT_PIPELINES = new Set(["text-generation", "image-text-to-text", "any-to-any"]);
+const UNCENSORED = /uncensor|abliterat|heretic|obliterat|unfilter|unalign|no[-_ ]?refus|dealign|unbound|unlocked|jailbr/i;
+const CODING = /coder|coding|code|swe|devstral|codestral|program/i;
+const REASONING = /think|reason|\br1\b|-r1|qwq|cot\b/i;
+const OPEN_LICENCES = new Set(["apache-2.0", "mit", "bsd-3-clause", "bsd-2-clause", "cc-by-4.0", "cc0-1.0", "openrail", "unlicense", "isc"]);
+const LICENCE_NAMES = { "apache-2.0": "Apache 2.0", mit: "MIT", "cc-by-4.0": "CC BY 4.0", "cc-by-nc-4.0": "CC BY-NC 4.0 (no commercial use)",
+  "cc-by-nc-sa-4.0": "CC BY-NC-SA 4.0 (no commercial use)", gemma: "Gemma terms", other: "Custom licence", openrail: "OpenRAIL" };
+
+// ---------- reading what the Hub says ----------
+
+// "Qwen4-35B-A3B" -> { total: 35e9, active: 3e9 }; "gemma-4-E4B" -> 4e9; "Llama-3.1-8B" -> 8e9.
+export function paramsFromName(name) {
+  const s = String(name ?? "").split("/").pop();
+  const all = [...s.matchAll(/(?:^|[-_.\s])(?:e)?(\d+(?:\.\d+)?)\s*([bm])(?=$|[-_.\s])/gi)].map((m) => Number(m[1]) * (m[2].toLowerCase() === "m" ? 1e6 : 1e9));
+  const active = s.match(/(?:^|[-_.])a(\d+(?:\.\d+)?)b(?=$|[-_.])/i);
+  const total = all.filter((n) => !active || n !== Number(active[1]) * 1e9).sort((a, b) => b - a)[0] ?? null;
+  return { total, active: active ? Number(active[1]) * 1e9 : null };
+}
+
+const baseOf = (tags) => {
+  for (const kind of ["quantized", "finetune", "merge"]) {
+    const t = tags.find((x) => x.startsWith(`base_model:${kind}:`));
+    if (t) return { id: t.slice(`base_model:${kind}:`.length), kind };
+  }
+  const plain = tags.find((x) => /^base_model:[^:]+\/[^:]+$/.test(x));
+  return plain ? { id: plain.slice(11), kind: "quantized" } : null;
+};
+export function licenceOf(tags) {
+  const id = (tags.find((t) => t.startsWith("license:")) ?? "").slice(8) || null;
+  return { id, name: id ? LICENCE_NAMES[id] ?? id.replace(/-/g, " ") : "Not stated", open: Boolean(id && OPEN_LICENCES.has(id)) };
+}
+
+// One Hub listing -> a catalog entry, or null when it is not a chat model Orbit's engine can run.
+export function entryFrom(m, { archs = null } = {}) {
+  if (!m?.id) return null;
+  const tags = Array.isArray(m.tags) ? m.tags : [];
+  if (tags.some((t) => t.startsWith("base_model:adapter:"))) return null; // a LoRA, not a model
+  if (m.pipeline_tag && !CHAT_PIPELINES.has(m.pipeline_tag)) return null;
+  if (!m.pipeline_tag && !tags.some((t) => /conversational|text-generation|chat/.test(t))) return null;
+  const arch = m.gguf?.architecture ?? null;
+  if (arch && archs && !archs.has(arch)) return null;
+  const named = paramsFromName(m.id);
+  const ggufTotal = Number(m.gguf?.total) || 0;
+  // Some uploads report too small a count (a few million, or half the model): then the size in the name wins.
+  const params = ggufTotal > 3e8 && (!named.total || ggufTotal > named.total * 0.8) ? ggufTotal : named.total;
+  const base = baseOf(tags);
+  const text = `${m.id} ${tags.join(" ")}`;
+  const tasks = ["chat"];
+  if (CODING.test(m.id) || tags.includes("code")) tasks.push("coding");
+  if (m.pipeline_tag === "image-text-to-text" || m.pipeline_tag === "any-to-any" || tags.some((t) => /^(vision|multimodal)$/.test(t))) tasks.push("vision");
+  if (REASONING.test(m.id) || tags.includes("reasoning")) tasks.push("reasoning");
+  return {
+    id: m.id, author: m.id.split("/")[0], name: m.id.split("/").pop().replace(/[-_.]gguf$/i, ""),
+    params: params || null, active: named.active, arch, context: Number(m.gguf?.context_length) || null,
+    base: base?.id ?? null, derived: base ? base.kind !== "quantized" || !sameModel(base.id, m.id) : false,
+    licence: licenceOf(tags), tasks, uncensored: UNCENSORED.test(text), gated: Boolean(m.gated && m.gated !== false),
+    downloads: Number(m.downloads) || 0, likes: Number(m.likes) || 0, trending: Number(m.trendingScore) || 0,
+    created: m.createdAt ? Date.parse(m.createdAt) : 0, updated: m.lastModified ? Date.parse(m.lastModified) : 0,
+  };
+}
+// "unsloth/Qwen4-35B-A3B-GGUF" is the same model as "Qwen/Qwen4-35B-A3B"; "x/Qwen4-35B-A3B-abliterated-GGUF" is not.
+const nameKey = (id) => String(id).split("/").pop().toLowerCase().replace(/[-_.](gguf|imatrix|i1)$/g, "").replace(/[-_.](gguf)$/g, "").replace(/[._]/g, "-");
+const sameModel = (a, b) => nameKey(a) === nameKey(b);
+
+// ---------- quality from Hugging Face's benchmark leaderboards ----------
+
+const median = (xs) => { const s = [...xs].sort((a, b) => a - b); const i = s.length >> 1; return s.length % 2 ? s[i] : (s[i - 1] + s[i]) / 2; };
+const pct = (xs, p) => { const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1)))]; };
+// boards: [[benchmarkName, entries[{ modelId, value }]]] -> Map(lowercased model id -> { score, results:[{ name, value }] }).
+export function qualityTable(boards) {
+  const per = new Map();
+  for (const [name, entries] of boards) {
+    const byModel = new Map();
+    for (const e of entries ?? []) {
+      const v = Number(e?.value), id = String(e?.modelId ?? e?.model_id ?? "").toLowerCase();
+      if (!id || !Number.isFinite(v) || v < 0 || v > 100) continue;
+      byModel.set(id, [...(byModel.get(id) ?? []), v]);
+    }
+    if (byModel.size < 5) continue; // too few results to set a scale
+    const values = [...byModel.values()].map(median);
+    const ref = pct(values, 0.9);
+    if (!(ref > 0)) continue;
+    for (const [id, vs] of byModel) {
+      const value = median(vs);
+      const row = per.get(id) ?? [];
+      row.push({ name, value: Math.round(value * 10) / 10, share: Math.min(1, value / ref) });
+      per.set(id, row);
+    }
+  }
+  const out = new Map();
+  for (const [id, results] of per) {
+    if (results.length < 2) continue; // one benchmark says too little about a model
+    out.set(id, { score: Math.round((100 * results.reduce((n, r) => n + r.share, 0)) / results.length), results: results.map(({ name, value }) => ({ name, value })) });
+  }
+  return out;
+}
+// The quality of an entry: its own results, else the model it was made from (exact id, then the longest model name
+// contained in its own name, so "Swift-Qwen4-35B-A3B" finds "Qwen4-35B-A3B"). Only names that carry a size count for
+// that: "Inkling" alone must not stand for "Inkling-2-Mini".
+export function qualityFor(entry, table) {
+  if (!table?.size) return null;
+  for (const id of [entry.id, entry.base]) {
+    const hit = id && table.get(id.toLowerCase());
+    if (hit) return { ...hit, of: id === entry.id ? null : id };
+  }
+  const mine = nameKey(entry.base ?? entry.id);
+  let best = null;
+  for (const [id, q] of table) {
+    const k = nameKey(id);
+    if (k.length >= 6 && /\d(b|m)\b/.test(k) && mine.includes(k) && (!best || k.length > nameKey(best[0]).length)) best = [id, q];
+  }
+  return best ? { ...best[1], of: best[0] } : null;
+}
+
+// ---------- files and quality levels ----------
+
+// Bits per weight of the usual llama.cpp formats, for when the parameter count is unknown.
+const QUANT_BITS = { IQ1_S: 1.6, IQ1_M: 1.8, TQ1_0: 1.7, IQ2_XXS: 2.1, TQ2_0: 2.1, IQ2_XS: 2.3, IQ2_S: 2.5, IQ2_M: 2.7, Q2_K: 2.9, Q2_K_L: 3.1,
+  IQ3_XXS: 3.1, IQ3_XS: 3.3, IQ3_S: 3.4, Q3_K_S: 3.5, IQ3_M: 3.7, Q3_K_M: 3.9, Q3_K_L: 4.3, IQ4_XS: 4.3, MXFP4: 4.3, IQ4_NL: 4.5, Q4_0: 4.5,
+  Q4_K_S: 4.6, Q4_1: 5, Q4_K_M: 4.9, Q4_K_L: 5.1, Q5_0: 5.5, Q5_K_S: 5.5, Q5_1: 6, Q5_K_M: 5.7, Q5_K_L: 5.9, Q6_K: 6.6, Q6_K_L: 6.8, Q8_0: 8.5,
+  BF16: 16, F16: 16, F32: 32 };
+export const quantOf = (file) => {
+  const m = String(file).split("/").pop().replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, "")
+    .match(/(?:^|[-_.])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|TQ\d_\d|MXFP4(?:_MOE)?|BF16|F16|F32))(?:[-_.][a-z0-9]+)*$/i);
+  return m ? m[1].toUpperCase() : null;
+};
+const tableBits = (quant) => { const q = String(quant ?? "").replace(/^UD-/, ""); return QUANT_BITS[q] ?? QUANT_BITS[q.replace(/_XL$/, "_L")] ?? QUANT_BITS[q.replace(/_XL$/, "_M")] ?? null; };
+
+// A repo's tree -> the quality levels on offer, each one complete model (all its split parts), plus the image reader.
+export function quantsFrom(tree, params = null) {
+  const groups = new Map();
+  const mmprojs = [];
+  for (const f of tree ?? []) {
+    if (f?.type !== "file" || !/\.gguf$/i.test(f.path)) continue;
+    const base = f.path.split("/").pop();
+    if (/^mmproj/i.test(base)) { mmprojs.push(f); continue; }
+    // Drafting heads, importance matrices and other helper files are not models on their own.
+    if (/^(mtp|dflash|draft|imatrix|eagle)[-_.]/i.test(base) || /(^|\/)(mtp|draft|drafts)\//i.test(f.path) || /imatrix/i.test(base)) continue;
+    const key = f.path.replace(/-\d{5}-of-\d{5}\.gguf$/i, ".gguf");
+    const g = groups.get(key) ?? { key, quant: quantOf(f.path), files: [] };
+    g.files.push({ path: f.path, bytes: Number(f.lfs?.size ?? f.size) || 0, sha256: f.lfs?.oid ?? null });
+    groups.set(key, g);
+  }
+  const quants = [...groups.values()].map((g) => {
+    g.files.sort((a, b) => a.path.localeCompare(b.path));
+    const parts = Number(g.files[0].path.match(/-\d{5}-of-(\d{5})\.gguf$/i)?.[1] ?? 1);
+    const bytes = g.files.reduce((n, f) => n + f.bytes, 0);
+    const bits = params ? (bytes * 8) / params : tableBits(g.quant);
+    return { quant: g.quant ?? g.key.split("/").pop().replace(/\.gguf$/i, ""), files: g.files, bytes, bits: bits ? Math.round(bits * 10) / 10 : null, complete: g.files.length === parts };
+  }).filter((q) => q.complete && q.bytes > 0).sort((a, b) => a.bytes - b.bytes);
+  // The image reader at 16 bits: F32 doubles the size for no visible gain.
+  const mmproj = mmprojs.filter((f) => !/f32/i.test(f.path)).sort((a, b) => (/f16/i.test(b.path) - /f16/i.test(a.path)) || a.size - b.size)[0] ?? mmprojs[0] ?? null;
+  return { quants, mmproj: mmproj ? { path: mmproj.path, bytes: Number(mmproj.lfs?.size ?? mmproj.size) || 0, sha256: mmproj.lfs?.oid ?? null } : null };
+}
+
+// ---------- will it run here, and how fast ----------
+
+// hw: { memBytes, vramBytes, unified } (unified: Apple silicon, where the graphics share the memory).
+// Memory a model needs: its file, plus room for the conversation (about 32K tokens of context) and llama.cpp's work.
+export const needBytes = (bytes) => bytes + Math.max(2 ** 30, bytes * 0.15);
+export function budget(hw) {
+  const mem = Number(hw?.memBytes) || 0;
+  if (hw?.unified) { const gpu = mem * (mem >= 36 * 2 ** 30 ? 0.75 : 0.66); return { fast: gpu, total: gpu }; }
+  const vram = (Number(hw?.vramBytes) || 0) * 0.92;
+  return { fast: vram, total: vram + mem * 0.6 };
+}
+// "fast": all of it on the graphics card (or Apple silicon); "ok": partly in system memory but only a few billion
+// parameters are read per token (mixture of experts), so it stays usable; "slow": partly in system memory;
+// "no": it does not fit.
+export function fitOf(bytes, hw, { params = null, active = null } = {}) {
+  if (!bytes) return "unknown";
+  const need = needBytes(bytes), b = budget(hw);
+  if (need <= b.fast) return "fast";
+  if (need > b.total) return "no";
+  const perToken = active && params ? bytes * (active / params) : bytes;
+  return perToken <= 8 * 2 ** 30 ? "ok" : "slow";
+}
+const RANK = { fast: 3, ok: 2, slow: 1, no: 0, unknown: 0 };
+// The quality level to download: the best one that runs fast here, between about 3.5 and 6.6 bits a weight (beyond
+// that the gain is too small to pay for in memory and speed; small models may go to 8 bits). If none runs fast, the
+// best that fits at all. Null when nothing fits.
+export function pickQuant(quants, hw, model = {}) {
+  const cap = (model.params ?? Infinity) < 5e9 ? 8.6 : 6.7;
+  const scored = quants.map((q) => ({ q, fit: fitOf(q.bytes, hw, model), bits: q.bits ?? 0 })).filter((x) => x.bits <= cap || x.bits === 0);
+  // Unsloth's dynamic quants (UD-) keep the layers that matter at higher precision: better answers at about the same
+  // size, so they win a near tie.
+  const worth = (x) => x.bits + (/^UD-/.test(x.q.quant) ? 0.3 : 0);
+  const best = (xs) => xs.sort((a, b) => worth(b) - worth(a))[0]?.q ?? null;
+  for (const minBits of [3.5, 2.4]) {
+    const usable = scored.filter((x) => x.bits >= minBits || x.bits === 0);
+    const top = Math.max(0, ...usable.map((x) => RANK[x.fit]));
+    if (top >= 1) return best(usable.filter((x) => RANK[x.fit] === top && (top === 3 || x.bits >= minBits)));
+  }
+  return null;
+}
+// About how big the usual download is (4.9 bits a weight), for the list before the files are read.
+export const estimateBytes = (params) => (params ? Math.round((params * 4.9) / 8) : null);
+
+// ---------- the catalog ----------
+
+export class LocalCatalog {
+  constructor({ cacheDir, fallbackArchs = null, llamaTag = null, fetchImpl = fetch, token = () => null, hardware = async () => ({}), now = () => Date.now(), modelsDir = null }) {
+    this.cacheFile = join(cacheDir, "local-catalog.json");
+    this.archFile = join(cacheDir, "llama-archs.json");
+    this.fallbackArchs = fallbackArchs;
+    this.llamaTag = llamaTag;
+    this.fetch = fetchImpl;
+    this.token = token;
+    this.hardware = hardware;
+    this.now = now;
+    this.modelsDir = modelsDir;
+    this.refreshing = null;
+    this.searches = new Map(); // query -> { at, entries }
+    this.trees = new Map(); // repo -> { at, tree }
+  }
+
+  async #get(path) {
+    const key = this.token();
+    const res = await this.fetch(`${HF}${path}`, { headers: { accept: "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) }, signal: AbortSignal.timeout(20000) });
+    if (res.status === 429) throw Object.assign(new Error("Hugging Face is busy. Try again in a few minutes."), { status: 503 });
+    if (!res.ok) throw Object.assign(new Error(`Hugging Face answered ${res.status}.`), { status: res.status === 404 ? 404 : 502 });
+    return res.json();
+  }
+  #read(file) { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } }
+  #write(file, data) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(data)); }
+
+  // Architectures the shipped llama.cpp build can load: from that build's source, cached per build.
+  async archs() {
+    const cached = this.#read(this.archFile);
+    if (cached?.tag === this.llamaTag && cached.archs?.length) return new Set(cached.archs);
+    if (this.llamaTag) {
+      try {
+        const res = await this.fetch(`https://raw.githubusercontent.com/ggml-org/llama.cpp/${this.llamaTag}/src/llama-arch.cpp`, { signal: AbortSignal.timeout(15000) });
+        if (res.ok) {
+          const archs = [...(await res.text()).matchAll(/\{\s*LLM_ARCH_[A-Z0-9_]+,\s*"([^"]+)"\s*\}/g)].map((m) => m[1]).filter((a) => a !== "clip");
+          if (archs.length > 20) { this.#write(this.archFile, { tag: this.llamaTag, archs }); return new Set(archs); }
+        }
+      } catch { /* offline: the list that ships with Orbit */ }
+    }
+    return this.fallbackArchs?.length ? new Set(this.fallbackArchs) : null;
+  }
+
+  static listQuery(sort, extra = "") {
+    const fields = ["gguf", "tags", "downloads", "likes", "createdAt", "lastModified", "gated", "pipeline_tag", "trendingScore"].map((f) => `expand[]=${f}`).join("&");
+    return `/api/models?filter=gguf&sort=${sort}&direction=-1&limit=100${extra}&${fields}`;
+  }
+
+  // The full list: cached for a day; `force` fetches again now.
+  async snapshot({ force = false } = {}) {
+    const cached = this.#read(this.cacheFile);
+    if (!force && cached?.at && this.now() - cached.at < DAY && cached.entries?.length) return cached;
+    this.refreshing ??= this.#refresh().finally(() => { this.refreshing = null; });
+    try { return await this.refreshing; } catch (error) { if (cached?.entries?.length) return { ...cached, stale: true }; throw error; }
+  }
+  async #refresh() {
+    const archs = await this.archs();
+    const lists = await Promise.allSettled(["trendingScore", "downloads", "likes", "createdAt"].map((s) => this.#get(LocalCatalog.listQuery(s))));
+    if (lists.every((l) => l.status === "rejected")) throw lists[0].reason;
+    const seen = new Map();
+    for (const [i, l] of lists.entries()) {
+      for (const m of l.status === "fulfilled" ? l.value : []) {
+        const e = entryFrom(m, { archs });
+        // The newest uploads are mostly experiments: keep those other people have started to use.
+        if (e && !seen.has(e.id) && (i < 3 || e.likes >= 3 || e.downloads >= 500)) seen.set(e.id, e);
+      }
+    }
+    const official = new Set(await this.#get("/api/datasets?filter=benchmark:official&limit=500").then((ds) => ds.map((d) => d.id)).catch(() => BENCHMARKS.map(([id]) => id)));
+    const boards = await Promise.all(BENCHMARKS.filter(([id]) => official.has(id)).map(async ([id, name]) => [name, await this.#get(`/api/datasets/${id}/leaderboard`).catch(() => [])]));
+    const quality = Object.fromEntries(qualityTable(boards));
+    const snap = { at: this.now(), entries: [...seen.values()], quality, benchmarks: boards.filter(([, e]) => e.length).map(([n]) => n) };
+    this.#write(this.cacheFile, snap);
+    return snap;
+  }
+
+  // What the page shows: entries with quality, size estimate and fit for this computer, and what is already here.
+  async list({ force = false } = {}) {
+    const [snap, hw] = await Promise.all([this.snapshot({ force }), this.hardware()]);
+    return { updated: snap.at, stale: Boolean(snap.stale), benchmarks: snap.benchmarks ?? [], hardware: hw, models: this.#decorate(snap.entries, snap.quality, hw) };
+  }
+  #decorate(entries, quality, hw) {
+    const table = new Map(Object.entries(quality ?? {}));
+    return entries.map((e) => {
+      const bytes = estimateBytes(e.params);
+      return { ...e, quality: qualityFor(e, table), bytes, fit: fitOf(bytes, hw, e), installed: this.installed(e.id) };
+    });
+  }
+
+  // Anything on the Hub, by name. Cached for 10 minutes per query.
+  async search(q, { limit = 60 } = {}) {
+    const query = String(q ?? "").trim().slice(0, 100);
+    if (!query) return this.list();
+    const hit = this.searches.get(query.toLowerCase());
+    let entries = hit && this.now() - hit.at < 600_000 ? hit.entries : null;
+    if (!entries) {
+      const archs = await this.archs();
+      const raw = await this.#get(LocalCatalog.listQuery("downloads", `&search=${encodeURIComponent(query)}`).replace("limit=100", `limit=${limit}`));
+      entries = raw.map((m) => entryFrom(m, { archs })).filter(Boolean);
+      this.searches.set(query.toLowerCase(), { at: this.now(), entries });
+      if (this.searches.size > 50) this.searches.delete(this.searches.keys().next().value);
+    }
+    const [snap, hw] = await Promise.all([this.snapshot().catch(() => ({})), this.hardware()]);
+    return { updated: snap.at ?? null, hardware: hw, benchmarks: snap.benchmarks ?? [], models: this.#decorate(entries, snap.quality, hw), query };
+  }
+
+  async tree(repo) {
+    if (!validRepo(repo)) throw Object.assign(new Error("That isn't a model on Hugging Face."), { status: 400 });
+    const hit = this.trees.get(repo);
+    if (hit && this.now() - hit.at < 3_600_000) return hit.tree;
+    const tree = await this.#get(`/api/models/${repo}/tree/main?recursive=true`);
+    this.trees.set(repo, { at: this.now(), tree });
+    return tree;
+  }
+
+  // The quality levels of one model, each with its fit here, and the one Orbit would download.
+  async files(repo, entry = null) {
+    const [tree, hw] = await Promise.all([this.tree(repo), this.hardware()]);
+    const model = entry ?? (this.#read(this.cacheFile)?.entries ?? []).find((e) => e.id === repo) ?? { id: repo, ...paramsFromName(repo), params: paramsFromName(repo).total };
+    const { quants, mmproj } = quantsFrom(tree, model.params);
+    const pick = pickQuant(quants, hw, model);
+    return { repo, hardware: hw, mmproj, recommended: pick?.quant ?? null,
+      quants: quants.map((q) => ({ ...q, fit: fitOf(q.bytes, hw, model), installed: this.installed(repo, q) })) };
+  }
+
+  // Where a model's files go: <models>/<author>/<repo>/<file name>, the image reader beside it (the engine looks there).
+  folder(repo) { return this.modelsDir && validRepo(repo) ? join(this.modelsDir, ...String(repo).split("/")) : null; }
+  installed(repo, quant = null) {
+    const dir = this.folder(repo);
+    if (!dir || !existsSync(dir)) return false;
+    try {
+      const names = new Set(readdirSync(dir));
+      if (quant) return quant.files.every((f) => names.has(f.path.split("/").pop()));
+      return [...names].some((n) => /\.gguf$/i.test(n) && !/^mmproj/i.test(n) && statSync(join(dir, n)).size > 0);
+    } catch { return false; }
+  }
+}
