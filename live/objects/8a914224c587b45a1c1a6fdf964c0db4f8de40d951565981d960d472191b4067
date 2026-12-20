@@ -1,0 +1,46 @@
+// Unsent messages: whatever is typed in a message box stays there when you go to another chat and come back.
+// Every box has its own place (a chat, a new chat, a new chat in a project or folder), named by a key list; the first
+// key is where it's saved, the rest are older names for the same place (a new chat is known by its live id until it
+// has a saved file). The text, long pastes included, is kept on this computer (localStorage) so it also survives
+// restarting Orbit; attached images and files are kept in memory for as long as Orbit is open. Sending a message clears its draft.
+import { store } from "./util.js";
+
+const KEY = "drafts";
+const MAX_AGE = 30 * 24 * 3600 * 1000; // a draft nobody came back to for a month is dropped
+const MAX = 200;
+const attachments = new Map(); // key -> { images, files }
+
+const clean = (keys) => (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
+const readAll = () => { const all = store.get(KEY, {}); return all && typeof all === "object" ? all : {}; };
+function writeAll(all) {
+  const now = Date.now();
+  const kept = Object.entries(all).filter(([, d]) => d && (d.text || d.pasted?.length) && now - (d.at || 0) < MAX_AGE).sort((a, b) => b[1].at - a[1].at).slice(0, MAX);
+  store.set(KEY, Object.fromEntries(kept));
+}
+
+// The draft for a place: { text, images, files }, or null when there is none.
+function readDraft(keys) {
+  const list = clean(keys);
+  if (!list.length) return null;
+  const all = readAll();
+  const textKey = list.find((k) => all[k]?.text || all[k]?.pasted?.length);
+  const attKey = list.find((k) => attachments.get(k)?.images?.length || attachments.get(k)?.files?.length);
+  if (!textKey && !attKey) return null;
+  const att = attKey ? attachments.get(attKey) : null;
+  return { text: textKey ? all[textKey].text || "" : "", images: att?.images ?? [], files: [...(textKey ? all[textKey].pasted ?? [] : []), ...(att?.files ?? [])] };
+}
+
+function saveDraft(keys, { text = "", images = [], files = [] } = {}) {
+  const [main, ...old] = clean(keys);
+  if (!main) return;
+  const all = readAll();
+  for (const k of old) { delete all[k]; attachments.delete(k); }
+  const pasted = files.filter((f) => f.pasted), uploaded = files.filter((f) => !f.pasted);
+  if (text.trim() || pasted.length) all[main] = { text, ...(pasted.length ? { pasted } : {}), at: Date.now() }; else delete all[main];
+  if (images.length || uploaded.length) attachments.set(main, { images: [...images], files: uploaded }); else attachments.delete(main);
+  writeAll(all);
+}
+
+function clearDraft(keys) { saveDraft(keys, {}); }
+
+export { clearDraft, readDraft, saveDraft };
