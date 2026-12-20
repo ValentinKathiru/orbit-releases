@@ -1,0 +1,107 @@
+// What kind of file a name is, for the Preview panel (browser) and the server (artifacts.mjs). No DOM, no Node.
+//
+// A kind decides which viewer opens the file. Anything not listed is still tried: the server reads the start of the
+// file and shows it as text when it is text, so a file with an odd or missing extension (Dockerfile, LICENSE,
+// .bashrc, notes.conf) still opens.
+
+const list = (s) => s.split(/\s+/).filter(Boolean);
+const CODE_LANG = {
+  // highlight.js language for each code extension (the ones in public/vendor/highlight; others show plain).
+  js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript", ts: "typescript", mts: "typescript", cts: "typescript", tsx: "typescript",
+  py: "python", pyw: "python", pyi: "python", rb: "ruby", php: "php", java: "java", kt: "kotlin", kts: "kotlin", swift: "swift", go: "go", rs: "rust",
+  c: "c", h: "c", cc: "cpp", cpp: "cpp", cxx: "cpp", hpp: "cpp", hh: "cpp", hxx: "cpp", ino: "cpp", m: "objectivec", mm: "objectivec", cs: "csharp",
+  vb: "vbnet", lua: "lua", pl: "perl", pm: "perl", r: "r", sql: "sql", graphql: "graphql", gql: "graphql", sh: "bash", bash: "bash", zsh: "bash",
+  fish: "bash", ksh: "bash", ps1: "shell", psm1: "shell", bat: "shell", cmd: "shell", css: "css", scss: "scss", sass: "scss", less: "less",
+  xml: "xml", xsl: "xml", xslt: "xml", plist: "xml", csproj: "xml", vue: "xml", svelte: "xml", astro: "xml", yml: "yaml", yaml: "yaml",
+  toml: "ini", ini: "ini", cfg: "ini", conf: "ini", properties: "ini", editorconfig: "ini", gradle: "kotlin", groovy: "java", scala: "java",
+  dart: "java", zig: "c", nim: "python", jl: "python", ex: "ruby", exs: "ruby", erl: "plaintext", hs: "plaintext", clj: "plaintext",
+  fs: "plaintext", ml: "plaintext", elm: "plaintext", tf: "ini", hcl: "ini", proto: "plaintext", sol: "javascript", wasm: "wasm", wat: "wasm",
+  mk: "makefile", cmake: "makefile", tex: "plaintext", bib: "plaintext", sty: "plaintext", cls: "plaintext", ipynb: "json",
+};
+// Files known by their whole name, with no extension or a dot at the front.
+const NAMED = {
+  dockerfile: "bash", containerfile: "bash", makefile: "makefile", gnumakefile: "makefile", rakefile: "ruby", gemfile: "ruby", podfile: "ruby",
+  brewfile: "ruby", vagrantfile: "ruby", jenkinsfile: "java", procfile: "yaml", justfile: "makefile", cmakelists: "makefile",
+  ".bashrc": "bash", ".zshrc": "bash", ".profile": "bash", ".bash_profile": "bash", ".gitignore": "bash", ".gitattributes": "bash", ".dockerignore": "bash",
+  ".npmignore": "bash", ".prettierrc": "json", ".eslintrc": "json", ".babelrc": "json", ".editorconfig": "ini", ".gitconfig": "ini", ".nvmrc": "plaintext",
+};
+
+const KINDS = {
+  page: list("html htm xhtml"),
+  svg: list("svg"),
+  image: list("png jpg jpeg jpe jfif pjpeg gif webp avif apng bmp ico cur"),
+  // Pictures a browser can't show: the computer converts them to PNG first (sips on a Mac, else ImageMagick or ffmpeg).
+  imageConvert: list("heic heif tif tiff psd tga dds jp2 j2k jxl"),
+  pdf: list("pdf"),
+  video: list("mp4 m4v webm mov ogv mkv 3gp avi wmv flv mpg mpeg m2ts mts vob"),
+  audio: list("mp3 m4a aac wav wave ogg oga opus flac weba aif aiff caf wma amr mid midi"),
+  doc: list("docx docm dotx"),
+  sheet: list("xlsx xlsm xltx"),
+  slides: list("pptx pptm ppsx potx"),
+  // Older and OpenDocument office files: only LibreOffice reads them, so they become a PDF when it is installed.
+  office: list("doc dot odt ott rtf wpd xls xlt ods ots ppt pps pot odp otp key numbers pages"),
+  markdown: list("md markdown mdown mkd mkdn mdx qmd rmd"),
+  notebook: list("ipynb"),
+  json: list("json jsonc json5 geojson topojson webmanifest har"),
+  jsonl: list("jsonl ndjson"),
+  csv: list("csv tsv tab psv"),
+  log: list("log out err"),
+  diff: list("diff patch rej"),
+  font: list("ttf otf woff woff2"),
+  archive: list("zip jar war whl nupkg vsix apk epub tar tgz gz tbz2 bz2 txz xz 7z rar"),
+  text: list("txt text rst adoc asciidoc org nfo srt vtt sub lrc env.example sample tpl"),
+};
+const BY_EXT = new Map([
+  ...Object.keys(CODE_LANG).map((e) => [e, "code"]),
+  ...Object.entries(KINDS).flatMap(([kind, exts]) => exts.map((e) => [e, kind])),
+]);
+
+const baseName = (path) => String(path ?? "").replace(/\\/g, "/").split("/").pop() ?? "";
+function extOf(path) {
+  const name = baseName(path).toLowerCase();
+  const i = name.lastIndexOf(".");
+  return i > 0 ? name.slice(i + 1) : "";
+}
+// The tar family hides behind a second extension: report.tar.gz is an archive, data.json.gz is not shown.
+const DOUBLE = /\.(tar\.(gz|bz2|xz|zst))$/i;
+
+// { kind, ext, lang, label, icon }. kind "unknown" means: ask the server whether it is text.
+function kindOf(path) {
+  const name = baseName(path), lower = name.toLowerCase();
+  if (DOUBLE.test(lower)) return describe("archive", "tar", null);
+  const ext = extOf(name);
+  const stem = lower.replace(/\.[^.]+$/, "");
+  if (NAMED[lower] || (!ext && NAMED[stem])) return describe("code", ext, NAMED[lower] ?? NAMED[stem]);
+  if (/^(license|licence|readme|changelog|copying|notice|authors)(\.|$)/.test(lower) && (!ext || ext === "txt")) return describe("text", ext, null);
+  if (/^\.env\.(example|sample|template)$/.test(lower)) return describe("code", ext, "bash");
+  const kind = BY_EXT.get(ext) ?? "unknown";
+  return describe(kind, ext, kind === "code" ? CODE_LANG[ext] : kind === "json" || kind === "jsonl" ? "json" : null);
+}
+
+const LABELS = {
+  page: ["Web page", "globe"], svg: ["Image", "image"], image: ["Image", "image"], imageConvert: ["Image", "image"], pdf: ["PDF", "file"],
+  video: ["Video", "play"], audio: ["Audio", "music"], doc: ["Document", "file"], sheet: ["Spreadsheet", "table"], slides: ["Slides", "stack"],
+  office: ["Document", "file"], markdown: ["Markdown", "file"], notebook: ["Notebook", "python"], json: ["Data", "code"], jsonl: ["Data", "code"],
+  csv: ["Spreadsheet", "table"], log: ["Log", "terminal"], diff: ["Changes", "branch"], font: ["Font", "type"], archive: ["Archive", "archive"],
+  text: ["Text", "file"], code: ["Code", "code"], unknown: ["File", "file"],
+};
+function describe(kind, ext, lang) {
+  let [label, icon] = LABELS[kind];
+  if (kind === "office") { if (/^(xlt?|od[st]|ots|numbers)$/.test(ext)) [label, icon] = ["Spreadsheet", "table"]; else if (/^(pp[st]|pot|od[p]|otp|key)$/.test(ext)) [label, icon] = ["Slides", "stack"]; }
+  return { kind, ext, lang, label, icon };
+}
+
+// Kinds whose bytes the server sends as text (decoded on the server, so any encoding works).
+const TEXT_KINDS = new Set(["markdown", "json", "jsonl", "csv", "log", "diff", "text", "code", "notebook", "unknown"]);
+// Kinds that have a rendered view and a source view.
+const HAS_SOURCE = new Set(["page", "svg", "markdown", "json", "jsonl", "csv", "notebook"]);
+
+// Whether a path names something the Preview should list as a file the chat made. "unknown" is left out here so a
+// stray word with a dot in it (e.g. "v1.2") isn't listed; such files still open when picked from a folder.
+const isPreviewable = (path) => kindOf(path).kind !== "unknown";
+
+// Matches absolute file paths written in tool output (Mac, Linux and Windows), any extension known above.
+const ALL_EXTS = [...BY_EXT.keys()].sort((a, b) => b.length - a.length).map((e) => e.replace(/\./g, "\\.")).join("|");
+const pathPattern = () => new RegExp(`(?:[A-Za-z]:\\\\|\\/(?:Users|home|tmp|private|var|mnt|opt|srv|Volumes)\\/)[^\\s"'<>|*?\`]+?\\.(?:${ALL_EXTS})\\b(?![\\w.-]*[\\\\/])`, "g");
+
+export { KINDS, baseName, extOf, kindOf, TEXT_KINDS, HAS_SOURCE, isPreviewable, pathPattern };

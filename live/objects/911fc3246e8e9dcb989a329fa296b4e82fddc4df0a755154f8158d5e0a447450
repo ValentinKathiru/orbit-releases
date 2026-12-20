@@ -1,0 +1,617 @@
+// The Preview panel's viewers: one per kind of file (public/js/file-kinds.js), all inside the same frame with the
+// same small toolbar: a Preview/Source switch where a file has both, zoom, line wrap, find, copy.
+//
+// Everything is drawn here from Orbit's own files (public/vendor), never from the web. Word, Excel and PowerPoint
+// files are drawn without LibreOffice (docx-preview, our own .xlsx reader, PptxViewJS); generated web pages, notebook
+// HTML output and SVG never run in Orbit's own page (sandboxed frames or <img>). See docs/preview.md.
+import { api, esc, store } from "./util.js";
+import { icon } from "./icons.js";
+import { diffHtml, md } from "./markdown.js";
+import { HAS_SOURCE, kindOf } from "./file-kinds.js";
+import {
+  BigNum, ansiToHtml, cellRef, colName, excelDate, fmtBytes, hasAnsi, hasHeader, isDateFormat, numberOf, numericColumns,
+  parseCsv, parseJson, parseJsonl, sniffDelimiter, splitFrontMatter,
+} from "./viewer-core.js";
+
+// ---------- settings (Settings > Files and preview) ----------
+const PREF_DEFAULTS = { wrap: true, lines: true, font: 13, imageBg: "checker", office: "builtin", autoOpen: true, live: true, sheetRows: 500 };
+const viewerPrefs = () => ({ ...PREF_DEFAULTS, ...store.get("preview", {}) });
+const setViewerPref = (k, v) => store.set("preview", { ...store.get("preview", {}), [k]: v });
+
+// ---------- loading Orbit's own copies of the libraries ----------
+const loading = new Map();
+function loadScript(src, ready) {
+  if (ready()) return Promise.resolve();
+  if (!loading.has(src)) loading.set(src, new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src; s.async = true;
+    s.onload = () => (ready() ? resolve() : reject(new Error(`${src} didn't load`)));
+    s.onerror = () => { loading.delete(src); reject(new Error("A viewer part couldn't load. Restart Orbit and try again.")); };
+    document.head.append(s);
+  }));
+  return loading.get(src);
+}
+const libs = {
+  hljs: () => loadScript("/vendor/highlight/highlight.min.js", () => window.hljs),
+  jszip: () => loadScript("/vendor/jszip/jszip.min.js", () => window.JSZip),
+  docx: async () => { await libs.jszip(); await loadScript("/vendor/docx-preview/docx-preview.min.js", () => window.docx?.renderAsync); },
+  pptx: async () => { await libs.jszip(); await loadScript("/vendor/chartjs/chart.umd.min.js", () => window.Chart); await loadScript("/vendor/pptxviewjs/PptxViewJS.min.js", () => window.PptxViewJS?.PPTXViewer); },
+};
+
+// ---------- addresses ----------
+const q = (ctx, extra = "") => `path=${encodeURIComponent(ctx.path)}&v=${ctx.nonce || 0}${ctx.version ? `&version=${encodeURIComponent(ctx.version)}` : ""}${extra}`;
+const rawUrl = (ctx, extra = "") => `/api/artifact?${q(ctx, extra)}`;
+async function fetchText(ctx, { tail = false, max } = {}) {
+  const r = await api(`/api/artifact/text?${q(ctx, `${tail ? "&tail=1" : ""}${max ? `&max=${max}` : ""}`)}`);
+  if (r.binary) throw Object.assign(new Error("binary"), { binary: true, size: r.size });
+  return r;
+}
+async function fetchBytes(ctx) {
+  const r = await fetch(rawUrl(ctx));
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `The server answered ${r.status}.`);
+  return r.arrayBuffer();
+}
+const dirOf = (path) => path.replace(/[\\/][^\\/]*$/, "");
+const sepOf = (path) => (path.includes("\\") && !path.startsWith("/") ? "\\" : "/");
+// A relative link in a Markdown file or notebook, as a full path next to that file.
+function resolveNear(path, rel) {
+  const sep = sepOf(path);
+  let clean = String(rel).split(/[?#]/)[0]; try { clean = decodeURI(clean); } catch { /* as written */ }
+  const parts = dirOf(path).split(/[\\/]/);
+  for (const p of clean.split(/[\\/]/)) { if (!p || p === ".") continue; if (p === "..") { if (parts.length > 1) parts.pop(); } else parts.push(p); }
+  return parts.join(sep) || sep;
+}
+
+// ---------- code and text ----------
+const HIGHLIGHT_MAX = 400_000, LINES_MAX = 40_000;
+// Splits highlighted HTML into lines, closing and reopening spans at each line break so every line is whole.
+function htmlLines(html) {
+  const out = []; const open = []; let line = "";
+  for (const tok of html.match(/<span[^>]*>|<\/span>|\n|[^<\n]+|</g) ?? []) {
+    if (tok === "\n") { out.push(line + "</span>".repeat(open.length)); line = open.join(""); continue; }
+    if (tok.startsWith("<span")) open.push(tok); else if (tok === "</span>") open.pop();
+    line += tok;
+  }
+  out.push(line + "</span>".repeat(open.length));
+  return out;
+}
+async function codeHtml(text, lang, { lines = true, wrap = true, lineClass = null } = {}) {
+  const src = String(text).replace(/\r\n?/g, "\n").replace(/\n$/, "");
+  const longest = src.split("\n", 2000).reduce((m, l) => Math.max(m, l.length), 0);
+  let html = null;
+  if (lang !== "plaintext" && src.length <= HIGHLIGHT_MAX && longest < 5000) {
+    try { await libs.hljs(); const h = window.hljs; html = lang && h.getLanguage(lang) ? h.highlight(src, { language: lang, ignoreIllegals: true }).value : lang === null ? null : h.highlightAuto(src).value; } catch { html = null; }
+  }
+  const raw = html ?? esc(src);
+  const count = src.split("\n").length;
+  if (!lines || count > LINES_MAX) return `<pre class="pv-code hljs ${wrap ? "wrap" : ""}"><code>${raw}</code></pre>`;
+  const rows = htmlLines(raw);
+  const plain = lineClass ? src.split("\n") : null;
+  return `<div class="pv-code hljs lined ${wrap ? "wrap" : ""}" style="--gutter:${String(rows.length).length + 1}ch">${rows.map((r, i) => `<div class="ln${lineClass ? ` ${lineClass(plain[i]) ?? ""}` : ""}">${r || " "}</div>`).join("")}</div>`;
+}
+const logLevel = (line) => (/\b(error|err|fatal|exception|traceback|panic|failed)\b/i.test(line) ? "lv-err" : /\b(warn|warning|deprecated)\b/i.test(line) ? "lv-warn" : null);
+
+// ---------- tables (CSV, TSV, Excel) ----------
+function tableHtml(rows, { header, numeric, letters, limit, sortCol, sortDir, filter }) {
+  let body = header ? rows.slice(1) : rows;
+  const width = Math.max(1, ...rows.slice(0, 2000).map((r) => r.length));
+  if (filter) { const f = filter.toLowerCase(); body = body.filter((r) => r.some((c) => String(c ?? "").toLowerCase().includes(f))); }
+  if (sortCol != null) {
+    const num = numeric[sortCol];
+    body = [...body].sort((a, b) => {
+      const x = a[sortCol] ?? "", y = b[sortCol] ?? "";
+      if (num) { const nx = numberOf(x), ny = numberOf(y); if (Number.isNaN(nx) && Number.isNaN(ny)) return 0; if (Number.isNaN(nx)) return 1; if (Number.isNaN(ny)) return -1; return (nx - ny) * sortDir; }
+      return String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: "base" }) * sortDir;
+    });
+  }
+  const shown = body.slice(0, limit);
+  const names = Array.from({ length: width }, (_, j) => (header ? rows[0][j] ?? "" : letters ? colName(j) : `Column ${j + 1}`));
+  const th = names.map((n, j) => `<th data-col="${j}" class="${numeric[j] ? "num" : ""}" title="Sort by ${esc(n)}">${esc(n)}${sortCol === j ? `<span class="sort">${sortDir > 0 ? "▲" : "▼"}</span>` : ""}</th>`).join("");
+  const tr = shown.map((r, i) => `<tr><td class="rn">${header ? i + 2 : i + 1}</td>${Array.from({ length: width }, (_, j) => `<td class="${numeric[j] ? "num" : ""}">${esc(r[j] ?? "")}</td>`).join("")}</tr>`).join("");
+  return { html: `<table class="pv-table"><thead><tr><th class="rn"></th>${th}</tr></thead><tbody>${tr}</tbody></table>`, total: body.length, shown: shown.length };
+}
+function mountTable(host, sheets, { prefs, letters = false, note = "" }) {
+  let si = 0; const st = sheets.map(() => ({ sortCol: null, sortDir: 1, filter: "", limit: prefs.sheetRows }));
+  const paint = () => {
+    const s = sheets[si], o = st[si];
+    const header = s.header ?? hasHeader(s.rows);
+    const numeric = numericColumns((header ? s.rows.slice(1) : s.rows).slice(0, 500));
+    const t = tableHtml(s.rows, { header, numeric, letters, ...o });
+    host.innerHTML = `<div class="pv-sheet">
+      <div class="pv-sheet-bar"><span class="pv-search">${icon("search", 13)}<input placeholder="Filter rows" value="${esc(o.filter)}" spellcheck="false"></span>
+        <span class="muted">${t.total.toLocaleString()} ${t.total === 1 ? "row" : "rows"}${s.truncated ? " (first part of the file)" : ""}${note ? ` · ${esc(note)}` : ""}</span></div>
+      <div class="pv-table-wrap">${s.rows.length ? t.html : '<div class="pv-empty">This sheet is empty.</div>'}${t.shown < t.total ? `<button class="btn sm pv-more">Show ${Math.min(prefs.sheetRows, t.total - t.shown).toLocaleString()} more rows</button>` : ""}</div>
+      ${sheets.length > 1 ? `<div class="pv-tabs">${sheets.map((x, i) => `<button class="${i === si ? "on" : ""}" data-sheet="${i}">${esc(x.name)}${x.hidden ? " (hidden)" : ""}</button>`).join("")}</div>` : ""}
+    </div>`;
+    const input = host.querySelector(".pv-search input");
+    input.oninput = () => { o.filter = input.value; o.limit = prefs.sheetRows; const pos = input.selectionStart; paint(); const again = host.querySelector(".pv-search input"); again.focus(); again.setSelectionRange(pos, pos); };
+    host.querySelectorAll("th[data-col]").forEach((th) => (th.onclick = () => { const c = Number(th.dataset.col); if (o.sortCol === c) { if (o.sortDir > 0) o.sortDir = -1; else { o.sortCol = null; o.sortDir = 1; } } else { o.sortCol = c; o.sortDir = 1; } paint(); }));
+    host.querySelectorAll("[data-sheet]").forEach((b) => (b.onclick = () => { si = Number(b.dataset.sheet); paint(); }));
+    const more = host.querySelector(".pv-more"); if (more) more.onclick = () => { o.limit += prefs.sheetRows; paint(); };
+  };
+  paint();
+}
+
+// Reads an .xlsx with JSZip and the browser's XML parser: values as Excel shows them (shared text, dates, percents),
+// every sheet, merged cells left as their top-left value. Formulas show their last calculated value.
+async function readXlsx(buf) {
+  await libs.jszip();
+  const zip = await window.JSZip.loadAsync(buf);
+  const xml = async (name) => { const f = zip.file(name); return f ? new DOMParser().parseFromString(await f.async("string"), "application/xml") : null; };
+  const all = (doc, tag) => (doc ? [...doc.getElementsByTagNameNS("*", tag)] : []);
+  const book = await xml("xl/workbook.xml");
+  if (!book) throw new Error("This doesn't look like an Excel file.");
+  const rels = await xml("xl/_rels/workbook.xml.rels");
+  const target = new Map(all(rels, "Relationship").map((r) => [r.getAttribute("Id"), r.getAttribute("Target")]));
+  const shared = all(await xml("xl/sharedStrings.xml"), "si").map((si) => all(si, "t").filter((t) => t.parentNode.localName !== "rPh").map((t) => t.textContent).join(""));
+  const styles = await xml("xl/styles.xml");
+  const fmts = new Map(all(styles, "numFmt").map((f) => [f.getAttribute("numFmtId"), f.getAttribute("formatCode")]));
+  const xfs = all(styles?.getElementsByTagNameNS("*", "cellXfs")[0], "xf").map((x) => { const id = x.getAttribute("numFmtId") ?? "0"; const code = fmts.get(id) ?? ""; return { date: isDateFormat(id, code), pct: ["9", "10"].includes(id) || /%/.test(code) }; });
+  const date1904 = all(book, "workbookPr")[0]?.getAttribute("date1904") === "1";
+  const sheets = [];
+  for (const s of all(book, "sheet")) {
+    const rid = s.getAttribute("r:id") ?? s.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+    let path = target.get(rid) ?? ""; path = path.startsWith("/") ? path.slice(1) : `xl/${path}`;
+    const doc = await xml(path.replace(/\/\.\//g, "/"));
+    const rows = []; let truncated = false;
+    for (const row of all(doc, "row")) {
+      const r = Number(row.getAttribute("r") ?? rows.length + 1) - 1;
+      if (r >= 50_000) { truncated = true; break; }
+      const out = rows[r] ?? (rows[r] = []);
+      let col = 0;
+      for (const c of all(row, "c")) {
+        const ref = cellRef(c.getAttribute("r")); if (ref) col = ref.col;
+        if (col > 500) break;
+        const type = c.getAttribute("t"), v = all(c, "v")[0]?.textContent ?? null, xf = xfs[Number(c.getAttribute("s") ?? 0)];
+        let val = "";
+        if (type === "s") val = shared[Number(v)] ?? "";
+        else if (type === "inlineStr") val = all(c, "t").map((t) => t.textContent).join("");
+        else if (type === "b") val = v === "1" ? "TRUE" : "FALSE";
+        else if (type === "str" || type === "e" || type === "d") val = v ?? "";
+        else if ((v == null || v === "") && all(c, "f")[0]) val = `=${all(c, "f")[0].textContent}`; // never calculated (made by a script, not Excel)
+        else if (v != null && v !== "") {
+          const n = Number(v);
+          val = xf?.date ? excelDate(date1904 ? n + 1462 : n, true) : xf?.pct ? `${Number((n * 100).toPrecision(12))}%` : String(Number(n.toPrecision(15)));
+        }
+        out[col] = val; col += 1;
+      }
+    }
+    for (let i = 0; i < rows.length; i += 1) rows[i] ??= [];
+    while (rows.length && rows.at(-1).every((c) => c == null || c === "")) rows.pop();
+    sheets.push({ name: s.getAttribute("name") ?? `Sheet ${sheets.length + 1}`, hidden: /hidden/.test(s.getAttribute("state") ?? ""), rows, truncated, header: false });
+  }
+  return sheets.filter((s) => !s.hidden || sheets.every((x) => x.hidden));
+}
+
+// ---------- JSON ----------
+function jsonNode(key, value, depth, path) {
+  const k = key == null ? "" : `<span class="jk">${esc(typeof key === "number" ? key : JSON.stringify(key))}</span><span class="jp">: </span>`;
+  if (value instanceof BigNum) return `<div class="jl">${k}<span class="jn">${esc(value.source)}</span></div>`;
+  if (value === null || typeof value !== "object") {
+    const cls = value === null ? "jz" : typeof value === "string" ? "js" : typeof value === "number" ? "jn" : "jb";
+    const text = typeof value === "string" ? JSON.stringify(value) : String(value);
+    return `<div class="jl">${k}<span class="${cls}">${esc(text.length > 2000 ? `${text.slice(0, 2000)}…"` : text)}</span></div>`;
+  }
+  const arr = Array.isArray(value), entries = arr ? value.map((v, i) => [i, v]) : Object.entries(value);
+  const [o, c] = arr ? ["[", "]"] : ["{", "}"];
+  if (!entries.length) return `<div class="jl">${k}<span class="jp">${o}${c}</span></div>`;
+  const LIMIT = 300;
+  const kids = entries.slice(0, LIMIT).map(([kk, vv]) => jsonNode(arr ? kk : kk, vv, depth + 1, `${path}.${kk}`)).join("");
+  const more = entries.length > LIMIT ? `<div class="jl muted">… ${(entries.length - LIMIT).toLocaleString()} more</div>` : "";
+  return `<details class="jt" ${depth < 2 ? "open" : ""}><summary>${k}<span class="jp">${o}</span><span class="jc">${arr ? `${entries.length} items` : `${entries.length} keys`}</span><span class="jp jx">${c}</span></summary><div class="jkids">${kids}${more}</div><div class="jp">${c}</div></details>`;
+}
+
+// ---------- notebooks ----------
+const nbText = (v) => (Array.isArray(v) ? v.join("") : String(v ?? ""));
+// HTML output (a pandas table, a plot) runs in a sandboxed frame that reports its height, so it never touches Orbit.
+const FRAME_SIZER = `<script>new ResizeObserver(()=>parent.postMessage({h:document.documentElement.scrollHeight,id:FRAME_ID},"*")).observe(document.documentElement)<\/script>`;
+let frameSeq = 0;
+function sandboxFrame(html) {
+  const id = `pvf${(frameSeq += 1)}`;
+  const doc = `<!doctype html><meta charset="utf-8"><base target="_blank"><style>body{margin:0;font:13px system-ui,sans-serif;color:#1f2328;background:#fff}table{border-collapse:collapse}td,th{border:1px solid #d0d7de;padding:3px 8px;text-align:right}th{background:#f6f8fa}</style>${html}${FRAME_SIZER.replace("FRAME_ID", JSON.stringify(id))}`;
+  return `<iframe class="nb-frame" data-frame="${id}" sandbox="allow-scripts allow-popups" srcdoc="${esc(doc)}" style="height:60px"></iframe>`;
+}
+addEventListener("message", (e) => {
+  if (!e.data || typeof e.data.h !== "number" || typeof e.data.id !== "string") return;
+  const f = document.querySelector(`iframe[data-frame="${CSS.escape(e.data.id)}"]`);
+  if (f && f.contentWindow === e.source) f.style.height = `${Math.min(Math.max(e.data.h, 24), 4000)}px`;
+});
+function nbOutput(o, lang, base) {
+  const type = o.output_type;
+  if (type === "stream") return `<pre class="nb-out ${o.name === "stderr" ? "err" : ""}">${ansiToHtml(nbText(o.text))}</pre>`;
+  if (type === "error" || type === "pyerr") return `<pre class="nb-out err">${ansiToHtml((o.traceback ?? []).join("\n") || `${o.ename}: ${o.evalue}`)}</pre>`;
+  const d = o.data ?? o; // nbformat 3 kept the formats on the output itself
+  const pick = (...keys) => keys.find((key) => d[key] != null);
+  const img = pick("image/png", "png", "image/jpeg", "jpeg", "image/gif", "image/webp");
+  if (img) { const mime = img.includes("/") ? img : `image/${img}`; return `<div class="nb-out img"><img src="data:${mime};base64,${esc(nbText(d[img]).replace(/\s/g, ""))}" alt="Output"></div>`; }
+  const svg = pick("image/svg+xml", "svg");
+  if (svg) return `<div class="nb-out img"><img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(nbText(d[svg]))}" alt="Output"></div>`;
+  const html = pick("text/html", "html");
+  if (html) return `<div class="nb-out html">${sandboxFrame(nbText(d[html]))}</div>`;
+  const mdk = pick("text/markdown");
+  if (mdk) return `<div class="nb-out md">${md(nbText(d[mdk]), { base })}</div>`;
+  const tex = pick("text/latex", "latex");
+  if (tex) { const t = nbText(d[tex]).trim(); return `<div class="nb-out md">${md(/^\$|^\\\[/.test(t) ? t : `$$${t}$$`)}</div>`; }
+  const json = pick("application/json");
+  if (json) return `<div class="nb-out pv-json">${jsonNode(null, d[json], 0, "")}</div>`;
+  const plain = pick("text/plain", "text");
+  if (plain) return `<pre class="nb-out">${ansiToHtml(nbText(d[plain]))}</pre>`;
+  return "";
+}
+async function notebookHtml(nb, base) {
+  const cells = nb.cells ?? nb.worksheets?.[0]?.cells ?? [];
+  const lang = nb.metadata?.language_info?.name ?? nb.metadata?.kernelspec?.language ?? "python";
+  if (!cells.length) return '<div class="pv-empty">This notebook has no cells.</div>';
+  await libs.hljs().catch(() => {});
+  const out = [];
+  for (const c of cells) {
+    const src = nbText(c.source ?? c.input);
+    if (c.cell_type === "markdown" || c.cell_type === "heading") { out.push(`<div class="nb-cell md-cell"><div class="md">${md(c.cell_type === "heading" ? `${"#".repeat(c.level ?? 1)} ${src}` : src, { base })}</div></div>`); continue; }
+    if (c.cell_type === "raw") { out.push(`<div class="nb-cell"><pre class="nb-raw">${esc(src)}</pre></div>`); continue; }
+    const n = c.execution_count ?? c.prompt_number;
+    let code = esc(src);
+    try { if (window.hljs?.getLanguage(lang)) code = window.hljs.highlight(src, { language: lang, ignoreIllegals: true }).value; } catch { /* plain */ }
+    out.push(`<div class="nb-cell code-cell"><div class="nb-in"><span class="nb-n">[${n ?? " "}]</span><pre class="hljs"><code>${code}</code></pre></div>${(c.outputs ?? []).map((o) => nbOutput(o, lang, base)).join("")}</div>`);
+  }
+  return `<div class="pv-nb"><div class="nb-meta muted">${esc(nb.metadata?.kernelspec?.display_name ?? lang)} · ${cells.length} cells</div>${out.join("")}</div>`;
+}
+
+// ---------- find (CSS highlights: nothing in the page is changed) ----------
+function findRanges(root, needle) {
+  const out = []; if (!needle) return out;
+  const n = needle.toLowerCase();
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (node) => (node.parentElement?.closest("script,style,.pv-tools,.pv-findbar") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+  for (let node = walk.nextNode(); node && out.length < 5000; node = walk.nextNode()) {
+    const text = node.data.toLowerCase();
+    for (let i = text.indexOf(n); i >= 0 && out.length < 5000; i = text.indexOf(n, i + n.length)) { const r = new Range(); r.setStart(node, i); r.setEnd(node, i + n.length); out.push(r); }
+  }
+  return out;
+}
+const hasHighlights = () => typeof CSS !== "undefined" && CSS.highlights && typeof Highlight !== "undefined";
+
+// ---------- the frame ----------
+const ZOOMS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
+const SOURCE_LANG = { page: "xml", svg: "xml", markdown: "markdown", json: "json", jsonl: "json", csv: "plaintext", notebook: "json" };
+
+// Draws `ctx.path` into `box`. ctx: { path, name, nonce, version, size, openPath(path), onError(message) }.
+// Returns { destroy, findOpen }.
+function mountViewer(box, ctx) {
+  const k = kindOf(ctx.path);
+  const prefs = viewerPrefs();
+  const remembered = store.get("previewView", {});
+  const st = { view: HAS_SOURCE.has(k.kind) && remembered[ctx.path] === "source" ? "source" : "rendered", zoom: 1, fit: true,
+    wrap: prefs.wrap, width: store.get("previewWidth", "full"), bg: prefs.imageBg, findQ: "", findI: 0, ranges: [], text: null, meta: "" };
+  if (k.kind === "code" || k.kind === "unknown" || k.kind === "log") st.wrap = store.get("previewWrapCode", false);
+  const zoomMode = ["image", "imageConvert", "svg"].includes(k.kind) ? "image" : ["page", "pdf", "video", "audio", "office", "font", "archive"].includes(k.kind) ? null : "css";
+  const textual = ["code", "text", "unknown", "log", "diff", "json", "jsonl", "markdown", "csv", "notebook"].includes(k.kind);
+  let alive = true;
+  box.innerHTML = `<div class="pvv" tabindex="-1">
+    <div class="pv-tools"></div>
+    <div class="pv-body" style="--pv-font:${prefs.font}px"><div class="pv-state"><span class="spin"></span><span>${k.kind === "imageConvert" ? "Converting the picture…" : k.kind === "office" ? "Rendering with LibreOffice…" : "Loading…"}</span></div></div>
+    <div class="pv-findbar hidden"><span class="pv-search">${icon("search", 13)}<input placeholder="Find in file" spellcheck="false"></span><span class="pv-findn muted"></span>
+      <button class="icon-btn" data-find="-1" title="Previous (Shift+Enter)">${icon("chevron", 14)}</button><button class="icon-btn flip" data-find="1" title="Next (Enter)">${icon("chevron", 14)}</button><button class="icon-btn" data-find="x" title="Close (Esc)">${icon("x", 14)}</button></div>
+  </div>`;
+  const root = box.querySelector(".pvv"), tools = root.querySelector(".pv-tools"), body = root.querySelector(".pv-body"), findbar = root.querySelector(".pv-findbar");
+  const findInput = findbar.querySelector("input");
+
+  // ----- toolbar -----
+  const seg = (name, items, on) => `<span class="seg sm" data-seg="${name}">${items.map(([v, label, ico]) => `<button data-v="${v}" class="${v === on ? "on" : ""}" title="${esc(label)}" aria-label="${esc(label)}">${ico?.startsWith("bg:") ? `<i class="bgdot ${ico.slice(3)}"></i>` : ico ? icon(ico, 13) : esc(label)}</button>`).join("")}</span>`;
+  const paintTools = () => {
+    const left = [];
+    if (HAS_SOURCE.has(k.kind)) left.push(seg("view", [["rendered", "Preview"], ["source", "Source"]], st.view));
+    if (k.kind === "page" && st.view === "rendered") left.push(seg("width", [["full", "Full width", "monitor"], ["tablet", "Tablet width", "tablet"], ["phone", "Phone width", "phone"]], st.width));
+    if (["image", "imageConvert", "svg"].includes(k.kind) && st.view === "rendered") left.push(seg("bg", [["checker", "Checkerboard background", "bg:checker"], ["light", "Light background", "bg:light"], ["dark", "Dark background", "bg:dark"]], st.bg));
+    const right = [];
+    if (st.failed) { tools.innerHTML = `${left.join("")}<span class="pv-meta muted ellipsis">${esc(st.meta)}</span>`; tools.classList.toggle("hidden", !left.length && !st.meta); wireTools(); return; }
+    if (zoomMode && st.view === "rendered") right.push(`<span class="pv-zoom"><button class="icon-btn" data-z="-" title="Zoom out">${icon("minus", 13)}</button><button class="pv-zl" data-z="0" title="${zoomMode === "image" ? "Fit / actual size" : "Reset zoom"}">${zoomMode === "image" && st.fit ? "Fit" : `${Math.round(st.zoom * 100)}%`}</button><button class="icon-btn" data-z="+" title="Zoom in">${icon("plus", 13)}</button></span>`);
+    if ((textual && k.kind !== "csv" && k.kind !== "json" && k.kind !== "notebook" && k.kind !== "markdown") || st.view === "source") right.push(`<button class="icon-btn ${st.wrap ? "on" : ""}" data-act="wrap" title="Wrap long lines">${icon("wrap", 14)}</button>`);
+    if (st.text != null) right.push(`<button class="icon-btn" data-act="copy" title="Copy the text">${icon("copy", 14)}</button>`);
+    if (!["page", "pdf", "video", "audio", "image", "imageConvert", "office"].includes(k.kind) || st.view === "source") right.push(`<button class="icon-btn" data-act="find" title="Find (${navigator.platform.includes("Mac") ? "⌘" : "Ctrl+"}F)">${icon("search", 14)}</button>`);
+    tools.innerHTML = `${left.join("")}<span class="pv-meta muted ellipsis">${esc(st.meta)}</span><span class="spacer"></span>${right.join("")}`;
+    tools.classList.toggle("hidden", !left.length && !right.length && !st.meta);
+    wireTools();
+  };
+  const wireTools = () => {
+    tools.querySelectorAll("[data-seg] button").forEach((b) => (b.onclick = () => {
+      const name = b.closest("[data-seg]").dataset.seg, v = b.dataset.v;
+      if (name === "view") { st.view = v; const r = store.get("previewView", {}); if (v === "source") r[ctx.path] = "source"; else delete r[ctx.path]; store.set("previewView", r); draw(); }
+      if (name === "width") { st.width = v; store.set("previewWidth", v); applyWidth(); paintTools(); }
+      if (name === "bg") { st.bg = v; setViewerPref("imageBg", v); body.dataset.bg = v; paintTools(); }
+    }));
+    tools.querySelectorAll("[data-z]").forEach((b) => (b.onclick = () => zoomBy(b.dataset.z)));
+    tools.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => {
+      if (b.dataset.act === "wrap") { st.wrap = !st.wrap; if (["code", "unknown", "log"].includes(k.kind) || st.view === "source") store.set("previewWrapCode", st.wrap); else setViewerPref("wrap", st.wrap); body.querySelectorAll(".pv-code").forEach((c) => c.classList.toggle("wrap", st.wrap)); paintTools(); }
+      if (b.dataset.act === "copy") navigator.clipboard?.writeText(st.text).then(() => b.classList.add("done"), () => {});
+      if (b.dataset.act === "find") openFind();
+    }));
+  };
+  const applyWidth = () => { const f = body.querySelector(".pv-page"); if (f) f.dataset.width = st.width; };
+
+  // ----- zoom -----
+  const applyZoom = () => {
+    if (zoomMode === "css") { const c = body.querySelector(".pv-zoomable"); if (c) c.style.zoom = String(st.zoom); }
+    if (zoomMode === "image") {
+      const img = body.querySelector(".pv-img img"); if (!img) return;
+      img.classList.toggle("fit", st.fit);
+      // A drawing (SVG) has no real pixel size: it is shown at least 480 px wide, and stays sharp at any zoom.
+      const base = k.kind === "svg" ? Math.max(img.naturalWidth || 0, 480) : img.naturalWidth;
+      if (!st.fit && base) { img.style.width = `${base * st.zoom}px`; img.style.height = "auto"; } else if (k.kind === "svg") { img.style.width = `${base}px`; img.style.height = "auto"; } else { img.style.width = ""; img.style.height = ""; }
+    }
+    const zl = tools.querySelector(".pv-zl"); if (zl) zl.textContent = zoomMode === "image" && st.fit ? "Fit" : `${Math.round(st.zoom * 100)}%`;
+  };
+  const zoomBy = (how) => {
+    if (how === "0") { if (zoomMode === "image") { st.fit = !st.fit; st.zoom = 1; } else st.zoom = 1; applyZoom(); return; }
+    if (zoomMode === "image" && st.fit) { const img = body.querySelector(".pv-img img"); st.zoom = img?.naturalWidth ? img.clientWidth / img.naturalWidth : 1; st.fit = false; }
+    const i = ZOOMS.findIndex((z) => z >= st.zoom - 0.001);
+    st.zoom = how === "+" ? ZOOMS[Math.min(ZOOMS.length - 1, (ZOOMS[i] > st.zoom + 0.001 ? i : i + 1))] : ZOOMS[Math.max(0, (i < 0 ? ZOOMS.length : i) - 1)];
+    applyZoom();
+  };
+  body.addEventListener("wheel", (e) => { if (!zoomMode || !(e.ctrlKey || e.metaKey)) return; e.preventDefault(); zoomBy(e.deltaY < 0 ? "+" : "-"); }, { passive: false });
+  // Drag to move around a zoomed picture.
+  body.addEventListener("pointerdown", (e) => {
+    if (zoomMode !== "image" || st.fit || e.button !== 0) return;
+    const scroller = body.querySelector(".pv-img"); if (!scroller) return;
+    const x0 = e.clientX, y0 = e.clientY, l0 = scroller.scrollLeft, t0 = scroller.scrollTop;
+    scroller.classList.add("dragging");
+    const move = (m) => { scroller.scrollLeft = l0 - (m.clientX - x0); scroller.scrollTop = t0 - (m.clientY - y0); };
+    const up = () => { scroller.classList.remove("dragging"); removeEventListener("pointermove", move); removeEventListener("pointerup", up); };
+    addEventListener("pointermove", move); addEventListener("pointerup", up);
+  });
+
+  // ----- find -----
+  const paintFind = () => {
+    if (!hasHighlights()) return;
+    const cur = st.ranges[st.findI];
+    CSS.highlights.set("pv-find", new Highlight(...st.ranges));
+    if (cur) { CSS.highlights.set("pv-find-cur", new Highlight(cur)); cur.startContainer.parentElement?.scrollIntoView({ block: "center", inline: "nearest" }); }
+    else CSS.highlights.delete("pv-find-cur");
+    findbar.querySelector(".pv-findn").textContent = st.findQ ? (st.ranges.length ? `${st.findI + 1} of ${st.ranges.length >= 5000 ? "5000+" : st.ranges.length}` : "No matches") : "";
+  };
+  const runFind = () => { st.ranges = findRanges(body, st.findQ); st.findI = 0; paintFind(); };
+  const openFind = () => { findbar.classList.remove("hidden"); findInput.focus(); findInput.select(); if (findInput.value) runFind(); };
+  const closeFind = () => { findbar.classList.add("hidden"); st.ranges = []; if (hasHighlights()) { CSS.highlights.delete("pv-find"); CSS.highlights.delete("pv-find-cur"); } };
+  findInput.oninput = () => { st.findQ = findInput.value; runFind(); };
+  findInput.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); if (st.ranges.length) { st.findI = (st.findI + (e.shiftKey ? -1 : 1) + st.ranges.length) % st.ranges.length; paintFind(); } }
+    if (e.key === "Escape") { e.stopPropagation(); closeFind(); root.focus(); }
+  };
+  findbar.querySelectorAll("[data-find]").forEach((b) => (b.onclick = () => { const v = b.dataset.find; if (v === "x") return closeFind(); if (st.ranges.length) { st.findI = (st.findI + Number(v) + st.ranges.length) % st.ranges.length; paintFind(); } }));
+  root.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && tools.querySelector('[data-act="find"]')) { e.preventDefault(); e.stopPropagation(); openFind(); }
+    if ((e.metaKey || e.ctrlKey) && ["=", "+", "-", "0"].includes(e.key) && zoomMode) { e.preventDefault(); zoomBy(e.key === "-" ? "-" : e.key === "0" ? "0" : "+"); }
+  });
+  root.addEventListener("pointerdown", () => { if (!root.contains(document.activeElement)) root.focus({ preventScroll: true }); });
+
+  // Links inside a Markdown file or notebook: other files open here, #anchors scroll, web links open in the browser.
+  body.addEventListener("click", (e) => {
+    const a = e.target.closest("a[data-pv-link], a[data-pv-anchor]"); if (!a) return;
+    e.preventDefault();
+    if (a.dataset.pvAnchor != null) { const t = body.querySelector(`[data-anchor="${CSS.escape(a.dataset.pvAnchor.toLowerCase())}"]`); t?.scrollIntoView({ block: "start" }); return; }
+    ctx.openPath?.(resolveNear(ctx.path, a.dataset.pvLink));
+  });
+
+  const stateHtml = (ico, title, text, actions = "") => `<div class="pv-state">${icon(ico, 26)}<b>${esc(title)}</b>${text ? `<span>${text}</span>` : ""}${actions ? `<div class="pv-actions">${actions}</div>` : ""}</div>`;
+  const appButtons = () => `<button class="btn sm" data-open-app>${icon("external", 13)}Open in its app</button><a class="btn sm ghost" href="${esc(rawUrl(ctx, "&download=1"))}">${icon("download", 13)}Download</a>`;
+  const wireAppButtons = () => body.querySelectorAll("[data-open-app]").forEach((b) => (b.onclick = () => api("/api/artifact/open", { path: ctx.path }).catch((error) => ctx.onError?.(error.message))));
+  const showError = (error) => {
+    if (!alive) return;
+    st.failed = true;
+    if (error?.binary) { st.meta = fmtBytes(error.size); paintTools(); body.innerHTML = stateHtml("file", "Orbit can't show this kind of file", "It isn't text, and Orbit has no viewer for it yet.", appButtons()); wireAppButtons(); return; }
+    const lo = error?.code === "no-libreoffice" || /LibreOffice/.test(error?.message ?? "");
+    body.innerHTML = stateHtml("alert", "Can't show this file", esc(error?.message ?? String(error)), `${lo ? '<a class="btn sm" href="https://www.libreoffice.org/download/" target="_blank" rel="noopener">Get LibreOffice</a>' : ""}${appButtons()}`);
+    wireAppButtons();
+  };
+  const setText = (r, extra = []) => {
+    st.text = r.text;
+    const lines = r.text ? r.text.replace(/\n$/, "").split("\n").length : 0;
+    st.meta = [...extra, r.text ? `${lines.toLocaleString()} ${lines === 1 ? "line" : "lines"}` : null, r.encoding && r.encoding !== "utf-8" ? r.encoding.toUpperCase() : null, r.eol === "CRLF" ? "CRLF" : null, fmtBytes(r.size),
+      r.truncated ? `showing the ${r.tail ? "last" : "first"} ${fmtBytes(r.text.length)}` : null].filter(Boolean).join(" · ");
+  };
+  const textPart = async (opts) => { const r = await fetchText(ctx, opts); if (opts?.tail) r.tail = true; return r; };
+  const scrollKey = `${ctx.path}|${st.view}`;
+
+  // ----- drawing each kind -----
+  async function draw() {
+    const keep = body.querySelector(".pv-scroll, .pv-img, .pv-table-wrap");
+    const ratio = keep && keep.scrollHeight > keep.clientHeight ? keep.scrollTop / (keep.scrollHeight - keep.clientHeight) : 0;
+    closeFind(); st.text = null; st.failed = false;
+    try {
+      await drawKind();
+      if (!alive) return;
+      paintTools(); applyZoom(); applyWidth(); body.dataset.bg = st.bg;
+      const sc = body.querySelector(".pv-scroll, .pv-table-wrap");
+      if (sc && ratio && box.dataset.lastScroll === scrollKey) sc.scrollTop = ratio * (sc.scrollHeight - sc.clientHeight);
+      if (sc && k.kind === "log" && !ratio) sc.scrollTop = sc.scrollHeight;
+      box.dataset.lastScroll = scrollKey;
+      if (findInput.value && !findbar.classList.contains("hidden")) runFind();
+    } catch (error) { showError(error); paintTools(); }
+  }
+  const scroll = (html, cls = "") => `<div class="pv-scroll ${cls}"><div class="pv-zoomable">${html}</div></div>`;
+  const withNote = (note, inner) => `<div class="pv-col">${note}<div class="pv-colbody">${inner}</div></div>`;
+
+  async function drawKind() {
+    if (ctx.size === 0 && !["page"].includes(k.kind)) { body.innerHTML = stateHtml("file", "This file is empty", ""); return; }
+    if (st.view === "source") {
+      const r = await textPart();
+      setText(r); body.innerHTML = scroll(await codeHtml(r.text, SOURCE_LANG[k.kind] ?? null, { wrap: st.wrap, lines: prefs.lines }));
+      return;
+    }
+    switch (k.kind) {
+      case "page": {
+        const { url } = await api(`/api/artifact/page?${q(ctx)}`);
+        body.innerHTML = `<div class="pv-page" data-width="${st.width}"><iframe src="${esc(url)}" title="${esc(ctx.name)}" allow="fullscreen; clipboard-write; autoplay"></iframe></div>`;
+        return;
+      }
+      case "pdf": case "office":
+        if (k.kind === "office") { const r = await fetch(rawUrl(ctx), { method: "HEAD" }); if (!r.ok) { const g = await fetch(rawUrl(ctx)); throw Object.assign(new Error((await g.json().catch(() => ({}))).error || `The server answered ${g.status}.`), {}); } }
+        body.innerHTML = `<iframe class="pv-full" src="${esc(rawUrl(ctx))}" title="${esc(ctx.name)}"></iframe>`;
+        return;
+      case "image": case "imageConvert": case "svg": {
+        const src = rawUrl(ctx);
+        await new Promise((resolve, reject) => {
+          const img = new Image(); img.decoding = "async"; img.alt = ctx.name; img.className = "fit"; img.draggable = false;
+          img.onload = () => resolve(img);
+          img.onerror = async () => { const r = await fetch(src).catch(() => null); reject(new Error(r && !r.ok ? (await r.json().catch(() => ({}))).error || `The server answered ${r.status}.` : k.kind === "image" ? "This picture is damaged or in a form this computer can't read." : "This picture couldn't be read.")); };
+          img.src = src;
+          img.decode?.().catch(() => {});
+          body.innerHTML = '<div class="pv-img"></div>';
+          body.firstChild.append(img);
+        });
+        const img = body.querySelector(".pv-img img");
+        st.meta = [img.naturalWidth && `${img.naturalWidth} × ${img.naturalHeight}`, fmtBytes(ctx.size)].filter(Boolean).join(" · ");
+        return;
+      }
+      case "video": case "audio": {
+        const tag = k.kind;
+        body.innerHTML = tag === "video" ? `<div class="pv-media"><video controls preload="metadata" playsinline src="${esc(rawUrl(ctx))}"></video></div>`
+          : `<div class="pv-media audio"><div class="pv-audio">${icon("music", 28)}<b class="ellipsis">${esc(ctx.name)}</b><audio controls preload="metadata" src="${esc(rawUrl(ctx))}"></audio></div></div>`;
+        const el = body.querySelector(tag);
+        el.addEventListener("loadedmetadata", () => { const d = el.duration; st.meta = [Number.isFinite(d) ? `${Math.floor(d / 60)}:${String(Math.round(d % 60)).padStart(2, "0")}` : null, tag === "video" && el.videoWidth ? `${el.videoWidth} × ${el.videoHeight}` : null, fmtBytes(ctx.size)].filter(Boolean).join(" · "); paintTools();
+          if (tag === "video" && el.videoWidth === 0 && el.duration > 0) el.insertAdjacentHTML("afterend", '<div class="pv-note">Only the sound of this video can play here. Its picture uses a format (often HEVC or ProRes) this computer can\'t decode inside Orbit.</div>'); });
+        el.addEventListener("error", () => { st.failed = true; paintTools(); body.innerHTML = stateHtml(tag === "video" ? "play" : "music", `This ${tag} can't play inside Orbit`, "Its format isn't one Orbit's player understands (for example AVI, WMV or some MKV files). Your usual player can open it.", appButtons()); wireAppButtons(); });
+        st.meta = fmtBytes(ctx.size);
+        return;
+      }
+      case "doc": {
+        if (prefs.office === "libreoffice") { body.innerHTML = `<iframe class="pv-full" src="${esc(rawUrl(ctx, "&render=pdf"))}" title="${esc(ctx.name)}"></iframe>`; return; }
+        const [buf] = await Promise.all([fetchBytes(ctx), libs.docx()]);
+        body.innerHTML = scroll('<div class="pv-docx"><div class="pv-docx-style"></div><div class="pv-docx-body"></div></div>', "paper");
+        await window.docx.renderAsync(buf, body.querySelector(".pv-docx-body"), body.querySelector(".pv-docx-style"), { className: "docx", inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true, experimental: true, renderComments: false, renderChanges: false, useBase64URL: true });
+        st.text = body.querySelector(".pv-docx-body")?.innerText ?? null;
+        const pages = body.querySelectorAll("section.docx").length;
+        st.meta = [pages && `${pages} ${pages === 1 ? "page" : "pages"}`, fmtBytes(ctx.size)].filter(Boolean).join(" · ");
+        return;
+      }
+      case "sheet": {
+        if (prefs.office === "libreoffice") { body.innerHTML = `<iframe class="pv-full" src="${esc(rawUrl(ctx, "&render=pdf"))}" title="${esc(ctx.name)}"></iframe>`; return; }
+        const sheets = await readXlsx(await fetchBytes(ctx));
+        if (!sheets.length) { body.innerHTML = stateHtml("table", "This workbook has no sheets", ""); return; }
+        st.meta = `${sheets.length} ${sheets.length === 1 ? "sheet" : "sheets"} · ${fmtBytes(ctx.size)}`;
+        body.innerHTML = '<div class="pv-zoomable pv-fill"></div>';
+        mountTable(body.firstChild, sheets, { prefs, letters: true });
+        return;
+      }
+      case "slides": {
+        if (prefs.office === "libreoffice") { body.innerHTML = `<iframe class="pv-full" src="${esc(rawUrl(ctx, "&render=pdf"))}" title="${esc(ctx.name)}"></iframe>`; return; }
+        const [buf] = await Promise.all([fetchBytes(ctx), libs.pptx()]);
+        const viewer = new window.PptxViewJS.PPTXViewer({ slideSizeMode: "fit", backgroundColor: "#ffffff" });
+        await viewer.loadFile(new Uint8Array(buf));
+        const count = viewer.getSlideCount();
+        const dim = viewer.getSlideDimensions?.() ?? {}; const ratio = dim.cx > 0 && dim.cy > 0 ? dim.cy / dim.cx : 9 / 16;
+        st.meta = `${count} ${count === 1 ? "slide" : "slides"} · ${fmtBytes(ctx.size)}`;
+        body.innerHTML = scroll(`<div class="pv-slides">${Array.from({ length: count }, (_, i) => `<figure class="pv-slide" data-i="${i}"><canvas style="aspect-ratio:${(1 / ratio).toFixed(4)}"></canvas><figcaption>${i + 1}</figcaption></figure>`).join("")}</div>`, "paper");
+        // Slides are drawn one at a time as they scroll into view, so a long deck opens at once.
+        let chain = Promise.resolve();
+        const drawSlide = (fig) => { if (fig.dataset.drawn) return; fig.dataset.drawn = "1"; chain = chain.then(async () => {
+          if (!alive) return;
+          const canvas = fig.querySelector("canvas"); const w = Math.min(1600, Math.round(fig.clientWidth * (window.devicePixelRatio || 1)));
+          canvas.width = w; canvas.height = Math.round(w * ratio);
+          try { await viewer.renderSlide(Number(fig.dataset.i), canvas, { quality: "high" }); } catch { fig.classList.add("bad"); }
+        }); };
+        const io = new IntersectionObserver((entries) => entries.forEach((e) => e.isIntersecting && drawSlide(e.target)), { root: body.querySelector(".pv-scroll"), rootMargin: "400px" });
+        body.querySelectorAll(".pv-slide").forEach((f) => io.observe(f));
+        cleanups.push(() => { io.disconnect(); try { viewer.destroy(); } catch { /* already gone */ } });
+        return;
+      }
+      case "markdown": {
+        const r = await textPart(); setText(r);
+        const { base } = await api(`/api/artifact/page?${q(ctx)}`);
+        const { meta, body: text } = splitFrontMatter(r.text);
+        const front = meta?.length ? `<table class="pv-front">${meta.map(([a, b]) => `<tr><th>${esc(a)}</th><td>${esc(b)}</td></tr>`).join("")}</table>` : "";
+        body.innerHTML = scroll(`<article class="md pv-md">${front}${md(text, { base })}</article>`);
+        return;
+      }
+      case "notebook": {
+        const r = await textPart({ max: 16 * 1024 * 1024 }); setText(r); st.meta = fmtBytes(r.size);
+        if (r.truncated) throw new Error("This notebook is larger than 16 MB, too large to show here.");
+        const parsed = parseJson(r.text);
+        if (parsed.error) throw new Error(`This notebook file is damaged: ${parsed.error}`);
+        const { base } = await api(`/api/artifact/page?${q(ctx)}`);
+        body.innerHTML = scroll(await notebookHtml(parsed.value, base));
+        return;
+      }
+      case "json": case "jsonl": {
+        const r = await textPart({ max: 8 * 1024 * 1024 }); setText(r);
+        if (k.kind === "jsonl" || (r.truncated && k.kind === "json")) {
+          const items = parseJsonl(r.text);
+          const objs = items.filter((x) => x.value && typeof x.value === "object" && !Array.isArray(x.value));
+          if (objs.length >= 2 && objs.length === items.length) {
+            const keys = [...new Set(objs.slice(0, 200).flatMap((x) => Object.keys(x.value)))].slice(0, 60);
+            const cell = (v) => (v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+            body.innerHTML = '<div class="pv-zoomable pv-fill"></div>';
+            mountTable(body.firstChild, [{ name: "Rows", rows: [keys, ...objs.map((x) => keys.map((key) => cell(x.value[key])))], header: true, truncated: r.truncated }], { prefs });
+            return;
+          }
+          body.innerHTML = scroll(`<div class="pv-json">${items.map((x) => (x.error ? `<div class="jl jerr">Line ${x.line}: ${esc(x.error)}</div>` : jsonNode(x.line, x.value, 1, ""))).join("")}</div>`);
+          return;
+        }
+        const parsed = parseJson(r.text);
+        if (parsed.error) { body.innerHTML = withNote(`<div class="pv-note err">${icon("alert", 13)}This isn't valid JSON${parsed.line ? ` (line ${parsed.line})` : ""}: ${esc(parsed.error)}</div>`, scroll(await codeHtml(r.text, "json", { wrap: st.wrap, lines: prefs.lines }))); return; }
+        const tree = scroll(`<div class="pv-json">${jsonNode(null, parsed.value, 0, "")}</div>`);
+        body.innerHTML = parsed.loose ? withNote(`<div class="pv-note">${icon("info", 13)}This file has comments or trailing commas, so it's JSON with comments (JSONC), not strict JSON.</div>`, tree) : tree;
+        return;
+      }
+      case "csv": {
+        const r = await textPart({ max: 16 * 1024 * 1024 }); setText(r);
+        const delim = sniffDelimiter(r.text, k.ext);
+        const { rows, truncated } = parseCsv(r.text, delim, 200_000);
+        const name = { ",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe" }[delim];
+        body.innerHTML = '<div class="pv-zoomable pv-fill"></div>';
+        mountTable(body.firstChild, [{ name: ctx.name, rows, truncated: truncated || r.truncated }], { prefs, note: `${name}-separated` });
+        return;
+      }
+      case "log": {
+        const r = await textPart({ tail: true }); setText(r);
+        body.innerHTML = scroll(hasAnsi(r.text)
+          ? `<div class="pv-code lined ${st.wrap ? "wrap" : ""}" style="--gutter:${String(r.text.split("\n").length).length + 1}ch">${ansiToHtml(r.text).split("\n").map((l) => `<div class="ln">${l || " "}</div>`).join("")}</div>`
+          : await codeHtml(r.text, "plaintext", { wrap: st.wrap, lines: prefs.lines, lineClass: logLevel }));
+        return;
+      }
+      case "diff": {
+        const r = await textPart(); setText(r);
+        body.innerHTML = scroll(`<div class="pv-diff">${diffHtml(r.text, { maxLines: 40000 })}</div>`);
+        return;
+      }
+      case "font": {
+        const family = `pvfont-${Math.random().toString(36).slice(2)}`;
+        const face = new FontFace(family, `url("${rawUrl(ctx)}")`);
+        await face.load().catch(() => { throw new Error("This font file is damaged or in a form this computer can't read."); });
+        document.fonts.add(face); cleanups.push(() => document.fonts.delete(face));
+        const sample = "The quick brown fox jumps over the lazy dog";
+        body.innerHTML = scroll(`<div class="pv-font" style="font-family:'${family}'">
+          ${[48, 32, 22, 16, 12].map((s) => `<div style="font-size:${s}px"><span class="muted">${s}</span>${esc(sample)}</div>`).join("")}
+          <div class="pv-glyphs" style="font-size:24px">ABCDEFGHIJKLMNOPQRSTUVWXYZ<br>abcdefghijklmnopqrstuvwxyz<br>0123456789 !?&amp;@#%()[]{}<br>ÀÉÎÕÜ ß æ ø ñ ç € £ ¥ “ ” ‘ ’ – —</div></div>`);
+        st.meta = fmtBytes(ctx.size);
+        return;
+      }
+      case "archive": {
+        const r = await api(`/api/artifact/list?${q(ctx)}`);
+        const files = r.entries.filter((e) => !e.dir);
+        const total = files.reduce((n, e) => n + (e.size || 0), 0);
+        st.meta = `${r.total.toLocaleString()} items · ${fmtBytes(total)} unpacked · ${fmtBytes(ctx.size)}`;
+        const rows = r.entries.map((e) => { const depth = e.name.replace(/\/$/, "").split("/").length - 1; const leaf = e.name.replace(/\/$/, "").split("/").pop();
+          return `<tr><td style="padding-left:${8 + depth * 14}px"><span class="nm">${icon(e.dir ? "folder" : kindOf(leaf).icon, 13)}${esc(leaf)}${e.encrypted ? icon("lock", 11) : ""}</span></td><td class="num">${e.dir ? "" : fmtBytes(e.size)}</td><td class="muted">${e.mtime ? new Date(e.mtime).toLocaleDateString() : ""}</td></tr>`; }).join("");
+        body.innerHTML = scroll(`<table class="pv-table pv-archive"><thead><tr><th>Name</th><th class="num">Size</th><th>Modified</th></tr></thead><tbody>${rows}</tbody></table>`); if (r.truncated) body.innerHTML = withNote(`<div class="pv-note">Showing the first ${r.entries.length.toLocaleString()} items.</div>`, body.innerHTML);
+        return;
+      }
+      default: { // code, text, unknown
+        const r = await textPart(); setText(r, k.kind === "code" && k.lang && k.lang !== "plaintext" ? [k.lang === "javascript" ? "JavaScript" : k.lang === "typescript" ? "TypeScript" : k.lang[0].toUpperCase() + k.lang.slice(1)] : []);
+        body.innerHTML = scroll(await codeHtml(r.text, k.kind === "code" ? k.lang : "plaintext", { wrap: st.wrap, lines: prefs.lines }));
+      }
+    }
+  }
+  const cleanups = [];
+  if (k.kind === "markdown" || k.kind === "notebook") {
+    const again = () => { if (alive && st.view === "rendered") draw(); };
+    addEventListener("orbit:rich", again); cleanups.push(() => removeEventListener("orbit:rich", again));
+  }
+  paintTools();
+  draw();
+  return {
+    destroy() { alive = false; closeFind(); for (const c of cleanups.splice(0)) try { c(); } catch { /* gone */ } },
+    redraw: () => draw(),
+    openFind,
+  };
+}
+
+export { PREF_DEFAULTS, viewerPrefs, setViewerPref, rawUrl, resolveNear, mountViewer };
