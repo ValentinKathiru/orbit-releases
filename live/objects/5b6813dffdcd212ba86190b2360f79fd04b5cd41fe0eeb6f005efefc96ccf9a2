@@ -1,0 +1,153 @@
+// Popovers and pickers: model, thinking level, project.
+import { $, $$, esc, keys, store } from "./util.js";
+import { S, home, kindIcon, modelCatalog, providerLabel } from "./state.js";
+import { fmtCtx } from "./model-names.js";
+import { addProjectDialog } from "./overlays.js";
+
+// ================= popovers and pickers =================
+function popover(anchor, { search = false, placeholder = "Search…", render, onPick, width }) {
+  closePopover();
+  const el = document.createElement("div");
+  el.className = "popover";
+  if (width) el.style.width = width + "px";
+  el.innerHTML = `${search ? `<input placeholder="${esc(placeholder)}">` : ""}<div class="opts"></div>`;
+  document.body.append(el);
+  const rect = anchor.getBoundingClientRect();
+  const w = el.offsetWidth;
+  el.style.left = Math.max(8, Math.min(rect.left, innerWidth - w - 8)) + "px";
+  const below = innerHeight - rect.bottom;
+  if (below < 300 && rect.top > below) el.style.bottom = innerHeight - rect.top + 6 + "px"; else el.style.top = rect.bottom + 6 + "px";
+  const opts = $(".opts", el);
+  const input = $("input", el);
+  let index = 0;
+  const paint = () => {
+    opts.innerHTML = render(input ? input.value.trim().toLowerCase() : "");
+    const items = $$(".op", opts);
+    index = Math.min(index, items.length - 1);
+    items.forEach((it, i) => it.classList.toggle("on", i === index));
+  };
+  paint();
+  // Place it again now that the options are drawn, so it never runs off the right or bottom edge.
+  const fit = () => {
+    const w2 = el.offsetWidth;
+    el.style.left = Math.max(8, Math.min(rect.left, innerWidth - w2 - 8)) + "px";
+    el.style.maxWidth = `${innerWidth - 16}px`;
+    const r2 = el.getBoundingClientRect();
+    if (r2.bottom > innerHeight - 8) el.style.maxHeight = `${Math.max(160, innerHeight - r2.top - 8)}px`;
+  };
+  fit();
+  opts.addEventListener("click", (e) => { const op = e.target.closest(".op"); if (op) { closePopover(); onPick(op.dataset.value); } });
+  if (input) {
+    input.focus();
+    input.addEventListener("input", () => { index = 0; paint(); });
+    input.addEventListener("keydown", (e) => {
+      const items = $$(".op", opts);
+      if (e.key === "ArrowDown") { index = Math.min(items.length - 1, index + 1); items.forEach((it, i) => it.classList.toggle("on", i === index)); items[index]?.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+      if (e.key === "ArrowUp") { index = Math.max(0, index - 1); items.forEach((it, i) => it.classList.toggle("on", i === index)); items[index]?.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+      if (e.key === "Enter") { const op = items[index]; if (op) { closePopover(); onPick(op.dataset.value); } e.preventDefault(); }
+      if (e.key === "Escape") closePopover();
+    });
+  }
+  setTimeout(() => document.addEventListener("mousedown", outside), 0);
+  function outside(e) { if (!el.contains(e.target)) closePopover(); }
+  // Menus without a search box still close with Escape and can be driven with the arrow keys.
+  function keys(e) {
+    if (input && document.activeElement === input) return;
+    const items = $$(".op", opts);
+    if (e.key === "Escape") { closePopover(); e.preventDefault(); e.stopPropagation(); return; }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { index = Math.max(0, Math.min(items.length - 1, index + (e.key === "ArrowDown" ? 1 : -1))); items.forEach((it, i) => it.classList.toggle("on", i === index)); e.preventDefault(); }
+    if (e.key === "Enter" && items[index]) { e.preventDefault(); closePopover(); onPick(items[index].dataset.value); }
+  }
+  document.addEventListener("keydown", keys, true);
+  el._cleanup = () => { document.removeEventListener("mousedown", outside); document.removeEventListener("keydown", keys, true); };
+  S.popover = el;
+}
+function closePopover() { if (S.popover) { S.popover._cleanup(); S.popover.remove(); S.popover = null; } }
+
+// One model picker for Chat and Code: models on this Mac first, then your connected accounts. Only the newest
+// version of each Claude model is listed; older ones are one click away.
+function pickAnyModel(anchor, { scope, current, onPick, showOlder = false }) {
+  const all = modelCatalog(scope);
+  popover(anchor, {
+    width: 400, search: all.length > 8, placeholder: "Search models…",
+    render: (q) => {
+      if (!all.length) return '<div class="empty">No models yet.<br><a class="btn sm accent" href="#/settings/models" style="margin-top:8px">Add a model</a></div>';
+      const match = (m) => !q || `${m.name} ${m.raw}`.toLowerCase().includes(q);
+      const row = (m) => `<div class="op model-op" data-value="${esc(m.value)}"><span class="check">${current === m.value ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">${esc(m.name)}</span><span class="mo-note">${esc(m.note)}</span></span>${m.ctx ? `<span class="d" title="How much it can keep in mind at once">${fmtCtx(m.ctx)}</span>` : ""}${m.loaded ? '<span class="d">ready</span>' : ""}</div>`;
+      const local = all.filter((m) => m.group === "local" && match(m));
+      const cloud = all.filter((m) => m.group !== "local" && match(m));
+      const shown = cloud.filter((m) => q || showOlder || !m.older || m.value === current);
+      const hidden = cloud.length - shown.length;
+      const groups = [...new Set(shown.map((m) => m.group))];
+      const label = (g) => providerLabel(g);
+      return `${local.length ? `<div class="og">On this Mac · private, free</div>${local.map(row).join("")}` : ""}
+        ${groups.map((g) => `<div class="og">${esc(label(g))}</div>${shown.filter((m) => m.group === g).map(row).join("")}`).join("")}
+        ${hidden ? `<div class="op more-op" data-value="__older"><span class="check"></span><span class="faint">Show ${hidden} older model${hidden === 1 ? "" : "s"}</span></div>` : ""}
+        ${!local.length && !shown.length ? '<div class="empty">No matching models.</div>' : ""}
+        <div class="op more-op" data-value="__add"><span class="check">+</span><span class="faint">Add more models</span></div>`;
+    },
+    onPick: (value) => {
+      if (value === "__add") { location.hash = "#/settings/models"; return; }
+      if (value === "__older") { setTimeout(() => pickAnyModel(anchor, { scope, current, onPick, showOlder: true }), 0); return; }
+      if (scope === "code") store.set("recentModels", [value, ...store.get("recentModels", []).filter((k) => k !== value)].slice(0, 5));
+      onPick(value);
+    },
+  });
+}
+function pickLocalModel(anchor, current, onPick) { pickAnyModel(anchor, { scope: "chat", current: current || S.localDefault, onPick }); }
+function pickModel(anchor, current, onPick) {
+  const fallback = S.defaultModel ? `${S.defaultModel.provider}/${S.defaultModel.model}` : null;
+  pickAnyModel(anchor, { scope: "code", current: current || fallback, onPick: (value) => onPick(value === fallback && !current ? null : value) });
+}
+// Thinking, in the same words everywhere. Values are what the engines take: null is the model's own default.
+const THINKING_CHOICES = [["", "Auto", "The model decides how much to think"], ["off", "Off", "Answers right away. Fastest"], ["low", "Light", "A little thinking for everyday work"], ["medium", "Balanced", "Some thinking. A good middle"], ["high", "Deep", "More thinking for hard problems"], ["xhigh", "Max", "Thinks the longest. Slowest"]];
+const thinkingLabel = (value, { local = false } = {}) => (local ? (value === "off" ? "Off" : "On") : (THINKING_CHOICES.find(([v]) => v === (value === "default" ? "" : value || ""))?.[1] ?? (value === "minimal" ? "Light" : value === "max" ? "Max" : value)));
+function pickThinking(anchor, current, onPick, { local = false } = {}) {
+  // Local models only support thinking on or off (effort levels are ignored), so offer just that.
+  const choices = local ? [["", "On", "Thinks first. Better for hard or multi-step work"], ["off", "Off", "Answers right away. Faster for quick questions"]] : THINKING_CHOICES;
+  const chosen = local ? (current === "off" ? "off" : "") : current === "default" ? "" : (THINKING_CHOICES.some(([v]) => v === (current || "")) ? current || "" : current);
+  popover(anchor, { width: 300, render: () => `<div class="og">Thinking</div>${choices.map(([v, label, d]) => `<div class="op model-op" data-value="${v}"><span class="check">${chosen === v ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">${label}</span><span class="mo-note">${d}</span></span></div>`).join("")}`, onPick: (v) => onPick(v || null) });
+}
+// How much of the chat a cloud model keeps in mind. Smaller sizes summarize older messages sooner, which is
+// faster and uses less of your plan. null = all the model can hold.
+function pickContext(anchor, { current, max, onPick }) {
+  const sizes = [[null, `Everything it can (${fmtCtx(max) || "full"})`, "Best memory for long chats"]];
+  for (const n of [500000, 200000, 100000, 50000]) if (!max || n < max) sizes.push([n, fmtCtx(n), n >= 200000 ? "Plenty for most chats" : "Faster. Older messages get summarized sooner"]);
+  popover(anchor, { width: 320, render: () => `<div class="og">How much it keeps in mind</div>${sizes.map(([v, label, d]) => `<div class="op model-op" data-value="${v ?? ""}"><span class="check">${(current ?? null) === v ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">${label}</span><span class="mo-note">${d}</span></span></div>`).join("")}`, onPick: (v) => onPick(v ? Number(v) : null) });
+}
+// When Orbit asks before acting. The modes are chosen for this chat, for its project, or as the default (Settings).
+const PERMISSION_CHOICES = [
+  ["manual", "Ask each time", "Asks before it runs code, changes files or uses a tool that changes things. Reading and searching never ask."],
+  ["auto", "Auto", "Orbit checks each action and asks only when it is risky: deleting or moving files, using the network from code, running other programs, passwords, or anything outside this folder."],
+  ["bypass", "Never ask", "Runs everything without asking. Use it only for work you trust."],
+];
+const permissionLabel = (mode) => PERMISSION_CHOICES.find(([v]) => v === mode)?.[1] ?? "Auto";
+const permissionSource = (source, project) => source === "chat" ? "set for this chat" : source === "project" ? `from ${project ? "this project" : "this folder"}` : "the default (Settings)";
+function pickPermission(anchor, { mode = "auto", source = "default", project = null, code = false, onPick }) {
+  const where = code ? "folder" : "project";
+  popover(anchor, { width: 360, render: () => `<div class="og">When Orbit asks · ${esc(permissionSource(source, project))}</div>
+    ${PERMISSION_CHOICES.map(([v, label, d]) => `<div class="op model-op" data-value="mode:${v}"><span class="check">${mode === v ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">${label}</span><span class="mo-note">${d}</span></span></div>`).join("")}
+    ${project || code ? `<div class="op more-op" data-value="project"><span class="check"></span><span class="faint">Use “${esc(permissionLabel(mode))}” for every ${code ? "thread in this folder" : "chat in this project"}</span></div>` : ""}
+    ${source === "chat" ? `<div class="op more-op" data-value="clear"><span class="check"></span><span class="faint">Follow the ${where} or default again</span></div>` : ""}
+    <div class="op more-op" data-value="settings"><span class="check"></span><span class="faint">Change the default in Settings</span></div>`,
+    onPick: (v) => {
+      if (v === "settings") { location.hash = "#/settings/permissions"; return; }
+      if (v === "project") onPick({ scope: "project", mode });
+      else if (v === "clear") onPick({ scope: "chat", mode: null });
+      else onPick({ scope: "chat", mode: v.slice(5) });
+    } });
+}
+function pickProject(anchor, current, onPick) {
+  popover(anchor, {
+    search: true, placeholder: "Find a project…", width: 340,
+    render: (q) => {
+      const list = S.data.projects.filter((p) => !p.hidden && p.path !== S.general && (!q || (p.name + p.path).toLowerCase().includes(q)));
+      return `<div class="op" data-value="__general"><span class="check">${!current ? "✓" : ""}</span>No folder<span class="d">just talk</span></div>
+        ${list.map((p) => `<div class="op" data-value="${esc(p.path)}"><span class="check">${current === p.path ? "✓" : ""}</span>${kindIcon(p)} <span class="ellipsis">${esc(p.name)}</span><span class="d ellipsis" style="max-width:150px">${esc(home(p.path))}</span></div>`).join("")}
+        <div class="op" data-value="__add"><span class="check">＋</span>Add a folder…</div>`;
+    },
+    onPick: (v) => { if (v === "__add") addProjectDialog((path) => onPick(path)); else onPick(v === "__general" ? null : v); },
+  });
+}
+
+export { PERMISSION_CHOICES, permissionLabel, pickAnyModel, pickContext, pickLocalModel, pickModel, pickPermission, pickProject, pickThinking, popover, thinkingLabel };

@@ -1,0 +1,66 @@
+// Model names and the model list, shared by Orbit's window (state.js) and by the phone's view of a computer
+// (link/remote-view.mjs), so a model has the same name and place everywhere. No DOM, no state: pure functions.
+// People-friendly names for the local models (file names like "rvn-q4_k_m-mtp.gguf" mean nothing to a reader).
+const FRIENDLY_MODELS = [
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*mtp/i, "Qwen 27B Uncensored"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*multilingual/i, "Qwen 27B Uncensored (no speed-up)"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor)/i, "Qwen 27B Uncensored (older copy)"],
+  [/qwen\/qwen3\.8-27b|^qwen3\.8-27b$/i, "Qwen 27B (standard)"],
+];
+// "claude-opus-4-5-20251101" -> { family: "opus", name: "Claude Opus 4.5", version: [4, 5] }. Not a Claude id -> null.
+function claudeInfo(id) {
+  const last = String(id || "").split(/[/:]/).pop();
+  let m = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[-.](\d))?(?:-\d{8})?$/i.exec(last), family, major, minor;
+  if (m) [family, major, minor] = [m[1], m[2], m[3]];
+  else if ((m = /^claude-(\d+)-(\d)-(fable|opus|sonnet|haiku)(?:-\d{8})?$/i.exec(last))) [family, major, minor] = [m[3], m[1], m[2]];
+  else return null;
+  family = family.toLowerCase(); major = Number(major); minor = minor === undefined ? 0 : Number(minor);
+  return { family, version: [major, minor], name: `Claude ${family[0].toUpperCase()}${family.slice(1)} ${minor ? `${major}.${minor}` : major}` };
+}
+const CLAUDE_NOTES = { fable: "Most capable, for the hardest work", opus: "Top quality for long, complex tasks", sonnet: "Balanced speed and quality", haiku: "Fastest, and lightest on your limits" };
+// Readable name for a local model file: "qwen3.5-9b-gguf/Qwen3.5-9B-Q4_K_M.gguf" -> "Qwen 3.5 9B".
+function localName(id) {
+  const file = String(id || "").split("/").pop().replace(/\.gguf$/i, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "");
+  const m = /^([a-z]+)[-_ ]?(\d+(?:\.\d+)?)[-_ ](\d+(?:\.\d+)?)b\b(.*)$/i.exec(file);
+  if (!m) return file;
+  const brand = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+  const rest = m[4].replace(/[-_]+/g, " ").trim();
+  return `${brand} ${m[2]} ${m[3]}B${rest ? ` ${rest.replace(/\b\w/g, (c) => c.toUpperCase())}` : ""}`;
+}
+const modelShort = (id) => {
+  const s = String(id || "");
+  const claude = claudeInfo(s);
+  if (claude) return claude.name;
+  for (const [re, name] of FRIENDLY_MODELS) if (re.test(s)) return name;
+  if (/\.gguf$/i.test(s) || /^lmstudio\//.test(s) || /gguf/i.test(s)) return localName(s.replace(/^lmstudio\//, ""));
+  return s.split(/[/:]/).pop();
+};
+// A Chat model written "<provider>:<id>" runs in the cloud through one of your accounts; anything else runs on this Mac.
+const isCloudModel = (id) => /^[a-z0-9_-]+:/i.test(String(id || "")) && !/^lmstudio:/i.test(String(id || ""));
+
+// Every model Orbit can use, for one picker in Chat and Code. scope "chat" values are what the Chat engine takes
+// (local id, or "<provider>:<id>"); scope "code" values are what the coding agent takes ("<provider>/<id>").
+// Only the newest version of each Claude family is listed up front; the rest are "older".
+// Context sizes arrive as numbers (Chat) or text like "200K" / "1M" (the coding agent's list).
+function parseCtx(value) {
+  if (typeof value === "number") return value || null;
+  const m = /^([\d.]+)\s*([KM])?$/i.exec(String(value ?? "").trim());
+  return m ? Math.round(Number(m[1]) * (m[2]?.toUpperCase() === "M" ? 1e6 : m[2] ? 1e3 : 1)) : null;
+}
+const fmtCtx = (n) => (!n ? "" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1e3)}K`);
+function buildCatalog({ models = [], scope = "chat", label = (slug) => slug, here = "this Mac" }) {
+  const local = models.filter((m) => m.engine === "local").map((m) => ({ value: scope === "chat" ? m.id : `lmstudio/${m.id}`, name: modelShort(m.id), note: `Runs on ${here}. Private and free.`, group: "local", raw: m.id, loaded: m.loaded, ctx: parseCtx(m.contextWindow ?? m.context) }));
+  const cloudRaw = models.filter((m) => m.engine === "pi" && m.provider !== "lmstudio");
+  const newest = {};
+  for (const m of cloudRaw) { const c = claudeInfo(m.id); if (!c) continue; const best = newest[c.family]; if (!best || c.version[0] > best[0] || (c.version[0] === best[0] && c.version[1] > best[1])) newest[c.family] = c.version; }
+  const order = ["fable", "opus", "sonnet", "haiku"];
+  const cloud = cloudRaw.map((m) => {
+    const c = claudeInfo(m.id);
+    const current = c ? newest[c.family]?.join(".") === c.version.join(".") : true;
+    return { value: scope === "chat" ? `${m.provider}:${m.id}` : `${m.provider}/${m.id}`, name: modelShort(m.id), note: c ? CLAUDE_NOTES[c.family] : label(m.provider), group: m.provider, raw: m.id, older: !current, ctx: parseCtx(m.contextWindow ?? m.context),
+      rank: c ? order.indexOf(c.family) * 1000 - c.version[0] * 10 - c.version[1] : 9999, pos: cloudRaw.indexOf(m) };
+  }).sort((a, b) => a.rank - b.rank || a.pos - b.pos);
+  return [...local, ...cloud];
+}
+
+export { FRIENDLY_MODELS, claudeInfo, CLAUDE_NOTES, localName, modelShort, isCloudModel, parseCtx, fmtCtx, buildCatalog };
