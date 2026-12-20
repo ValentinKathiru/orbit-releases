@@ -1,0 +1,355 @@
+// Another computer's models, used from this one (docs/link.md, "Another computer's GPU").
+//
+// A model on one of the person's linked computers (the 27B on a desktop's RTX 4090, say) shows up in every other
+// computer's model picker as "<model> on <computer>", and runs there: this computer keeps the chat, the tools and the
+// files, and only the model request travels. The request goes to the computer with the GPU through the Link relay,
+// sealed with the account's sync key like every other Link message (the relay sees ciphertext only); that computer runs
+// it on its own engine and streams the reply back, token batches as they come. Tool calls are part of the reply, so
+// they work exactly as with a model on this computer, and the GPU computer's KV cache stays warm for the chat.
+//
+// Recovery is split where the knowledge is. The computer with the GPU recovers its own engine (runs out of memory ->
+// smaller, a crash -> restart; llama-engine.mjs) and says what happened; this computer retries once without a word
+// (local-sessions.mjs, #callModel). A computer that is off or asleep is said plainly, with buttons to try again or
+// pick another model. Nothing waits forever: a request that hears nothing for STALL_MS is given up and retried.
+//
+// Messages (all addressed to one computer, `live` once the relay supports it, so nothing piles up in the mailbox):
+//   gpu.list                     what models do you share? -> gpu.models { models, off }
+//   gpu.req { rid, i, n, part, owner, at }  one part of a request (bodies are split to fit a relay message)
+//   gpu.cancel { rid }           the person stopped the reply
+//   gpu.head / gpu.chunk / gpu.wait / gpu.end { rid, seq, ... }   the answer, in order by seq
+import { randomUUID } from "node:crypto";
+
+export const REMOTE = "remote";
+export const STALL_MS = 60_000;       // nothing heard about a request for this long: given up (and retried once)
+export const WAIT_EVERY = 10_000;     // the GPU computer says it is still working (loading, reading a long prompt)
+export const STALE_MS = 120_000;      // a request older than this (it sat in a mailbox) is not run
+const FLUSH_MS = 50;                  // reply text is batched this long before it goes
+const CHUNK_CHARS = 48_000;           // or once this much has gathered
+const PART_CHARS = 180_000;           // request body characters per relay message (a relay message holds 512K)
+const LIST_EVERY = 30_000;            // how stale the list of other computers' models may get
+const OFFLINE_GRACE_MS = 20_000;      // a computer that dropped off a moment ago (Wi-Fi, a restart) gets this long to return
+const GAP_MS = 1500;                  // a message missing this long (a later one came) was lost on the way: asked for again
+const ASK_EVERY = 3000;               // at most this often per request
+
+// "remote:<device>:<model id>" <-> { device, id }
+export const remoteModelId = (device, id) => `${REMOTE}:${device}:${id}`;
+export function parseRemote(model) {
+  const m = /^remote:([0-9a-z]{16}):(.+)$/.exec(String(model ?? ""));
+  return m ? { device: m[1], id: m[2] } : null;
+}
+export const remoteUrl = (device) => `orbit-remote://${device}`;
+const deviceOfUrl = (url) => { const m = /^orbit-remote:\/\/([0-9a-z]{16})/.exec(String(url)); return m ? m[1] : null; };
+
+// A failure that says what to do about it: kind "offline" (the person's side: the computer is off or asleep) or
+// "crash" | "memory" | "device" | "connection" (the GPU computer's or the line's: retried once, quietly).
+export class RemoteModelError extends Error {
+  constructor(message, { kind = "connection", device = null } = {}) { super(message); this.kind = kind; this.device = device; this.remote = true; }
+}
+
+export class RemoteGpu {
+  // relay: RelayClient. host: this computer's side, or null if it never serves:
+  //   { models() -> [{ id, contextWindow, images, loaded }], serve({ model, body, owner, signal, onWait }) -> { response, release },
+  //     failed(error, { model, startedAt }) -> kind } (local-sessions.mjs, serveRemote / remoteFailure).
+  // shared(): whether this computer lets the person's other computers use its models (Settings, default on).
+  constructor({ relay, host = null, shared = () => true, log = () => {}, now = () => Date.now(), stallMs = STALL_MS, waitEvery = WAIT_EVERY,
+    flushMs = FLUSH_MS, chunkChars = CHUNK_CHARS, partChars = PART_CHARS, offlineGraceMs = OFFLINE_GRACE_MS }) {
+    Object.assign(this, { relay, host, shared, log, now, stallMs, waitEvery, flushMs, chunkChars, partChars, offlineGraceMs });
+    this.lists = new Map();     // device id -> { models, off, at }
+    this.asked = new Map();     // device id -> when the list was last asked for
+    this.waiters = new Map();   // device id -> [resolve] for a list on its way
+    this.requests = new Map();  // rid -> this computer's request in flight (client side)
+    this.incoming = new Map();  // rid -> { from, parts, n, at } (host side, gathering parts)
+    this.serving = new Map();   // rid -> AbortController (host side)
+    this.replies = new Map();   // rid -> { to, sent: [message data by seq], done, at } (host side: what was said, to say again)
+    relay.on("message", (m) => { if (m.kind.startsWith("gpu.")) this.#receive(m).catch((error) => this.log(`link gpu: ${error.message}`)); });
+    relay.on("presence", () => this.#presence());
+    // Back online after a dropped connection: anything said meanwhile was lost (live messages aren't kept). Ask again.
+    relay.on("status", (s) => { if (s?.connected) for (const rid of this.requests.keys()) this.#askAgain(rid, true); });
+  }
+
+  // ---------- this computer using another's models ----------
+
+  // Every model the person's other computers share, as the model picker lists them. Answers from what is known now and
+  // asks again in the background when it is old; `fresh` waits (briefly) for the answers.
+  async models({ fresh = false } = {}) {
+    const online = this.#computers().filter((c) => c.online);
+    const stale = online.filter((c) => !this.lists.has(c.id) || this.now() - (this.lists.get(c.id).at ?? 0) > LIST_EVERY);
+    if (stale.length) {
+      const asking = this.#ask(stale.map((c) => c.id));
+      if (fresh) await Promise.race([asking, new Promise((r) => setTimeout(r, 2500).unref?.())]);
+    }
+    const out = [];
+    for (const c of this.#computers()) {
+      const list = this.lists.get(c.id);
+      if (!list || list.off) continue;
+      for (const m of list.models ?? []) {
+        out.push({ engine: REMOTE, provider: REMOTE, id: remoteModelId(c.id, m.id), model: m.id, device: c.id, deviceName: c.name ?? "your other computer",
+          online: c.online, contextWindow: m.contextWindow ?? null, context: String(m.contextWindow ?? ""), images: Boolean(m.images), loaded: Boolean(m.loaded), reasoning: true, tools: true });
+      }
+    }
+    return out;
+  }
+
+  // What the chat engine needs to know about a remote model before sending (local-sessions.mjs, cloud()).
+  describe(model) {
+    const r = parseRemote(model);
+    if (!r) return null;
+    const c = this.#computers().find((x) => x.id === r.device);
+    const m = this.lists.get(r.device)?.models?.find((x) => x.id === r.id);
+    if (!this.lists.has(r.device) && c?.online) this.#ask([r.device]).catch(() => {});
+    return { device: r.device, id: r.id, name: c?.name ?? "your other computer", online: Boolean(c?.online), ctx: m?.contextWindow ?? 32768, images: m ? Boolean(m.images) : true, known: Boolean(m) };
+  }
+
+  #computers() { return this.relay.presence?.() ?? []; }
+  #nameOf(device) { return this.#computers().find((c) => c.id === device)?.name ?? "your other computer"; }
+
+  async #ask(devices) {
+    const want = devices.filter((d) => this.now() - (this.asked.get(d) ?? 0) > 2000);
+    for (const d of want) this.asked.set(d, this.now());
+    const answers = devices.map((d) => new Promise((resolve) => { const w = this.waiters.get(d) ?? []; w.push(resolve); this.waiters.set(d, w); }));
+    if (want.length) await this.relay.send("gpu.list", {}, { to: want, live: true }).catch(() => {});
+    return Promise.all(answers);
+  }
+
+  // fetch() for "orbit-remote://<device>/...": the request runs on that computer; the answer is an ordinary streaming
+  // Response, so the chat engine reads it like any model server's.
+  async fetch(url, init = {}) {
+    const device = deviceOfUrl(url);
+    if (!device) throw new RemoteModelError("Unknown computer.", { kind: "offline" });
+    const name = this.#nameOf(device);
+    const signal = init.signal ?? null;
+    if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    await this.#reachable(device, signal);
+    const rid = randomUUID();
+    const body = typeof init.body === "string" ? init.body : JSON.stringify(init.body ?? {});
+    const headers = new Headers(init.headers ?? {});
+    const owner = headers.get("x-session-id");
+    const r = { device, name, seq: 0, held: new Map(), heard: this.now(), stream: null, controller: null, done: false, parts: [], gapSince: null, asked: 0 };
+    this.requests.set(rid, r);
+    const head = new Promise((resolve, reject) => { r.resolveHead = resolve; r.rejectHead = reject; });
+    head.catch(() => {});
+    // Every message here is live (never kept by the relay), so one can be lost when either computer's connection blips.
+    // A hole in the order, or silence longer than the GPU computer's keepalive, asks it to say the rest again; only a
+    // computer that stays silent for stallMs is given up on (and the chat engine retries once).
+    r.timer = setInterval(() => {
+      const t = this.now();
+      if (t - r.heard > this.stallMs) return this.#fail(rid, new RemoteModelError(`${name} stopped answering.`, { kind: "connection", device }));
+      if (!r.held.size) r.gapSince = null; else r.gapSince ??= t;
+      if ((r.gapSince && t - r.gapSince > GAP_MS) || t - r.heard > this.waitEvery * 1.5 + 2000) this.#askAgain(rid);
+    }, Math.min(1000, this.stallMs / 3));
+    r.timer.unref?.();
+    const onAbort = () => { this.relay.send("gpu.cancel", { rid }, { to: [device], live: true }).catch(() => {}); this.#fail(rid, Object.assign(new Error("aborted"), { name: "AbortError" })); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    r.cleanup = () => { clearInterval(r.timer); signal?.removeEventListener("abort", onAbort); this.requests.delete(rid); };
+    const n = Math.max(1, Math.ceil(body.length / this.partChars));
+    try {
+      for (let i = 0; i < n; i++) {
+        r.parts[i] = { rid, i, n, part: body.slice(i * this.partChars, (i + 1) * this.partChars), owner, path: new URL(url).pathname };
+        const sent = await this.relay.send("gpu.req", { ...r.parts[i], at: this.now() }, { to: [device], live: true });
+        if (sent && sent.sent === false) throw new RemoteModelError(`Orbit couldn't reach ${name}.`, { kind: "connection", device });
+      }
+    } catch (error) { this.#fail(rid, error instanceof RemoteModelError ? error : new RemoteModelError(`Orbit couldn't reach ${name}: ${error.message}`, { kind: "connection", device })); }
+    return head;
+  }
+
+  // A computer that is offline: wait a little in case it is coming back (a restart, a dropped Wi-Fi), then say so.
+  async #reachable(device, signal) {
+    const online = () => this.#computers().find((c) => c.id === device)?.online;
+    if (online()) return;
+    const c = this.#computers().find((x) => x.id === device);
+    const recent = c?.lastSeen && this.now() - c.lastSeen < 10 * 60_000;
+    if (recent && this.relay.connected) {
+      const end = this.now() + this.offlineGraceMs;
+      while (this.now() < end && !online() && !signal?.aborted) await new Promise((r) => setTimeout(r, 250));
+      if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      if (online()) return;
+    }
+    const name = c?.name ?? "That computer";
+    throw new RemoteModelError(this.relay.connected
+      ? `${name} is off or asleep, so its models can't answer right now. Turn it on, or choose another model.`
+      : `This computer is offline, so it can't reach ${name}'s models. Check the internet connection, or choose a model on this computer.`, { kind: "offline", device });
+  }
+
+  #askAgain(rid, now = false) {
+    const r = this.requests.get(rid);
+    if (!r || r.done || !this.relay.connected || (!now && this.now() - r.asked < ASK_EVERY)) return;
+    r.asked = this.now();
+    this.relay.send("gpu.resend", { rid, from: r.seq }, { to: [r.device], live: true }).catch(() => {});
+  }
+
+  #presence() {
+    // A computer that went offline mid-reply: its requests end now rather than after the stall timeout.
+    for (const [rid, r] of this.requests) {
+      if (!this.#computers().find((c) => c.id === r.device)?.online) this.#fail(rid, new RemoteModelError(`${r.name} went offline in the middle of the reply.`, { kind: "connection", device: r.device }));
+    }
+    // A computer that came online: learn what it shares.
+    const fresh = this.#computers().filter((c) => c.online && !this.lists.has(c.id)).map((c) => c.id);
+    if (fresh.length) this.#ask(fresh).catch(() => {});
+  }
+
+  #fail(rid, error) {
+    const r = this.requests.get(rid);
+    if (!r || r.done) return;
+    r.done = true;
+    r.cleanup();
+    if (r.controller) { try { r.controller.error(error); } catch { /* already closed */ } }
+    else r.rejectHead(error);
+  }
+
+  // The answer's messages arrive in order of seq (two sends can overtake each other on the way).
+  #answer(m) {
+    const d = m.data ?? {}, r = this.requests.get(String(d.rid ?? ""));
+    if (!r || r.done || m.from !== r.device) return;
+    r.heard = this.now();
+    const seq = Number(d.seq);
+    if (!Number.isInteger(seq) || seq < r.seq) return; // said again after a resend: already have it
+    r.held.set(seq, { kind: m.kind, d });
+    while (r.held.has(r.seq)) {
+      const { kind, d: x } = r.held.get(r.seq); r.held.delete(r.seq); r.seq += 1;
+      if (kind === "gpu.wait") continue;
+      if (kind === "gpu.head") {
+        r.parts = null;
+        const stream = new ReadableStream({ start: (c) => { r.controller = c; } });
+        const encoder = new TextEncoder();
+        r.push = (text) => { if (text) r.controller.enqueue(encoder.encode(text)); };
+        r.resolveHead(new Response(stream, { status: x.status ?? 200, headers: { "content-type": x.type ?? "text/event-stream" } }));
+      } else if (kind === "gpu.chunk") r.push?.(String(x.text ?? ""));
+      else if (kind === "gpu.end") {
+        if (x.error) {
+          const error = new RemoteModelError(x.offline ? x.error : `${r.name}: ${x.error}`, { kind: x.kind ?? "connection", device: r.device });
+          if (x.errorCode) error.errorCode = x.errorCode;
+          this.#fail(String(d.rid), error); return;
+        }
+        r.done = true; r.cleanup();
+        try { r.controller?.close(); } catch { /* closed */ }
+        return;
+      }
+    }
+  }
+
+  // ---------- another computer using this one's models ----------
+
+  async #receive(m) {
+    switch (m.kind) {
+      case "gpu.models": {
+        this.lists.set(m.from, { models: Array.isArray(m.data?.models) ? m.data.models : [], off: Boolean(m.data?.off), at: this.now() });
+        for (const w of this.waiters.get(m.from) ?? []) w();
+        this.waiters.delete(m.from);
+        return;
+      }
+      case "gpu.head": case "gpu.chunk": case "gpu.wait": case "gpu.end": return this.#answer(m);
+      case "gpu.list": return this.#tellModels(m.from);
+      case "gpu.req": return this.#part(m);
+      case "gpu.resend": return this.#resend(m);
+      case "gpu.need": { // the GPU computer is missing parts of the request
+        const r = this.requests.get(String(m.data?.rid ?? ""));
+        if (!r || r.done || !r.parts || m.from !== r.device) return;
+        for (const i of m.data?.missing ?? []) if (r.parts[i]) await this.relay.send("gpu.req", { ...r.parts[i], at: this.now() }, { to: [r.device], live: true }).catch(() => {});
+        return;
+      }
+      case "gpu.lost": { // the GPU computer knows nothing of this request (it restarted): start over
+        const r = this.requests.get(String(m.data?.rid ?? ""));
+        if (r && m.from === r.device) this.#fail(String(m.data.rid), new RemoteModelError(`${r.name} lost the request.`, { kind: "connection", device: r.device }));
+        return;
+      }
+      case "gpu.cancel": { this.serving.get(String(m.data?.rid ?? ""))?.abort(); return; }
+      default: return;
+    }
+  }
+
+  async #tellModels(to) {
+    const off = !this.host || !this.shared();
+    let models = [];
+    if (!off) try {
+      models = (await this.host.models()).map((x) => ({ id: x.id, contextWindow: Number(x.contextWindow) || null, images: Boolean(x.images), loaded: Boolean(x.loaded) }));
+    } catch (error) { this.log(`link gpu: could not list models: ${error.message}`); }
+    await this.relay.send("gpu.models", { models, off }, { to: [to], live: true });
+  }
+
+  // Tell every computer again (a model was added or removed here, or sharing was switched).
+  async announce() {
+    for (const c of this.#computers().filter((x) => x.online)) await this.#tellModels(c.id).catch(() => {});
+  }
+
+  async #part(m) {
+    const d = m.data ?? {}, rid = String(d.rid ?? "");
+    if (!rid || this.replies.has(rid)) return; // a part sent again after it all arrived
+    // Sat in a mailbox while this computer was off: whoever asked gave up long ago.
+    if (Number.isFinite(m.at) && this.now() - m.at > STALE_MS) return;
+    const g = this.incoming.get(rid) ?? { from: m.from, parts: [], n: Number(d.n) || 1, owner: d.owner ?? null, at: this.now() };
+    if (g.from !== m.from) return;
+    g.parts[Number(d.i) || 0] = String(d.part ?? "");
+    this.incoming.set(rid, g);
+    for (const [id, x] of this.incoming) if (this.now() - x.at > STALE_MS) this.incoming.delete(id);
+    if (g.parts.filter((p) => p !== undefined).length < g.n) return;
+    this.incoming.delete(rid);
+    await this.#serve(rid, g);
+  }
+
+  // The other computer lost some of what was said (its connection blipped): say it again from where it got to.
+  async #resend(m) {
+    const rid = String(m.data?.rid ?? ""), from = Math.max(0, Number(m.data?.from) || 0);
+    const reply = this.replies.get(rid);
+    if (reply) {
+      if (reply.to !== m.from) return;
+      for (const x of reply.sent.slice(from)) await this.relay.send(x.kind, x.data, { to: [m.from], live: true }).catch(() => {});
+      return;
+    }
+    const g = this.incoming.get(rid);
+    if (g && g.from === m.from) {
+      const missing = []; for (let i = 0; i < g.n; i++) if (g.parts[i] === undefined) missing.push(i);
+      await this.relay.send("gpu.need", { rid, missing }, { to: [m.from], live: true }).catch(() => {});
+      return;
+    }
+    await this.relay.send("gpu.lost", { rid }, { to: [m.from], live: true }).catch(() => {});
+  }
+
+  async #serve(rid, { from, parts, owner }) {
+    let seq = 0;
+    for (const [id, x] of this.replies) if (this.now() - x.at > (x.done ? STALE_MS : 30 * STALE_MS)) this.replies.delete(id);
+    const reply = { to: from, sent: [], done: false, at: this.now() };
+    this.replies.set(rid, reply);
+    const say = (kind, data) => { const x = { kind, data: { rid, seq: seq++, ...data } }; reply.sent.push(x); return this.relay.send(x.kind, x.data, { to: [from], live: true }); };
+    if (!this.host || !this.shared()) { await say("gpu.end", { error: "This computer doesn't share its models. Turn it on in Settings, Profile, on that computer.", kind: "offline", offline: true }); return; }
+    let body;
+    try { body = JSON.parse(parts.join("")); } catch { await say("gpu.end", { error: "The request arrived damaged.", kind: "connection" }); return; }
+    const controller = new AbortController();
+    this.serving.set(rid, controller);
+    const keepalive = setInterval(() => { say("gpu.wait", {}).catch(() => {}); }, this.waitEvery);
+    keepalive.unref?.();
+    const startedAt = this.now();
+    let served = null;
+    try {
+      served = await this.host.serve({ model: body.model, body, owner: owner ? `remote:${from}:${owner}` : null, signal: controller.signal });
+      const res = served.response;
+      await say("gpu.head", { status: res.status, type: res.headers?.get?.("content-type") ?? "text/event-stream" });
+      if (!res.body) { await say("gpu.end", {}); return; }
+      const decoder = new TextDecoder();
+      // Text goes out in batches: whatever gathered while the last batch was on its way, or after flushMs of quiet.
+      let pending = "", last = this.now(), timer = null;
+      const flush = async () => { clearTimeout(timer); timer = null; if (pending) { const text = pending; pending = ""; last = this.now(); await say("gpu.chunk", { text }); } };
+      try {
+        for await (const chunk of res.body) {
+          pending += decoder.decode(chunk, { stream: true });
+          if (pending.length >= this.chunkChars || this.now() - last >= this.flushMs) await flush();
+          else if (!timer) { timer = setTimeout(() => { flush().catch(() => {}); }, this.flushMs); timer.unref?.(); }
+        }
+      } finally { clearTimeout(timer); }
+      pending += decoder.decode();
+      await flush();
+      await say("gpu.end", {});
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const kind = await this.host.failed?.(error, { model: body?.model, startedAt }).catch(() => null) ?? "connection";
+      this.log(`link gpu: request from ${this.#nameOf(from)} failed (${kind}): ${error.message}`);
+      await say("gpu.end", { error: error.message || "The model stopped.", kind, ...(error.errorCode ? { errorCode: error.errorCode } : {}) }).catch(() => {});
+    } finally {
+      clearInterval(keepalive);
+      this.serving.delete(rid);
+      reply.done = true; reply.at = this.now();
+      served?.release?.();
+    }
+  }
+}
+
+export const isRemoteModel = (model) => Boolean(parseRemote(model));
