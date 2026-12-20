@@ -1,0 +1,43 @@
+#!/usr/bin/env node
+// Trains Orbit's learned router (workbench/ui/learned-router.mjs) from the outcome log and reports how well it
+// would have routed, by cross-validation. It saves the model only with --save, and only when it clears the bar
+// below; a saved model runs in shadow (it predicts, Relay doesn't act on it).
+//
+//   node workbench/scripts/train-router.mjs                  report only, from this computer's outcome log
+//   node workbench/scripts/train-router.mjs --save           also save learning/router.json if it clears the bar
+// Orbit also trains it by itself once a day (learning.mjs); this script is for looking at the numbers.
+//   node workbench/scripts/train-router.mjs --log <dir> ...  read outcome files from another folder (several allowed)
+//   node workbench/scripts/train-router.mjs --shadow         how the saved model's shadow guesses matched real outcomes
+//
+// The bar: at least 100 labelled worker turns with at least 15 that went badly, and a cross-validated AUC of 0.7
+// or more. Below that, the fixed rules (relay.mjs) are the better router and nothing is saved.
+import { join } from "node:path";
+import { DATA_DIR } from "../ui/config.mjs";
+import { OutcomeLog } from "../ui/outcomes.mjs";
+import { RouterStore, auc, crossValidate, labelOf, train, trainingRows } from "../ui/learned-router.mjs";
+
+const args = process.argv.slice(2);
+const dirs = args.flatMap((a, i) => (a === "--log" && args[i + 1] ? [args[i + 1]] : []));
+const home = join(DATA_DIR, "learning", "outcomes");
+const records = (dirs.length ? dirs : [home]).flatMap((dir) => new OutcomeLog({ dir }).read());
+const BAR = { rows: 100, negatives: 15, auc: 0.7 };
+
+if (args.includes("--shadow")) {
+  const feedback = records.filter((r) => r.type === "feedback");
+  const scored = records.filter((r) => r.type === "turn" && r.route?.router).map((r) => ({ p: r.route.router.p, y: labelOf(r, feedback) })).filter((s) => s.y !== null);
+  console.log(JSON.stringify({ shadowTurns: scored.length, auc: auc(scored) }, null, 2));
+  process.exit(0);
+}
+
+const rows = trainingRows(records);
+const threads = records.filter((r) => r.type === "turn" && labelOf(r, records.filter((f) => f.type === "feedback")) !== null).map((r) => r.thread);
+const negatives = rows.filter((r) => r.y === 0).length;
+const cv = crossValidate(rows, { threads });
+const report = { turns: records.filter((r) => r.type === "turn").length, labelled: rows.length, negatives, crossValidated: cv, bar: BAR };
+const clears = rows.length >= BAR.rows && negatives >= BAR.negatives && (cv?.auc ?? 0) >= BAR.auc;
+report.clearsBar = clears;
+if (args.includes("--save")) {
+  if (clears) { new RouterStore(join(DATA_DIR, "learning", "router.json")).save({ ...train(rows), crossValidated: cv }); report.saved = join(DATA_DIR, "learning", "router.json"); }
+  else report.saved = null;
+}
+console.log(JSON.stringify(report, null, 2));
