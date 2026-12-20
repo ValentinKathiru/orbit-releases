@@ -1,0 +1,208 @@
+// Keeps every model request inside the model's real context window, for every provider.
+//
+// Orbit never lets a request fail for being too long. Before each call it estimates the prompt size and, when it
+// would not fit, shrinks it in this order (each step only as far as needed):
+//   1. older tool results are cut down to their start, with a note saying how to read the rest;
+//   2. the newest tool result is cut to what still fits;
+//   3. the oldest exchanges are dropped (the system prompt and the latest user message always stay).
+// Steps 1 and 2 change the chat's history itself, so the prompt prefix stays the same from call to call and the
+// server's prompt cache keeps working. If a server still answers "too long", the error gives the real numbers:
+// Orbit learns the true window and token ratio from it and tries again.
+
+export const DEFAULT_RATIO = 3.0; // characters per token when nothing is known yet (English ~4, code ~3, CJK ~1.5)
+const MIN_RATIO = 1.2;
+const KEEP_HEAD = 1200; // characters an old tool result keeps when it is cut down
+
+const textLen = (content) => {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  // An image costs roughly 1,000 tokens; count it as that many characters at a 3:1 ratio.
+  return content.reduce((n, p) => n + (p?.type === "text" ? String(p.text ?? "").length : p?.type === "image_url" ? 3000 : 0), 0);
+};
+
+export function messageChars(m) {
+  let n = textLen(m.content) + 12; // role and template tokens
+  if (m.reasoning_content) n += String(m.reasoning_content).length;
+  if (m._blocks) n += JSON.stringify(m._blocks).length - textLen(m.content); // native Anthropic blocks replace content
+  for (const c of m.tool_calls ?? []) n += String(c.function?.name ?? "").length + String(c.function?.arguments ?? "").length + 20;
+  return n;
+}
+
+export const toolsChars = (tools) => (tools?.length ? JSON.stringify(tools).length : 0);
+
+export function estimateTokens(messages, tools, ratio = DEFAULT_RATIO) {
+  const chars = messages.reduce((n, m) => n + messageChars(m), 0) + toolsChars(tools);
+  return Math.ceil(chars / Math.max(ratio, MIN_RATIO));
+}
+
+// Learn characters-per-token from a real count (usage.prompt_tokens or an error's n_prompt_tokens). Kept slightly
+// pessimistic so the next estimate errs on the side of fitting.
+export function learnRatio(messages, tools, promptTokens, previous = null) {
+  if (!(promptTokens > 200)) return previous;
+  const chars = messages.reduce((n, m) => n + messageChars(m), 0) + toolsChars(tools);
+  const measured = Math.max(MIN_RATIO, (chars / promptTokens) * 0.92);
+  return previous ? Math.min(previous * 1.1, measured) : measured;
+}
+
+// Output room to leave: enough for a real answer (with thinking), but at most a fifth of the window.
+export function outputReserve(window, maxTokens) {
+  return Math.max(512, Math.min(maxTokens || 8192, Math.round(window * 0.2), 16384));
+}
+
+const cutNote = (removed, short) => short ? `\n… [${removed} characters cut to fit the context window]` : `\n… [Orbit cut ${removed} characters here to fit the model's context window. If you need the rest, read it again in smaller parts (an offset, a page, or a narrower query).]`;
+
+function cutTo(m, keep) {
+  if (typeof m.content !== "string" || m.content.length <= keep + 200) return 0;
+  const before = m.content.length;
+  m.content = m.content.slice(0, keep) + cutNote(before - keep, keep < 1000);
+  return before - m.content.length; // net characters saved, after the note
+}
+
+const noteFor = (n) => `[Orbit left out ${n} older messages of this conversation to fit the model's context window. Tool results that are gone can be fetched again if needed.]`;
+// A conversation must start with a user message: put the note on (or before) the first one kept.
+function withNote(list, note) {
+  let out = list[0]?.role === "user"
+    ? [{ ...list[0], content: typeof list[0].content === "string" ? `${note}\n\n${list[0].content}` : list[0].content }, ...list.slice(1)]
+    : [{ role: "user", content: note }, ...list];
+  if (out[1]?.role === "user" && out[0].content === note) out = [{ ...out[1], content: `${note}\n\n${out[1].content}` }, ...out.slice(2)];
+  return out;
+}
+
+// Shrink `history` (in place for tool results) so that system + history + tools fits `budget` tokens.
+// Returns { history, cut, dropped, fits }: `history` is the array to send (old messages may be left out of it).
+// Order: the newest tool result is held to a fair share (40% of the budget); older tool results shrink to their start,
+// then to a short stub; then whole old exchanges are left out (oldest first; the latest user request always stays);
+// last, the newest result is cut to what is left.
+//
+// Cutting has a price: every change to the history breaks the prompt cache from that point on, so the server (local)
+// reads everything after it again and a provider bills it at the uncached price. Trimming just enough on every call
+// near the limit would do that on every call. So when trimming is needed, it goes `slack` (a share of the budget)
+// further, which leaves room for many calls to append before the next trim; and old exchanges left out once stay out
+// (`gone`: the caller keeps the Set of message objects each call returns as `gone`, and passes them all back), so the
+// conversation's start doesn't shift from call to call.
+// (Coding-agent study, arXiv 2611.22238: removals pay only in rare batches, never as small per-call trims.)
+export function fitHistory({ system, history, tools, budget, ratio = DEFAULT_RATIO, slack = 0, gone: keptOut = null }) {
+  const r = Math.max(ratio, MIN_RATIO);
+  const fixed = messageChars(system ?? { content: "" }) + toolsChars(tools);
+  const lastUserAt = history.map((m) => m.role).lastIndexOf("user");
+  // Exchanges left out on an earlier call stay out (never the latest request, never the newest exchange).
+  if (keptOut?.size) {
+    const tail = history.map((m) => m.role).lastIndexOf("assistant");
+    const away = history.filter((m, i) => keptOut.has(m) && i !== lastUserAt && i < Math.min(lastUserAt, tail >= 0 ? tail : Infinity));
+    if (away.length) {
+      const res = fitHistory({ system, history: history.filter((m) => !away.includes(m)), tools, budget, ratio, slack, gone: null });
+      const note = noteFor(away.length + res.dropped);
+      // The note goes on the first message kept, as below (re-written, since the inner call counted only its own).
+      const first = res.history[0];
+      const plain = res.dropped && typeof first?.content === "string" && first.content.startsWith("[Orbit left out") ? { ...first, content: first.content.replace(/^\[Orbit left out [^\]]*\]/, note) } : null;
+      const out = plain ? [plain, ...res.history.slice(1)] : withNote(res.history, note);
+      return { ...res, history: out, dropped: away.length + res.dropped, pressure: true };
+    }
+  }
+  let total = fixed + history.reduce((n, m) => n + messageChars(m), 0);
+  const limit = budget * r;
+  let cut = 0, dropped = 0;
+  if (total <= limit) return { history, cut, dropped, fits: true, gone: new Set() };
+  // Over the limit: trim to below it, so the next calls have room to grow without another trim.
+  const fitLimit = limit;
+  const target = limit * (1 - Math.min(0.5, Math.max(0, slack)));
+  const shrink = (m, keep) => { const saved = cutTo(m, keep); total -= saved; if (saved) cut += 1; };
+
+  const toolIdx = history.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
+  // The newest exchange's results (one assistant message may call several tools at once).
+  const lastAsk = history.map((m) => m.role).lastIndexOf("assistant");
+  const newest = toolIdx.filter((i) => i > lastAsk);
+  const older = toolIdx.filter((i) => i < lastAsk).sort((a, b) => textLen(history[b].content) - textLen(history[a].content));
+  const share = Math.max(2000, Math.round((target * 0.4) / Math.max(1, newest.length)));
+  for (const i of newest) if (total > target) shrink(history[i], share);
+  let pressure = false; // the window is so full that old results shrink to stubs or fall out
+  for (const keep of [KEEP_HEAD, 300]) for (const i of older) { if (total <= target) break; if (keep === 300 && textLen(history[i].content) > 700) pressure = true; shrink(history[i], keep); }
+
+  // Leave out old exchanges whole: a user message, or an assistant message with its tool results.
+  const lastUser = history.map((m) => m.role).lastIndexOf("user");
+  const groups = [];
+  for (let i = 0; i < history.length;) {
+    let end = i + 1;
+    if (history[i].role === "assistant") while (end < history.length && history[end].role === "tool") end += 1;
+    groups.push([i, end]);
+    i = end;
+  }
+  const pinned = (g) => g[0] === lastUser || g === groups[groups.length - 1];
+  const gone = new Set();
+  for (const g of groups) {
+    if (total <= target) break;
+    if (pinned(g)) continue;
+    for (let i = g[0]; i < g[1]; i += 1) { gone.add(i); total -= messageChars(history[i]); }
+  }
+  dropped = gone.size;
+  let out = dropped ? history.filter((_, i) => !gone.has(i)) : history;
+  // The newest results, to whatever is left.
+  if (total > target) for (const i of newest) {
+    if (total <= target) break;
+    const m = history[i];
+    shrink(m, Math.max(600, textLen(m.content) - (total - target) - 400 - 64 * r));
+  }
+  if (dropped) out = withNote(out, noteFor(dropped));
+  return { history: out, cut, dropped, pressure: pressure || dropped > 0, fits: total <= fitLimit, gone: new Set(history.filter((_, i) => gone.has(i))) };
+}
+
+// "Prompt too long" from any provider: llama.cpp, LM Studio, OpenAI-style, Anthropic-style, OpenRouter, Gemini.
+const TOO_LONG = /exceed_context_size|context_length_exceeded|exceeds? the (available )?context|context (length|window|size)|maximum context|prompt is too long|too many (input )?tokens|input is too long|reduce the length|n_ctx/i;
+
+export function parseContextError(status, text) {
+  const s = String(text ?? "");
+  if (!(status === 400 || status === 413 || status === 422 || status === 500) || !TOO_LONG.test(s)) return null;
+  const num = (re) => { const m = s.match(re); return m ? Number(m[1]) : null; };
+  return {
+    window: num(/"n_ctx"\s*:\s*(\d+)/) ?? num(/context size \((\d+) tokens\)/i) ?? num(/maximum context length is (\d+)/i) ?? num(/tokens? > (\d+) maximum/i) ?? null,
+    promptTokens: num(/"n_prompt_tokens"\s*:\s*(\d+)/) ?? num(/request \((\d+) tokens\)/i) ?? num(/resulted in (\d+) tokens/i) ?? num(/prompt is too long: (\d+) tokens/i) ?? null,
+  };
+}
+
+// ---------- when trimming old tool output pays (cloud prompt caches) ----------
+//
+// Cutting old tool results out of the history saves their tokens on every later call, but it breaks the provider's
+// prompt cache from the first cut on: everything after it is written to the cache again at full (or write) price.
+// Per call, without the cut the region costs read*(cut+rest); with it, the first call pays write*rest and later ones
+// read*rest. Over `calls` calls the cut pays when  calls*read*cut > (write-read)*rest.  Without a cache (read = write = 1)
+// it always pays; with a cheap cache it pays only for big cuts or long runs. Prices are relative to fresh input.
+// (Coding-agent study, arXiv 2611.22238, "Context has a price": removals pay only in rare batches with this rule.)
+export function trimPays({ cut, rest, calls, read = 0.1, write = 1.25 }) {
+  if (!(cut > 0)) return false;
+  const n = Math.max(1, calls ?? 1);
+  return n * read * cut > Math.max(0, write - read) * Math.max(0, rest);
+}
+
+// What a provider's cache costs, relative to fresh input. Its own listed prices win; otherwise what its answers showed:
+// no cached tokens on several large prompts means no cache (every cut pays); reported cache writes mean writes cost
+// extra (the 1.25x of providers that bill them); cached reads with no writes mean automatic caching (writes cost input).
+// Before anything is known, the cautious guess is a cheap cache with paid writes, so nothing is cut that might not pay.
+export const CACHE_MIN_PROMPT = 2048; // prompts smaller than this are often below a provider's caching minimum
+export function cachePrices({ cost = null, seen = null } = {}) {
+  if (cost?.input > 0 && cost.cacheRead > 0) {
+    return { read: cost.cacheRead / cost.input, write: cost.cacheWrite > 0 ? cost.cacheWrite / cost.input : 1, from: "price" };
+  }
+  if (seen?.big >= 3 && !seen.cached) return { read: 1, write: 1, from: "no-cache" };
+  if (seen?.writes > 0) return { read: 0.1, write: 1.25, from: "seen" };
+  if (seen?.cached > 0) return { read: 0.1, write: 1, from: "seen" };
+  return { read: 0.1, write: 1.25, from: "guess" };
+}
+
+// Counts one answer's usage into `seen` (per model): large prompts, those that had cached tokens, and cache writes.
+export function noteCacheUse(seen, usage) {
+  const out = seen ?? { big: 0, cached: 0, writes: 0 };
+  if (!usage || (usage.context ?? 0) < CACHE_MIN_PROMPT) return out;
+  out.big += 1;
+  if ((usage.cacheRead ?? 0) > 0) out.cached += 1;
+  if ((usage.cacheWrite ?? 0) > 0) out.writes += 1;
+  return out;
+}
+
+// How many more calls a cut will be read by: the chat's own pace (model calls per user turn so far), or the calls this
+// turn has made already when it runs longer (a long tool loop tends to keep going). Kept between 1 and 30.
+export function expectedCalls(history, sinceUser = 0) {
+  let users = 0, calls = 0;
+  for (const m of history) { if (m.role === "user" && !m._relay) users += 1; else if (m.role === "assistant") calls += 1; }
+  const pace = users ? calls / users : 1;
+  return Math.min(30, Math.max(1, Math.round(Math.max(pace, sinceUser))));
+}
