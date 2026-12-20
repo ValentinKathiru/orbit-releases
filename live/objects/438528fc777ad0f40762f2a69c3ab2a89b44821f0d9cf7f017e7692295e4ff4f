@@ -1,0 +1,68 @@
+// Search the official MCP registry (registry.modelcontextprotocol.io) for tool servers beyond Orbit's catalog, and
+// turn a result into something Orbit can add: an online server (Streamable HTTP) or an npm/PyPI package pinned to
+// the exact version the registry lists, installed the same way as the catalog's packages (scripts off).
+//
+// Registry names are verified by the registry: reverse-DNS names (app.linear/linear) prove the publisher owns the
+// domain, io.github.<user>/... only that a GitHub account published it. Orbit shows which, and lists domain-verified
+// servers first.
+
+export const REGISTRY = process.env.ORBIT_MCP_REGISTRY ?? "https://registry.modelcontextprotocol.io";
+
+const clean = (s, n = 240) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+
+// "app.linear/linear" -> { publisher: "linear.app", verified: "domain" }; "io.github.foo/bar" -> GitHub user foo.
+export function publisherOf(name) {
+  const ns = String(name).split("/")[0] ?? "";
+  const gh = ns.match(/^io\.github\.(.+)$/i);
+  if (gh) return { publisher: `GitHub user ${gh[1]}`, verified: "github" };
+  return { publisher: ns.split(".").reverse().join("."), verified: "domain" };
+}
+
+// One registry entry -> an addable server, or null if Orbit can't run it (only Docker, NuGet, SSE...).
+export function fromRegistry(entry) {
+  const s = entry?.server ?? entry;
+  if (!s?.name) return null;
+  const status = entry?._meta?.["io.modelcontextprotocol.registry/official"]?.status;
+  if (status && status !== "active") return null;
+  const id = `reg-${s.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60)}`;
+  const base = { id, name: clean(s.title || s.name.split("/").pop(), 60), blurb: clean(s.description), registryName: s.name, version: s.version ?? null,
+    website: /^https:\/\//.test(s.websiteUrl ?? "") ? s.websiteUrl : null, ...publisherOf(s.name), modes: { chat: true, code: true, agents: true } };
+  const remote = (s.remotes ?? []).find((r) => r.type === "streamable-http" && /^https:\/\//.test(r.url ?? "") && !/\{/.test(r.url));
+  if (remote) {
+    const ask = (remote.headers ?? []).filter((h) => h.isRequired || h.isSecret).map((h, i) => ({ key: `h${i}`, label: clean(h.description || h.name, 80) || h.name,
+      type: h.isSecret ? "secret" : "text", header: h.name, prefix: /^authorization$/i.test(h.name) && !/bearer/i.test(h.value ?? "") ? "Bearer " : "", optional: !h.isRequired }));
+    return { ...base, kind: "remote", url: remote.url, auth: ask.length ? "key" : "detect", ...(ask.length ? { ask } : {}) };
+  }
+  const pkg = (s.packages ?? []).find((p) => ["npm", "pypi"].includes(p.registryType) && (p.transport?.type ?? "stdio") === "stdio" && p.identifier && p.version && !/[\^~*x<>]/.test(p.version));
+  if (!pkg) return null;
+  const ask = [];
+  for (const [i, e] of (pkg.environmentVariables ?? []).entries()) {
+    if (!e.isRequired && !e.isSecret) continue;
+    ask.push({ key: `e${i}`, label: clean(e.description || e.name, 80) || e.name, type: e.isSecret ? "secret" : "text", env: e.name, optional: !e.isRequired });
+  }
+  const args = [];
+  for (const [i, a] of (pkg.packageArguments ?? []).entries()) {
+    if (a.type === "positional" && a.value != null) { args.push(String(a.value)); continue; }
+    if (a.type === "named" && a.value != null && !a.isSecret && !/\{/.test(a.value)) { args.push(a.name, String(a.value)); continue; }
+    if (!a.isRequired) continue;
+    ask.push({ key: `a${i}`, label: clean(a.description || a.valueHint || a.name, 80) || "Value", type: a.isSecret ? "secret" : "text", ...(a.type === "named" ? { flag: a.name } : { arg: true }) });
+  }
+  return { ...base, kind: pkg.registryType, pkg: pkg.identifier, version: pkg.version, args, ...(ask.length ? { ask } : {}) };
+}
+
+// Search: { results: [...], next } — domain-verified publishers first, then by how well the name matches.
+export async function searchRegistry(q, { cursor = null, limit = 40, fetchImpl = fetch } = {}) {
+  const u = new URL("/v0/servers", REGISTRY);
+  u.searchParams.set("version", "latest");
+  u.searchParams.set("limit", String(Math.min(100, limit)));
+  if (q) u.searchParams.set("search", String(q).slice(0, 100));
+  if (cursor) u.searchParams.set("cursor", String(cursor));
+  const r = await fetchImpl(u, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw Object.assign(new Error(`The MCP registry answered HTTP ${r.status}. Try again in a minute.`), { status: 502 });
+  const body = await r.json();
+  const word = String(q ?? "").toLowerCase();
+  const results = (body.servers ?? []).map(fromRegistry).filter(Boolean);
+  const score = (x) => (x.verified === "domain" ? 2 : 0) + (x.kind === "remote" ? 1 : 0) + (x.name.toLowerCase() === word ? 6 : x.name.toLowerCase().includes(word) ? 3 : 0);
+  results.sort((a, b) => score(b) - score(a));
+  return { results, next: body.metadata?.nextCursor ?? null };
+}

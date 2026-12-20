@@ -1,0 +1,166 @@
+// Passkeys for Orbit's hidden browser. A hidden (headless) Chrome can't show the system's passkey sheet, so Orbit acts as
+// the browser for WebAuthn: a script in each page hands navigator.credentials.create/get to Orbit, Orbit checks the
+// request the way a browser must (the site may only ask for its own passkeys), and the Orbit app runs it with the
+// system's own passkey prompt (iCloud Keychain and Touch ID on Mac, Windows Hello on Windows). The answer goes back to
+// the page as a real-looking PublicKeyCredential. Without that provider, the browser comes out as a window instead.
+import { createPublicKey } from "node:crypto";
+
+// ---------- the page side ----------
+
+// `mode`: "provider" (Orbit's app runs passkeys), "window" (Orbit opens the browser as a window), "off".
+export function passkeyHook(mode) {
+  return `(() => { const c = navigator.credentials; if (!c || c.__orbit) return; Object.defineProperty(c, '__orbit', { value: true });
+  const MODE = ${JSON.stringify(mode)};
+  const orig = { get: c.get && c.get.bind(c), create: c.create && c.create.bind(c) };
+  const b64 = (v) => { const u = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); };
+  const unb = (s) => { if (s == null) return null; const t = atob(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4)); const u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return u.buffer; };
+  const ser = (v) => { if (v == null || typeof v === 'function') return v === null ? null : undefined; if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return b64(v);
+    if (Array.isArray(v)) return v.map(ser); if (typeof v === 'object') { if (typeof AbortSignal !== 'undefined' && v instanceof AbortSignal) return undefined; const o = {}; for (const k of Object.keys(v)) { const x = ser(v[k]); if (x !== undefined) o[k] = x; } return o; } return v; };
+  const own = (o, props) => { for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], enumerable: typeof props[k] !== 'function', configurable: true }); return o; };
+  const make = (kind, j) => {
+    const r = j.response || {};
+    const proto = (name) => (window[name] && window[name].prototype) || Object.prototype;
+    const resp = kind === 'create'
+      ? own(Object.create(proto('AuthenticatorAttestationResponse')), { clientDataJSON: unb(r.clientDataJSON), attestationObject: unb(r.attestationObject),
+          getTransports: () => (r.transports || []).slice(), getAuthenticatorData: () => unb(r.authenticatorData), getPublicKey: () => unb(r.publicKey), getPublicKeyAlgorithm: () => r.publicKeyAlgorithm })
+      : own(Object.create(proto('AuthenticatorAssertionResponse')), { clientDataJSON: unb(r.clientDataJSON), authenticatorData: unb(r.authenticatorData), signature: unb(r.signature), userHandle: r.userHandle ? unb(r.userHandle) : null });
+    const ext = j.clientExtensionResults || {};
+    return own(Object.create(proto('PublicKeyCredential')), { id: j.id, rawId: unb(j.id), type: 'public-key', authenticatorAttachment: j.authenticatorAttachment || null, response: resp,
+      getClientExtensionResults: () => JSON.parse(JSON.stringify(ext)), toJSON: () => ({ id: j.id, rawId: j.id, type: 'public-key', authenticatorAttachment: j.authenticatorAttachment || null, response: r, clientExtensionResults: ext }) });
+  };
+  const pend = new Map(); let n = 0;
+  Object.defineProperty(window, '__orbitPasskeyDone', { value: (id, res) => { const p = pend.get(id); if (!p) return; pend.delete(id);
+    if (res.fallback) { (orig[p.kind] ? orig[p.kind](p.o) : Promise.reject(new DOMException('Not supported', 'NotSupportedError'))).then(p.resolve, p.reject); return; }
+    if (res.error) { p.reject(new DOMException(res.error.message || 'The operation either timed out or was not allowed.', res.error.name || 'NotAllowedError')); return; }
+    try { p.resolve(make(p.kind, res.credential)); } catch (e) { p.reject(new DOMException(String(e && e.message || e), 'UnknownError')); } } });
+  for (const kind of ['get', 'create']) { if (!orig[kind]) continue;
+    c[kind] = function (o) {
+      if (MODE === 'off' || !o || !o.publicKey || o.mediation === 'conditional' || typeof window.__orbitPasskey !== 'function') return orig[kind](o);
+      if (o.signal && o.signal.aborted) return Promise.reject(o.signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+      return new Promise((resolve, reject) => {
+        const id = (++n) + '.' + Math.random().toString(36).slice(2);
+        pend.set(id, { kind, o, resolve, reject });
+        if (o.signal) o.signal.addEventListener('abort', () => { if (!pend.has(id)) return; pend.delete(id); reject(o.signal.reason || new DOMException('The operation was aborted.', 'AbortError')); window.__orbitPasskey(JSON.stringify({ cancel: id })); }, { once: true });
+        window.__orbitPasskey(JSON.stringify({ id, kind, options: ser(o.publicKey) }));
+      });
+    };
+  }
+  // A hidden browser says it has no passkeys, and sites then hide their passkey button. Orbit has them (through the
+  // system's prompt or the window), so say so.
+  const PKC = window.PublicKeyCredential;
+  if (PKC && MODE !== 'off') {
+    const yes = () => Promise.resolve(true);
+    try { Object.defineProperty(PKC, 'isUserVerifyingPlatformAuthenticatorAvailable', { value: yes, configurable: true, writable: true }); } catch (e) {}
+    try { Object.defineProperty(PKC, 'isConditionalMediationAvailable', { value: () => Promise.resolve(false), configurable: true, writable: true }); } catch (e) {}
+    try { Object.defineProperty(PKC, 'getClientCapabilities', { value: () => Promise.resolve({ conditionalCreate: false, conditionalGet: false, hybridTransport: true, passkeyPlatformAuthenticator: true, userVerifyingPlatformAuthenticator: true, relatedOrigins: false, signalAllAcceptedCredentials: false, signalCurrentUserDetails: false, signalUnknownCredential: false }), configurable: true, writable: true }); } catch (e) {}
+  }
+})()`;
+}
+
+// ---------- what a browser must check ----------
+
+const secure = (u) => u.protocol === "https:" || (u.protocol === "http:" && (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname) || u.hostname.endsWith(".localhost")));
+const isIp = (h) => /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.startsWith("[");
+// Shared hosts where every customer gets a subdomain: a page on one may never claim the parent as its site. (Browsers use
+// the full Public Suffix List; this covers the common ones and two-label country suffixes like co.uk.)
+const SHARED = new Set(["github.io", "gitlab.io", "herokuapp.com", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com",
+  "appspot.com", "blogspot.com", "azurewebsites.net", "cloudfront.net", "onrender.com", "fly.dev", "glitch.me", "repl.co", "replit.dev", "ngrok.io",
+  "ngrok-free.app", "trycloudflare.com", "amplifyapp.com", "surge.sh", "now.sh", "wixsite.com", "squarespace.com", "myshopify.com", "s3.amazonaws.com"]);
+const SLD = new Set(["co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go", "gob", "mil", "nic", "ltd", "plc", "sch", "nhs", "police", "info", "biz"]);
+function publicSuffixLike(d) {
+  const parts = d.split(".");
+  if (parts.length < 2) return d !== "localhost";
+  return SHARED.has(d) || (parts.length === 2 && SLD.has(parts[0]) && parts[1].length === 2);
+}
+
+// The checks WebAuthn puts on the browser. `origin` is the frame's origin as Chrome reports it (never what the page
+// says), `topOrigin` the tab's. Returns { rpId } or throws { name, message } as the page should see it.
+export function checkRequest({ kind, origin, topOrigin, options }) {
+  const fail = (name, message) => { throw Object.assign(new Error(message), { name, dom: true }); };
+  let u; try { u = new URL(origin); } catch { fail("SecurityError", "This page's origin can't use passkeys."); }
+  if (!secure(u)) fail("SecurityError", "Passkeys need a secure (https) page.");
+  if (topOrigin && topOrigin !== origin) fail("NotAllowedError", "cross-origin frame");
+  if (!options || typeof options !== "object" || typeof options.challenge !== "string" || !options.challenge) fail("TypeError", "The request has no challenge.");
+  if (kind === "create") {
+    if (!options.user || typeof options.user.id !== "string" || !options.user.id) fail("TypeError", "The request has no user id.");
+    if (!options.rp || typeof options.rp !== "object") fail("TypeError", "The request has no relying party.");
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  const rpId = String((kind === "create" ? options.rp?.id : options.rpId) ?? host).toLowerCase();
+  const ok = rpId === host.toLowerCase() || (!isIp(host) && !isIp(rpId) && host.toLowerCase().endsWith(`.${rpId}`) && !publicSuffixLike(rpId));
+  if (!ok) fail("SecurityError", `This page (${host}) can't use passkeys for ${rpId}.`);
+  return { rpId };
+}
+
+// clientDataJSON as browsers write it.
+export function clientDataJSON({ kind, challenge, origin, crossOrigin = false }) {
+  return JSON.stringify({ type: kind === "create" ? "webauthn.create" : "webauthn.get", challenge, origin, crossOrigin });
+}
+
+// ---------- reading what the authenticator made ----------
+
+export const b64u = (buf) => Buffer.from(buf).toString("base64url");
+export const unb64u = (s) => Buffer.from(String(s ?? ""), "base64url");
+
+// Just enough CBOR for attestation objects and COSE keys.
+export function cborDecode(buf, at = 0) {
+  const b = buf[at]; const major = b >> 5; const info = b & 31; at++;
+  let len = info;
+  if (info === 24) { len = buf[at]; at += 1; }
+  else if (info === 25) { len = buf.readUInt16BE(at); at += 2; }
+  else if (info === 26) { len = buf.readUInt32BE(at); at += 4; }
+  else if (info === 27) { len = Number(buf.readBigUInt64BE(at)); at += 8; }
+  else if (info > 27) throw new Error("indefinite CBOR lengths aren't used in WebAuthn");
+  switch (major) {
+    case 0: return [len, at];
+    case 1: return [-1 - len, at];
+    case 2: return [buf.subarray(at, at + len), at + len];
+    case 3: return [buf.subarray(at, at + len).toString("utf8"), at + len];
+    case 4: { const a = []; for (let i = 0; i < len; i++) { const [v, n] = cborDecode(buf, at); a.push(v); at = n; } return [a, at]; }
+    case 5: { const m = new Map(); for (let i = 0; i < len; i++) { const [k, n] = cborDecode(buf, at); const [v, n2] = cborDecode(buf, n); m.set(k, v); at = n2; } return [m, at]; }
+    case 6: return cborDecode(buf, at); // a tag: the value inside
+    default:
+      if (info === 20) return [false, at]; if (info === 21) return [true, at]; if (info === 22 || info === 23) return [null, at];
+      if (info === 26) return [buf.readFloatBE(at - 4), at]; if (info === 27) return [buf.readDoubleBE(at - 8), at];
+      throw new Error("unsupported CBOR value");
+  }
+}
+
+// A COSE public key as SubjectPublicKeyInfo DER, what getPublicKey() returns.
+export function coseToSpki(cose) {
+  const kty = cose.get(1), alg = cose.get(3);
+  let jwk;
+  if (kty === 2) jwk = { kty: "EC", crv: { 1: "P-256", 2: "P-384", 3: "P-521" }[cose.get(-1)], x: b64u(cose.get(-2)), y: b64u(cose.get(-3)) };
+  else if (kty === 1) jwk = { kty: "OKP", crv: { 6: "Ed25519", 7: "Ed448" }[cose.get(-1)], x: b64u(cose.get(-2)) };
+  else if (kty === 3) jwk = { kty: "RSA", n: b64u(cose.get(-1)), e: b64u(cose.get(-2)) };
+  else return { alg, spki: null };
+  try { return { alg, spki: createPublicKey({ key: jwk, format: "jwk" }).export({ type: "spki", format: "der" }) }; } catch { return { alg, spki: null }; }
+}
+
+// authenticatorData from an attestation object, and the new key inside it.
+export function readAttestation(attestationObject) {
+  const [att] = cborDecode(attestationObject);
+  const authData = att.get("authData");
+  const flags = authData[32];
+  let key = { alg: undefined, spki: null };
+  if (flags & 0x40) {
+    const idLen = authData.readUInt16BE(53);
+    const [cose] = cborDecode(authData, 55 + idLen);
+    key = coseToSpki(cose);
+  }
+  return { authData, ...key };
+}
+
+// The provider's answer, completed with what the page's credential object needs.
+export function finishCredential(kind, cred, options) {
+  const out = { id: cred.id, authenticatorAttachment: cred.authenticatorAttachment ?? null, response: { ...cred.response }, clientExtensionResults: {} };
+  if (kind === "create") {
+    const { authData, alg, spki } = readAttestation(unb64u(cred.response.attestationObject));
+    out.response.authenticatorData = b64u(authData);
+    if (spki) out.response.publicKey = b64u(spki);
+    out.response.publicKeyAlgorithm = alg;
+    out.response.transports = cred.response.transports ?? cred.transports ?? (cred.authenticatorAttachment === "platform" ? ["internal", "hybrid"] : []);
+    if (options?.extensions?.credProps) out.clientExtensionResults.credProps = { rk: cred.residentKey ?? true };
+  }
+  return out;
+}

@@ -1,0 +1,309 @@
+// Minimal, dependency-free MCP client: stdio servers (newline-delimited JSON-RPC 2.0) and remote servers over
+// Streamable HTTP (a URL, optional headers such as a token).
+//
+// Reads an LM Studio-format mcp.json (Orbit's own, or LM Studio's; see config.mjs), so tools configured once work in both.
+// Orbit's default servers (web search, memory) are added from its own install folder (see mcp-install.mjs) unless
+// mcp.json defines a server with the same name. Servers start lazily, restart after a crash, and tool calls time out
+// instead of hanging a turn. Which servers and tools each mode (Chat, Code, Agents) sees is decided by the caller.
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { MCP_CONFIG } from "./config.mjs";
+import { defaultServers, findExecutable, installedLaunch, presetById } from "./mcp-install.mjs";
+
+export { defaultServers, findExecutable };
+
+export const DEFAULT_MCP_CONFIG = MCP_CONFIG;
+const PROTOCOL = "2025-06-18";
+
+// Windows cannot spawn .cmd/.bat shims directly; route them through cmd.exe with exact quoting.
+function spawnServer(command, args, env) {
+  const options = { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true };
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    const quote = (s) => (/[\s"&|<>^()]/.test(s) ? `"${String(s).replace(/"/g, '""')}"` : s);
+    const line = [command, ...args].map(quote).join(" ");
+    return spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], { ...options, windowsVerbatimArguments: true });
+  }
+  return spawn(command, args, options);
+}
+
+class McpServer {
+  constructor(name, config) {
+    this.name = name;
+    this.config = config;
+    this.child = null;
+    this.ready = null;
+    this.pending = new Map();
+    this.nextId = 1;
+    this.buffer = "";
+    this.stderr = "";
+    this.tools = [];
+    this.error = null;
+  }
+
+  get running() { return Boolean(this.child); }
+
+  start() {
+    if (this.ready) return this.ready;
+    this.ready = (async () => {
+      const { command, args = [], env = {} } = this.config;
+      if (!command) throw new Error(`MCP server "${this.name}" has no command (remote servers are not supported here)`);
+      const child = spawnServer(command, args, { ...process.env, ...env });
+      this.child = child;
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => this.#ingest(chunk));
+      child.stderr.on("data", (chunk) => { this.stderr = (this.stderr + chunk).slice(-8000); });
+      const fail = (error) => {
+        for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
+        this.pending.clear();
+        if (this.child === child) { this.child = null; this.ready = null; }
+      };
+      child.on("error", (error) => fail(new Error(`${this.name}: ${error.message}`)));
+      child.on("close", (code) => fail(new Error(`${this.name} exited (${code}). ${this.stderr.trim().split("\n").slice(-2).join(" ")}`)));
+      await this.#request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "orbit", version: "1.0" } }, 120000);
+      this.#notify("notifications/initialized", {});
+      const tools = [];
+      let cursor;
+      do {
+        const page = await this.#request("tools/list", cursor ? { cursor } : {}, 60000);
+        tools.push(...(page.tools ?? []));
+        cursor = page.nextCursor;
+      } while (cursor);
+      this.tools = tools;
+      this.error = null;
+      return this;
+    })();
+    this.ready.catch((e) => { this.ready = null; this.error = e.message; });
+    return this.ready;
+  }
+
+  #ingest(chunk) {
+    this.buffer += chunk;
+    let index;
+    while ((index = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, index).trim();
+      this.buffer = this.buffer.slice(index + 1);
+      if (!line) continue;
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      if (message.id != null && this.pending.has(message.id)) {
+        const p = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        clearTimeout(p.timer);
+        if (message.error) p.reject(new Error(message.error.message ?? "MCP error"));
+        else p.resolve(message.result ?? {});
+      } else if (message.id != null && message.method) {
+        // Server-to-client requests (sampling, roots...) are not supported: answer so it never waits.
+        this.child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "not supported" } }) + "\n");
+      }
+    }
+  }
+
+  #notify(method, params) { this.child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n"); }
+
+  #request(method, params, timeoutMs) {
+    if (!this.child) return Promise.reject(new Error(`${this.name} is not running`));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${this.name}: ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+
+  async call(tool, args, timeoutMs = 600000) {
+    await this.start();
+    return this.#request("tools/call", { name: tool, arguments: args ?? {} }, timeoutMs);
+  }
+
+  close() { try { this.child?.stdin.end(); this.child?.kill(); } catch { /* already gone */ } this.child = null; this.ready = null; }
+}
+
+// A remote server over Streamable HTTP (MCP 2025-06-18): each request is a POST; the answer comes back as JSON or as
+// a short event stream. The server may hand out a session id on initialize, which is sent back on every request.
+class McpHttpServer {
+  // auth: optional async ({ force }) -> headers, for servers signed in with OAuth (tokens stay out of mcp.json).
+  constructor(name, config, fetchImpl = fetch, auth = null) {
+    this.name = name;
+    this.config = config;
+    this.fetch = fetchImpl;
+    this.auth = auth;
+    this.ready = null;
+    this.session = null;
+    this.nextId = 1;
+    this.tools = [];
+    this.error = null;
+    this.ok = false;
+  }
+
+  get running() { return this.ok; }
+
+  start() {
+    if (this.ready) return this.ready;
+    this.ready = (async () => {
+      this.session = null;
+      await this.#request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "orbit", version: "1.0" } }, 60000);
+      await this.#post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }, 30000).catch(() => {});
+      const tools = [];
+      let cursor;
+      do {
+        const page = await this.#request("tools/list", cursor ? { cursor } : {}, 60000);
+        tools.push(...(page.tools ?? []));
+        cursor = page.nextCursor;
+      } while (cursor);
+      this.tools = tools; this.ok = true; this.error = null;
+      return this;
+    })();
+    this.ready.catch((e) => { this.ready = null; this.ok = false; this.error = e.message; });
+    return this.ready;
+  }
+
+  async #post(message, timeoutMs, retried = false) {
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": PROTOCOL, ...(this.config.headers ?? {}), ...(this.auth ? await this.auth({ force: retried }) : {}) };
+    if (this.session) headers["mcp-session-id"] = this.session;
+    const res = await this.fetch(this.config.url, { method: "POST", headers, body: JSON.stringify(message), signal: AbortSignal.timeout(timeoutMs) });
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.session = sid;
+    // A signed-in server's token may have run out early: refresh it once and try again.
+    if (res.status === 401 && this.auth && !retried) return this.#post(message, timeoutMs, true);
+    if (res.status === 401 || res.status === 403) throw new Error(this.auth ? `${this.name}: the sign-in has run out or was revoked (HTTP ${res.status}). Sign in again in Settings > Tools.` : `${this.name}: the server refused the sign-in (HTTP ${res.status}). Check the token.`);
+    if (res.status === 404 && this.session && message.method !== "initialize") { this.session = null; this.ready = null; throw new Error(`${this.name}: the server ended the session; try again`); }
+    if (!res.ok && res.status !== 202) throw new Error(`${this.name}: HTTP ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
+    return res;
+  }
+
+  async #request(method, params, timeoutMs) {
+    const id = this.nextId++;
+    const res = await this.#post({ jsonrpc: "2.0", id, method, params }, timeoutMs);
+    const type = res.headers.get("content-type") ?? "";
+    let message = null;
+    if (type.includes("text/event-stream")) {
+      // Read events until the one that answers this request.
+      const text = await res.text();
+      for (const block of text.split(/\r?\n\r?\n/)) {
+        const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+        if (!data) continue;
+        try { const m = JSON.parse(data); if (m.id === id) { message = m; break; } } catch { /* keep-alive or partial */ }
+      }
+    } else {
+      const body = await res.json().catch(() => null);
+      message = Array.isArray(body) ? body.find((m) => m.id === id) : body;
+    }
+    if (!message) throw new Error(`${this.name}: no answer to ${method}`);
+    if (message.error) throw new Error(message.error.message ?? "MCP error");
+    return message.result ?? {};
+  }
+
+  async call(tool, args, timeoutMs = 600000) {
+    await this.start();
+    return this.#request("tools/call", { name: tool, arguments: args ?? {} }, timeoutMs);
+  }
+
+  close() {
+    if (this.session) this.fetch(this.config.url, { method: "DELETE", headers: { "mcp-session-id": this.session, ...(this.config.headers ?? {}) } }).catch(() => {});
+    this.session = null; this.ready = null; this.ok = false;
+  }
+}
+
+const makeServer = (name, entry, fetchImpl, auth) => (entry.url ? new McpHttpServer(name, entry, fetchImpl, entry.oauth && auth ? (o) => auth(name, o) : null) : new McpServer(name, entry));
+// Orbit's own bookkeeping fields in an mcp.json entry; not part of how a server starts.
+const launchConfig = ({ orbitPreset, orbitRegistry, disabled, ...rest }) => rest;
+
+// Which servers and tools a caller sees. `serverOn(name)` and `toolOn(server, tool)` default to everything.
+const ALL = { serverOn: () => true, toolOn: () => true };
+
+export class McpHub {
+  constructor({ configPath = DEFAULT_MCP_CONFIG, defaults = null, fetchImpl = fetch } = {}) {
+    this.configPath = configPath;
+    // Orbit's default servers only for the normal install location; an explicit config path (tests, sandboxes)
+    // stays exact.
+    this.defaults = defaults ?? (() => (configPath === DEFAULT_MCP_CONFIG && !process.env.ORBIT_MCP_CONFIG ? defaultServers() : {}));
+    this.fetch = fetchImpl;
+    // Set by the app: async (serverName, { force }) -> headers for entries saved with `oauth: true`.
+    this.auth = null;
+    this.servers = new Map();
+    this.index = new Map();
+    process.once("exit", () => this.close());
+  }
+
+  // Every configured server: the user's mcp.json first, then Orbit's defaults that it does not override.
+  config() {
+    let user = {};
+    if (existsSync(this.configPath)) { try { user = JSON.parse(readFileSync(this.configPath, "utf8")).mcpServers ?? {}; } catch { user = {}; } }
+    const out = {};
+    for (const [name, entry] of Object.entries(this.defaults())) if (!(name in user)) out[name] = { ...entry, orbitDefault: true };
+    for (const [name, entry] of Object.entries(user)) {
+      if (!entry || typeof entry !== "object") continue;
+      // A server that ships inside Orbit always starts from this copy of Orbit: the path saved when it was added
+      // may be an older app's, or the package a gallery entry used before it became native.
+      const preset = entry.orbitPreset ? presetById(entry.orbitPreset) : null;
+      const native = preset?.kind === "native" ? installedLaunch(preset.id) : null;
+      out[name] = native ? { ...entry, command: native.command, args: native.args, env: { ...(entry.env ?? {}), ...native.env } } : entry;
+    }
+    return out;
+  }
+
+  #sync(config) {
+    for (const [name, entry] of Object.entries(config)) {
+      const launch = launchConfig(entry);
+      delete launch.orbitDefault;
+      const existing = this.servers.get(name);
+      if (!existing || JSON.stringify(existing.config) !== JSON.stringify(launch)) { existing?.close(); this.servers.set(name, makeServer(name, launch, this.fetch, this.auth)); }
+    }
+    for (const name of [...this.servers.keys()]) if (!config[name]) { this.servers.get(name).close(); this.servers.delete(name); }
+  }
+
+  // Start the servers the caller wants (in parallel) and return their tools as OpenAI-style definitions.
+  async tools({ serverOn, toolOn } = ALL) {
+    serverOn ??= ALL.serverOn; toolOn ??= ALL.toolOn;
+    const config = this.config();
+    this.#sync(config);
+    const wanted = [...this.servers.values()].filter((s) => !config[s.name].disabled && serverOn(s.name));
+    const results = await Promise.allSettled(wanted.map((s) => s.start()));
+    const errors = results.map((r, i) => (r.status === "rejected" ? `${wanted[i].name}: ${r.reason.message}` : null)).filter(Boolean);
+    const defs = [];
+    const seen = new Set();
+    for (const server of wanted) {
+      for (const tool of server.tools) {
+        if (!this.index.has(tool.name) || !this.index.get(tool.name).running) this.index.set(tool.name, server);
+        if (seen.has(tool.name) || this.index.get(tool.name) !== server || !toolOn(server.name, tool.name)) continue; // first server wins on a name clash
+        seen.add(tool.name);
+        defs.push({ type: "function", function: { name: tool.name, description: (tool.description ?? "").slice(0, 2000), parameters: tool.inputSchema ?? { type: "object", properties: {} } }, server: server.name, annotations: tool.annotations ?? null });
+      }
+    }
+    return { tools: defs, errors };
+  }
+
+  serverFor(toolName) { return this.index.get(toolName)?.name ?? null; }
+
+  async call(toolName, args, { timeoutMs, server: serverName } = {}) {
+    let server = serverName ? this.servers.get(serverName) : this.index.get(toolName);
+    // Orbit features (export, project indexing) may call a tool before any chat has listed the tools.
+    if (!server) { await this.tools().catch(() => {}); server = serverName ? this.servers.get(serverName) : this.index.get(toolName); }
+    if (!server) throw new Error(`unknown tool: ${toolName}`);
+    const result = await server.call(toolName, args, timeoutMs);
+    // Pictures go to the model as pictures (a browser screenshot is useless as "[image]").
+    const images = (result.content ?? []).filter((b) => b.type === "image" && b.data).map((b) => ({ data: b.data, mimeType: b.mimeType ?? "image/png" }));
+    const text = (result.content ?? []).map((block) => {
+      if (block.type === "text") return block.text;
+      if (block.type === "image") return "";
+      if (block.type === "resource") return block.resource?.text ?? `[resource ${block.resource?.uri}]`;
+      return `[${block.type}]`;
+    }).filter(Boolean).join("\n");
+    return { text: text || (result.structuredContent ? JSON.stringify(result.structuredContent) : ""), isError: Boolean(result.isError), ...(images.length ? { images } : {}) };
+  }
+
+  // One server, started now: its tools, or the reason it did not start. For the "Test" button.
+  async check(name) {
+    const config = this.config();
+    if (!config[name]) throw Object.assign(new Error(`no tool server named ${name}`), { status: 404 });
+    this.#sync(config);
+    const server = this.servers.get(name);
+    try { await server.start(); return { ok: true, tools: server.tools.map((t) => ({ name: t.name, description: (t.description ?? "").split("\n")[0].slice(0, 200) })) }; }
+    catch (error) { return { ok: false, error: error.message, tools: [] }; }
+  }
+
+  restart(name) { const s = this.servers.get(name); if (s) { s.close(); this.servers.delete(name); } }
+
+  status() { return [...this.servers.values()].map((s) => ({ name: s.name, running: s.running, tools: s.tools.length, toolNames: s.tools.map((t) => t.name), error: s.error })); }
+  close() { for (const s of this.servers.values()) s.close(); }
+}

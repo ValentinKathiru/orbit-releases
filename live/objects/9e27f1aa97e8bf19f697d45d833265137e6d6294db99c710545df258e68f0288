@@ -1,0 +1,253 @@
+// Orbit Link remote view: this computer answers the person's phone (the Orbit app, cloud/phone).
+//
+// A phone (or a browser) is a "viewer": it signs in with the account and is approved like any computer, so it holds
+// the sync key and everything between it and this computer is end-to-end encrypted by the relay client. It keeps no
+// copy and never runs work: it asks a computer for the chat list, opens a chat, watches it live, replies, approves or
+// denies, stops a turn and starts new chats. The work runs here, through the same LocalSessionManager calls as
+// Orbit's own window, so hand-off (link/handoff.mjs) and chat sync keep working exactly as when typing here.
+//
+// Messages (all addressed to one device; the phone picks the computer):
+//   phone -> computer: remote.list, remote.open, remote.more, remote.close, remote.send, remote.answer, remote.stop
+//   computer -> phone: remote.r (the answer to one request, by rid), remote.ev (live events of a watched chat),
+//                      notify (an approval waiting, a turn the phone started has finished; pushed when the app is shut)
+// A watched chat's live events go out batched (about five times a second) and only while the phone is online.
+const BATCH_MS = 200;
+const WATCH_MS = 10 * 60_000;       // a watch lapses without a word from the phone for this long
+const NOTIFY_AFTER_MS = 30_000;     // an approval still unanswered here after this goes to the phone
+const OPEN_LIMIT = 40;              // messages sent when a chat is opened (older ones on request)
+const OPEN_BUDGET = 300_000;        // characters of messages in one answer, at most
+const LIST_LIMIT = 200;
+
+const clip = (t, n) => { t = String(t ?? ""); return t.length > n ? `${t.slice(0, n)}…` : t; };
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+// A displayed message, small enough for a phone: no image data, long tool output and inputs cut short.
+export function compactMessage(m) {
+  if (!m || typeof m !== "object") return null;
+  const base = { role: m.role, uid: m.uid ?? null, timestamp: m.timestamp ?? null };
+  if (m.role === "toolResult") return { ...base, toolCallId: m.toolCallId, toolName: m.toolName, isError: Boolean(m.isError), text: clip(m.text, 1500), images: (m.images ?? []).length };
+  const parts = (m.parts ?? []).map((p) => {
+    if (p.kind === "image") return { kind: "image" };
+    if (p.kind === "tool") return { kind: "tool", id: p.id, name: p.name, input: clip(JSON.stringify(p.input ?? {}), 600) };
+    if (p.kind === "thinking") return { kind: "thinking", text: clip(p.text, 2000) };
+    return { kind: p.kind ?? "text", text: clip(p.text, 60_000) };
+  });
+  return { ...base, parts, ...(m.mode ? { mode: m.mode } : {}), ...(m.role === "assistant" ? { stopReason: m.stopReason ?? null, errorMessage: m.errorMessage ?? null } : {}) };
+}
+
+// The live events a phone needs, made small. Others (state, stats, noop) are dropped.
+export function compactEvent(e) {
+  switch (e.type) {
+    case "message": return { type: "message", message: compactMessage(e.message) };
+    case "delta": return e.kind === "tool" ? null : { type: "delta", kind: e.kind, index: e.index, delta: e.delta ?? "" };
+    case "stream_start": return { type: "stream_start" };
+    case "tool_start": return { type: "tool_start", id: e.id, name: e.name, input: clip(JSON.stringify(e.input ?? {}), 600) };
+    case "tool_end": return { type: "tool_end", id: e.id, isError: Boolean(e.isError), text: clip(e.text, 1500) };
+    case "status": return { type: "status", status: e.status };
+    case "ui_request": return { type: "ui_request", request: requestView(e.request) };
+    case "ui_resolved": return { type: "ui_resolved", id: e.id, answer: e.answer };
+    case "notice": return { type: "notice", level: e.level ?? "info", text: clip(e.text, 600) };
+    case "queue": return { type: "queue", queue: { steering: e.queue?.steering?.length ?? 0, followUp: e.queue?.followUp?.length ?? 0 } };
+    case "renamed": return { type: "renamed", name: e.name ?? null };
+    case "history": return { type: "reload" };
+    default: return null;
+  }
+}
+const requestView = (r) => r && { id: r.id, method: r.method, title: clip(r.title, 300), message: clip(r.message, 2000), reason: r.reason ? clip(r.reason, 300) : null, at: r.at ?? null };
+
+// Folds consecutive text deltas of the same part into one, so a batch is a few events instead of hundreds.
+export function mergeDeltas(events) {
+  const out = [];
+  for (const e of events) {
+    const last = out.at(-1);
+    if (e.type === "delta" && last?.type === "delta" && last.kind === e.kind && last.index === e.index) last.delta += e.delta;
+    else out.push(e.type === "delta" ? { ...e } : e);
+  }
+  return out;
+}
+
+export class RemoteView {
+  // relay: RelayClient; local: LocalSessionManager; computer() -> { name, platform }; refresh() re-reads the
+  // account's devices (a phone approved a moment ago may not be known here yet).
+  // startChat({ project, kind }) starts a new chat the way Orbit's own "New chat" does; projects() lists this
+  // computer's chat projects ({ name, description }).
+  constructor({ relay, local, computer = () => ({}), refresh = async () => {}, startChat = null, projects = () => [], log = () => {}, now = () => Date.now(), batchMs = BATCH_MS, notifyAfterMs = NOTIFY_AFTER_MS }) {
+    Object.assign(this, { relay, local, computer, refresh, log, now, batchMs, notifyAfterMs, projects });
+    this.startChat = startChat ?? ((o) => local.start(o));
+    this.watchers = new Map();   // chat id -> Map(viewer id -> last heard)
+    this.outbox = new Map();     // viewer id -> Map(chat id -> events)
+    this.startedBy = new Map();  // chat id -> viewer ids that started the running turn (told when it ends)
+    this.notifyTimers = new Map(); // request id -> timer
+    this.viewersSeen = new Set();
+    local.onEvent = (s, e) => this.#event(s, e);
+    relay.on("message", (m) => { if (m.kind.startsWith("remote.")) this.#receive(m).catch((error) => this.log(`link: remote view: ${error.message}`)); });
+    relay.on("presence", () => this.#prune());
+  }
+
+  // Viewers this computer can tell about something: the account's phones plus any that asked something here.
+  #viewers() {
+    const access = this.relay.accessOf?.();
+    return [...new Set([...(access?.viewers ?? []), ...this.viewersSeen])];
+  }
+  #online(id) { return this.relay.presence({ viewers: true }).some((p) => p.id === id && p.online); }
+
+  async #reply(to, rid, data) { await this.relay.send("remote.r", { rid, ...data }, { to: [to] }); }
+
+  async #receive(m) {
+    const d = m.data ?? {}, rid = String(d.rid ?? "");
+    if (!this.viewersSeen.has(m.from)) {
+      this.viewersSeen.add(m.from);
+      if (!(this.relay.accessOf?.()?.viewers ?? []).includes(m.from)) this.refresh().catch(() => {});
+    }
+    try {
+      const out = await this.#handle(m.from, m.kind, d);
+      if (rid && out !== undefined) await this.#reply(m.from, rid, { ok: true, ...out });
+    } catch (error) {
+      if (rid) await this.#reply(m.from, rid, { ok: false, error: error.message || "That didn't work on this computer." });
+    }
+  }
+
+  async #handle(from, kind, d) {
+    const id = d.id == null ? null : String(d.id);
+    if (id !== null && !ID.test(id)) throw new Error("Unknown chat.");
+    switch (kind) {
+      case "remote.list": return this.list();
+      case "remote.open": this.#watch(id, from); return this.open(id, { limit: d.limit });
+      case "remote.more": return this.open(id, { before: Number(d.before), limit: d.limit });
+      case "remote.close": this.watchers.get(id)?.delete(from); return undefined;
+      case "remote.ping": for (const w of this.watchers.values()) if (w.has(from)) w.set(from, this.now()); return undefined;
+      case "remote.send": return this.send(from, id, d);
+      case "remote.answer": {
+        const s = this.local.get(id);
+        if (!s?.uiRequests?.has(String(d.request))) throw new Error("That question was already answered.");
+        this.local.respondUi(id, String(d.request), { confirmed: Boolean(d.yes) });
+        return { answered: true };
+      }
+      case "remote.stop": { if (this.local.get(id)) await this.local.abort(id); return { stopped: true }; }
+      default: throw new Error("This computer's Orbit doesn't know that request. Update Orbit here.");
+    }
+  }
+
+  // ---------- what the phone asks for ----------
+  list() {
+    const live = new Map(this.local.list().map((s) => [s.id, s]));
+    const rows = this.local.savedThreads().filter((t) => t.origin !== "helper")
+      .sort((a, b) => b.mtime - a.mtime).slice(0, LIST_LIMIT).map((t) => {
+        const s = live.get(t.id);
+        return { id: t.id, title: clip(t.title, 160), preview: clip(t.preview, 160), updated: Math.round(Math.max(t.mtime, s?.lastActivity ?? 0)), kind: t.kind, origin: t.origin,
+          project: t.chatProject ?? null, folder: t.cwd ? String(t.cwd).split(/[\\/]/).filter(Boolean).pop() : null, messages: t.messages,
+          running: Boolean(this.local.isRunning(t.id)), status: s?.status ?? "saved", pending: s?.pendingApprovals ?? 0 };
+      });
+    // A chat that has just started may not be saved yet.
+    for (const s of live.values()) if (!rows.some((r) => r.id === s.id) && s.origin !== "helper" && this.local.isRunning(s.id))
+      rows.unshift({ id: s.id, title: clip(s.title, 160), preview: "", updated: s.lastActivity, kind: s.kind, origin: s.origin, project: s.chatProject ?? null, folder: null, messages: 0, running: true, status: s.status, pending: s.pendingApprovals ?? 0 });
+    let projects = [];
+    try { projects = this.projects().slice(0, 40).map((p) => ({ name: p.name, description: clip(p.description, 120) })); } catch { projects = []; }
+    return { computer: this.computer(), chats: rows, projects };
+  }
+
+  open(id, { before = null, limit = OPEN_LIMIT } = {}) {
+    const s = this.local.get(id), saved = s ? null : this.local.readSaved(id);
+    if (!s && !saved) throw new Error("This chat isn't on this computer yet.");
+    const all = (s ?? saved).display ?? [];
+    const end = Number.isFinite(before) && before >= 0 ? Math.min(before, all.length) : all.length;
+    const n = Math.max(1, Math.min(100, Number(limit) || OPEN_LIMIT));
+    const messages = [];
+    let used = 0, start = end;
+    for (let i = end - 1; i >= 0 && messages.length < n; i--) {
+      const c = compactMessage(all[i]), size = JSON.stringify(c).length;
+      if (messages.length && used + size > OPEN_BUDGET) break;
+      messages.unshift(c); used += size; start = i;
+    }
+    return { id, title: (s ?? saved).name || (s ?? saved).title || "Chat", from: start, total: all.length, messages,
+      running: Boolean(s?.running), status: s?.status ?? "saved", pending: s ? [...s.uiRequests.values()].map(requestView) : [],
+      queue: s ? { steering: s.queue.steering.length, followUp: s.queue.followUp.length } : { steering: 0, followUp: 0 },
+      kind: (s ?? saved).kind ?? "chat", folder: (s ?? saved).cwd ? String((s ?? saved).cwd).split(/[\\/]/).filter(Boolean).pop() : null, computer: this.computer() };
+  }
+
+  // A reply to a chat, or a new chat (id null; d.cwd picks a project folder of this computer, d.kind "code" or "chat").
+  async send(from, id, d) {
+    const text = String(d.text ?? "").trim();
+    if (!text) throw new Error("Write something first.");
+    let s;
+    if (id) {
+      s = this.local.get(id);
+      if (!s) {
+        if (!this.local.readSaved(id)) throw new Error("This chat isn't on this computer yet.");
+        s = this.local.start({ resumeFile: `local:${id}` });
+      }
+    } else {
+      const project = d.project ? String(d.project) : null;
+      if (project && !this.projects().some((p) => p.name === project)) throw new Error("That project isn't on this computer.");
+      s = await this.startChat({ project, kind: "chat" });
+    }
+    this.#watch(s.id, from);
+    const wasRunning = this.local.isRunning(s.id);
+    const r = await this.local.prompt(s.id, { message: text, behavior: d.behavior === "followUp" ? "followUp" : "steer" });
+    if (!wasRunning && this.local.isRunning(s.id)) this.startedBy.set(s.id, new Set([from]));
+    return { id: s.id, queued: r?.queued ?? null };
+  }
+
+  // ---------- live events ----------
+  #watch(id, viewer) {
+    if (!id) return;
+    if (!this.watchers.has(id)) this.watchers.set(id, new Map());
+    this.watchers.get(id).set(viewer, this.now());
+  }
+  #prune() {
+    const t = this.now();
+    for (const [id, w] of this.watchers) {
+      for (const [v, at] of w) if (t - at > WATCH_MS || !this.#online(v)) w.delete(v);
+      if (!w.size) this.watchers.delete(id);
+    }
+  }
+
+  #event(s, e) {
+    if (e.type === "ui_request") this.#approvalWaiting(s, e.request);
+    if (e.type === "ui_resolved") { clearTimeout(this.notifyTimers.get(e.id)); this.notifyTimers.delete(e.id); }
+    if (e.type === "status" && e.status !== "working" && this.startedBy.has(s.id) && !this.local.isRunning(s.id)) this.#turnEnded(s);
+    const w = this.watchers.get(s.id);
+    if (!w?.size) return;
+    const c = compactEvent(e);
+    if (!c) return;
+    for (const v of w.keys()) {
+      if (!this.outbox.has(v)) this.outbox.set(v, new Map());
+      const q = this.outbox.get(v);
+      if (!q.has(s.id)) q.set(s.id, []);
+      q.get(s.id).push(c);
+    }
+    if (!this.batchTimer) { this.batchTimer = setTimeout(() => this.#flush(), this.batchMs); this.batchTimer.unref?.(); }
+  }
+  async #flush() {
+    this.batchTimer = null;
+    const box = this.outbox; this.outbox = new Map();
+    for (const [v, chats] of box) {
+      if (!this.#online(v)) continue;
+      for (const [id, events] of chats) await this.relay.send("remote.ev", { id, events: mergeDeltas(events) }, { to: [v] }).catch(() => {});
+    }
+  }
+
+  // ---------- telling the phone ----------
+  #approvalWaiting(s, request) {
+    if (!request?.id || s.origin === "helper") return;
+    const timer = setTimeout(() => {
+      this.notifyTimers.delete(request.id);
+      if (!s.uiRequests?.has(request.id)) return;
+      this.#notify({ kind: "approval", chat: s.id, request: request.id, title: clip(request.title || "Orbit needs your OK", 120), body: clip(request.message || s.title, 200) });
+    }, this.notifyAfterMs);
+    timer.unref?.();
+    this.notifyTimers.set(request.id, timer);
+  }
+  #turnEnded(s) {
+    const who = [...(this.startedBy.get(s.id) ?? [])];
+    this.startedBy.delete(s.id);
+    const last = [...(s.display ?? [])].reverse().find((m) => m.role === "assistant");
+    const text = last?.parts?.filter((p) => p.kind === "text").map((p) => p.text).join(" ") ?? "";
+    this.#notify({ kind: "done", chat: s.id, title: clip(s.name || s.title || "Orbit", 120), body: clip(text.replace(/\s+/g, " ") || "Finished.", 200) }, who);
+  }
+  #notify(n, to = this.#viewers()) {
+    if (!to.length || !this.relay.connected) return;
+    const computer = this.computer()?.name ?? null;
+    this.relay.send("notify", { ...n, computer, at: this.now() }, { to }).catch((error) => this.log(`link: notify: ${error.message}`));
+  }
+}

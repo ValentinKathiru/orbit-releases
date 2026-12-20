@@ -1,0 +1,222 @@
+"""Orbit's spreadsheet tool (called by engine/sheets.mjs with a JSON request on stdin, JSON answer on stdout).
+
+Actions:
+  map     a compact map of a workbook: sheets, used ranges, header rows, formula blocks (a filled-down formula is one line,
+          not one per cell), named ranges, input cells and error cells. A model learns a 5,000-cell model in ~1 KB.
+  read    cells of a range as a grid: values (computed ones when known) and, for formula cells, the formula.
+  edit    set values or formulas, keeping styles, number formats and everything else openpyxl preserves.
+  values  (internal) computed values of a recalculated copy, for checking.
+
+Formula patterns are compared in a relative form: =B2*C2 in D2 and =B3*C3 in D3 are the same pattern (=B{r}*C{r}).
+"""
+import json
+import re
+import sys
+
+import openpyxl
+from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+
+ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "Err:")
+REF = re.compile(r"(?<![A-Za-z_\d!.])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![\d(])")
+
+
+def relative(formula, row, col):
+    """=B2*C2 in row 2 and =B3*C3 in row 3 are one pattern: =B{r}*C{r}. Absolute rows stay as written."""
+    def sub(m):
+        cabs, cl, rabs, rw = m.groups()
+        dr = int(rw) - row
+        rpart = f"${rw}" if rabs else ("{r}" if dr == 0 else f"{{r{dr:+d}}}")
+        return f"{cabs}{cl}{rpart}"
+    return REF.sub(sub, formula)
+
+
+def short(v, n=60):
+    s = str(v)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def load(path, values=None):
+    wb = openpyxl.load_workbook(path, data_only=False)
+    computed = None
+    try:
+        computed = openpyxl.load_workbook(values or path, data_only=True)
+    except Exception:
+        computed = None
+    return wb, computed
+
+
+def cached(computed, sheet, coord):
+    if computed is None or sheet not in computed.sheetnames:
+        return None
+    return computed[sheet][coord].value
+
+
+def sheet_map(path, values=None, only=None):
+    wb, computed = load(path, values)
+    out = []
+    names = []
+    try:
+        for name, dn in wb.defined_names.items():
+            names.append(f"{name} = {dn.attr_text}")
+    except Exception:
+        pass
+    for ws in wb.worksheets:
+        if only and ws.title != only:
+            continue
+        info = {"sheet": ws.title, "range": ws.dimensions, "rows": ws.max_row, "cols": ws.max_column}
+        # Header: first row with 2+ text cells.
+        for r in range(1, min(ws.max_row, 10) + 1):
+            texts = [(c.column_letter, c.value) for c in ws[r] if isinstance(c.value, str) and not str(c.value).startswith("=")]
+            if len(texts) >= 2:
+                info["header"] = f"row {r}: " + ", ".join(f"{l}={short(v, 30)}" for l, v in texts[:30])
+                break
+        blocks = {}  # (col, pattern) -> [rows]
+        constants = 0
+        referenced = set()
+        errors = []
+        formula_cells = 0
+        for row in ws.iter_rows():
+            for c in row:
+                v = c.value
+                if v is None:
+                    continue
+                if isinstance(v, str) and v.startswith("="):
+                    formula_cells += 1
+                    pat = relative(v, c.row, c.column)
+                    blocks.setdefault((c.column, pat), []).append(c.row)
+                    for m in REF.finditer(v):
+                        referenced.add(f"{m.group(2)}{m.group(4)}")
+                    val = cached(computed, ws.title, c.coordinate)
+                    if isinstance(val, str) and val.startswith(ERRORS):
+                        errors.append(f"{c.coordinate} {val} ({short(v, 50)})")
+                else:
+                    constants += 1
+                    if isinstance(v, str) and v.startswith(ERRORS):
+                        errors.append(f"{c.coordinate} {v}")
+        lines = []
+        for (col, pat), rows in sorted(blocks.items(), key=lambda kv: (kv[0][0], kv[1][0])):
+            runs, start, prev = [], rows[0], rows[0]
+            for r in rows[1:]:
+                if r == prev + 1:
+                    prev = r
+                    continue
+                runs.append((start, prev))
+                start = prev = r
+            runs.append((start, prev))
+            letter = get_column_letter(col)
+            where = ", ".join(f"{letter}{a}" if a == b else f"{letter}{a}:{letter}{b}" for a, b in runs[:6]) + (f" (+{len(runs) - 6} more)" if len(runs) > 6 else "")
+            sample = cached(computed, ws.title, f"{letter}{rows[0]}")
+            lines.append(f"{where}  {short(pat, 120)}" + (f"  → {short(sample, 24)}" if sample is not None else ""))
+        info["formulas"] = f"{formula_cells} formula cells in {len(blocks)} patterns"
+        info["formula_blocks"] = lines[:80] + ([f"[{len(lines) - 80} more patterns]"] if len(lines) > 80 else [])
+        inputs = sorted((x for x in referenced if ws[x].value is not None and not (isinstance(ws[x].value, str) and str(ws[x].value).startswith("="))), key=lambda x: (len(x), x))
+        if inputs:
+            info["inputs"] = f"{len(inputs)} constant cells feed formulas, e.g. " + ", ".join(f"{x}={short(ws[x].value, 16)}" for x in inputs[:20])
+        info["constants"] = constants
+        if errors:
+            info["errors"] = errors[:40] + ([f"[{len(errors) - 40} more]"] if len(errors) > 40 else [])
+        if ws.merged_cells.ranges:
+            info["merged"] = len(ws.merged_cells.ranges)
+        out.append(info)
+    return {"sheets": out, "names": names[:50], "computed": computed is not None and values is not None}
+
+
+def read(path, rng, sheet=None, values=None):
+    wb, computed = load(path, values)
+    ws = wb[sheet] if sheet else wb.worksheets[0]
+    if "!" in rng:
+        sname, rng = rng.rsplit("!", 1)
+        ws = wb[sname.strip("'")]
+    min_col, min_row, max_col, max_row = range_boundaries(rng)
+    max_row = min(max_row or ws.max_row, (min_row or 1) + 199)
+    max_col = min(max_col or ws.max_column, (min_col or 1) + 29)
+    rows = []
+    for r in range(min_row or 1, max_row + 1):
+        cells = []
+        for c in range(min_col or 1, max_col + 1):
+            cell = ws.cell(r, c)
+            v = cell.value
+            if isinstance(v, str) and v.startswith("="):
+                val = cached(computed, ws.title, cell.coordinate)
+                cells.append(f"{'' if val is None else short(val, 40)} [{short(v, 80)}]")
+            else:
+                cells.append("" if v is None else short(v, 60))
+        rows.append(f"{r}\t" + "\t".join(cells))
+    head = "\t" + "\t".join(get_column_letter(c) for c in range(min_col or 1, max_col + 1))
+    return {"sheet": ws.title, "grid": head + "\n" + "\n".join(rows)}
+
+
+def coerce(v):
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith("="):
+            return s
+        if re.fullmatch(r"-?\d+", s):
+            return int(s)
+        if re.fullmatch(r"-?\d*\.\d+(e-?\d+)?", s, re.I):
+            return float(s)
+    return v
+
+
+def edit(path, edits, sheet=None):
+    wb = openpyxl.load_workbook(path, data_only=False, keep_vba=path.lower().endswith(".xlsm"))
+    done = []
+    for e in edits:
+        target = e.get("cell") or e.get("range")
+        ws = wb[e.get("sheet") or sheet] if (e.get("sheet") or sheet) else wb.worksheets[0]
+        if "!" in target:
+            sname, target = target.rsplit("!", 1)
+            ws = wb[sname.strip("'")]
+        value = e.get("formula") if e.get("formula") is not None else e.get("value")
+        if isinstance(value, str) and e.get("formula") is not None and not value.startswith("="):
+            value = "=" + value
+        value = coerce(value)
+        if ":" in target:
+            # A formula written for the range's first cell is filled across the range, adjusting relative references.
+            min_col, min_row, max_col, max_row = range_boundaries(target)
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    v = value
+                    if isinstance(value, str) and value.startswith("="):
+                        dr, dc = r - min_row, c - min_col
+                        def shift(m, dr=dr, dc=dc):
+                            cabs, cl, rabs, rw = m.groups()
+                            col = column_index_from_string(cl) + (0 if cabs else dc)
+                            row = int(rw) + (0 if rabs else dr)
+                            return f"{cabs}{get_column_letter(col)}{rabs}{row}"
+                        v = REF.sub(shift, value)
+                    ws.cell(r, c).value = v
+        else:
+            ws[target].value = value
+        done.append(f"{ws.title}!{target}")
+    # Excel, Numbers and LibreOffice recalculate everything when the file is opened.
+    try:
+        wb.calculation.fullCalcOnLoad = True
+    except Exception:
+        pass
+    wb.save(path)
+    return {"edited": done}
+
+
+def main():
+    req = json.loads(sys.stdin.read())
+    action = req.get("action")
+    try:
+        if action == "map":
+            res = sheet_map(req["path"], req.get("values"), req.get("sheet"))
+        elif action == "read":
+            res = read(req["path"], req.get("range") or "A1:J40", req.get("sheet"), req.get("values"))
+        elif action == "edit":
+            res = edit(req["path"], req.get("edits") or [], req.get("sheet"))
+        else:
+            res = {"error": f"unknown action {action}"}
+    except KeyError as e:
+        res = {"error": f"no sheet or cell {e}"}
+    except Exception as e:  # noqa: BLE001
+        res = {"error": f"{type(e).__name__}: {e}"}
+    sys.stdout.write(json.dumps(res, default=str))
+
+
+if __name__ == "__main__":
+    main()

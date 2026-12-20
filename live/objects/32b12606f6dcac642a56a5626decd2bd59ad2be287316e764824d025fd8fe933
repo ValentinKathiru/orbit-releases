@@ -1,0 +1,221 @@
+// Orbit Browser's page snapshots, kept apart from the browser so they can be tested: the page's accessibility tree
+// (what Chrome itself computes for screen readers) turned into a short outline the model can act on.
+//
+//   - heading "Sign in" [level=1]
+//   - form "Sign in":
+//     - textbox "Email" [e4] required
+//     - button "Continue" [e5]
+//
+// Each element the model can act on gets a ref (e4). Refs are tied to the element itself, not to its place in the
+// list, so the same button keeps the same ref from one snapshot to the next and an action's result can be sent as
+// only what changed. Long runs of similar items are cut to a few with a count, and names are cut short.
+
+// Roles the model can act on: these always get a ref.
+export const INTERACTIVE = new Set(["button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option", "menuitem",
+  "menuitemcheckbox", "menuitemradio", "slider", "spinbutton", "switch", "tab", "treeitem", "textField", "TextField", "PopUpButton", "ToggleButton", "MenuListOption", "disclosureTriangle", "DisclosureTriangle", "scrollbar", "Date", "DateTime", "InputTime", "ColorWell"]);
+// Fields whose insides (a date field's month/day/year boxes) are the browser's own parts: shown as one field.
+const WHOLE = new Set(["Date", "DateTime", "InputTime", "ColorWell"]);
+// Interactive roles whose children are choices of their own (a list box's options), so the walk goes on inside.
+const HOLDS_CHOICES = new Set(["combobox", "listbox", "menu", "menubar", "tablist", "tree", "treegrid", "grid", "radiogroup"]);
+// Containers that give the model its bearings. Shown only when something kept is inside them.
+const CONTEXT = new Set(["dialog", "alertdialog", "form", "navigation", "main", "banner", "contentinfo", "search", "complementary", "region", "tablist",
+  "menu", "menubar", "listbox", "tree", "treegrid", "grid", "table", "toolbar", "radiogroup", "tabpanel", "article", "feed", "Iframe", "iframe", "RootWebArea"]);
+// Shown with their text, no ref: they say what the page is telling the person.
+const MESSAGES = new Set(["alert", "status", "log", "marquee", "timer", "heading"]);
+// Extra structure in the full outline.
+const FULL_ONLY = new Set(["list", "listitem", "row", "cell", "gridcell", "columnheader", "rowheader", "img", "image", "figure", "paragraph", "blockquote", "code", "term", "definition", "group", "math", "caption", "note", "separator"]);
+const SKIP_ROLES = new Set(["none", "presentation", "generic", "InlineTextBox", "LineBreak", "ListMarker", "LayoutTable", "LayoutTableRow", "LayoutTableCell", "Section", "Div", "Pre", "Ruby", "Abbr"]);
+
+const STATE_KEYS = ["checked", "pressed", "selected", "expanded", "disabled", "required", "readonly", "invalid", "modal", "level", "multiselectable"];
+export const clean = (s, max = 100) => {
+  let t = String(s ?? "").replace(/\s+/g, " ").trim();
+  const half = t.slice(0, (t.length - 1) / 2);
+  if (t.length > 2 && t.length % 2 === 1 && t === `${half} ${half}`) t = half; // "Month Month": label and text the same
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+const q = (s) => `"${s.replace(/"/g, "'")}"`;
+
+// Refs that stay with an element across snapshots.
+export class RefBook {
+  constructor() { this.byKey = new Map(); this.byRef = new Map(); this.n = 0; }
+  refFor(key, info) {
+    let ref = this.byKey.get(key);
+    if (!ref) { ref = `e${++this.n}`; this.byKey.set(key, ref); }
+    this.byRef.set(ref, { ...info, key });
+    return ref;
+  }
+  get(ref) { return this.byRef.get(String(ref).replace(/^@|^\[|\]$|^ref=/g, "")) ?? null; }
+  reset() { this.byKey.clear(); this.byRef.clear(); }
+}
+
+function props(node) {
+  const out = {};
+  for (const p of node.properties ?? []) out[p.name] = p.value?.value;
+  return out;
+}
+
+// One frame's AX nodes -> an outline tree of { role, name, ref, states, value, children }.
+// `frames` maps an iframe's DOM node id to that frame's own AX nodes; `clickables` maps DOM node ids of elements
+// that look clickable (a pointer cursor or a click handler) but have no interactive role, to their text.
+export function buildOutline(axNodes, { full = false, refs, frameKey = "main", frames = new Map(), clickables = new Map(), withinBackendId = null } = {}) {
+  const byId = new Map(axNodes.map((n) => [n.nodeId, n]));
+  let root = axNodes.find((n) => !n.parentId) ?? axNodes[0];
+  if (withinBackendId != null) root = axNodes.find((n) => n.backendDOMNodeId === withinBackendId) ?? null;
+  if (!root) return null;
+
+  const walk = (node, inside) => {
+    const role = node.role?.value ?? "";
+    const p = props(node);
+    const name = clean(node.name?.value);
+    const backendId = node.backendDOMNodeId;
+    const kids = () => (node.childIds ?? []).map((id) => byId.get(id)).filter(Boolean);
+    const childOut = (ins) => {
+      const out = [];
+      for (const c of kids()) { const r = walk(c, ins); if (Array.isArray(r)) out.push(...r); else if (r) out.push(r); }
+      // A frame's content hangs under its iframe element.
+      if ((role === "Iframe" || role === "iframe") && frames.has(backendId)) {
+        const sub = frames.get(backendId);
+        const t = buildOutline(sub.nodes, { full, refs, frameKey: sub.frameKey, frames, clickables: sub.clickables ?? new Map() });
+        if (t) out.push(...(t.role === "RootWebArea" ? t.children : [t]));
+      }
+      return out;
+    };
+    const ref = () => refs.refFor(`${frameKey}:${backendId}`, { backendId, role, name, frameKey });
+
+    if (node.ignored || SKIP_ROLES.has(role) || role === "StaticText") {
+      if (backendId != null && clickables.has(backendId) && !inside) {
+        const text = clean(clickables.get(backendId) || name, 80);
+        if (text) return { role: "clickable", name: text, ref: ref(), children: childOut(true).filter((c) => c.ref) };
+      }
+      if (role === "StaticText") return full && !inside && name ? { role: "text", name: clean(node.name?.value, 300), children: [] } : null;
+      return childOut(inside);
+    }
+
+    if (INTERACTIVE.has(role)) {
+      const states = STATE_KEYS.filter((k) => p[k] !== undefined && p[k] !== false && p[k] !== "false" && !(k === "level")).map((k) => (p[k] === true || p[k] === "true" ? k : `${k}=${p[k]}`));
+      const value = node.value?.value;
+      const children = WHOLE.has(role) ? [] : HOLDS_CHOICES.has(role) ? childOut(false) : childOut(true).filter((c) => c.ref);
+      return { role: WHOLE.has(role) ? (role === "ColorWell" ? "color" : role === "InputTime" ? "time" : role === "Date" ? "date" : "datetime") : role, name, ref: ref(), states, value: value != null && String(value) !== "" && String(value) !== name ? clean(value, 120) : null, children };
+    }
+
+    if (MESSAGES.has(role)) {
+      const text = name || clean(kids().map((k) => k.name?.value ?? "").join(" "), 160);
+      if (!text && !full) return childOut(inside);
+      return { role, name: text, states: role === "heading" && p.level ? [`level=${p.level}`] : [], children: childOut(true).filter((c) => c.ref) };
+    }
+
+    const children = childOut(inside);
+    // A long list is kept as a container (even in the short outline) so the model can look inside it with within.
+    const longList = role === "list" && children.length > 12;
+    if (CONTEXT.has(role) || longList || (full && FULL_ONLY.has(role))) {
+      if (!children.length && !(full && name && FULL_ONLY.has(role))) return null;
+      if (role === "region" && !name && !full) return children;
+      // A list item or cell that only wraps one thing is shown as that thing.
+      if (full && ["listitem", "cell", "gridcell", "paragraph", "group"].includes(role) && children.length === 1 && !name) return children[0];
+      const top = role === "RootWebArea";
+      // Containers get a ref too, so a later snapshot can look inside just one of them (within).
+      return { role: top ? "page" : role === "Iframe" ? "iframe" : role, name: top ? "" : name, ref: !top && backendId != null && (!FULL_ONLY.has(role) || longList) ? ref() : null, children, states: role === "dialog" && p.modal ? ["modal"] : [] };
+    }
+    return children;
+  };
+  // The same link twice in a row (a picture and a title linking to one place) is shown once.
+  const dedupe = (n) => {
+    if (!n?.children?.length) return n;
+    const out = [];
+    for (const c of n.children) {
+      const prev = out.at(-1);
+      if (prev && c.ref && prev.ref && c.role === prev.role && c.name && c.name === prev.name && !c.children?.length && !prev.children?.length && !c.value && !c.states?.length) continue;
+      out.push(dedupe(c));
+    }
+    n.children = out;
+    return n;
+  };
+  const r0 = walk(root, false);
+  const r = Array.isArray(r0) ? r0.map(dedupe) : dedupe(r0);
+  return Array.isArray(r) ? { role: "page", name: "", children: r } : r ?? { role: "page", name: "", children: [] };
+}
+
+// Keep only the parts that match a search, with the containers around them.
+export function filterOutline(tree, search) {
+  const words = String(search).toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return tree;
+  const hit = (n) => { const s = `${n.role} ${n.name ?? ""} ${n.value ?? ""}`.toLowerCase(); return words.every((w) => s.includes(w)); };
+  const keep = (n) => {
+    if (hit(n)) return n;
+    const children = (n.children ?? []).map(keep).filter(Boolean);
+    return children.length ? { ...n, children } : null;
+  };
+  return keep(tree) ?? { ...tree, children: [] };
+}
+
+const sig = (n) => `${n.role}|${(n.children ?? []).map((c) => c.role).join(",")}`;
+
+// Outline -> text lines. Long runs of look-alike siblings (search results, product grids, menus) keep their first
+// few and a count, which is most of the saving on big pages.
+export function renderOutline(tree, { runLimit = 12, keepOfRun = 8 } = {}) {
+  const lines = [];
+  const line = (n, depth) => {
+    const bits = [`${"  ".repeat(depth)}- ${n.role}`];
+    if (n.name) bits.push(n.role === "text" ? `: ${n.name}` : ` ${q(n.name)}`);
+    if (n.ref) bits.push(` [${n.ref}]`);
+    if (n.value != null) bits.push(` value=${q(n.value)}`);
+    for (const s of n.states ?? []) bits.push(` ${s}`);
+    if (n.children?.length && n.role !== "text") bits.push(":");
+    lines.push(bits.join(""));
+  };
+  const emit = (n, depth) => {
+    if (n.role !== "page") line(n, depth);
+    const d = n.role === "page" ? depth : depth + 1;
+    const kids = n.children ?? [];
+    for (let i = 0; i < kids.length;) {
+      let j = i;
+      while (j < kids.length && sig(kids[j]) === sig(kids[i])) j++;
+      const run = j - i;
+      if (run > runLimit && kids[i].role !== "text") {
+        for (let k = i; k < i + keepOfRun; k++) emit(kids[k], d);
+        lines.push(`${"  ".repeat(d)}- … ${run - keepOfRun} more ${kids[i].role} like these (pass search, or within the list's ref, to see them)`);
+      } else for (let k = i; k < j; k++) emit(kids[k], d);
+      i = j;
+    }
+  };
+  emit(tree, 0);
+  return lines;
+}
+
+// What changed between two snapshots of the same page, as + (new), ~ (changed, same ref) and - (gone) lines.
+// Returns null when so much changed that the whole new snapshot is the better answer.
+export function diffLines(before, after, { maxRemoved = 12 } = {}) {
+  const refOf = (l) => l.match(/\[(e\d+)\]/)?.[1] ?? null;
+  const key = (l) => l.trim();
+  const oldByRef = new Map(); const oldCount = new Map();
+  for (const l of before) { const r = refOf(l); if (r) oldByRef.set(r, key(l)); oldCount.set(key(l), (oldCount.get(key(l)) ?? 0) + 1); }
+  const newRefs = new Set();
+  const out = [];
+  let changed = 0;
+  for (const l of after) {
+    const r = refOf(l); if (r) newRefs.add(r);
+    const k = key(l);
+    if ((oldCount.get(k) ?? 0) > 0) { oldCount.set(k, oldCount.get(k) - 1); continue; }
+    changed++;
+    out.push(`${r && oldByRef.has(r) ? "~" : "+"} ${l.replace(/^(\s*)- /, "$1")}`);
+  }
+  const gone = before.filter((l) => { const r = refOf(l); return r ? !newRefs.has(r) : false; });
+  // Lines without a ref that vanished (headings, messages) count too.
+  const afterKeys = new Set(after.map(key));
+  const goneText = before.filter((l) => !refOf(l) && !afterKeys.has(key(l)) && /^\s*- (heading|alert|status|dialog|alertdialog)\b/.test(l));
+  const removed = [...gone, ...goneText];
+  changed += removed.length;
+  if (!changed) return { text: "", changed: 0 };
+  if (changed > Math.max(8, after.length * 0.6)) return null;
+  for (const l of removed.slice(0, maxRemoved)) out.push(`- ${l.trim().replace(/^- /, "")}`);
+  if (removed.length > maxRemoved) out.push(`- … and ${removed.length - maxRemoved} more gone`);
+  return { text: out.join("\n"), changed };
+}
+
+// The outline cut to a size, on a line end, with a note on how to see the rest.
+export function fitLines(lines, maxChars) {
+  let size = 0; let i = 0;
+  for (; i < lines.length; i++) { size += lines[i].length + 1; if (size > maxChars) break; }
+  if (i >= lines.length) return lines.join("\n");
+  return `${lines.slice(0, i).join("\n")}\n[${lines.length - i} more lines not shown. Pass search to find something, or within a container's ref]`;
+}

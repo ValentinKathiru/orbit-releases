@@ -1,0 +1,140 @@
+// Inspector side panel.
+import { $, $$, api, esc, fail, fmt, money, short, store } from "./util.js";
+import { icon } from "./icons.js";
+import { thinkingLabel } from "./pickers.js";
+import { S, engineName, home, isCloudModel, modelLabel, modelShort, relPath } from "./state.js";
+import { gitPanel, wireGitPanel } from "./project.js";
+import { REVEAL_LABEL, openArtifact, paintPreview, threadArtifacts } from "./preview.js";
+import { fileType } from "./attachments.js";
+import { paintBrowser, stopBrowserView } from "./browser-panel.js";
+import { isSubscription, threadContext } from "./meters.js";
+const ACCOUNT_NAMES = { cliproxyapi: "Custom endpoint", "claude-accounts": "Custom endpoint", "orbit-account": "Connected account", "my-openrouter": "OpenRouter", "my-anthropic": "Anthropic", "my-openai": "OpenAI", "my-gemini": "Google Gemini", "my-chatgpt": "ChatGPT", openrouter: "OpenRouter", anthropic: "Anthropic", openai: "OpenAI", local: "This Mac", lmstudio: "This Mac (LM Studio)", "openai-codex": "ChatGPT" };
+const accountName = (p) => { const k = String(p || "").replace(/^custom:/, ""); return !k ? "Default" : ACCOUNT_NAMES[k] || S.providers?.find((x) => x.slug === k)?.label || k; };
+
+// ---------- inspector ----------
+const inspEmpty = (ic, title, text) => `<div class="insp-empty"><span class="insp-empty-ico">${icon(ic, 20)}</span><b>${esc(title)}</b><p>${esc(text)}</p></div>`;
+const shq =(s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+function terminalCommand(t) {
+  const labDir = t.file.includes("/agent-state/sessions/") ? t.file.slice(0, t.file.indexOf("/sessions/")) : null;
+  return `cd ${shq(t.cwd || S.home)} && ${labDir ? `PI_CODING_AGENT_DIR=${shq(labDir)} ` : ""}pi --session ${shq(t.file)}`;
+}
+let gitTimer = null;
+const refreshGitSoon = () => { clearTimeout(gitTimer); gitTimer = setTimeout(() => { if (S.thread) { S.thread.git = null; paintInspector(); } }, 600); };
+// "About this chat": what a person wants to know, in words: which model, how full the conversation is, where
+// files are saved and what was shared and made. No internal ids, storage modes or terminal commands.
+function paintChatAbout(t, body, arts) {
+  const cx = threadContext(t);
+  const modelId = t.state?.model?.id || t.model || S.localDefault || "";
+  const pct = cx?.percent;
+  const fill = pct == null ? '<p class="muted small">Shown after the first reply.</p>'
+    : `<div class="about-meter ${pct > 85 ? "hot" : pct > 65 ? "warm" : ""}"><span style="width:${Math.max(2, pct)}%"></span></div>
+       <p class="small muted">${pct < 50 ? "Plenty of room left." : pct < 75 ? "Getting long. Older parts will be summarized automatically when it fills up." : "Nearly full. Orbit will summarize older parts so you can keep going, or start a new chat for a new topic."} (${short(cx.tokens)} of ${short(cx.window)} tokens)</p>`;
+  const thinking = t.state?.thinking ?? t.thinking ?? "default";
+  const cloudModel = isCloudModel(modelId) || (t.state?.model?.provider && t.state.model.provider !== "lmstudio");
+  const thinkingText = cloudModel ? thinkingLabel(thinking) : thinking === "off" ? "Off (answers right away)" : "On (thinks before answering)";
+  body.innerHTML = `<div class="about">
+    <section><h3>Model</h3><div class="about-row">${icon("cpu", 16)}<div><b>${esc(modelShort(modelId) || "Local model")}</b><span>${isCloudModel(modelId) || (t.state?.model?.provider && t.state.model.provider !== "lmstudio") ? "Runs through your connected account." : "Runs on this Mac. Nothing leaves your computer."}</span></div></div>
+      <div class="about-row">${icon("bulb", 16)}<div><b>Thinking: ${esc(thinkingText)}</b><span>Change it with Thinking in the message box.</span></div></div></section>
+    <section><h3>Conversation length</h3>${fill}</section>
+    <section><h3>Files</h3>${filesSection(t, arts)}</section>
+  </div>`;
+  const reveal = $("#about-reveal", body); if (reveal) reveal.onclick = () => api("/api/reveal", { path: t.cwd }).catch(fail);
+  $$("[data-open-artifact]", body).forEach((b) => (b.onclick = () => openArtifact(b.dataset.openArtifact)));
+}
+// Files in this chat, in two plain groups: what the person attached and what Orbit made for them. Orbit's own
+// working files never appear here (they live in a private scratch folder), and neither does a file Orbit only read.
+function filesSection(t, arts) {
+  const shared = arts.filter((a) => a.shared), made = arts.filter((a) => !a.shared);
+  const row = (a) => `<button class="about-file" type="button" data-open-artifact="${esc(a.path)}" title="${esc(a.path)}">${fileBadge(a.name)}<span class="about-file-txt"><b class="ellipsis">${esc(a.name)}</b><span class="ellipsis">${esc(fileType(a.name).label)}</span></span>${icon("chevron", 12)}</button>`;
+  const group = (title, list) => list.length ? `<div class="about-group"><div class="about-sub">${title}<span>${list.length}</span></div><div class="about-files">${list.slice(0, 8).map(row).join("")}</div>${list.length > 8 ? `<p class="small muted">and ${list.length - 8} more in Preview</p>` : ""}</div>` : "";
+  const where = chatProjectName(t) || home(t.cwd || "");
+  return `${shared.length || made.length ? `${group("Made in this chat", made)}${group("Shared by you", shared)}` : '<p class="about-none">Files you attach, and files Orbit makes for you, appear here.</p>'}
+    ${t.cwd ? `<div class="about-where">${icon("folder", 14)}<span class="ellipsis" title="${esc(t.cwd)}">Saved in ${esc(where)}</span><button class="linkish" id="about-reveal" type="button">${esc(REVEAL_LABEL)}</button></div>` : ""}`;
+}
+const fileBadge = (name) => { const k = fileType(name); return `<span class="fcard-badge sm tone-${k.tone}"><span>${esc(k.ext)}</span></span>`; };
+const chatProjectName = (t) => { const m = String(t.cwd || "").match(/[\\/]Projects[\\/]([^\\/]+)/); return m ? `Project: ${m[1]}` : ""; };
+
+function paintInspector() {
+  const t = S.thread; const box = $("#inspector");
+  if (!t || !S.inspectorOpen || !box) return;
+  // Chats get two plain tabs; the Code section keeps its developer tabs (changes, files touched, session).
+  const chat = t.engine === "local";
+  const tabs = chat ? [["preview", "Preview"], ["browser", "Browser"], ["session", "About this chat"]] : [["session", "Session"], ["preview", "Preview"], ["browser", "Browser"], ["changes", "Changes"], ["files", "Files"]];
+  let tab = S.inspectorTab;
+  if (!tabs.some(([k]) => k === tab)) tab = chat ? "preview" : "session";
+  const kind = chat ? "chat" : "code";
+  if (!box.firstChild || !$(".insp-tabs", box) || box.dataset.kind !== kind) {
+    box.dataset.kind = kind;
+    box.innerHTML = `<div class="insp-tabs">${tabs.map(([k, label]) => `<button data-it="${k}">${label}${k === "preview" ? '<span class="n" id="insp-preview-n"></span>' : ""}</button>`).join("")}</div><div class="insp-body" id="insp-body"></div>`;
+    $$("[data-it]", box).forEach((b) => (b.onclick = () => { S.inspectorTab = b.dataset.it; store.set("inspectorTab", S.inspectorTab); paintInspector(); }));
+  }
+  $$("[data-it]", box).forEach((b) => b.classList.toggle("on", b.dataset.it === tab));
+  const arts = threadArtifacts(t);
+  $("#insp-preview-n").textContent = arts.length ? String(arts.length) : "";
+  if (tab !== "preview" && tab !== "browser") $("#app").classList.remove("inspector-wide");
+  const body = $("#insp-body");
+  if (tab !== "browser") stopBrowserView();
+  if (tab === "browser") return paintBrowser(body);
+  if (tab !== "preview") body.dataset.showing = "";
+  if (tab === "preview") { if (body.dataset.showing === "browser") body.dataset.showing = ""; return paintPreview(t, body, arts); }
+  if (tab === "session" && chat) return paintChatAbout(t, body, arts);
+  if (tab === "session") {
+    const s = t.stats; const st = t.state;
+    const cx = threadContext(t);
+    const model = st?.model ? `${st.model.provider}/${st.model.id}` : t.model ? `${t.provider ?? ""}/${t.model}` : "—";
+    body.innerHTML = `<div class="section"><h2>Context window</h2>
+      ${cx?.percent != null ? `<div class="meter ${cx.percent > 85 ? "hot" : ""}"><span style="width:${Math.max(1, cx.percent)}%"></span></div><div class="row spread" style="font-size:12px"><span class="muted">${short(cx.tokens)} of ${short(cx.window)}${cx.measured ? "" : " · last reply"}</span><span class="num">${cx.percent.toFixed(1)}%</span></div><div class="muted" style="font-size:12px;margin-top:6px">${t.engine === "hermes" ? "Compaction follows your agent profile settings." : "When it gets full, Orbit summarizes older parts so you can keep going."}</div>` : `<div class="muted" style="font-size:12.5px">Measured after the next reply.</div>`}
+      ${t.cost && !isSubscription(cx?.provider) ? `<div class="row spread" style="font-size:12.5px;margin-top:12px"><span class="muted">Billed (OpenRouter)</span><b class="num">${money(t.cost.total)}</b></div>` : ""}</div>
+      <div class="section"><h2>About this chat</h2><div class="kv">
+        <span class="k">Who works on it</span><span class="v">${esc(engineName(t.engine || "pi"))}</span>
+        <span class="k">Model</span><span class="v" title="${esc(model)}">${esc(modelLabel(model))}</span>
+        <span class="k">Account</span><span class="v">${esc(accountName(st?.model?.provider || t.provider))}</span>
+        <span class="k">Thinking</span><span class="v">${esc(thinkingLabel(st?.thinking || "default"))}</span>
+        ${t.engine !== "hermes" && t.efficiency ? `<span class="k">Efficiency</span><span class="v" title="${t.efficiency === "effmax" ? "Read and output guards, ObservationPack, Action Fusion, search tools. Chosen from the measured per-model registry when the thread started." : "Pi defaults: this model has no measured efficiency win."}">${t.efficiency === "effmax" ? "max (measured)" : "baseline"}</span>` : ""}
+        <span class="k">Folder</span><span class="v" title="${esc(t.cwd || "")}">${esc(home(t.cwd || "—"))}</span>
+      </div></div>
+      ${s ? `<div class="section"><h2>Usage</h2><div class="kv">
+        <span class="k">Tokens</span><span class="v">${fmt(s.tokens?.total)}</span>
+        <span class="k">Input / output</span><span class="v">${s.tokens?.input == null ? "—" : short(s.tokens.input)} / ${s.tokens?.output == null ? "—" : short(s.tokens.output)}</span>
+        <span class="k">Cache read</span><span class="v">${s.tokens?.cacheRead == null ? "—" : short(s.tokens.cacheRead)}</span>
+        <span class="k">Reported cost</span><span class="v">${s.cost == null ? "Not reported" : money(s.cost)}</span>
+        <span class="k">Messages</span><span class="v">${fmt(s.userMessages)} you · ${fmt(s.assistantMessages)} Orbit</span>
+        <span class="k">Tool calls</span><span class="v">${fmt(s.toolCalls)}</span></div></div>` : ""}
+      ${t.queue && (t.queue.steering.length || t.queue.followUp.length) ? `<div class="section"><h2>Queued</h2>${[...t.queue.steering.map((q) => ["steer", q]), ...t.queue.followUp.map((q) => ["after", q])].map(([k, q]) => `<div class="li" style="cursor:default;padding:7px 0;border:0"><span class="pill">${k}</span><span class="ellipsis" style="font-size:12.5px">${esc(q)}</span></div>`).join("")}${t.engine !== "hermes" ? '<button class="btn sm" id="clear-queue">Clear queue</button>' : '<p class="muted small">The agent retains its own queue. Manage it with upstream session controls.</p>'}</div>` : ""}
+      ${t.file ? `<details class="section dev-details"><summary><h2>For developers</h2></summary><div class="kv" style="margin-bottom:10px"><span class="k">Saved</span><span class="v">${t.engine === "hermes" ? "Agent profile (isolated)" : t.file?.includes("/.pi/agent/") ? "~/.pi/agent" : "Inside Orbit"}</span><span class="k">Provider id</span><span class="v">${esc(st?.model?.provider || t.provider || "default")}</span></div><div class="row"><code class="mono ellipsis grow faint" title="${esc(t.file)}" style="font-size:11px">${esc(home(t.file))}</code><button class="copy" data-copy="${esc(t.file)}" data-label="Copy">Copy</button></div>
+        ${t.engine !== "hermes" ? `<div class="row" style="margin-top:8px"><span class="muted grow" style="font-size:12px">Continue it in a terminal</span><button class="copy" data-copy="${esc(terminalCommand(t))}" data-label="Copy command">Copy command</button></div>` : '<p class="muted small">Resume this agent session by sending a message in Orbit.</p>'}</details>` : ""}`;
+    const cq = $("#clear-queue");
+    if (cq) cq.onclick = () => api("/api/live/clear-queue", { id: t.liveId }).catch(fail);
+  }
+  if (tab === "changes") {
+    if (!t.cwd) { body.innerHTML = inspEmpty("branch", "No folder yet", "Changes appear here once Orbit works in a folder."); return; }
+    if (!t.git) {
+      body.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+      if (!t.gitLoading) {
+        t.gitLoading = true;
+        api(`/api/git?cwd=${encodeURIComponent(t.cwd)}`).then((g) => { t.git = g; }).catch(() => { t.git = { git: false }; }).finally(() => { t.gitLoading = false; if (S.thread === t) paintInspector(); });
+      }
+      return;
+    }
+    body.innerHTML = t.git.git ? gitPanel(t.git, { compact: true }) : inspEmpty("branch", "Not tracked by git", "This folder is not a git repository, so there is no diff to show. The Files tab lists what Orbit read or changed.");
+    if (t.git.git) wireGitPanel(body, t.git, () => { t.git = null; paintInspector(); });
+  }
+  if (tab === "files") {
+    const touched = new Map();
+    for (const m of t.messages) for (const p of m.parts || []) {
+      if (p.kind !== "tool") continue;
+      const n = String(p.name).toLowerCase();
+      const path = p.input?.path;
+      if (!path || !["edit", "write", "read"].includes(n)) continue;
+      const cur = touched.get(path) || { path, read: 0, changed: 0 };
+      if (n === "read") cur.read += 1; else cur.changed += 1;
+      touched.set(path, cur);
+    }
+    const list = [...touched.values()];
+    const changed = list.filter((f) => f.changed), read = list.filter((f) => !f.changed);
+    const rows = (items) => items.map((f) => `<div class="fi" data-copy="${esc(f.path)}" data-label="${esc(relPath(f.path, t.cwd))}" title="Click to copy the path"><span class="p">${esc(relPath(f.path, t.cwd))}</span><span class="faint" style="font-size:11px">${f.changed ? `${f.changed}×` : ""}</span></div>`).join("");
+    body.innerHTML = list.length ? `${changed.length ? `<h2>Changed</h2><div class="filelist" style="margin-bottom:16px">${rows(changed)}</div>` : ""}${read.length ? `<h2>Read</h2><div class="filelist">${rows(read)}</div>` : ""}` : inspEmpty("file", "No files touched", "Files Orbit reads or edits in this chat are listed here. Click one to copy its path.");
+  }
+}
+
+export { inspEmpty, paintInspector, refreshGitSoon, terminalCommand };

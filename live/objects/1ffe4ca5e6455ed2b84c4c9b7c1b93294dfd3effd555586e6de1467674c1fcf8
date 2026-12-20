@@ -1,0 +1,272 @@
+// The Orbit account in Settings › Profile: who is signed in, settings sync, this device, other devices, and
+// "Sign-in and security" (password, passkeys, two-step sign-in, Google/GitHub, deleting the account). Signing in
+// itself is the full-window screen in auth.js. Server side: link/client.mjs, routes /api/link/*.
+import { $, $$, api, ago, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { openAuth, signOutFlow } from "./auth.js";
+
+const since = (t) => { const a = ago(t); return a === "now" ? "just now" : /^\d+[mhd]$/.test(a) ? `${a} ago` : `on ${a}`; };
+let cached = null;
+const load = async () => { cached = await api("/api/link"); return cached; };
+
+// A button that shows a spinner while `work` runs.
+async function busy(button, work, label = "") {
+  const was = button.innerHTML;
+  button.disabled = true;
+  button.innerHTML = `<span class="spin"></span>${label}`;
+  try { return await work(); } finally { if (button.isConnected) { button.disabled = false; button.innerHTML = was; } }
+}
+
+const initial = (email) => esc((email || "?").trim()[0]?.toUpperCase() || "?");
+const platformIcon = (p, kind) => icon(kind === "viewer" ? "phone" : p === "Mac" || p === "Windows" || p === "Linux" ? "laptop" : "cpu", 16);
+const codeChars = (c) => `<span class="acct-paircode">${esc(c).split("").map((ch) => ch === "-" ? '<i></i>' : `<span>${ch}</span>`).join("")}</span>`;
+
+const deviceRow = (d, canApprove) => `<div class="acct-dev${d.status === "pending" ? " pending" : ""}" data-dev="${esc(d.id)}">
+  <span class="acct-dev-ico">${platformIcon(d.platform, d.kind)}</span>
+  <div class="grow"><b>${esc(d.name)}${d.me ? ' <span class="pill">This device</span>' : ""}</b>
+    <span>${d.status === "pending" ? `Waiting for approval · shows <code>${esc(d.code)}</code>` : d.me ? "Active now" : d.lastSeen ? `Seen ${since(d.lastSeen)}` : "Approved"}</span></div>
+  ${d.status === "pending" && canApprove ? '<button class="btn sm primary" data-approve>Approve</button>' : ""}
+  ${canApprove || d.me ? `<button class="btn sm ghost" data-rename title="Rename ${esc(d.name)}">Rename</button>` : ""}
+  ${!d.me ? `<button class="btn sm ghost" data-remove title="Remove ${esc(d.name)}">Remove</button>` : ""}</div>`;
+
+const accountCardHtml = (card) => card("Orbit account", "", '<div id="acct-box" class="acct-box"><div class="acct-skel"><span class="spin"></span>Checking your account…</div></div>')
+  + '<div id="acct-devices"></div><div id="acct-security"></div>';
+
+async function paintAccount(root, card) {
+  const box = $("#acct-box", root), devBox = $("#acct-devices", root);
+  if (!box) return;
+  let s;
+  try { s = await load(); } catch { box.innerHTML = '<p class="muted">Couldn’t check your account. Try again in a moment.</p>'; return; }
+  if (!box.isConnected) return;
+  const repaint = () => paintAccount(root, card);
+  if (!s.configured) {
+    box.innerHTML = `<div class="acct-hero"><span class="acct-avatar muted">${icon("cloud", 20)}</span><div class="grow"><b>Accounts are off in this build</b><span>Everything stays on this computer.</span></div></div>`;
+    devBox.innerHTML = ""; return;
+  }
+  if (!s.signedIn) {
+    box.innerHTML = `<div class="acct-hero"><span class="acct-avatar muted">${icon("user", 20)}</span><div class="grow"><b>Not signed in</b><span>Sign in to sync your settings across your computers.</span></div><button class="btn sm primary" id="acct-in">Sign in</button></div>`;
+    $("#acct-in", box).onclick = async () => { await openAuth({ closable: true }); repaint(); };
+    devBox.innerHTML = ""; return;
+  }
+
+  const plan = s.plan === "link" ? "Link" : "Free";
+  const trusted = s.device.status === "trusted";
+  const others = s.devices.filter((d) => !d.me);
+  const sync = !trusted ? { tone: "wait", text: "Waiting for approval" }
+    : s.sync.error ? { tone: "bad", text: `Sync paused: ${s.sync.error}` }
+    : s.sync.lastSync ? { tone: "ok", text: `Settings synced ${since(s.sync.lastSync)}` }
+    : { tone: "wait", text: "Starting settings sync…" };
+  box.innerHTML = `<div class="acct-hero">
+      <span class="acct-avatar">${initial(s.email)}</span>
+      <div class="grow"><b>${esc(s.email)}</b><span><span class="pill ${s.plan === "link" ? "accent" : ""}">${plan} plan</span> · ${s.devices.length} device${s.devices.length === 1 ? "" : "s"}</span></div>
+      ${trusted ? `<button class="btn sm" id="acct-sync">${icon("refresh", 13)}Sync now</button>` : ""}<button class="btn sm ghost" id="acct-out">Sign out</button>
+    </div>
+    <div class="acct-stats">
+      <div class="acct-stat"><span class="acct-dot ${sync.tone}"></span><div><b>Settings sync</b><span>${esc(sync.text)}</span></div></div>
+      <div class="acct-stat"><span class="acct-dot ok"></span><div><b>End-to-end encrypted</b><span>Only your devices can read what syncs. Chats and files never leave this computer.</span></div></div>
+    </div>
+    ${s.device.status === "pending" ? `<div class="acct-wait">
+      <b>Approve this computer from one you already use</b>
+      <ol><li>On a computer that’s signed in, open Settings › Profile.</li><li>Find <em>${esc(s.device.name)}</em> and check it shows this code:</li></ol>
+      ${codeChars(s.device.code)}
+      <details><summary>No other computer at hand? Use your recovery code</summary><form class="acct-row" id="acct-rec"><input class="acct-input" id="acct-rec-code" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" spellcheck="false"><button class="btn sm primary" type="submit">Approve</button></form></details></div>` : ""}`;
+  $("#acct-out", box).onclick = () => signOutFlow(repaint);
+  const syncBtn = $("#acct-sync", box);
+  if (syncBtn) syncBtn.onclick = async () => { try { await busy(syncBtn, async () => { await api("/api/link/refresh", {}); await api("/api/link/sync", {}); }, "Syncing…"); } catch (error) { fail(error); } repaint(); };
+  const rec = $("#acct-rec", box);
+  if (rec) rec.onsubmit = async (e) => { e.preventDefault(); try { await api("/api/link/recover", { code: $("#acct-rec-code", box).value }); toast("This computer is approved"); repaint(); } catch (error) { fail(error); } };
+
+  const list = [s.devices.find((d) => d.me), ...others.filter((d) => d.status === "pending"), ...others.filter((d) => d.status !== "pending")].filter(Boolean);
+  devBox.innerHTML = card("Your devices", trusted ? "To add a computer, install Orbit on it and sign in with this email. Then approve it here." : "",
+    `<div class="acct-devs">${list.map((d) => deviceRow(d, trusted)).join("")}</div>
+    ${trusted && s.phoneApp ? `<div class="acct-dev"><span class="acct-dev-ico">${icon("phone", 16)}</span><div class="grow"><b>Orbit on your phone</b><span>Check on your computers, reply and approve from anywhere.</span></div><button class="btn sm" id="acct-phone">Set up</button></div>` : ""}`);
+  const phoneBtn = $("#acct-phone", devBox);
+  if (phoneBtn) phoneBtn.onclick = async () => {
+    let qr = "";
+    try { const { default: qrcode } = await import("../vendor/qrcode/qrcode.js"); const q = qrcode(0, "M"); q.addData(s.phoneApp); q.make(); qr = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true }); } catch { /* the link below still works */ }
+    modal({ title: "Orbit on your phone", confirm: "Done", body: `${qr ? `<div class="acct-qr">${qr}</div>` : ""}
+      <ol><li>Scan this with your phone's camera, or open <code>${esc(s.phoneApp)}</code>.</li><li>Sign in with ${esc(s.email)}.</li><li>Approve the phone here when Orbit asks, after checking the code matches.</li><li>On an iPhone, tap Share › Add to Home Screen, then turn on notifications in its settings.</li></ol>
+      ${s.plan !== "link" ? '<p class="muted">Driving your computers from your phone is part of the Orbit Link plan.</p>' : '<p class="muted">Your chats stay on your computers. The phone only shows them, end-to-end encrypted.</p>'}`, onConfirm: () => {} });
+  };
+  $$("[data-dev]", devBox).forEach((row) => {
+    const d = s.devices.find((x) => x.id === row.dataset.dev);
+    const ap = $("[data-approve]", row);
+    if (ap) ap.onclick = () => modal({ title: `Approve ${d.name}?`, body: `<p>Only approve it if ${d.kind === "viewer" ? "that phone" : "that computer"} shows this code:</p>${codeChars(d.code)}<p class="muted">It gets the key to your synced settings.</p>`, confirm: "Approve",
+      onConfirm: async () => { await api("/api/link/approve", { device: d.id }); toast(`${d.name} approved`); repaint(); } });
+    const rn = $("[data-rename]", row);
+    if (rn) rn.onclick = () => {
+      const mm = modal({ title: "Rename device", confirm: "Save",
+        body: `<label class="acct-label" for="dev-name">Name</label><input class="acct-input" id="dev-name" maxlength="60" autocomplete="off" spellcheck="false" value="${esc(d.name)}">`,
+        onConfirm: async () => { await api("/api/link/rename", { device: d.id, name: $("#dev-name", mm.el).value.trim() }); toast("Device renamed"); repaint(); } });
+      const input = $("#dev-name", mm.el);
+      input.focus(); input.select();
+      input.onkeydown = (e) => { if (e.key === "Enter") $("[data-ok]", mm.el).click(); };
+    };
+    const rm = $("[data-remove]", row);
+    if (rm) rm.onclick = () => modal({ title: `Remove ${d.name}?`, body: "<p>It’s signed out of your account and can’t read settings synced from now on. Its own chats and files stay on it.</p>", confirm: "Remove",
+      onConfirm: async () => { await api("/api/link/remove", { device: d.id }); toast(`${d.name} removed`); repaint(); } });
+  });
+  if (trusted) paintSecurity(root, card, s);
+}
+
+
+// ---------- Sign-in and security ----------
+const row = (ico, title, sub, actions) => `<div class="acct-dev"><span class="acct-dev-ico">${ico}</span><div class="grow"><b>${title}</b><span>${sub}</span></div>${actions}</div>`;
+const backupList = (codes) => `<div class="acct-backup">${codes.map((c) => `<code>${esc(c)}</code>`).join("")}</div>`;
+function saveText(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function showBackupCodes(codes, email) {
+  const m = modal({ title: "Save your backup codes", confirm: "I’ve saved them",
+    body: `<p>If you lose your phone, each of these lets you sign in once instead of a code from the app. They won’t be shown again.</p>${backupList(codes)}
+      <div class="acct-row"><button class="btn sm" id="bk-copy">${icon("copy", 14)}Copy</button><button class="btn sm" id="bk-dl">${icon("download", 14)}Download</button></div>`,
+    onConfirm: async () => {} });
+  $("#bk-copy", m.el).onclick = () => navigator.clipboard?.writeText(codes.join("\n")).then(() => toast("Copied"));
+  $("#bk-dl", m.el).onclick = () => saveText("orbit-backup-codes.txt", `Orbit backup codes for ${email}\nEach works once.\n\n${codes.join("\n")}\n`);
+}
+// A modal that asks for a code from the authenticator app (or a backup code) before `run(code)`.
+const askCode = (title, text, confirm, run) => modal({ title, confirm,
+  body: `<p>${text}</p><input class="acct-input" id="mfa-code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or a backup code" spellcheck="false">`,
+  onConfirm: () => run($("#mfa-code").value.trim()) });
+
+async function paintSecurity(root, card, status) {
+  const box = $("#acct-security", root);
+  if (!box) return;
+  let sec;
+  try { sec = await api("/api/link/security"); } catch { box.innerHTML = ""; return; } // an older account service: nothing to show
+  if (!box.isConnected) return;
+  const m = sec.methods ?? {}, repaint = () => paintSecurity(root, card, status);
+  const rows = [];
+  if (m.password) rows.push(row(icon("key", 16), "Password", sec.password ? "Set. You can sign in with email and password." : "Not set. You sign in with emailed codes or another option.",
+    `<button class="btn sm" data-s="pw">${sec.password ? "Change" : "Set a password"}</button>`));
+  if (m.passkey) {
+    rows.push(row(icon("user", 16), "Passkeys", sec.passkeys.length ? `${sec.passkeys.length} added. Sign in with your fingerprint, face or device PIN.` : "Sign in with your fingerprint, face or device PIN. No password, can’t be phished.",
+      `<button class="btn sm" data-s="pk-add">Add a passkey</button>`));
+    for (const k of sec.passkeys) rows.push(`<div class="acct-dev sub"><span class="acct-dev-ico"></span><div class="grow"><b>${esc(k.name)}</b><span>Added ${since(k.created)}${k.lastUsed ? ` · used ${since(k.lastUsed)}` : ""}</span></div><button class="btn sm ghost" data-pk-rm="${esc(k.id)}">Remove</button></div>`);
+  }
+  if (m.totp) rows.push(row(icon("shield", 16), "Two-step sign-in", sec.totp ? `On. ${sec.backupLeft} backup code${sec.backupLeft === 1 ? "" : "s"} left.` : "Off. Ask for a code from an authenticator app when signing in with email or Google/GitHub.",
+    sec.totp ? '<button class="btn sm" data-s="bk">New backup codes</button><button class="btn sm ghost" data-s="totp-off">Turn off</button>' : '<button class="btn sm primary" data-s="totp-on">Turn on</button>'));
+  for (const [id, name] of [["google", "Google"], ["github", "GitHub"]]) {
+    if (!m[id] && !sec.linked[id]) continue;
+    rows.push(row(icon("link", 16), name, sec.linked[id] ? `Linked. You can sign in with ${name}.` : `Not linked. Link it to sign in to this account with ${name} too.`,
+      sec.linked[id] ? `<button class="btn sm ghost" data-unlink="${id}">Unlink</button>` : m[id] ? `<button class="btn sm" data-link="${id}">Link ${name}</button>` : ""));
+  }
+  // Merges from the last 30 days can be undone.
+  for (const g of sec.merges ?? []) rows.push(row(icon("link", 16), `Merged ${esc(g.email)}`, `Merged ${since(g.at)}. You can undo this until ${new Date(g.until).toLocaleDateString()}.`,
+    `<button class="btn sm ghost" data-undo="${esc(g.id)}" data-undo-email="${esc(g.email)}">Undo merge</button>`));
+  box.innerHTML = card("Sign-in and security", "How you sign in to your Orbit account.", `<div class="acct-devs">${rows.join("")}</div>`)
+    + (m.deleteAccount ? card("Delete account", "", `<div class="acct-dev"><div class="grow"><b>Delete your Orbit account</b><span>Removes the account, its devices, passkeys, two-step setup and synced settings from Orbit’s server, right away. Chats and files on your computers stay.</span></div><button class="btn sm danger" data-s="delete">Delete account</button></div>`) : "");
+
+  const on = (sel, fn) => { const b = $(sel, box); if (b) b.onclick = fn; };
+  on('[data-s="pw"]', () => {
+    const mm = modal({ title: sec.password ? "Change password" : "Set a password", confirm: "Save",
+      body: `${sec.password ? '<label class="acct-label" for="pw-cur">Current password</label><input class="acct-input" id="pw-cur" type="password" autocomplete="current-password">' : ""}
+        <label class="acct-label" for="pw-new">New password</label><input class="acct-input" id="pw-new" type="password" autocomplete="new-password" placeholder="At least 10 characters">
+        <label class="acct-label" for="pw-new2">Type it again</label><input class="acct-input" id="pw-new2" type="password" autocomplete="new-password">
+        <label class="acct-check"><input type="checkbox" id="pw-others" checked> Sign out my other devices</label>`,
+      onConfirm: async () => {
+        const a = $("#pw-new", mm.el).value, b = $("#pw-new2", mm.el).value;
+        if (a !== b) throw new Error("The two passwords don’t match.");
+        const r = await api("/api/link/security/password", { current: $("#pw-cur", mm.el)?.value ?? null, password: a, signOutOthers: $("#pw-others", mm.el).checked });
+        toast(r.signedOut ? `Password saved. ${r.signedOut} other device${r.signedOut === 1 ? " was" : "s were"} signed out.` : "Password saved"); repaint();
+      } });
+  });
+  on('[data-s="pk-add"]', async (e) => {
+    let r;
+    try { r = await busy(e.currentTarget, () => api("/api/link/passkey/add", { name: "" })); } catch (error) { return fail(error); }
+    window.open(r.url, "_blank");
+    let open = true;
+    const mm = modal({ title: "Finish in your browser", body: `<p>Your browser opened orbitharness.ai. Create the passkey there with your fingerprint, face, device PIN or security key. This closes by itself when it’s done.</p><button class="btn sm" id="pk-again">${icon("external", 14)}Open it again</button>`, onClose: () => { open = false; } });
+    $("#pk-again", mm.el).onclick = () => window.open(r.url, "_blank");
+    const until = Date.now() + 15 * 60_000;
+    const poll = async () => {
+      if (!open) return;
+      try { const p = await api("/api/link/browser/poll", { id: r.id }); if (p.done) { mm.close(); toast("Passkey added"); return repaint(); } }
+      catch (error) { mm.close(); return fail(error); }
+      if (Date.now() < until) setTimeout(poll, 1500); else mm.close();
+    };
+    setTimeout(poll, 1500);
+  });
+  $$("[data-pk-rm]", box).forEach((b) => (b.onclick = () => modal({ title: "Remove this passkey?", body: "<p>You won’t be able to sign in with it any more. Remove it from your password manager or device too.</p>", confirm: "Remove",
+    onConfirm: async () => { await api("/api/link/passkey/remove", { id: b.dataset.pkRm }); toast("Passkey removed"); repaint(); } })));
+  on('[data-s="totp-on"]', async (e) => {
+    let setup;
+    try { setup = await busy(e.currentTarget, () => api("/api/link/2fa/setup", {})); } catch (error) { return fail(error); }
+    let qr = "";
+    try { const { default: qrcode } = await import("../vendor/qrcode/qrcode.js"); const q = qrcode(0, "M"); q.addData(setup.uri); q.make(); qr = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true }); } catch { /* the key below still works */ }
+    const mm = modal({ title: "Turn on two-step sign-in", confirm: "Turn on",
+      body: `<ol class="acct-steps"><li>Open an authenticator app (1Password, Google Authenticator, Authy, Microsoft Authenticator…).</li><li>Scan this code, or enter the key by hand.</li></ol>
+        <div class="acct-qr">${qr}<div><span class="muted">Key</span><code class="acct-secret">${esc(setup.secret.replace(/(.{4})/g, "$1 ").trim())}</code><button class="btn sm" id="totp-copy">${icon("copy", 13)}Copy key</button></div></div>
+        <label class="acct-label" for="totp-code">Then type the 6-digit code it shows</label><input class="acct-input" id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456">`,
+      onConfirm: async () => { const r = await api("/api/link/2fa/enable", { code: $("#totp-code", mm.el).value.trim() }); repaint(); setTimeout(() => showBackupCodes(r.backupCodes, sec.email), 60); } });
+    $("#totp-copy", mm.el).onclick = () => navigator.clipboard?.writeText(setup.secret).then(() => toast("Key copied"));
+    $("#totp-code", mm.el).focus();
+  });
+  on('[data-s="totp-off"]', () => askCode("Turn off two-step sign-in?", "Signing in will need only your email code, password, or Google/GitHub. Enter a code from your app to confirm.", "Turn off",
+    async (code) => { await api("/api/link/2fa/disable", { code }); toast("Two-step sign-in is off"); repaint(); }));
+  on('[data-s="bk"]', () => askCode("New backup codes", "Your old backup codes stop working. Enter a code from your app to confirm.", "Make new codes",
+    async (code) => { const r = await api("/api/link/2fa/backup", { code }); repaint(); setTimeout(() => showBackupCodes(r.backupCodes, sec.email), 60); }));
+  // Linking opens the provider in the browser. If that Google/GitHub account already signs in to another Orbit
+  // account, offer to merge it into this one; nothing is merged without the person saying so.
+  $$("[data-link]", box).forEach((b) => (b.onclick = async (e) => {
+    const provider = b.dataset.link, name = provider === "google" ? "Google" : "GitHub";
+    let r;
+    try { r = await busy(e.currentTarget, () => api("/api/link/oauth/link", { provider })); } catch (error) { return fail(error); }
+    window.open(r.url, "_blank");
+    let open = true;
+    const mm = modal({ title: `Link ${name}`, body: `<p>Your browser opened ${name}. Sign in there and allow Orbit. This closes by itself when it’s done.</p><button class="btn sm" id="ln-again">${icon("external", 14)}Open it again</button>`, onClose: () => { open = false; } });
+    $("#ln-again", mm.el).onclick = () => window.open(r.url, "_blank");
+    const until = Date.now() + 15 * 60_000;
+    const poll = async () => {
+      if (!open) return;
+      let p;
+      try { p = await api("/api/link/browser/poll", { id: r.id }); } catch (error) { mm.close(); return fail(error); }
+      if (p.done) { mm.close(); if (p.conflict) return askMerge(p, name); toast(`${name} linked`); return repaint(); }
+      if (Date.now() < until) setTimeout(poll, 1500); else mm.close();
+    };
+    setTimeout(poll, 1500);
+  }));
+  const askMerge = (p, name) => {
+    const c = p.conflict;
+    const mm = modal({ title: "Merge two Orbit accounts?", confirm: "Merge into this account",
+      body: `<p>This ${esc(name)} account already signs in to another Orbit account, <b>${esc(c.email)}</b>. Merge it into this one (<b>${esc(sec.email)}</b>)?</p>
+        <ul class="acct-steps"><li>Its sign-in options, email address${c.plan && c.plan !== "free" ? " and plan" : ""} move here. Afterwards both emails, ${esc(name)} and its passkeys sign in to this account.</li>
+        <li>${c.devices ? `Its ${c.devices} device${c.devices === 1 ? "" : "s"} move here and need approving once from one of your devices.` : "It has no devices."}</li>
+        <li>Its synced settings aren’t carried over (they stay on its computers). Chats and files aren’t touched.</li>
+        <li>The account for ${esc(c.email)} is then closed. You can undo the merge from this page for 30 days.</li></ul>
+        <label class="acct-label" for="mg-email">Code sent to <b>${esc(c.email)}</b></label><input class="acct-input" id="mg-email" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code">
+        <button class="btn sm ghost" id="mg-resend" type="button">Send the code again</button>
+        ${c.mfa ? `<label class="acct-label" for="mg-code">Two-step code for ${esc(c.email)}</label><input class="acct-input" id="mg-code" inputmode="numeric" autocomplete="one-time-code">` : ""}`,
+      onConfirm: async () => {
+        const r = await api("/api/link/merge", { id: p.mergeId, emailCode: $("#mg-email", mm.el).value, code: $("#mg-code", mm.el)?.value ?? "" });
+        toast(`Merged ${r.merged?.email ?? "the other account"} into this one`);
+        if (r.merged?.dropped?.length) setTimeout(() => toast(`Kept this account’s own ${r.merged.dropped.join(" and ")} link`), 1600);
+        repaint();
+      } });
+    // Whoever merges must also read the other account's inbox: a code goes there as soon as this opens.
+    const send = async () => { try { await api("/api/link/merge/code", { id: p.mergeId }); toast(`Code sent to ${c.email}`); } catch (error) { fail(error); } };
+    $("#mg-resend", mm.el).onclick = send;
+    send();
+  };
+  $$("[data-undo]", box).forEach((b) => (b.onclick = () => modal({ title: "Undo this merge?",
+    body: `<p><b>${esc(b.dataset.undoEmail)}</b> becomes its own account again, with its sign-in options, devices and synced settings as they were before the merge. Anything you added here since stays here.</p>`,
+    confirm: "Undo merge", onConfirm: async () => { await api("/api/link/merge/undo", { id: b.dataset.undo }); toast(`${b.dataset.undoEmail} is its own account again`); repaint(); } })));
+  $$("[data-unlink]", box).forEach((b) => (b.onclick = () => modal({ title: "Unlink?", body: "<p>You won’t be able to sign in with it until you use it again with this email.</p>", confirm: "Unlink",
+    onConfirm: async () => { await api("/api/link/unlink", { provider: b.dataset.unlink }); repaint(); } })));
+  on('[data-s="delete"]', () => {
+    const mm = modal({ title: "Delete your Orbit account?", confirm: "Delete forever",
+      body: `<p>This removes your account from Orbit’s server right away: every device, passkey, the two-step setup and all synced settings. It can’t be undone. Chats and files on your computers are not touched.</p>
+        <label class="acct-label" for="del-email">Type <b>${esc(sec.email)}</b> to confirm</label><input class="acct-input" id="del-email" autocomplete="off" spellcheck="false">
+        ${sec.totp ? '<label class="acct-label" for="del-code">Code from your authenticator app</label><input class="acct-input" id="del-code" inputmode="numeric" autocomplete="one-time-code">' : ""}`,
+      onConfirm: async () => {
+        await api("/api/link/delete", { confirm: $("#del-email", mm.el).value, code: $("#del-code", mm.el)?.value ?? "" });
+        toast("Your Orbit account was deleted");
+        setTimeout(() => location.reload(), 600);
+      } });
+  });
+}
+
+export { accountCardHtml, paintAccount };
