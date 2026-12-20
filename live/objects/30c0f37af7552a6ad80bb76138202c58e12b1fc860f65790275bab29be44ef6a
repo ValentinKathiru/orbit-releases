@@ -1,0 +1,90 @@
+// Files a person attaches to a message. They travel to the model as "[Attached file: <path>]" lines, which the
+// model reads with its document tools; the transcript, the editor and the side panel show them as file cards.
+import { esc } from "./util.js";
+import { icon } from "./icons.js";
+
+const ATTACH_LINE = /^\[Attached file: (.+)\]\s*$/;
+const ATTACH_DEFAULT = "Please look at the attached file(s).";
+const attachLine = (path) => `[Attached file: ${path}]`;
+const nameOf = (path) => String(path).split(/[\\/]/).pop();
+
+// Long text a person pastes rides inside the message, between these two lines, so every engine reads it as is.
+// The transcript and the composer show it as a "Pasted text" card instead of a wall of words.
+const PASTE_OPEN = "<pasted_text>";
+const PASTE_CLOSE = "</pasted_text>";
+const PASTE_DEFAULT = "Please look at the pasted text.";
+// A paste this long becomes a card; shorter pastes go into the text box as usual.
+const PASTE_CARD_CHARS = 1200;
+const PASTE_CARD_LINES = 20;
+const isLongPaste = (text) => text.length >= PASTE_CARD_CHARS || text.split("\n").length >= PASTE_CARD_LINES;
+const pastedEntry = (text) => ({ name: "Pasted text", pasted: true, text, path: null, size: null });
+const lineCount = (text) => String(text).split("\n").length;
+
+// { text, files: [{ path, name } | { name, pasted, text }] }: the words the person typed, and what they attached.
+function splitAttachments(text) {
+  const files = []; const kept = []; let paste = null;
+  for (const line of String(text ?? "").split("\n")) {
+    if (paste) { if (line === PASTE_CLOSE) { files.push(pastedEntry(paste.join("\n"))); paste = null; } else paste.push(line); continue; }
+    if (line === PASTE_OPEN) { paste = []; continue; }
+    const hit = line.match(ATTACH_LINE);
+    if (hit) files.push({ path: hit[1].trim(), name: nameOf(hit[1].trim()) }); else kept.push(line);
+  }
+  if (paste) kept.push(PASTE_OPEN, ...paste); // never closed: it was not ours, so show it as written
+  let rest = kept.join("\n").trim();
+  if (files.length && (rest === ATTACH_DEFAULT || rest === PASTE_DEFAULT)) rest = "";
+  return { text: rest, files };
+}
+function joinAttachments(text, files) {
+  if (!files.length) return text;
+  const pasted = files.filter((f) => f.pasted), docs = files.filter((f) => !f.pasted);
+  const typed = text.trim() || (docs.length ? ATTACH_DEFAULT : PASTE_DEFAULT);
+  return [typed, ...pasted.map((f) => `${PASTE_OPEN}\n${f.text}\n${PASTE_CLOSE}`), ...(docs.length ? [docs.map((f) => attachLine(f.path)).join("\n")] : [])].join("\n\n");
+}
+
+// Every file attached anywhere in a thread, oldest first.
+function threadAttachments(t) {
+  const seen = new Map();
+  for (const m of t?.messages || []) {
+    if (m.role !== "user") continue;
+    const text = (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+    for (const f of splitAttachments(text).files) if (f.path) seen.set(f.path.toLowerCase(), { ...f, shared: true });
+  }
+  return [...seen.values()];
+}
+
+// What kind of file it is, in words, and the colour family of its badge.
+function fileType(name) {
+  const e = (String(name).match(/\.([^.]+)$/)?.[1] || "").toLowerCase();
+  if (e === "pdf") return { label: "PDF document", tone: "red", ext: "PDF" };
+  if (/^(docx?|odt|rtf|pages)$/.test(e)) return { label: "Document", tone: "blue", ext: e.toUpperCase() };
+  if (/^(xlsx?|ods|csv|tsv|numbers)$/.test(e)) return { label: "Spreadsheet", tone: "green", ext: e.toUpperCase() };
+  if (/^(pptx?|odp|key)$/.test(e)) return { label: "Slides", tone: "orange", ext: e.toUpperCase() };
+  if (/^(png|jpe?g|gif|webp|bmp|svg|heic)$/.test(e)) return { label: "Image", tone: "purple", ext: e.toUpperCase() };
+  if (/^html?$/.test(e)) return { label: "Web page", tone: "teal", ext: "HTML" };
+  if (/^(md|txt)$/.test(e)) return { label: e === "md" ? "Markdown" : "Text", tone: "gray", ext: e.toUpperCase() };
+  if (/^(zip|tar|gz|7z)$/.test(e)) return { label: "Archive", tone: "gray", ext: e.toUpperCase() };
+  return { label: e ? "File" : "File", tone: "gray", ext: e ? e.toUpperCase().slice(0, 4) : "FILE" };
+}
+const fileSize = (bytes) => (bytes == null ? "" : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+// One file card. `sub` replaces the kind line ("Uploading…", "533 KB"); `extra` is trailing HTML (a remove button).
+function fileCard(f, { open = true, sub = null, extra = "", cls = "" } = {}) {
+  if (f.pasted) return pastedCard(f, { sub, extra, cls });
+  const k = fileType(f.name);
+  const tag = open && f.path ? "button" : "div";
+  const attrs = open && f.path ? ` type="button" data-open-artifact="${esc(f.path)}" title="Open ${esc(f.name)}"` : ` title="${esc(f.path || f.name)}"`;
+  return `<${tag} class="fcard ${cls}"${attrs}><span class="fcard-badge tone-${k.tone}">${k.tone === "purple" ? icon("image", 16) : `<span>${esc(k.ext)}</span>`}</span><span class="fcard-txt"><b class="ellipsis">${esc(f.name)}</b><span class="ellipsis">${sub ?? esc(k.label)}</span></span>${extra}</${tag}>`;
+}
+
+// A pasted-text card. In the transcript it opens to show the text; in the composer it only shows its size.
+function pastedCard(f, { sub = null, extra = "", cls = "", open = true } = {}) {
+  const lines = lineCount(f.text);
+  const info = sub ?? `${lines} line${lines === 1 ? "" : "s"} · ${fileSize(new Blob([f.text]).size)}`;
+  const head = `<span class="fcard-badge tone-gray"><span>TXT</span></span><span class="fcard-txt"><b class="ellipsis">${esc(f.name)}</b><span class="ellipsis">${info}</span></span>${extra}`;
+  const preview = esc(f.text.slice(0, 300));
+  return open && !extra
+    ? `<details class="fcard pasted-card ${cls}"><summary title="Show the pasted text">${head}</summary><pre class="pasted-body">${esc(f.text)}</pre></details>`
+    : `<div class="fcard pasted-card ${cls}" title="${preview}">${head}</div>`;
+}
+
+export { PASTE_CLOSE, PASTE_OPEN, isLongPaste, pastedEntry, ATTACH_DEFAULT, attachLine, fileCard, fileSize, fileType, joinAttachments, splitAttachments, threadAttachments };
