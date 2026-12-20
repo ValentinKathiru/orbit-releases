@@ -1,0 +1,221 @@
+// MLX on Apple Silicon: the second way Orbit runs a local model, next to llama.cpp (llama-engine.mjs).
+//
+// MLX is Apple's own machine-learning library. On an Apple Silicon Mac it writes 1.4-1.8x faster than llama.cpp with
+// the same model at the same size (Orbit's local speed research, Dec 2026); llama.cpp stays ahead on very long
+// prompts. MLX runs models in MLX's own format (a folder with config.json and .safetensors weights, as LM Studio and
+// the mlx-community uploads on Hugging Face keep them), not GGUF files.
+//
+// The engine (LlamaEngine) runs both: a model in MLX format is served by Orbit's MLX server (mlx-server.py, on
+// mlx_lm's server) on the same port, with the same key, the same OpenAI-style API and the same failure handling, so
+// chats, Code and the helpers can't tell which one answers. This file finds MLX models, reads what the engine needs
+// from their config.json, installs the pinned MLX runtime (a private Python environment, set up once), and pairs a
+// model kept in both formats so the faster one on this Mac is used.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The versions Orbit is tested with. Bump them together, after the MLX tests pass (test/unit/mlx-engine.test.mjs
+// runs the real server when ORBIT_MLX_PYTHON points at a Python with these installed).
+export const MLX_PIN = { python: "3.12", packages: ["mlx==0.33.0", "mlx-lm==0.32.2"] };
+export const MLX_SERVER = join(dirname(fileURLToPath(import.meta.url)), "mlx-server.py");
+
+// Whether this computer runs MLX models: Apple Silicon Macs. ORBIT_MLX=off turns it off; ORBIT_MLX=on also allows
+// it elsewhere (MLX runs on Linux processors too, slowly: the tests use it).
+export function mlxSupported({ platform = process.platform, arch = process.arch, env = process.env } = {}) {
+  const v = String(env.ORBIT_MLX ?? "").toLowerCase();
+  if (v === "off" || v === "0") return false;
+  if (v === "on" || v === "1") return true;
+  return platform === "darwin" && arch === "arm64";
+}
+
+const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+const size = (file) => { try { return statSync(file).size; } catch { return 0; } };
+
+// What the engine needs to know about an MLX model folder, from its config.json and weight files:
+// arch, name, trainCtx, kvBytes (cache bytes per token of context at 8 bits, as Orbit runs it), images, bytes,
+// bits (weights), and damaged (weights missing or cut short).
+export function mlxInfo(dir) {
+  const cfg = readJson(join(dir, "config.json"));
+  if (!cfg || typeof cfg !== "object") return null;
+  let files = [];
+  try { files = readdirSync(dir).filter((f) => /\.safetensors$/i.test(f)); } catch { return null; }
+  if (!files.length) return null;
+  const text = cfg.text_config && typeof cfg.text_config === "object" ? { ...cfg, ...cfg.text_config } : cfg;
+  const layers = Number(text.num_hidden_layers) || null;
+  const heads = Number(text.num_attention_heads) || null;
+  const kvHeads = Number(text.num_key_value_heads) || heads;
+  const headDim = Number(text.head_dim) || (text.hidden_size && heads ? text.hidden_size / heads : null);
+  // Layers that keep a cache as long as the context. Hybrid models (linear attention, Mamba-style layers) keep a
+  // small fixed state in the others; sliding-window layers keep at most their window.
+  let full = layers;
+  if (Array.isArray(text.layer_types)) full = text.layer_types.filter((t) => /full|global/i.test(String(t))).length || layers;
+  else if (Number(text.full_attention_interval) > 1) full = Math.ceil(layers / Number(text.full_attention_interval));
+  // 8-bit keys and values in groups of 64 (a 16-bit scale and bias per group): 1.0625 bytes an element.
+  const kvBytes = full && kvHeads && headDim ? Math.round(full * kvHeads * headDim * 2 * 1.0625) : null;
+  // The weight files the index lists must all be there, and none empty.
+  const index = readJson(join(dir, "model.safetensors.index.json"));
+  const listed = index?.weight_map ? [...new Set(Object.values(index.weight_map))] : [];
+  const damaged = listed.some((f) => !files.includes(f)) || files.some((f) => size(join(dir, f)) < 1024);
+  const bytes = files.reduce((a, f) => a + size(join(dir, f)), 0);
+  const bits = Number(cfg.quantization?.bits ?? cfg.quantization_config?.bits) || null;
+  return { arch: cfg.model_type ?? text.model_type ?? null, name: cfg._name_or_path ? basename(String(cfg._name_or_path)) : null,
+    trainCtx: Number(text.max_position_embeddings) || null, kvBytes, images: Boolean(cfg.vision_config), bytes, bits,
+    shape: layers && text.hidden_size ? `${layers}x${text.hidden_size}x${heads}x${kvHeads}` : null, ...(damaged ? { damaged: true } : {}) };
+}
+
+function modelDirs(dir, depth = 0, out = []) {
+  if (!existsSync(dir) || depth > 3) return out;
+  let entries = [];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  if (entries.some((e) => e.isFile() && e.name === "config.json") && entries.some((e) => e.isFile() && /\.safetensors$/i.test(e.name))) {
+    out.push(dir);
+    return out;
+  }
+  for (const e of entries) if (e.isDirectory() && !e.name.startsWith(".")) modelDirs(join(dir, e.name), depth + 1, out);
+  return out;
+}
+
+// MLX models in `modelsDirs` (the same folders as GGUF models), as catalog entries like llama-engine's catalog():
+// id is the folder relative to the models folder. `file` is the model's folder. Embedding models are left out.
+export function mlxCatalog(modelsDirs) {
+  const seen = new Set();
+  return [].concat(modelsDirs).flatMap((root) => modelDirs(root).map((dir) => {
+    const id = relative(root, dir).split(/[\\/]/).join("/").toLowerCase();
+    if (!id || seen.has(id)) return null;
+    try {
+      const info = mlxInfo(dir);
+      if (!info || /bert|embed/i.test(info.arch ?? "")) return null;
+      seen.add(id);
+      const st = statSync(join(dir, "config.json"));
+      return { id, file: dir, format: "mlx", repo: basename(dir).toLowerCase(), stamp: `${info.bytes}:${Math.round(st.mtimeMs)}`, mmproj: null, mtp: false, embedding: false, ...info };
+    } catch { return null; }
+  })).filter(Boolean);
+}
+
+// ---------- the same model in both formats ----------
+
+// A model's name without its format and quantization, so "Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf" and
+// "mlx-community/Qwen3-8B-4bit" both read "qwen3-8b". Only names that carry a parameter size count (a "27b"), so two
+// different models with plain names are never taken for one.
+export function baseName(m) {
+  const raw = m.format === "mlx" ? basename(m.file ?? m.id) : `${m.repo ?? ""} ${basename(String(m.file ?? m.id)).replace(/\.gguf$/i, "")}`;
+  const words = raw.toLowerCase().split(/[\s/]+/).map((w) => w
+    .replace(/[-_.](?:gguf|mlx|ud|imatrix|i1|instruct-gguf)(?=$|[-_.])/g, "")
+    .replace(/[-_.](?:q\d(?:_[a-z0-9]+)*|iq\d(?:_[a-z0-9]+)*|f16|bf16|fp16|f32|fp8|mxfp[48]|nvfp4|\d+-?bits?|dwq|awq|gptq|mtp)(?=$|[-_.])/g, "")
+    .replace(/[-_.]+$/g, "")).filter(Boolean);
+  const name = words.sort((a, b) => b.length - a.length).find((w) => /\d+(\.\d+)?b\b|\d+(\.\d+)?b-a\d+b/.test(w)) ?? null;
+  return name;
+}
+
+// Pairs of the same model kept as GGUF and as MLX: same name (baseName) and, where both say, the same shape
+// (layers, width, heads). Returns Map(id -> id of the other format).
+export function twins(models) {
+  const byName = new Map();
+  for (const m of models) {
+    const b = baseName(m);
+    if (!b || m.damaged) continue;
+    const list = byName.get(b) ?? [];
+    list.push(m);
+    byName.set(b, list);
+  }
+  const out = new Map();
+  for (const list of byName.values()) {
+    const g = list.filter((m) => m.format !== "mlx"), x = list.filter((m) => m.format === "mlx");
+    if (g.length !== 1 || x.length !== 1) continue; // several of a kind: no guessing which pairs
+    if (g[0].shape && x[0].shape && g[0].shape !== x[0].shape) continue;
+    out.set(g[0].id, x[0].id); out.set(x[0].id, g[0].id);
+  }
+  return out;
+}
+
+// Which of a pair runs on this Mac. `speeds` holds what was measured per model id ({ write, read } tokens/s, n
+// replies), `turn` this person's usual turn ({ prompt: tokens read, predicted: tokens written }). MLX first (it
+// writes faster on Apple Silicon); once it has answered a few times, the GGUF copy gets its turn to be measured;
+// from then on, the one that would answer the usual turn sooner. Long prompts favour llama.cpp, long answers MLX,
+// and the person's own use decides, never the model's name.
+export const TRY_AFTER = 3;
+export function turnSeconds(s, turn) {
+  if (!s?.write) return null;
+  const read = (turn?.prompt ?? 1500) / (s.read || s.write * 10), write = (turn?.predicted ?? 400) / s.write;
+  return read + write;
+}
+export function pickTwin(m, twin, speeds = {}, turn = null) {
+  if (!twin) return m;
+  const [mlx, gguf] = m.format === "mlx" ? [m, twin] : [twin, m];
+  const a = speeds[mlx.id], b = speeds[gguf.id];
+  if (!a?.write) return mlx;
+  if (!b?.write) return (a.n ?? 0) >= TRY_AFTER ? gguf : mlx;
+  return turnSeconds(b, turn) < turnSeconds(a, turn) ? gguf : mlx;
+}
+
+// ---------- the runtime ----------
+
+const venvPython = (dir) => join(dir, "venv", "bin", "python");
+
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
+    let out = "";
+    child.stdout.on("data", (d) => { out = (out + d).slice(-4000); });
+    child.stderr.on("data", (d) => { out = (out + d).slice(-4000); });
+    child.on("error", (e) => resolve({ ok: false, out: String(e) }));
+    child.on("close", (code) => resolve({ ok: code === 0, out }));
+  });
+}
+
+// The private Python environment with the pinned MLX packages, under `root` (LLAMA_DIR/../mlx). Installed once, in
+// the background the first time an MLX model is wanted; ORBIT_MLX_PYTHON uses a Python that already has them.
+export class MlxRuntime {
+  constructor(root, { env = process.env, uv = null, log = () => {} } = {}) {
+    this.root = root; this.env = env; this.uv = uv; this.log = log;
+    this.marker = join(root, "installed.json");
+    this.job = null; this.error = null;
+  }
+  get want() { return JSON.stringify({ python: MLX_PIN.python, packages: MLX_PIN.packages }); }
+  python() {
+    if (this.env.ORBIT_MLX_PYTHON) return this.env.ORBIT_MLX_PYTHON;
+    const p = venvPython(this.root);
+    try { if (existsSync(p) && readFileSync(this.marker, "utf8") === this.want) return p; } catch { /* not installed */ }
+    return null;
+  }
+  ready() { return Boolean(this.python()); }
+
+  // The Python to run, installing the runtime first if needed (a few minutes, once). Throws with the reason.
+  ensure() {
+    const p = this.python();
+    if (p) return Promise.resolve(p);
+    this.job ??= this.#install().finally(() => { this.job = null; });
+    return this.job;
+  }
+
+  async #install() {
+    const uv = this.uv?.();
+    if (!uv) throw new Error("uv, which installs the MLX engine, is missing");
+    this.log("mlx: installing the MLX engine");
+    const t0 = Date.now();
+    rmSync(join(this.root, "venv"), { recursive: true, force: true });
+    mkdirSync(this.root, { recursive: true });
+    let r = await run(uv, ["venv", "--quiet", "--python", MLX_PIN.python, join(this.root, "venv")], { env: this.env });
+    if (r.ok) r = await run(uv, ["pip", "install", "--quiet", "--python", venvPython(this.root), ...MLX_PIN.packages], { env: this.env });
+    if (r.ok) r = await run(venvPython(this.root), ["-c", "import mlx.core, mlx_lm"], { env: this.env });
+    if (!r.ok) {
+      this.error = r.out.trim().split("\n").slice(-3).join(" ").slice(0, 400);
+      this.log(`mlx: install failed: ${this.error}`);
+      throw new Error(`the MLX engine could not be installed (${this.error})`);
+    }
+    writeFileSync(this.marker, this.want);
+    this.log(`mlx: MLX engine installed in ${Math.round((Date.now() - t0) / 1000)} s`);
+    return venvPython(this.root);
+  }
+}
+
+// Words in the MLX server's log that say why a model did not load, in the kinds llama-engine uses.
+export function mlxLoadFailure(text) {
+  const t = String(text ?? "");
+  if (/\[metal::malloc\]|Attempting to allocate \d+ bytes|Insufficient Memory|out of memory|MemoryError|kIOGPUCommandBufferCallbackErrorOutOfMemory/i.test(t)) return "memory";
+  if (/Model type \S+ not supported|No module named 'mlx_lm\.models\.|Unsupported model|not supported by mlx/i.test(t)) return "unsupported";
+  if (/SafetensorError|Error while deserializing|HeaderTooLarge|InvalidHeader|incomplete metadata|MetadataIncompleteBuffer|Missing \d+ parameters|missing parameters|Expected shape|unexpected EOF|truncated|JSONDecodeError/i.test(t)) return "damaged";
+  if (/FileNotFoundError|No such file or directory|does not exist/i.test(t)) return "missing";
+  return null;
+}
