@@ -1,0 +1,973 @@
+// Orbit's own local inference engine: runs llama.cpp's `llama-server` instead of going through LM Studio.
+//
+// - Windows and Linux run the build for the graphics card: Vulkan by default (any NVIDIA, AMD or Intel card, or the
+//   CPU), and the CUDA build on an NVIDIA card whose driver supports it (fetched in the background, checked to find the
+//   card). llama.cpp's own memory fit (a dry run before launch) picks the largest context that keeps the whole model
+//   on the card, for any vendor; a model too big for the card runs with part of it in system memory instead of failing.
+// - Chat model on the GPU. The context size is picked at launch from free GPU memory: the largest step of
+//   LADDER that leaves MARGIN_MIB free (a 24 GB card that runs out of VRAM spills into system RAM and prompt
+//   reading drops from ~3,000 to ~250 tokens/s). Memory used at each size is measured and remembered per model.
+//   Other apps (browsers, Discord, Steam...) grow their GPU memory over time, so the margin is generous, and if
+//   prompt reading still turns slow twice in a row, the next request restarts the model one size smaller.
+// - The image projector (mmproj) runs on the CPU, so vision costs no VRAM; multi-token-prediction (MTP) drafting
+//   is turned on for models that ship MTP layers.
+// - Embeddings (project search) use a second small llama-server on the CPU, so they never compete for VRAM.
+// - Models are the GGUF files LM Studio already downloaded; ids match LM Studio's, so saved chats keep working.
+// - Servers bind to 127.0.0.1 with a per-install API key and same-origin CORS, so web pages can't use them.
+// - A server left running by a previous Orbit process is adopted, not reloaded.
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, renameSync, rmSync, statfsSync, utimesSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
+import { totalmem } from "node:os";
+import { LLAMA_DIR, LLAMA_IDLE_MINUTES, LLAMA_PORT, LMSTUDIO_BUNDLED_MODELS, LMSTUDIO_CLI, LMSTUDIO_URL, MODEL_DIRS } from "./config.mjs";
+
+// Not under AppData: packaged apps (like the Claude desktop app) see a private copy of AppData, so files there
+// may be invisible to an Orbit started elsewhere.
+const LLAMA_ROOT = LLAMA_DIR;
+const EXE = process.platform === "win32" ? "llama-server.exe" : "llama-server";
+const CHAT_PORT = LLAMA_PORT;
+const EMBED_PORT = CHAT_PORT + 1;
+const LADDER = [131072, 98304, 65536, 32768, 16384];
+const MARGIN_MIB = 1536;
+// When a model doesn't fit the graphics card whole, the context it gets: enough for Code's instructions, tools and a
+// few files. A smaller context leaves more layers on the card.
+const FIT_FLOOR = 32768;
+const MAC = process.platform === "darwin";
+const fileSize = (f) => { try { return statSync(f).size; } catch { return 0; } };
+// Chat caches on disk: a chat's KV cache is saved when another chat (or a helper) takes the model, or when the model
+// is unloaded, and restored when the chat comes back, so a long chat is not read again from the start (measured on an
+// M3 Pro: 12K tokens, 43 s to read vs 0.6 s after a restore). Only chats this long are worth a file, and the folder is
+// kept under a size limit, least recently used first.
+const KV_MIN_TOKENS = 3000;
+const KV_DISK_BYTES = Number(process.env.ORBIT_KV_DISK_GB ?? 6) * 2 ** 30;
+// Chat caches never push the disk below this much free space: on a nearly full disk they shrink or are not saved.
+const KV_KEEP_FREE = Number(process.env.ORBIT_KV_KEEP_FREE_GB ?? 10) * 2 ** 30;
+export function freeBytes(dir) { try { const s = statfsSync(dir); return Number(s.bavail) * Number(s.bsize); } catch { return Infinity; } }
+// How many bytes of chat caches may exist: the size limit, less whatever the disk needs to keep KV_KEEP_FREE free.
+export function kvBudget({ limit = KV_DISK_BYTES, keepFree = KV_KEEP_FREE, free, used }) { return Math.max(0, Math.min(limit, used + free - keepFree)); }
+const SLOW_PREFILL = 700; // tokens/s; healthy is ~2,500-4,000 on an RTX 4090
+const CAP_DAYS = 7; // a slowdown cap is forgotten after this, so a quieter week can use the bigger size again
+const IDLE_MS = LLAMA_IDLE_MINUTES * 60000;
+const EMBED_IDLE_MS = 10 * 60000;
+export const EMBED_ID = "text-embedding-nomic-embed-text-v1.5";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const run = (cmd, args, timeout = 8000) => new Promise((resolve) => execFile(cmd, args, { timeout, windowsHide: true }, (err, out) => resolve(err ? "" : String(out))));
+// The smallest context a chat model is started with: Chat's instructions and tools alone take ~5K tokens.
+const MIN_CTX = 8192;
+const LOG_MAX_BYTES = 4 * 2 ** 20;
+const DRAIN_MAX_MS = 20 * 60000;
+
+// ---------- failures ----------
+// Every way the local model can fail is sorted into a few kinds, from llama-server's own words, so Orbit recovers the
+// same way for every model: run it smaller (memory), restart it (device, crash), or say plainly what is wrong with the
+// file (damaged, missing, unsupported). Never matched on a model's name.
+
+// An error with the Orbit code to show (public/js/error-codes.js) and the kind of failure.
+export class EngineError extends Error {
+  constructor(message, { errorCode = "ORB-LOCAL-01", kind = null } = {}) { super(message); this.errorCode = errorCode; this.kind = kind; }
+}
+
+// Why llama-server could not load a model, from the end of its log: memory | missing | damaged | unsupported | null.
+export function loadFailure(text) {
+  const t = String(text ?? "");
+  if (/out of memory|OutOfDeviceMemory|failed to allocate|unable to allocate|cudaMalloc|insufficient memory|not enough memory|kIOGPUCommandBufferCallbackErrorOutOfMemory|failed to create context|failed to initialize the context|could not allocate/i.test(t)) return "memory";
+  if (/no such file|failed to open|cannot open|does not exist/i.test(t)) return "missing";
+  if (/unknown (model )?architecture|unsupported model|model architecture .* not supported/i.test(t)) return "unsupported";
+  if (/invalid magic|not within the file bounds|failed to read|unexpected end of file|truncated|corrupt|invalid (gguf|tensor)|tensor '[^']*' (has|data)|wrong number of tensors/i.test(t)) return "damaged";
+  return null;
+}
+
+// A reply (or a stream error) from a running llama-server that means the server is broken until it is restarted:
+// memory (the GPU ran out once: Metal's "Compute error", then "backend is in error state") or device (lost after a
+// sleep, a driver reset), or null.
+export function backendFailure(text) {
+  const t = String(text ?? "");
+  if (/compute error|backend is in error state|out of memory|OutOfDeviceMemory|failed to allocate|kIOGPUCommandBufferCallbackErrorOutOfMemory/i.test(t)) return "memory";
+  if (/device lost|ErrorDeviceLost|CUDA error|cudaError|ggml_metal[^\n]{0,80}(error|fail)|kIOGPUCommandBuffer|GPU (hang|fault)|HIP error|vk::|Vulkan error/i.test(t)) return "device";
+  return null;
+}
+
+// The model's file could not be read as a GGUF at all (a download that stopped early, a file of another kind).
+export function unreadableModel(info) { return !info || !info.arch; }
+
+// macOS memory that can be handed to a new program now: free, speculative and inactive pages (vm_stat). Null if unknown.
+export function parseVmStat(text) {
+  const s = String(text ?? "");
+  const page = Number(s.match(/page size of (\d+) bytes/)?.[1]);
+  if (!page) return null;
+  const pages = (name) => Number(s.match(new RegExp(`Pages ${name}:\\s+(\\d+)`))?.[1] ?? 0);
+  return (pages("free") + pages("speculative") + pages("inactive")) * page;
+}
+async function macAvailable() { return MAC ? parseVmStat(await run("vm_stat", [], 3000)) : null; }
+
+// ---------- GGUF metadata (only the few keys we need) ----------
+
+export function ggufInfo(file) {
+  const fd = openSync(file, "r");
+  try {
+    // Windowed reader: the vocabulary arrays are megabytes long, and some files put model keys after them.
+    let o = 0, base = 0, buf = Buffer.alloc(0);
+    const need = (k) => { if (o < base || o + k > base + buf.length) { buf = Buffer.alloc(Math.max(k, 1 << 20)); buf = buf.subarray(0, readSync(fd, buf, 0, buf.length, o)); base = o; if (buf.length < k) throw new Error("eof"); } return o - base; };
+    // need() may swap `buf`, so it always runs before `buf` is touched.
+    const u32 = () => { const at = need(4); o += 4; return buf.readUInt32LE(at); };
+    const u64 = () => { const at = need(8); o += 8; return Number(buf.readBigUInt64LE(at)); };
+    const str = (keep = true) => { const len = u64(); if (!keep || len > 1 << 16) { o += len; return null; } const at = need(len); o += len; return buf.toString("utf8", at, at + len); };
+    const magicAt = need(4);
+    if (buf.toString("latin1", magicAt, magicAt + 4) !== "GGUF") return {};
+    o = 16; // magic, version u32, tensor count u64
+    const kvCount = u64();
+    const size = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8];
+    const readers = ["readUInt8", "readInt8", "readUInt16LE", "readInt16LE", "readUInt32LE", "readInt32LE", "readFloatLE", "readUInt8", null, null, "readBigUInt64LE", "readBigInt64LE", "readDoubleLE"];
+    const val = (t) => {
+      if (t === 8) return str();
+      if (t === 9) { const it = u32(); const cnt = u64(); if (it === 8) { for (let i = 0; i < cnt; i += 1) str(false); } else o += cnt * size[it]; return null; }
+      const at = need(size[t]); o += size[t];
+      const v = buf[readers[t]](at);
+      return typeof v === "bigint" ? Number(v) : v;
+    };
+    const kv = {};
+    for (let i = 0; i < kvCount; i += 1) { const key = str(); kv[key] = val(u32()); }
+    const arch = kv["general.architecture"];
+    // KV-cache bytes per token of context at q8_0 (what Orbit launches with): K and V for every attention layer.
+    // Hybrid models (Qwen3.5, Granite 4...) keep a full cache only every Nth layer. Array-valued head counts read as
+    // null; the fallback then assumes no grouped-query sharing, which overestimates (safe side).
+    const layers = kv[`${arch}.block_count`], heads = kv[`${arch}.attention.head_count`], embd = kv[`${arch}.embedding_length`];
+    const nkv = kv[`${arch}.attention.head_count_kv`] ?? heads;
+    const kLen = kv[`${arch}.attention.key_length`] ?? (embd && heads ? embd / heads : null), vLen = kv[`${arch}.attention.value_length`] ?? kLen;
+    const every = Number(kv[`${arch}.full_attention_interval`]) || 1;
+    const kvBytes = layers && nkv && kLen ? Math.round(Math.ceil(layers / every) * nkv * (kLen + vLen) * 1.0625) : null;
+    return { arch, name: kv["general.name"], trainCtx: kv[`${arch}.context_length`] ?? null, kvBytes, mtp: Number(kv[`${arch}.nextn_predict_layers`] ?? 0) > 0,
+      embedding: /bert|nomic/i.test(arch ?? "") || kv[`${arch}.pooling_type`] != null };
+  } catch { return {}; } finally { closeSync(fd); }
+}
+
+// ---------- model catalog ----------
+
+function ggufFiles(dir, depth = 0, out = []) {
+  if (!existsSync(dir) || depth > 3) return out;
+  let entries = [];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return out; } // no permission, or removed meanwhile
+  for (const e of entries) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) ggufFiles(p, depth + 1, out);
+    else if (/\.gguf$/i.test(e.name) && !/^mmproj/i.test(e.name) && !/-0000[2-9]-of-|-000[1-9]\d-of-/i.test(e.name)) out.push(p);
+  }
+  return out;
+}
+
+// `modelsDirs` is one folder or a list searched in order; the first folder that has a given id wins.
+export function catalog(modelsDirs = MODEL_DIRS) {
+  const seen = new Set();
+  return [].concat(modelsDirs).flatMap((modelsDir) => { try { return ggufFiles(modelsDir).map((file) => {
+    const id = relative(modelsDir, file).split(/[\\/]/).join("/").toLowerCase();
+    if (seen.has(id)) return null;
+    // A file deleted, moved or locked while the folder is read is skipped, never a reason to list no models at all.
+    try {
+      const info = ggufInfo(file);
+      // An image projector that is empty or unreadable would stop the model from starting: such a model runs text-only.
+      const mmproj = readdirSync(dirname(file)).filter((f) => /^mmproj.*\.gguf$/i.test(f)).map((f) => join(dirname(file), f))
+        .filter((p) => ggufInfo(p).arch).sort((a, b) => fileSize(a) - fileSize(b))[0] ?? null;
+      const st = statSync(file);
+      seen.add(id);
+      return { id, file, repo: basename(dirname(file)).toLowerCase(), bytes: st.size, stamp: `${st.size}:${Math.round(st.mtimeMs)}`, mmproj, ...info,
+        ...(unreadableModel(info) ? { damaged: true } : {}) };
+    } catch { return null; }
+  }); } catch { return []; } }).filter((m) => m && !m.embedding).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+// LM Studio also names models by short ids ("qwen/qwen3.8-27b", "qwen3.8-27b-heretic-abliterated-uncensored").
+export function resolveModel(models, id) {
+  const want = String(id ?? "").toLowerCase();
+  if (!want) return null;
+  const exact = models.find((m) => m.id === want);
+  if (exact) return exact;
+  const last = want.split("/").pop().replace(/\.gguf$/, "");
+  return models.find((m) => basename(m.file).toLowerCase().replace(/\.gguf$/, "") === last)
+    ?? models.find((m) => m.repo === last || m.repo === `${last}-gguf`)
+    ?? models.find((m) => m.repo.startsWith(last)) ?? null;
+}
+
+function embedFile() {
+  for (const dir of [LMSTUDIO_BUNDLED_MODELS[0], ...MODEL_DIRS, ...LMSTUDIO_BUNDLED_MODELS.slice(1)]) {
+    const hit = (function find(d, depth) {
+      if (!existsSync(d) || depth > 5) return null;
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) { const r = find(p, depth + 1); if (r) return r; } else if (/nomic-embed-text-v1\.5.*\.gguf$/i.test(e.name)) return p;
+      }
+      return null;
+    })(dir, 0);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// The llama.cpp build Orbit is tested with: the desktop app ships it (desktop/electron/scripts/prepare.mjs) and Orbit
+// installs it into LLAMA_DIR where it is missing or older. Official GitHub release assets, checked by SHA-256.
+// Measured against Homebrew's older build 11669 on an M3 Pro (Qwen3.5-9B Q4_K_M): writing 22 vs 18 tok/s, reading
+// 316 vs 276 tok/s at 12K. Bump `tag` and the hashes together, after the local engine tests pass on the new build.
+export const LLAMA_PIN = {
+  tag: "b13418",
+  assets: {
+    "darwin-arm64": { name: "llama-b13418-bin-macos-arm64.tar.gz", size: 17756043, sha256: "b6e79526234c31dc9f464cc192ef40458c392471823652b1ad437bde417f2b8f" },
+    "linux-arm64": { name: "llama-b13418-bin-ubuntu-arm64.tar.gz", size: 20070476, sha256: "245f8c1b91f27df7b4270030b46dfe29faf16548b3a72d3ecd152958d86e2acb" },
+    // Vulkan, not the CPU-only build: it runs on any NVIDIA, AMD or Intel graphics card, and carries the same CPU
+    // libraries (llama.cpp picks the best one for the processor: AVX2, AVX-512, AMX...), so it never does worse.
+    "linux-x64": { name: "llama-b13418-bin-ubuntu-vulkan-x64.tar.gz", size: 29248369, sha256: "07d460140ef88c75309d2052c8bf76c85bad5260976e8b1610e94fd4e31cc7f5", flavor: "vulkan" },
+    "win32-arm64": { name: "llama-b13418-bin-win-cpu-arm64.zip", size: 15429236, sha256: "9ecd19f1a734625b3832ba5cb5b553c2de76adb89897604b3de33c16d7254290" },
+    "win32-x64": { name: "llama-b13418-bin-win-vulkan-x64.zip", size: 30913214, sha256: "a11727d76da7202156f9f06b46a06b043d09c6071465c590301c45f25cb8ea0a", flavor: "vulkan" },
+  },
+  // Builds for one kind of graphics card, fetched in the background once the build above works, into
+  // LLAMA_DIR/<tag>-<variant>. Each is the build plus the CUDA libraries it needs (most people have the NVIDIA driver
+  // but not the CUDA toolkit). `cuda` is the lowest CUDA version the driver must support, `cc` the lowest compute
+  // capability the build has kernels for (CUDA 13 dropped cards older than Turing, 7.5).
+  accel: {
+    "linux-x64": {
+      cuda13: { cuda: 13.0, cc: 7.5, files: [
+        { name: "llama-b13418-bin-ubuntu-cuda-13.5-x64.tar.gz", size: 227985032, sha256: "99089c40e645f0febda1cb73af43af3e7107ab0482ff60e4164f815c1da09157" },
+        { name: "cudart-llama-b13418-bin-ubuntu-cuda-13.5-x64.tar.gz", size: 444080036, sha256: "811a82df41cb0ce595f9b29fe4eaf8bf77233cd57273cc2ded753c31a3ab3226" }] },
+      cuda12: { cuda: 12.8, cc: 5.0, files: [
+        { name: "llama-b13418-bin-ubuntu-cuda-12.8-x64.tar.gz", size: 243074496, sha256: "120c20e6fe29f2c4424f99da59fd76d33161ac9dcffa6e6b9465a8c67fde47ef" },
+        { name: "cudart-llama-b13418-bin-ubuntu-cuda-12.8-x64.tar.gz", size: 594379717, sha256: "e4c53a51132b2b184cf422610b546908ccb29b2c562e331960195839c01be3ee" }] },
+    },
+    "win32-x64": {
+      cuda13: { cuda: 13.0, cc: 7.5, files: [
+        { name: "llama-b13418-bin-win-cuda-13.5-x64.zip", size: 230060563, sha256: "e330e083e2f7087127257dc9e7a96d48accf331c27af24b76f718dd00381817c" },
+        { name: "cudart-llama-bin-win-cuda-13.5-x64.zip", size: 426314199, sha256: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba" }] },
+      cuda12: { cuda: 12.4, cc: 5.0, files: [
+        { name: "llama-b13418-bin-win-cuda-12.4-x64.zip", size: 390178095, sha256: "cf3b381c1ecfa6bbbc8b77b981eb7c2086aec6a9a7db4ed8962a9ec1e2be0e1b" },
+        { name: "cudart-llama-bin-win-cuda-12.4-x64.zip", size: 391443627, sha256: "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6" }] },
+    },
+  },
+};
+export const buildNumber = (name) => Number(String(name).match(/b(\d+)/)?.[1] ?? String(name).replace(/\D/g, "")) || 0;
+
+// What a build folder runs on, from the backend libraries it carries (llama.cpp loads them at start; one that can't
+// load, say CUDA without a driver, is skipped and the model silently runs on the CPU, so this is checked separately).
+export function buildFlavor(dir) {
+  let names = [];
+  try { names = readdirSync(dir); } catch { return "cpu"; }
+  if (names.some((n) => /ggml-cuda/i.test(n))) return "cuda";
+  if (names.some((n) => /ggml-(hip|rocm)/i.test(n))) return "rocm";
+  if (names.some((n) => /ggml-vulkan/i.test(n))) return "vulkan";
+  return "cpu";
+}
+export const FLAVOR_RANK = { cuda: 3, rocm: 2, vulkan: 1, cpu: 0 };
+
+// Orbit's own builds (LLAMA_DIR/<tag>[-<variant>]/ and the copy the desktop app ships, ORBIT_LLAMA_BUNDLED), newest
+// first, and for one build the one for this computer's graphics card first; then a llama.cpp installed the usual way.
+// ORBIT_LLAMA_FLAVOR (cuda, vulkan, cpu) keeps to one kind.
+export function findBinary(root = LLAMA_ROOT, { system = root === LLAMA_ROOT, bundled = root === LLAMA_ROOT ? process.env.ORBIT_LLAMA_BUNDLED : null, skip = null } = {}) {
+  const own = ownBuilds(root, bundled).filter((b) => !skip?.has(b.exe));
+  if (own.length) return own[0].exe;
+  // Otherwise a llama.cpp installed the usual way (Homebrew on a Mac, a package manager on Linux).
+  if (!system || process.platform === "win32") return null;
+  return ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map((dir) => join(dir, EXE)).find((p) => existsSync(p)) ?? null;
+}
+
+export function ownBuilds(root = LLAMA_ROOT, bundled = root === LLAMA_ROOT ? process.env.ORBIT_LLAMA_BUNDLED : null, only = process.env.ORBIT_LLAMA_FLAVOR) {
+  const out = [];
+  const look = (dir) => {
+    try {
+      for (const d of readdirSync(dir)) {
+        if (d.startsWith(".")) continue;
+        const exe = join(dir, d, EXE);
+        if (existsSync(exe)) out.push({ build: buildNumber(d), exe, flavor: buildFlavor(join(dir, d)) });
+      }
+    } catch { /* missing */ }
+  };
+  look(root);
+  if (bundled) look(bundled);
+  const kept = only ? out.filter((b) => b.flavor === only) : out;
+  return (kept.length ? kept : out).sort((a, b) => b.build - a.build || FLAVOR_RANK[b.flavor] - FLAVOR_RANK[a.flavor]);
+}
+
+// The NVIDIA card and driver, from nvidia-smi (installed with the driver on Windows and Linux), or null.
+export function parseNvidia(query, banner) {
+  const rows = String(query ?? "").split(/\r?\n/).map((l) => l.split(",").map((x) => x.trim())).filter((r) => r.length >= 2 && r[0]);
+  if (!rows.length) return null;
+  const cuda = Number(String(banner ?? "").match(/CUDA Version:\s*([\d.]+)/)?.[1]) || 0;
+  return { name: rows[0][0], cc: Math.min(...rows.map((r) => Number(r[1]) || 0)), cuda, vramMiB: Number(rows[0][2]) || 0 };
+}
+export async function nvidiaInfo() {
+  const query = await run("nvidia-smi", ["--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader,nounits"]);
+  if (!query.trim()) return null;
+  return parseNvidia(query, await run("nvidia-smi", []));
+}
+
+// The GPU build this computer should run, if one is worth fetching: the newest CUDA build the driver and card support.
+// AMD and Intel cards use the Vulkan build, which is already the default.
+export function accelFor(pin, platform, arch, nvidia) {
+  const choices = pin?.accel?.[`${platform}-${arch}`];
+  if (!choices || !nvidia) return null;
+  for (const [variant, spec] of Object.entries(choices)) if (nvidia.cuda >= spec.cuda && nvidia.cc >= spec.cc) return { variant, ...spec };
+  return null;
+}
+
+// The devices a build can use ("CUDA0: NVIDIA GeForce RTX 4090 (24563 MiB, 22994 MiB free)"), from the build itself.
+export function parseDevices(text) {
+  return String(text ?? "").split(/\r?\n/).map((l) => l.match(/^\s*([A-Za-z]+)(\d+):\s*(.*?)\s*\((\d+) MiB,\s*(\d+) MiB free\)/))
+    .filter(Boolean).map((m) => ({ backend: m[1], index: Number(m[2]), name: m[3], totalMiB: Number(m[4]), freeMiB: Number(m[5]) }));
+}
+export async function listDevices(exe) {
+  return new Promise((resolve) => execFile(exe, ["--list-devices"], { cwd: dirname(exe), timeout: 30000, windowsHide: true },
+    (err, out, errOut) => resolve(parseDevices(`${out ?? ""}\n${errOut ?? ""}`))));
+}
+
+// llama.cpp's own memory fit, as a dry run (llama-fit-params, ~0.3 s, reads no weights): the largest context, up to the
+// model's trained one, that keeps the whole model on the graphics card with `marginMiB` to spare. `full` is false when
+// even `minCtx` doesn't fit; llama.cpp then keeps layers (for MoE models, the experts first) in system memory.
+export function parseFit(text) {
+  const m = String(text ?? "").match(/-c (\d+) -ngl (-?\d+)(.*)/);
+  if (!m) return null;
+  return { ctx: Number(m[1]), ngl: Number(m[2]), full: Number(m[2]) === -1 && !/-ot\b|-ts\b/.test(m[3]) };
+}
+// Context sizes to try, largest first, from a dry-run fit: the fitted size itself (in 4K steps, up to `cap`), then the
+// usual smaller steps in case other programs took memory meanwhile. Too big for the card: FIT_FLOOR (or `cap`).
+export function fitSteps(fit, cap) {
+  if (!fit.full) return [Math.min(cap, FIT_FLOOR)];
+  const top = Math.floor(Math.min(cap, fit.ctx) / 4096) * 4096;
+  return top >= 4096 ? [top, ...LADDER.filter((c) => c < top)] : [Math.min(cap, fit.ctx)];
+}
+export async function fitParams(exe, file, { minCtx, marginMiB, kvType = "q8_0" }) {
+  const tool = join(dirname(exe), process.platform === "win32" ? "llama-fit-params.exe" : "llama-fit-params");
+  if (!existsSync(tool)) return null;
+  const args = ["-m", file, "-c", "0", "-fitc", String(minCtx), "-fitt", String(marginMiB), "-fa", "on", "-ctk", kvType, "-ctv", kvType, "-np", "1"];
+  return new Promise((resolve) => execFile(tool, args, { cwd: dirname(tool), timeout: 60000, windowsHide: true },
+    (err, out) => resolve(err ? null : parseFit(out))));
+}
+
+async function gpuMemory() {
+  const out = await run("nvidia-smi", ["--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"]);
+  const [total, used] = out.split("\n")[0].split(",").map((x) => Number(x.trim()));
+  return Number.isFinite(total) && Number.isFinite(used) ? { total, used } : null;
+}
+
+// Apple Silicon: the GPU shares system memory, and macOS lets Metal use about 2/3 of it (3/4 above 36 GB). Leave
+// room for macOS and the user's other apps: the model file plus its KV cache must fit in that share minus 2.5 GB.
+// `availBytes` is what macOS can hand out now (vm_stat): with other apps (or another model) holding memory, the
+// share above isn't all there, and a model sized for an empty Mac runs out of memory mid-reply. The model's own
+// earlier copy is already stopped when this is measured.
+export function macContextFor({ ramBytes, fileBytes, kvBytes, ladder, cap, availBytes = null }) {
+  if (!ramBytes || !fileBytes) return null;
+  const share = ramBytes > 36 * 2 ** 30 ? 0.75 : 0.66;
+  const shareRoom = ramBytes * share - 2.5 * 2 ** 30 - fileBytes * 1.05;
+  const nowRoom = availBytes ? availBytes - 1.5 * 2 ** 30 - fileBytes * 1.05 : Infinity;
+  const room = Math.min(shareRoom, nowRoom);
+  const perTok = kvBytes ?? 160 * 1024; // unknown layout: assume a large dense model
+  const fit = ladder.filter((c) => c <= cap).find((c) => c * perTok * 1.15 <= room);
+  return fit ?? Math.min(cap, MIN_CTX);
+}
+
+// Whether `pid` is a running llama-server (a reused process id of another program is not). Unknown name: alive counts.
+async function isLlamaServer(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); } catch { return false; }
+  if (process.platform === "win32") return (await run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"])).toLowerCase().includes(EXE);
+  const name = (await run("ps", ["-p", String(pid), "-o", "comm="], 3000)).trim();
+  return !name || /llama-server/i.test(name);
+}
+
+// PID listening on a local port, or null: netstat on Windows, lsof on a Mac, ss (or lsof) on Linux.
+export function parsePortOwner(text, port) {
+  const t = String(text ?? "");
+  const win = t.split(/\r?\n/).find((l) => new RegExp(`127\\.0\\.0\\.1:${port}\\s+\\S+\\s+LISTENING`).test(l));
+  if (win) return Number(win.trim().split(/\s+/).pop()) || null;
+  const ss = t.match(new RegExp(`[:.]${port}\\b[^\\n]*pid=(\\d+)`));
+  if (ss) return Number(ss[1]);
+  const bare = t.trim().split(/\s+/)[0];
+  return /^\d+$/.test(bare ?? "") ? Number(bare) : null;
+}
+async function portOwner(port) {
+  if (process.platform === "win32") return parsePortOwner(await run("netstat", ["-ano", "-p", "TCP"]), port);
+  const lsof = await run("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], 3000);
+  if (lsof.trim() || MAC) return parsePortOwner(lsof, port);
+  return parsePortOwner(await run("ss", ["-ltnpH", `sport = :${port}`], 3000), port);
+}
+
+// ---------- engine ----------
+
+export class LlamaEngine {
+  constructor({ runtimeRoot, fetchImpl = fetch, log = () => {} }) {
+    this.statePath = join(runtimeRoot, "llama-engine.json");
+    this.logDir = join(runtimeRoot, "logs");
+    this.kvDir = join(runtimeRoot, "kv-cache");
+    this.slot = { owner: null, saved: {} }; // owner: the chat whose cache the server's slot holds now
+    mkdirSync(this.logDir, { recursive: true });
+    this.#pruneKv(); // the disk may have filled up since the last run
+    this.fetch = fetchImpl;
+    const logFile = join(this.logDir, "llama-engine.log");
+    // Kept to a few MB: one old copy, so months of use never fill the disk.
+    this.log = (msg) => {
+      try { if (fileSize(logFile) > LOG_MAX_BYTES) renameSync(logFile, `${logFile}.1`); appendFileSync(logFile, `${new Date().toISOString()} ${msg}\n`); } catch { /* best effort */ }
+      log(msg);
+    };
+    this.state = this.#load();
+    if (!this.state.key) { this.state.key = randomBytes(24).toString("hex"); this.#saveState(); }
+    this.chat = null; // { proc, pid, id, ctx, url, adopted }
+    this.embed = null;
+    this.lock = Promise.resolve();
+    this.embedLock = Promise.resolve();
+    this.lastUse = 0; this.lastEmbed = 0;
+    // Requests running on the chat server now (acquire() .. release()). A switch to another model, or a restart to a
+    // smaller size, waits for them, so one chat never cuts off another chat's reply.
+    this.holds = 0; this.waiters = [];
+    this.lastExit = null; // { at, id, code, signal, kind }: how the chat server last stopped when Orbit didn't stop it
+    this.phase = "idle"; // idle | loading | ready | error
+    this.onLaunch = null; // (info) => void, after a chat server is (re)started
+    this.timer = setInterval(() => this.#idleCheck().catch(() => {}), 60000);
+    this.timer.unref?.();
+    // Watchdog: a running llama-server answers /health within milliseconds even mid-generation. If it stops
+    // answering, something froze it (antivirus behavior monitoring does this to unknown programs). Stop it so
+    // the waiting chat gets an error instead of hanging forever.
+    this.misses = 0; this.tick = Date.now();
+    this.watch = setInterval(() => this.#watchdog().catch(() => {}), 15000);
+    this.watch.unref?.();
+    process.once("exit", () => { for (const s of [this.chat, this.embed]) { if (s?.proc) try { s.proc.kill(); } catch { /* gone */ } } });
+  }
+
+  #load() { try { return JSON.parse(readFileSync(this.statePath, "utf8")); } catch { return {}; } }
+  // Written whole or not at all (a crash or a full disk mid-write must not lose the API key and caps), and never a
+  // reason for a model launch to fail.
+  #saveState() {
+    try { const tmp = `${this.statePath}.tmp`; writeFileSync(tmp, JSON.stringify(this.state, null, 1)); renameSync(tmp, this.statePath); }
+    catch (error) { try { this.log?.(`llama: could not save engine state (${error.code ?? error.message})`); } catch { /* logging too */ } }
+  }
+
+  get key() { return this.state.key; }
+  get url() { return `http://127.0.0.1:${CHAT_PORT}`; }
+  binary() { return findBinary(LLAMA_ROOT, { skip: this.badBuilds }); }
+  available() { return Boolean(this.binary()) && this.models().length > 0; }
+  models() { if (!this._models || Date.now() - this._modelsAt > 30000) { this._models = catalog(); this._modelsAt = Date.now(); } return this._models; }
+  resolve(id) { return resolveModel(this.models(), id); }
+  headers() { return { "content-type": "application/json", authorization: `Bearer ${this.key}` }; }
+  prefs() { return { maxContext: 131072, ...(this.state.prefs ?? {}) }; }
+  setPrefs(patch) { this.state.prefs = { ...this.prefs(), ...patch }; this.#saveState(); return this.state.prefs; }
+
+  // Context the model has (if running) or will most likely get.
+  contextFor(id) {
+    const m = this.resolve(id);
+    if (!m) return 65536;
+    if (this.chat?.id === m.id) return this.chat.ctx;
+    return this.state.lastCtx?.[m.id] ?? Math.min(65536, m.trainCtx ?? 65536);
+  }
+
+  status() {
+    return { engine: "llama.cpp", phase: this.phase, model: this.chat?.id ?? null, context: this.chat?.ctx ?? null, binary: this.binary(), error: this.lastError ?? null };
+  }
+
+  // Start (or reuse) the chat server for `id`. Serialized: concurrent callers share one launch.
+  // `signal` stops waiting for other chats' replies; `onWait(model)` is told when this call has to wait for them.
+  ensure(id, opts = {}) {
+    const next = this.lock.then(() => this.#ensure(id, opts));
+    this.lock = next.catch(() => {});
+    return next;
+  }
+
+  // ensure() + claim() + a hold, in one step, so nothing can switch the model between them. The caller makes its
+  // request, then calls `release()` (more than once is fine). Every request to the chat server should go through this.
+  acquire(id, { owner = null, signal, onWait } = {}) {
+    const next = this.lock.then(async () => {
+      const info = await this.#ensure(id, { signal, onWait });
+      await this.#claim(owner).catch(() => {});
+      this.holds += 1;
+      let done = false;
+      const release = () => { if (done) return; done = true; this.holds = Math.max(0, this.holds - 1); if (!this.holds) for (const w of this.waiters.splice(0)) w(); };
+      return { ...info, release };
+    });
+    this.lock = next.catch(() => {});
+    return next;
+  }
+
+  // Wait until no request runs on the chat server (inside the lock, so no new one starts meanwhile).
+  async #drain(why, { signal, onWait } = {}) {
+    if (!this.holds) return;
+    this.log(`llama: waiting for ${this.holds} running request(s) on ${this.chat?.id} before ${why}`);
+    try { onWait?.(this.chat?.id ?? null); } catch { /* display only */ }
+    // A reply rarely runs this long; past it, a hold that was never released (a bug) must not freeze the engine.
+    const until = Date.now() + DRAIN_MAX_MS;
+    while (this.holds) {
+      if (Date.now() >= until) { this.log(`llama: gave up waiting for ${this.holds} request(s) after ${DRAIN_MAX_MS / 60000} min`); this.holds = 0; return; }
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, Math.max(0, until - Date.now()));
+        t.unref?.();
+        this.waiters.push(() => { clearTimeout(t); resolve(); });
+        if (signal) {
+          if (signal.aborted) return reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+        }
+      });
+    }
+  }
+
+  async #alive(port, key = this.key, ms = 1500) {
+    try { const r = await this.fetch(`http://127.0.0.1:${port}/health`, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(ms) }); return r.ok; } catch { return false; }
+  }
+
+  // `ifIdle`: only a warm-up (a chat was opened): rather than wait for, or interrupt, another model that is answering
+  // or was used in the last minute, do nothing and return null.
+  async #ensure(id, { signal, onWait, ifIdle = false } = {}) {
+    if (this.closed) throw new EngineError("Orbit is closing.", { errorCode: "ORB-LOCAL-04" });
+    // A model that is gone (deleted, or its drive unplugged) is looked for again, then the last one used stands in.
+    let m = this.resolve(id);
+    if (!m || !existsSync(m.file)) { this._models = null; m = this.resolve(id); }
+    const substitute = !m && id ? String(id) : null;
+    if (!m) m = this.resolve(this.state.chat?.id) ?? this.models().find((x) => !x.damaged) ?? null;
+    if (!m) throw new EngineError(`No model is on this computer${id ? ` (looked for ${id})` : ""}. Download one in Settings, Models, or put its GGUF file in ${MODEL_DIRS[0]}.`, { errorCode: "ORB-LOCAL-03", kind: "missing" });
+    if (m.damaged || this.state.damaged?.[m.file] === m.stamp) throw this.#damaged(m);
+    const usedAt = this.lastUse;
+    this.lastUse = Date.now();
+    if (this.restartSmaller && this.chat) {
+      // A broken server (forced) can't finish anyone's reply; a slowdown restart waits for running replies.
+      if (this.restartSmaller !== "now") await this.#drain(`restarting ${this.chat.id} smaller`, { signal, onWait });
+      this.restartSmaller = false; this.log(`llama: restarting ${m.id} smaller`); await this.#stopChat();
+    }
+    if (ifIdle && this.chat && this.chat.id !== m.id && (this.holds || Date.now() - usedAt < 60000)) return null;
+    if (this.chat && this.chat.id !== m.id) await this.#drain(`switching to ${m.id}`, { signal, onWait });
+    // A server Orbit started is alive while its process runs. Never judge it by /health: a busy server can answer
+    // slowly, and killing it over a timeout would throw away a loaded model.
+    if (this.chat?.id === m.id && (this.chat.proc ? this.chat.proc.exitCode === null : await isLlamaServer(this.chat.pid))) return this.#info(substitute);
+    if (this.chat) this.log(`llama: switching from ${this.chat.id} to ${m.id}`);
+    // A server from a previous Orbit run, still holding the right model: adopt it.
+    if (!this.chat && this.state.chat?.pid && await isLlamaServer(this.state.chat.pid)) {
+      if (this.state.chat.id === m.id && await this.#alive(CHAT_PORT, this.key, 5000)) {
+        this.log(`llama: adopted running server ${this.state.chat.pid} (${m.id}, ${this.state.chat.ctx})`);
+        this.chat = { pid: this.state.chat.pid, id: m.id, ctx: this.state.chat.ctx, adopted: true };
+        this.phase = "ready";
+        return this.#info(substitute);
+      }
+      try { process.kill(this.state.chat.pid); } catch { /* gone */ }
+      await sleep(1500);
+    }
+    await this.#stopChat();
+    await this.#freeLmStudio();
+    this.phase = "loading"; this.lastError = null;
+    try {
+      const gpu = await gpuMemory();
+      const slowCap = this.state.cap?.[m.id];
+      // Slowdown caps are an NVIDIA rule (VRAM spilling into system RAM): Macs have no such cliff and ignore them.
+      // Out-of-memory caps (a crash or a compute error) hold on every computer.
+      const capped = slowCap && (!MAC || slowCap.why === "memory") && Date.now() - slowCap.at < CAP_DAYS * 86400000 ? slowCap.ctx : Infinity;
+      // Memory caps never go below the smallest useful size; the person's own limit (Settings) always holds.
+      let cap = Math.min(this.prefs().maxContext, Math.max(Math.min(MIN_CTX, m.trainCtx ?? MIN_CTX), Math.min(m.trainCtx ?? 131072, capped)));
+      if (MAC && !gpu) {
+        const fit = macContextFor({ ramBytes: totalmem(), fileBytes: fileSize(m.file), kvBytes: m.kvBytes ?? null, ladder: LADDER, cap, availBytes: await macAvailable() });
+        if (fit) { if (fit < cap) this.log(`llama: ${m.id} gets ${fit} context to fit this Mac's memory`); cap = fit; }
+      }
+      // Windows and Linux: llama.cpp's own memory fit decides, for any graphics card (NVIDIA, AMD, Intel) or none.
+      // The largest context that keeps the whole model on the card; a model too big for the card gets FIT_FLOOR and
+      // as many layers on the card as fit (MoE experts move to system memory first), instead of overflowing it.
+      const fitted = MAC ? null : await this.#fit(m, cap);
+      const steps = fitted ? fitSteps(fitted, cap) : LADDER.filter((c) => c <= cap);
+      if (!steps.length) steps.push(Math.min(cap, 16384));
+      // Out of memory at every size above: the smallest useful one last.
+      if (steps[steps.length - 1] > MIN_CTX && cap >= MIN_CTX) steps.push(MIN_CTX);
+      const seen = (this.state.vram ??= {})[m.id] ??= {};
+      for (const [i, ctx] of steps.entries()) {
+        const last = i === steps.length - 1;
+        const est = this.#estimate(seen, ctx);
+        if (!fitted && gpu && est && est + MARGIN_MIB > gpu.total - gpu.used && !last) continue;
+        try { await this.#launch(m, ctx, fitted); }
+        catch (error) {
+          // Out of memory at this size (the dry run doesn't count everything: an MTP draft's cache, other programs
+          // starting meanwhile; a Mac's other apps): one size smaller. A damaged or missing file won't load at any size.
+          const smaller = error.kind === "memory" || (fitted && !error.kind);
+          if (!smaller || last || this.chat) {
+            if (error.kind === "memory") throw new EngineError(`Not enough memory to run ${this.#name(m)} on this computer right now, even with a small context. Close other apps, or pick a smaller model.`, { errorCode: "ORB-LOCAL-02", kind: "memory" });
+            throw error;
+          }
+          this.log(`llama: ${m.id} did not start with ${ctx} context (${error.message.slice(0, 160)}), trying smaller`);
+          continue;
+        }
+        await this.#warm();
+        const after = gpu ? await gpuMemory() : null;
+        if (after) { seen[ctx] = after.used - gpu.used; this.#saveState(); }
+        if (after && after.total - after.used < MARGIN_MIB && !last) { this.log(`llama: ${ctx} leaves ${after.total - after.used} MiB free, trying smaller`); await this.#stopChat(); continue; }
+        break;
+      }
+      this.phase = "ready";
+      (this.state.lastCtx ??= {})[m.id] = this.chat.ctx;
+      this.state.chat = { pid: this.chat.pid, id: m.id, ctx: this.chat.ctx };
+      this.#saveState();
+      this.onLaunch?.(this.#info());
+      return this.#info(substitute);
+    } catch (error) {
+      this.phase = "error"; this.lastError = error.message;
+      await this.#stopChat();
+      throw error;
+    }
+  }
+
+  // `substitute`: the model that was asked for and isn't on this computer any more (this one stands in for it).
+  // `images`: whether the running model can read images (it has an image projector).
+  #info(substitute = null) {
+    const m = this.resolve(this.chat.id);
+    return { url: this.url, key: this.key, headers: this.headers(), id: this.chat.id, model: this.chat.id, ctx: this.chat.ctx, images: Boolean(m?.mmproj), ...(substitute ? { substitute } : {}) };
+  }
+  #name(m) { return m.name || basename(m.file).replace(/\.gguf$/i, ""); }
+  #damaged(m) {
+    return new EngineError(`The model file for ${this.#name(m)} is damaged or incomplete (${basename(m.file)}). Download it again, or pick another model.`, { errorCode: "ORB-LOCAL-05", kind: "damaged" });
+  }
+
+  // Linear in context: VRAM(ctx) = a + b * ctx, from the sizes measured so far.
+  #estimate(seen, ctx) {
+    if (seen[ctx]) return seen[ctx];
+    const pts = Object.entries(seen).map(([c, v]) => [Number(c), v]).sort((a, b) => a[0] - b[0]);
+    if (!pts.length) return null;
+    if (pts.length === 1) return pts[0][0] < ctx ? pts[0][1] : null; // a smaller size is a lower bound
+    const [[c1, v1], [c2, v2]] = [pts[0], pts[pts.length - 1]];
+    return Math.round(v1 + ((v2 - v1) / (c2 - c1)) * (ctx - c1));
+  }
+
+  // The dry-run fit for model `m` with the build that will run it, or null (no fit tool, or it failed: the old way).
+  async #fit(m, cap) {
+    const exe = await this.#runnable();
+    if (!exe) return null;
+    const t0 = Date.now();
+    const fit = await fitParams(exe, m.file, { minCtx: Math.min(cap, FIT_FLOOR), marginMiB: MARGIN_MIB });
+    if (fit) this.log(`llama: fit for ${m.id}: ${fit.full ? `the whole model fits up to ${fit.ctx} context` : `too big for the GPU at ${fit.ctx} context, ${fit.ngl} layers on it`} (${Date.now() - t0} ms)`);
+    return fit;
+  }
+
+  // The build to run: the best of Orbit's own builds whose graphics card backend actually starts here. A CUDA build on
+  // a computer whose driver can't run it would quietly run on the CPU, ten times slower; such a build is passed over.
+  async #runnable() {
+    this.badBuilds ??= new Set();
+    for (;;) {
+      const exe = findBinary(LLAMA_ROOT, { skip: this.badBuilds });
+      if (!exe) return null;
+      const flavor = buildFlavor(dirname(exe));
+      if (flavor !== "cuda" && flavor !== "rocm") return exe;
+      this.checkedBuilds ??= new Map();
+      if (!this.checkedBuilds.has(exe)) this.checkedBuilds.set(exe, (await listDevices(exe)).some((d) => /^(cuda|rocm|hip)$/i.test(d.backend)));
+      if (this.checkedBuilds.get(exe)) return exe;
+      this.log(`llama: ${exe} finds no ${flavor.toUpperCase()} device here; using another build`);
+      this.badBuilds.add(exe);
+    }
+  }
+
+  async #launch(m, ctx, fit = null) {
+    const exe = await this.#runnable();
+    if (!exe) throw new EngineError(`The local model engine (llama.cpp) is not installed. Set up a model in Settings, Models.`, { errorCode: "ORB-LOCAL-01" });
+    if (!existsSync(m.file)) { this._models = null; throw new EngineError(`The model file for ${this.#name(m)} is missing (${basename(m.file)}). Download it again, or pick another model.`, { errorCode: "ORB-LOCAL-03", kind: "missing" }); }
+    // A leftover llama-server on our port (a crashed Orbit's, perhaps with another model loaded) would answer the
+    // health check for us and keep its memory: stop it first. Another program there is a clear error.
+    const squatter = await portOwner(CHAT_PORT);
+    if (squatter && squatter !== process.pid && await isLlamaServer(squatter)) {
+      this.log(`llama: stopping leftover server ${squatter} on port ${CHAT_PORT}`);
+      try { process.kill(squatter); } catch { /* gone */ }
+      for (let i = 0; i < 20 && await isLlamaServer(squatter); i += 1) await sleep(250);
+    } else if (squatter && squatter !== process.pid) throw new EngineError(`Port ${CHAT_PORT} is used by another program (pid ${squatter}), so the local model can't start. Close that program or set ORBIT_LLAMA_PORT to a free port.`, { errorCode: "ORB-LOCAL-01" });
+    // Every layer on the GPU when it fits (always on a Mac, with unified memory). A model too big for the card: llama.cpp's
+    // fit places the layers instead, since -ngl 999 would overflow the card, which runs out of memory on Linux or spills
+    // into slow shared memory on Windows.
+    const offload = MAC || !fit || fit.full ? ["-ngl", "999"] : ["-fitt", String(MARGIN_MIB)];
+    const args = ["-m", m.file, "-c", String(ctx), ...offload, "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1",
+      "--host", "127.0.0.1", "--port", String(CHAT_PORT), "--api-key", this.key, "--cors-origins", "localhost", "-a", m.id, "--jinja", "--slot-save-path", `${this.kvDir}/`];
+    mkdirSync(this.kvDir, { recursive: true });
+    if (m.mmproj) args.push("--mmproj", m.mmproj, "--no-mmproj-offload");
+    if (m.mtp) args.push("--spec-type", "draft-mtp", "-ctkd", "q8_0", "-ctvd", "q8_0");
+    // No MTP layers: n-gram speculation, which drafts from text already in the context (files being edited, code being
+    // rewritten). No extra model, no extra memory, and the target model checks every token, so output is unchanged.
+    // Measured on an M3 Pro with Qwen3.5-9B: a file rewrite at 80 tok/s instead of 18; prose unchanged (no repeats).
+    else if (!m.mmproj && process.env.ORBIT_LLAMA_SPEC !== "off") args.push("--spec-type", "ngram-simple");
+    this.log(`llama: starting ${m.id} with ${ctx} context on ${basename(dirname(exe))} (${buildFlavor(dirname(exe))})${m.mtp ? ", MTP" : args.includes("ngram-simple") ? ", n-gram drafting" : ""}${m.mmproj ? ", vision on CPU" : ""}`);
+    const t0 = Date.now();
+    let proc;
+    try { proc = await this.#spawn(exe, args, "llama-chat.log", CHAT_PORT, 300000); }
+    catch (error) {
+      if (error.kind === "damaged") { (this.state.damaged ??= {})[m.file] = m.stamp; this.#saveState(); throw this.#damaged(m); }
+      if (error.kind === "missing") { this._models = null; throw new EngineError(`The model file for ${this.#name(m)} could not be opened (${basename(m.file)}). Download it again, or pick another model.`, { errorCode: "ORB-LOCAL-03", kind: "missing" }); }
+      if (error.kind === "unsupported") throw new EngineError(`${this.#name(m)} is a kind of model this version of Orbit's engine can't run yet. Pick another model, or update Orbit.`, { errorCode: "ORB-LOCAL-01", kind: "unsupported" });
+      if (error.kind === "memory") throw new EngineError(`Not enough memory to load ${this.#name(m)} with ${ctx} context.`, { errorCode: "ORB-LOCAL-02", kind: "memory" });
+      throw error;
+    }
+    // The server that answers must be the one just started, with this model (not a stray one on the same port).
+    if (!await this.#serves(CHAT_PORT, m.id)) {
+      try { proc.kill(); } catch { /* gone */ }
+      throw new EngineError(`Another program answered on port ${CHAT_PORT} instead of the local model. Restart Orbit; if it keeps happening, set ORBIT_LLAMA_PORT to a free port.`, { errorCode: "ORB-LOCAL-01" });
+    }
+    if (this.state.damaged?.[m.file]) { delete this.state.damaged[m.file]; this.#saveState(); }
+    this.log(`llama: ready in ${((Date.now() - t0) / 1000).toFixed(1)}s (pid ${proc.pid})`);
+    const chat = this.chat = { proc, pid: proc.pid, id: m.id, ctx };
+    this.slot.owner = null; this.slot.fresh = true; // an empty slot: a new chat can start from a warm one
+    proc.once("exit", (code, sig) => {
+      if (this.chat !== chat) return;
+      // Killed without Orbit asking (macOS or Linux freeing memory) or a memory error in its log: out of memory.
+      const tail = proc.orbitTail?.() ?? "";
+      const kind = chat.stopping ? null : sig === "SIGKILL" || loadFailure(tail) === "memory" || backendFailure(tail) === "memory" ? "memory" : backendFailure(tail) ?? "crash";
+      this.log(`llama: server exited unexpectedly (code ${code}${sig ? `, ${sig}` : ""}${kind ? `, ${kind}` : ""})`);
+      if (kind) {
+        this.lastExit = { at: Date.now(), id: chat.id, code, signal: sig ?? null, kind };
+        if (kind === "memory") this.#capSmaller(chat.id, chat.ctx);
+      }
+      this.chat = null; this.phase = "idle";
+    });
+  }
+
+  // Next launch of `id` one size below `ctx`, on every computer, for CAP_DAYS.
+  #capSmaller(id, ctx) {
+    const smaller = [...LADDER, MIN_CTX].find((c) => c < ctx);
+    if (!smaller) return null;
+    (this.state.cap ??= {})[id] = { ctx: smaller, at: Date.now(), why: "memory" };
+    this.#saveState();
+    return smaller;
+  }
+
+  async #serves(port, id) {
+    try {
+      const r = await this.fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: `Bearer ${this.key}` }, signal: AbortSignal.timeout(5000) });
+      if (!r.ok) return false;
+      const ids = ((await r.json())?.data ?? []).map((d) => String(d.id ?? "").toLowerCase());
+      return !ids.length || ids.includes(String(id).toLowerCase());
+    } catch { return true; } // an older build without /v1/models: the health check already passed
+  }
+
+  async #spawn(exe, args, logName, port, timeoutMs) {
+    const out = createWriteStream(join(this.logDir, logName));
+    const proc = spawn(exe, args, { cwd: dirname(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    proc.stdout.pipe(out); proc.stderr.pipe(out);
+    let tail = "";
+    proc.stderr.on("data", (d) => { tail = (tail + d).slice(-6000); });
+    proc.orbitTail = () => tail;
+    let exited = null, sig = null;
+    proc.once("exit", (code, signal) => { exited = code ?? -1; sig = signal ?? null; });
+    proc.once("error", (e) => { exited = -1; tail += `\n${e.message}`; });
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (exited !== null) {
+        const hint = existsSync(exe) ? "" : " The program file is gone; antivirus may have quarantined it.";
+        const error = new EngineError(`llama-server stopped while loading (code ${exited}${sig ? `, ${sig}` : ""}).${hint} ${tail.split("\n").filter((l) => / E |error|fail/i.test(l)).slice(-3).join(" ").slice(0, 400)}`);
+        // Killed while loading without saying why: the system took it back for memory.
+        error.kind = loadFailure(tail) ?? (sig === "SIGKILL" ? "memory" : null);
+        throw error;
+      }
+      if (await this.#alive(port)) return proc;
+      await sleep(Date.now() - t0 < 3000 ? 100 : 500); // small models are up in a second or two
+    }
+    try { proc.kill(); } catch { /* gone */ }
+    throw new EngineError("The local model took more than 5 minutes to load. If the computer is busy or low on memory, close other apps and try again.", { errorCode: "ORB-LOCAL-01", kind: "timeout" });
+  }
+
+  async #warm() {
+    try {
+      await this.fetch(`${this.url}/v1/chat/completions`, { method: "POST", headers: this.headers(), signal: AbortSignal.timeout(60000),
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], max_tokens: 1, reasoning_effort: "none", chat_template_kwargs: { enable_thinking: false } }) });
+    } catch { /* measurement only */ }
+  }
+
+  async #stopChat() {
+    if (this.chat && this.phase === "ready") await this.#saveSlot().catch(() => {});
+    const c = this.chat; this.chat = null; this.phase = "idle";
+    if (!c) return;
+    c.stopping = true;
+    this.log(`llama: stopping ${c.id} (pid ${c.pid})`);
+    try { c.proc ? c.proc.kill() : process.kill(c.pid); } catch { /* gone */ }
+    for (let i = 0; i < 20 && await isLlamaServer(c.pid); i += 1) await sleep(250);
+  }
+
+  async stop() { await this.lock; await this.#stopChat(); if (this.state.chat) { delete this.state.chat; this.#saveState(); } }
+
+  // For good (Orbit quitting, tests): no new launches, wait for queued ones to settle, stop both servers and timers.
+  async dispose() {
+    this.closed = true;
+    clearInterval(this.timer); clearInterval(this.watch);
+    for (let lock = null; lock !== this.lock;) { lock = this.lock; await lock; }
+    await this.#stopChat();
+    const e = this.embed; this.embed = null;
+    if (e?.proc) try { e.proc.kill(); } catch { /* gone */ }
+  }
+
+  // LM Studio and llama-server can't share a 24 GB card with two 27B models: unload LM Studio's LLMs first.
+  async #freeLmStudio() {
+    try {
+      const r = await this.fetch(`${LMSTUDIO_URL}/api/v0/models`, { signal: AbortSignal.timeout(1500) });
+      const { data = [] } = await r.json();
+      const loaded = data.filter((x) => x.state === "loaded" && x.type !== "embeddings");
+      const cli = LMSTUDIO_CLI;
+      for (const x of loaded) if (existsSync(cli)) await run(cli, ["unload", x.id], 30000);
+    } catch { /* LM Studio not running */ }
+  }
+
+  async #idleCheck() {
+    const now = Date.now();
+    if (this.embed && now - this.lastEmbed > EMBED_IDLE_MS) { const e = this.embed; this.embed = null; try { e.proc.kill(); } catch { /* gone */ } }
+    if (!this.chat || now - this.lastUse < IDLE_MS || this.holds) return;
+    try {
+      const r = await this.fetch(`${this.url}/slots`, { headers: this.headers(), signal: AbortSignal.timeout(2000) });
+      if (r.ok && (await r.json()).some((s) => s.is_processing)) { this.lastUse = now; return; }
+    } catch { /* treat as idle */ }
+    this.log("llama: idle, freeing the GPU");
+    await this.stop();
+  }
+
+  async #watchdog() {
+    // The computer slept: ticks stopped. Start counting misses afresh, so a server still waking up isn't stopped.
+    const gap = Date.now() - this.tick; this.tick = Date.now();
+    if (gap > 60000) { this.misses = 0; this.log(`llama: woke after ${Math.round(gap / 1000)} s`); return; }
+    const c = this.chat;
+    if (!c || this.phase !== "ready") { this.misses = 0; return; }
+    if (await this.#alive(CHAT_PORT, this.key, 10000)) { this.misses = 0; return; }
+    this.misses += 1;
+    if (this.misses < 3 || this.chat !== c) return;
+    this.misses = 0;
+    this.log(`llama: watchdog: ${c.id} (pid ${c.pid}) not responding for 45s, stopping it`);
+    await this.#stopChat();
+    this.phase = "error";
+    this.lastError = `The local model stopped responding and was stopped. If you use Norton or another antivirus, exclude ${dirname(this.binary() ?? LLAMA_ROOT)} from its scans and behavior monitoring.`;
+  }
+
+  touch() { this.lastUse = Date.now(); }
+
+  // After a request to the chat server broke off: make sure the next one meets a working server. One that is exiting
+  // is waited for (so its exit, and why, is recorded), one that answers is kept, one that neither answers nor exits is
+  // stopped, and the next request starts it again.
+  async verify() {
+    const c = this.chat;
+    if (!c) return;
+    for (let i = 0; i < 20; i += 1) {
+      if (this.chat !== c || (c.proc && c.proc.exitCode !== null) || (c.proc && c.proc.signalCode)) { await sleep(20); return; }
+      if (await this.#alive(CHAT_PORT, this.key, 1000)) return;
+      await sleep(100);
+    }
+    const next = this.lock.then(async () => { if (this.chat === c) { this.log(`llama: ${c.id} not answering after a failed request; stopping it`); await this.#stopChat(); } });
+    this.lock = next.catch(() => {});
+    await next;
+  }
+
+  // ---------- chat caches on disk ----------
+
+  // <model hash>-<chat hash>.bin, so the files of the running model can be found without an index.
+  #kvPrefix() { return createHash("sha1").update(String(this.chat?.id)).digest("hex").slice(0, 10); }
+  #kvFile(owner) { return `${this.#kvPrefix()}-${createHash("sha1").update(String(owner)).digest("hex").slice(0, 12)}.bin`; }
+
+  // The most recently used saved chat of the running model. Every chat starts with the same instructions and tools
+  // (~4.7K tokens in Chat), so a new chat on a freshly started model restores this one and reads only what differs:
+  // measured 27 s to the first words without it on an M3 Pro.
+  #warmFile() {
+    try {
+      const prefix = `${this.#kvPrefix()}-`;
+      return readdirSync(this.kvDir).filter((f) => f.startsWith(prefix) && f.endsWith(".bin"))
+        .map((f) => ({ f, at: statSync(join(this.kvDir, f)).mtimeMs })).sort((a, b) => b.at - a.at)[0]?.f ?? null;
+    } catch { return null; }
+  }
+
+  async #slotPost(action, filename) {
+    const r = await this.fetch(`${this.url}/slots/0?action=${action}`, { method: "POST", headers: this.headers(), body: JSON.stringify({ filename }), signal: AbortSignal.timeout(60000) });
+    return r.ok ? r.json() : null;
+  }
+
+  // Save the cache of the chat that owns the slot, if it grew enough since its last save.
+  async #saveSlot() {
+    const owner = this.slot.owner;
+    if (!owner || !this.chat) return;
+    const r = await this.fetch(`${this.url}/slots`, { headers: this.headers(), signal: AbortSignal.timeout(5000) }).catch(() => null);
+    const slot = r?.ok ? (await r.json())[0] : null;
+    if (!slot || slot.is_processing) return;
+    const tokens = Number(slot.n_prompt_tokens ?? 0) + Number(slot.next_token?.n_decoded ?? 0);
+    const file = this.#kvFile(owner);
+    if (tokens < KV_MIN_TOKENS || (this.slot.saved[file] ?? 0) >= tokens - 500) return;
+    mkdirSync(this.kvDir, { recursive: true });
+    if (freeBytes(this.kvDir) < KV_KEEP_FREE + tokens * 20000) { this.log("llama: disk nearly full, chat cache not saved"); this.#pruneKv(); return; }
+    const t0 = Date.now();
+    const out = await this.#slotPost("save", file);
+    if (!out) return;
+    this.slot.saved[file] = out.n_saved ?? tokens;
+    this.log(`llama: saved cache of ${owner} (${out.n_saved} tokens, ${Math.round((out.n_written ?? 0) / 2 ** 20)} MB, ${Date.now() - t0} ms)`);
+    this.#pruneKv();
+  }
+
+  #pruneKv() {
+    try {
+      const files = readdirSync(this.kvDir).filter((f) => f.endsWith(".bin")).map((f) => { const p = join(this.kvDir, f); const st = statSync(p); return { f, p, size: st.size, at: st.mtimeMs }; })
+        .sort((a, b) => b.at - a.at);
+      const budget = kvBudget({ free: freeBytes(this.kvDir), used: files.reduce((a, x) => a + x.size, 0) });
+      let total = 0;
+      for (const x of files) { total += x.size; if (total > budget) { rmSync(x.p, { force: true }); delete this.slot.saved[x.f]; } }
+    } catch { /* no folder yet */ }
+  }
+
+  // Call before each request to the local chat server. `owner` is the chat's id, or null for one-off helper calls.
+  // Serialized with model launches, so a save never races a restart.
+  claim(owner) {
+    const next = this.lock.then(() => this.#claim(owner ?? null));
+    this.lock = next.catch(() => {});
+    return next.catch(() => {});
+  }
+
+  async #claim(owner) {
+    if (!this.chat || this.phase !== "ready" || this.slot.owner === owner) return;
+    if (this.slot.owner) await this.#saveSlot().catch(() => {});
+    this.slot.owner = owner;
+    const fresh = this.slot.fresh; this.slot.fresh = false;
+    if (!owner) return;
+    let file = this.#kvFile(owner), warm = false;
+    if (!existsSync(join(this.kvDir, file))) {
+      if (!fresh) return; // the slot already holds a chat; llama.cpp reuses whatever prefix matches
+      file = this.#warmFile(); warm = true;
+      if (!file) return;
+    }
+    const t0 = Date.now();
+    const out = await this.#slotPost("restore", file).catch(() => null);
+    if (out?.n_restored) {
+      if (!warm) this.slot.saved[file] = out.n_restored;
+      try { const now = new Date(); utimesSync(join(this.kvDir, file), now, now); } catch { /* best effort */ }
+      this.log(warm ? `llama: new chat ${owner} starts from a warm cache (${out.n_restored} tokens, ${Date.now() - t0} ms)` : `llama: restored cache of ${owner} (${out.n_restored} tokens, ${Date.now() - t0} ms)`);
+    }
+  }
+
+  // Called with llama-server's per-request `timings`. Two slow prompt reads in a row on a sizeable prompt mean the
+  // GPU is out of memory: cap this model one size smaller and restart it before the next request.
+  report(t) {
+    if (MAC) return; // unified memory: prompt reading speed says nothing about running out of memory
+    if (!this.chat || !t || !(t.prompt_n >= 2000) || !(t.prompt_per_second > 0)) return;
+    if (t.prompt_per_second >= SLOW_PREFILL * 2) { this.slow = 0; return; }
+    if (t.prompt_per_second >= SLOW_PREFILL) return;
+    this.slow = (this.slow ?? 0) + 1;
+    this.log(`llama: slow prompt reading (${Math.round(t.prompt_per_second)} tok/s for ${t.prompt_n} tokens)`);
+    if (this.slow < 2) return;
+    const smaller = LADDER.find((c) => c < this.chat.ctx);
+    if (!smaller) return;
+    (this.state.cap ??= {})[this.chat.id] = { ctx: smaller, at: Date.now() };
+    this.#saveState();
+    this.slow = 0;
+    this.restartSmaller = true;
+  }
+
+  // The running server answered with an error that leaves it broken until restarted (backendFailure()): "memory"
+  // (the GPU ran out once; Metal answers "Compute error" from then on) is capped one size smaller, "device" (a GPU
+  // lost after a sleep or a driver reset) restarts at the same size. Running replies on it are already failing.
+  async recover(kind = "memory", id = this.chat?.id) {
+    if (!id) return null;
+    const running = this.chat?.id === id ? this.chat : null;
+    const smaller = kind === "memory" && running ? this.#capSmaller(id, running.ctx) : null;
+    this.log(`llama: ${kind === "memory" ? "GPU out of memory" : "GPU error"}; restarting ${id}${smaller ? ` with ${smaller} context` : ""}`);
+    if (running) this.restartSmaller = "now";
+    return this.ensure(id);
+  }
+  recoverFromComputeError() { return this.recover("memory"); }
+
+  // ---------- embeddings (CPU) ----------
+
+  ensureEmbed() {
+    const next = this.embedLock.then(() => this.#ensureEmbed());
+    this.embedLock = next.catch(() => {});
+    return next;
+  }
+
+  async #ensureEmbed() {
+    this.lastEmbed = Date.now();
+    const info = { url: `http://127.0.0.1:${EMBED_PORT}`, headers: this.headers(), model: EMBED_ID };
+    if (this.embed && this.embed.proc.exitCode === null) return info;
+    const exe = this.binary(), file = embedFile();
+    if (!exe || !file) return null;
+    if (await this.#alive(EMBED_PORT)) return info; // left over from a previous run
+    const proc = await this.#spawn(exe, ["-m", file, "--embedding", "-c", "2048", "-b", "2048", "-ub", "2048", "-ngl", "0", "-np", "1",
+      "--host", "127.0.0.1", "--port", String(EMBED_PORT), "--api-key", this.key, "--cors-origins", "localhost", "-a", EMBED_ID], "llama-embed.log", EMBED_PORT, 60000);
+    this.embed = { proc };
+    proc.once("exit", () => { if (this.embed?.proc === proc) this.embed = null; });
+    return info;
+  }
+}
