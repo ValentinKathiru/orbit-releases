@@ -1,0 +1,65 @@
+// The Windows and Linux app has no system title bar or menu bar (desktop/electron/main.cjs). Orbit's own top bars move
+// the window (polish.css, .wco-app) and the window buttons are drawn over the top-right corner on a see-through
+// background. This keeps their symbols readable on whatever is under them, in every theme, sets native menus and
+// dialogs to the theme's light or dark, and opens the app menu from the sidebar's ☰.
+const shell = window.orbitShell;
+const root = document.documentElement;
+
+function rgba(text) {
+  const m = /^rgba?\(([^)]+)\)$/.exec(text) || /^color\(srgb ([^)]+)\)$/.exec(text);
+  if (!m) return null;
+  const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+  if (p.length < 3 || p.some(Number.isNaN)) return null;
+  const scale = text.startsWith("color(") ? 255 : 1;
+  return [p[0] * scale, p[1] * scale, p[2] * scale, p.length > 3 ? p[3] : 1];
+}
+
+// What colour the page shows under the window buttons: the backgrounds stacked at that point, blended front to back
+// (the Quant Arc top bar is see-through, and a dialog's scrim darkens what is behind it).
+function colourUnderButtons() {
+  const out = [0, 0, 0]; let left = 1;
+  for (const el of document.elementsFromPoint(Math.max(0, innerWidth - 12), 12)) {
+    const c = rgba(getComputedStyle(el).backgroundColor);
+    if (!c || c[3] <= 0) continue;
+    for (let i = 0; i < 3; i++) out[i] += left * c[3] * c[i];
+    left *= 1 - c[3];
+    if (left < 0.01) break;
+  }
+  if (left >= 0.01) { const base = rgba(getComputedStyle(document.body).backgroundColor) || [11, 13, 18, 1]; for (let i = 0; i < 3; i++) out[i] += left * base[i]; }
+  return out;
+}
+
+let sent = "";
+function paint() {
+  const bg = colourUnderButtons();
+  const light = (0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2]) / 255 > 0.55;
+  const scheme = root.dataset.theme ? (/dark/.test(getComputedStyle(root).colorScheme) ? "dark" : "light") : "system";
+  const colors = { symbol: light ? "#2b2f36" : "#d5dae3", scheme };
+  const key = JSON.stringify(colors);
+  if (key !== sent) { sent = key; shell.setTitleBar(colors); }
+}
+let queued = false;
+const soon = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } };
+
+if (shell?.titleBar === "overlay") {
+  root.classList.add("wco-app");
+  // Theme changes, page changes, dialogs and panels opening: repaint on the next frame. A slow check catches the rest.
+  new MutationObserver(soon).observe(root, { attributes: true, attributeFilter: ["data-theme", "class"] });
+  addEventListener("DOMContentLoaded", () => {
+    const app = document.getElementById("app");
+    if (app) new MutationObserver(soon).observe(app, { attributes: true, attributeFilter: ["class"] });
+    new MutationObserver(soon).observe(document.body, { childList: true });
+    soon();
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", soon);
+  addEventListener("hashchange", soon);
+  addEventListener("resize", soon);
+  setInterval(() => { if (!document.hidden) paint(); }, 2000);
+  soon();
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("#btn-app-menu");
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    shell.showMenu(r.left, r.bottom + 4);
+  });
+}
