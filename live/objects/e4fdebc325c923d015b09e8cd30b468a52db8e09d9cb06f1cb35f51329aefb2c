@@ -1,0 +1,47 @@
+// Orbit's desktop window shows loading.html (a particle cloud gathering into the planet, about 3 s) while this server
+// starts, and switches to Orbit's page as soon as the server answers. Older app shells switch the moment the server
+// is up, cutting the gather short. So the first page load of a cold start is held until the gather has finished: the
+// window keeps showing loading.html while the request waits. Timed from the app's own start (this server's parent),
+// so a server restarted later (live update, crash recovery) never holds the page Orbit is already showing.
+import { execFile } from "node:child_process";
+
+export const GATHER_DONE = 3.4; // seconds after the app starts: page load (~0.3 s) + the gather (3.0 s) + a breath
+const COLD = 20; // a parent older than this means the server was restarted under a running app
+
+// `ps -o etime=` gives [[dd-]hh:]mm:ss on macOS and Linux.
+export function parseEtime(text) {
+  const m = String(text).trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+  if (!m) return null;
+  return (+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+m[3]) * 60 + (+m[4]);
+}
+
+function run(cmd, args) {
+  return new Promise((resolve) => execFile(cmd, args, { timeout: 3000, windowsHide: true }, (error, out) => resolve(error ? null : String(out))));
+}
+
+// How long the parent process (the app) had been running when this server started, in seconds; null if unknown.
+async function parentAgeAtStart(ppid, platform) {
+  if (platform === "win32") {
+    const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[int64]((Get-Date)-(Get-Process -Id ${Number(ppid)}).StartTime).TotalMilliseconds`]);
+    const ms = Number(String(out ?? "").trim());
+    return out && Number.isFinite(ms) ? ms / 1000 : null;
+  }
+  const out = await run("ps", ["-o", "etime=", "-p", String(Number(ppid))]);
+  return out == null ? null : parseEtime(out);
+}
+
+// hold() resolves when the first page load may go ahead; later calls resolve at once.
+export function createIntroHold({ desktop = process.env.ORBIT_DESKTOP === "electron", ppid = process.ppid, platform = process.platform,
+  age = parentAgeAtStart, now = () => performance.now() / 1000, sleep = (s) => new Promise((r) => setTimeout(r, s * 1000)) } = {}) {
+  const startedAt = now();
+  const known = desktop ? age(ppid, platform).then((a) => (a == null ? null : a - (now() - startedAt))).catch(() => null) : Promise.resolve(null);
+  let used = false;
+  return async function hold() {
+    if (used) return; used = true;
+    // Never wait long for the answer itself: an unknown age means no hold.
+    const appAgeAtStart = await Promise.race([known, new Promise((r) => setTimeout(() => r(null), 1000).unref?.())]);
+    if (appAgeAtStart == null || appAgeAtStart > COLD) return;
+    const appAge = appAgeAtStart + (now() - startedAt);
+    if (appAge < GATHER_DONE) await sleep(GATHER_DONE - appAge);
+  };
+}
