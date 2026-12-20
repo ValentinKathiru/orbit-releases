@@ -1,0 +1,413 @@
+// Orbit's learning layer: everything Orbit learns from one person's own work, in one place, under one set of rules.
+//
+// Each person's Orbit gets better at their work over time, from what happened on their own turns. Every part below
+// learns something different, but they share this module's storage, privacy rules, settings and, most of all, its way
+// of deciding when a part is allowed to change what Orbit does:
+//
+//   outcomes     the record everything else learns from: one line per turn of how it went (counts and verdicts only,
+//                never words; outcomes.mjs). The master switch: off means nothing below learns or acts.
+//   router       which turns Relay's cheaper model can do alone, learned from those outcomes (learned-router.mjs).
+//   playbooks    short lessons per project, written after real work there and read before the next task (playbooks.mjs).
+//   reader       the model on this computer reads big tool outputs so the cloud model only pays for what matters
+//                (local-reader.mjs).
+//   verifier     the model on this computer checks the cheaper model's work instead of the paid lead (relay.mjs review).
+//   draftMemory  what this computer's local model tends to write, so it can draft ahead (draft-memory.mjs).
+//
+// When a part acts is decided by evidence from this person's own use, never by a fixed date or a benchmark:
+//
+//   learning   it gathers evidence without changing anything (the router predicts, the verifier checks quietly).
+//   testing    it acts on half the threads and not on the other half, picked at random per thread; the outcome log
+//              compares the two halves on what matters (kept answers, no takeovers, tests passing) and on cost.
+//   on         it helped, or matched quality at lower cost. A tenth of threads keep going without it, so the evidence
+//              keeps coming and a part that stops helping (a new model, new kind of work) is noticed.
+//   paused     it made things worse, or a long test found no gain. It stops acting.
+//   waiting    this computer can't run it (no local model, or one too slow to help).
+//
+// The person can override any part (Settings > Privacy and data > Learning): Auto follows the evidence, On always
+// acts, Off never does.
+//
+// Privacy, for every part: everything stays on this computer, inside Orbit's data folder (so it is encrypted with it
+// when encryption at rest is on). Turns that touched Google data are left out of everything learned (Limited Use).
+// The outcome log keeps no words; the parts that need words (playbook lessons, draft memory) keep only what they need,
+// and one Clear removes all of it.
+//
+// With Orbit Plus, what one of the person's computers learns, all of them use (link/learning-sync.mjs): outcome
+// records and project lessons travel between them sealed with the account's sync key. The router and the playbook
+// tests learn from every computer's turns; the reader and verifier are judged on each computer's own, since they
+// depend on that computer's local model. Draft memory stays on its computer (it is tied to one model file).
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { OutcomeLog, wasRedone } from "./outcomes.mjs";
+import { Playbooks } from "./playbooks.mjs";
+import { RouterStore, auc, crossValidate, labelOf, train, trainingRows } from "./learned-router.mjs";
+
+export const LEARNING_VERSION = 1;
+const RETRY_MS = 30 * 24 * 3600 * 1000;
+
+// Each part: the setting that overrides it, its environment override (for tests and support), what it starts as when
+// left on Auto, and whether it needs a local model that is quick enough to not slow the person down.
+export const PARTS = {
+  router: { setting: "router", legacy: null, env: "ORBIT_LEARNED_ROUTER", start: "learning" },
+  playbooks: { setting: "playbooks", legacy: "playbooks", env: "ORBIT_PLAYBOOKS", start: "testing" },
+  reader: { setting: "reader", legacy: "localReader", env: "ORBIT_LOCAL_READER", start: "testing", local: true },
+  verifier: { setting: "verifier", legacy: "localVerifier", env: "ORBIT_LOCAL_VERIFIER", start: "learning", local: true },
+  // Until it is measured on graphics cards, draft memory waits for the person (or ORBIT_DRAFT_MEMORY=on).
+  draftMemory: { setting: "draftMemory", legacy: null, env: "ORBIT_DRAFT_MEMORY", start: "off", local: true },
+};
+
+// The bars. A part is judged on at least MIN_ARM turns in each half; a tenth of threads stay without it once it is on.
+export const BARS = {
+  minArm: 40, maxArm: 300, holdout: 0.1, z: 1.0, zWorse: 1.28,
+  router: { turns: 60, auc: 0.75, wrong: 0.1, decided: 0.15, pauseAuc: 0.6, trainEvery: 24 * 3600 * 1000, train: { rows: 100, negatives: 15, auc: 0.7 } },
+  verifier: { cases: 50, agree: 0.9, missed: 0.03, pauseAgree: 0.75, audit: 0.2 },
+  routerAudit: 0.1,
+};
+
+// The person's choice for a part: "auto" (follow the evidence), "on" or "off". Earlier versions kept on/off switches
+// under other names (true meant on; an untouched switch was absent and now means Auto).
+export function choiceOf(settings, id) {
+  const part = PARTS[id];
+  const v = settings?.learning?.[part.setting];
+  if (v === "on" || v === "off" || v === "auto") return v;
+  if (part.legacy && typeof settings?.[part.legacy] === "boolean") return settings[part.legacy] ? "on" : "off";
+  return "auto";
+}
+
+function envChoice(id, env = process.env) {
+  const v = env[PARTS[id].env];
+  if (v === "1" || v === "on") return "on";
+  if (v === "0" || v === "off") return "off";
+  return null;
+}
+
+// ---------- the evidence ----------
+
+// Whether a turn went well: it finished, the person kept the answer (no retry, edit or switching to another version),
+// no stronger model had to take over, no review failed in the end, and the last test run passed.
+export function goodTurn(turn, feedback = []) {
+  if (turn?.result?.status !== "done") return false;
+  if (wasRedone(turn, feedback)) return false;
+  const h = turn.handoff ?? {};
+  if (h.takeover || h.stepLimit || h.refusal) return false;
+  if (turn.tests?.last === false) return false;
+  return true;
+}
+
+// The two halves of a test, from the turns that recorded which half their thread was in. Only turns where the part
+// could have acted count (`eligible`): a turn with no big tool output says nothing about the reader.
+export function compareArms(records, id) {
+  const feedback = records.filter((r) => r.type === "feedback");
+  const arms = { with: { n: 0, good: 0, cost: 0, priced: 0 }, without: { n: 0, good: 0, cost: 0, priced: 0 } };
+  for (const t of records) {
+    if (t.type !== "turn" || t.result?.status === "aborted" || t.result?.status === "error") continue;
+    const arm = t.learn?.arms?.[id];
+    if (arm !== "with" && arm !== "without") continue;
+    if (t.learn?.eligible?.[id] === false) continue;
+    const a = arms[arm];
+    a.n += 1;
+    if (goodTurn(t, feedback)) a.good += 1;
+    if (typeof t.cost === "number") { a.cost += t.cost; a.priced += 1; }
+  }
+  const rate = (a) => (a.n ? a.good / a.n : null);
+  const perTurn = (a) => (a.priced ? a.cost / a.priced : null);
+  const p1 = rate(arms.with), p0 = rate(arms.without);
+  let z = null;
+  if (arms.with.n && arms.without.n) {
+    const p = (arms.with.good + arms.without.good) / (arms.with.n + arms.without.n);
+    const se = Math.sqrt(p * (1 - p) * (1 / arms.with.n + 1 / arms.without.n));
+    z = se > 0 ? (p1 - p0) / se : 0;
+  }
+  return { with: { ...arms.with, rate: p1, perTurn: perTurn(arms.with) }, without: { ...arms.without, rate: p0, perTurn: perTurn(arms.without) }, diff: p1 !== null && p0 !== null ? p1 - p0 : null, z };
+}
+
+// What a test's numbers say: "on" when the part helped (better, or as good and cheaper), "paused" when it made
+// things worse or a long test found nothing, else keep "testing".
+export function judgeTest(cmp, { bars = BARS } = {}) {
+  if (!cmp || cmp.with.n < bars.minArm || cmp.without.n < bars.minArm) return { stage: null, why: "gathering" };
+  if (cmp.z !== null && cmp.z <= -bars.zWorse) return { stage: "paused", why: "worse" };
+  const cheaper = cmp.with.perTurn !== null && cmp.without.perTurn !== null && cmp.with.perTurn < cmp.without.perTurn * 0.9;
+  if (cmp.diff >= 0 && (cmp.z >= bars.z || cheaper)) return { stage: "on", why: cheaper && cmp.z < bars.z ? "cheaper" : "better" };
+  if (cmp.with.n >= bars.maxArm && cmp.without.n >= bars.maxArm) return { stage: "paused", why: "no gain" };
+  return { stage: null, why: "undecided" };
+}
+
+// The local verifier: how often its verdict matched the lead's on the same work, and how often it would have passed
+// work the lead failed (the costly mistake). Cases from the current stage's audits count the same way.
+export function verifierEvidence(records) {
+  const v = records.filter((r) => r.type === "verifier" && typeof r.local === "boolean" && typeof r.lead === "boolean");
+  const recent = v.slice(-200);
+  const agree = recent.filter((r) => r.local === r.lead).length;
+  const missed = recent.filter((r) => r.local && !r.lead).length;
+  return { cases: recent.length, agree: recent.length ? agree / recent.length : null, missed: recent.length ? missed / recent.length : null };
+}
+
+export function judgeVerifier(ev, { bars = BARS.verifier } = {}) {
+  if (ev.cases < bars.cases) return { stage: null, why: "gathering" };
+  if (ev.agree >= bars.agree && ev.missed <= bars.missed) return { stage: "on", why: "agrees" };
+  if (ev.agree < bars.pauseAgree || ev.missed > bars.missed * 2) return { stage: "paused", why: "disagrees" };
+  return { stage: null, why: "undecided" };
+}
+
+// The router: how its guesses on real turns (made in shadow, or on audited turns) matched how the turns went, for the
+// model that is saved now.
+export function routerEvidence(records, model) {
+  if (!model) return { turns: 0, auc: null, decided: 0, wrong: 0 };
+  const feedback = records.filter((r) => r.type === "feedback");
+  const scored = records
+    .filter((r) => r.type === "turn" && r.route?.router && r.route.router.trainedAt === (model.trainedAt ?? null) && !r.route.router.acted)
+    .map((r) => ({ p: r.route.router.p, y: labelOf(r, feedback) })).filter((s) => s.y !== null);
+  const sure = scored.filter((s) => s.p >= 0.9 || s.p <= 0.2);
+  const wrong = sure.filter((s) => (s.p >= 0.9 ? s.y === 0 : s.y === 1)).length;
+  return { turns: scored.length, auc: auc(scored), decided: scored.length ? sure.length / scored.length : 0, wrong: sure.length ? wrong / sure.length : 0 };
+}
+
+export function judgeRouter(ev, { bars = BARS.router } = {}) {
+  if (ev.turns < bars.turns || ev.auc === null) return { stage: null, why: "gathering" };
+  if (ev.auc >= bars.auc && ev.wrong <= bars.wrong && ev.decided >= bars.decided) return { stage: "on", why: "accurate" };
+  if (ev.auc < bars.pauseAuc) return { stage: null, why: "retrain" }; // a weak model is replaced by the next training, not paused
+  return { stage: null, why: "undecided" };
+}
+
+// ---------- the layer ----------
+
+// Moves the folders earlier versions kept at the top of the data folder into learning/. Never overwrites.
+export function migrate(runtimeRoot, root) {
+  const moves = [[join(runtimeRoot, "outcomes"), join(root, "outcomes")], [join(runtimeRoot, "playbooks"), join(root, "playbooks")], [join(runtimeRoot, "draft-memory"), join(root, "draft-memory")]];
+  for (const [from, to] of moves) {
+    try { if (existsSync(from) && !existsSync(to)) { mkdirSync(root, { recursive: true }); renameSync(from, to); } } catch { /* still in use: next start */ }
+  }
+  const oldRouter = join(root, "outcomes", "router.json"), router = join(root, "router.json");
+  try { if (existsSync(oldRouter) && !existsSync(router)) renameSync(oldRouter, router); } catch { /* next start */ }
+}
+
+export class Learning {
+  // `settings()` returns the chat settings; `caps()` what this computer can run now: { localModel, fastLocal }.
+  constructor({ runtimeRoot, settings = () => ({}), saveSettings = () => {}, caps = () => ({}), env = process.env, now = () => Date.now(), random = Math.random }) {
+    // "turn" (cwd), "playbook" (cwd, book), "clear": for link/learning-sync.mjs.
+    this.events = new EventEmitter();
+    this.root = join(runtimeRoot, "learning");
+    migrate(runtimeRoot, this.root);
+    this.settings = settings;
+    this.saveSettings = saveSettings;
+    this.caps = caps;
+    this.env = env;
+    this.now = now;
+    this.random = random;
+    this.outcomes = new OutcomeLog({ dir: join(this.root, "outcomes"), enabled: () => this.on() });
+    this.router = new RouterStore(join(this.root, "router.json"));
+    this.playbooks = new Playbooks(join(this.root, "playbooks"), { onChange: (cwd, book) => this.events.emit("playbook", cwd, book) });
+    // Set by link/learning-sync.mjs: whether this computer shares what it learns, for Settings.
+    this.sharing = () => null;
+    this.draftMemoryDir = join(this.root, "draft-memory");
+    this.statePath = join(this.root, "state.json");
+    this.judging = null;
+  }
+
+  // The master switch (Settings `learn`).
+  on() { return this.settings().learn !== false; }
+
+  #state() {
+    if (this.state) return this.state;
+    try { this.state = JSON.parse(readFileSync(this.statePath, "utf8")); } catch { this.state = null; }
+    if (!this.state || this.state.v !== LEARNING_VERSION) this.state = { v: LEARNING_VERSION, salt: randomBytes(8).toString("hex"), parts: {} };
+    return this.state;
+  }
+  #saveState() {
+    try {
+      mkdirSync(this.root, { recursive: true });
+      writeFileSync(`${this.statePath}.tmp`, JSON.stringify(this.state, null, 1));
+      renameSync(`${this.statePath}.tmp`, this.statePath);
+    } catch { /* learning never breaks Orbit */ }
+  }
+
+  // Where a part stands now: { stage, choice, why }. Stages as described at the top of this file.
+  stage(id) {
+    const part = PARTS[id];
+    if (!part) return { stage: "off", choice: "off", why: "unknown" };
+    const choice = envChoice(id, this.env) ?? choiceOf(this.settings(), id);
+    if (!this.on()) return { stage: "off", choice, why: "learning off" };
+    if (choice === "off") return { stage: "off", choice, why: "turned off" };
+    const caps = this.caps() ?? {};
+    if (part.local && !caps.localModel) return { stage: "waiting", choice, why: "no local model" };
+    if (choice === "on") return { stage: "on", choice, why: "turned on", forced: true };
+    if (part.local && !caps.fastLocal) return { stage: "waiting", choice, why: caps.localModel ? "local model too slow" : "no local model" };
+    const judged = this.#state().parts[id];
+    return { stage: judged?.stage ?? part.start, choice, why: judged?.why ?? "starting" };
+  }
+
+  // ---------- lessons shared between the person's computers (link/learning-sync.mjs) ----------
+
+  // A project folder's repository (the same on every computer), learned when a turn runs there. The first time a
+  // folder is known, lessons other computers shared for that repository join its playbook here.
+  rememberKey(cwd, key) {
+    if (!cwd || !key) return null;
+    const st = this.#state();
+    st.keys ??= {};
+    if (st.keys[cwd] === key) return null;
+    st.keys[cwd] = key;
+    this.#saveState();
+    const shared = this.playbooks.readShared(key);
+    return shared.items?.length ? this.playbooks.merge(cwd, shared) : null;
+  }
+  keyOf(cwd) { return this.#state().keys?.[cwd] ?? null; }
+  // Lessons another computer learned for a repository: kept by repository, and merged into each folder of it here.
+  receiveLessons(key, book) {
+    if (!this.on() || !key || !Array.isArray(book?.items)) return 0;
+    this.playbooks.mergeShared(key, book);
+    let n = 0;
+    for (const [cwd, k] of Object.entries(this.#state().keys ?? {})) if (k === key) { this.playbooks.merge(cwd, book); n += 1; }
+    return n;
+  }
+  // Every project's lessons here that belong to a repository, as { key, book }: what a newly linked computer is sent.
+  sharedBooks() {
+    const out = [];
+    for (const [cwd, key] of Object.entries(this.#state().keys ?? {})) { const book = this.playbooks.read(cwd); if (book.items?.length) out.push({ key, book }); }
+    return out;
+  }
+
+  // The person picks Auto, On or Off for a part. Picking again starts its evidence afresh (a paused part gets a new
+  // chance; a part turned back to Auto is tested again rather than trusted on old numbers).
+  setChoice(id, choice) {
+    const part = PARTS[id];
+    if (!part || !["auto", "on", "off"].includes(choice)) throw new Error("Unknown learning setting");
+    const cur = this.settings();
+    const patch = { learning: { ...(cur.learning ?? {}), [part.setting]: choice } };
+    if (part.legacy) patch[part.legacy] = undefined;
+    this.saveSettings(patch);
+    const st = this.#state();
+    delete st.parts[id];
+    this.#saveState();
+    return this.stage(id);
+  }
+
+  // Which half of a test a thread is in, for a part that is testing or on: "with" or "without". Fixed per thread (a
+  // hash of its id), so a thread never flips between halves, and is in the same half on each of the person's
+  // computers when it moves between them. Null when the part is not being compared.
+  arm(id, thread) {
+    const st = this.stage(id);
+    if (st.forced) return "with";
+    if (st.stage !== "testing" && st.stage !== "on") return null;
+    const h = createHash("sha256").update(`orbit-learning\0${id}\0${thread}`).digest();
+    const u = h.readUInt32BE(0) / 2 ** 32;
+    return u < (st.stage === "testing" ? 0.5 : 1 - BARS.holdout) ? "with" : "without";
+  }
+
+  // Whether a part acts on this thread now.
+  applies(id, thread) { return this.arm(id, thread) === "with"; }
+  // Whether a part keeps learning (the playbook reflector, the shadow verifier, the router's guesses).
+  learns(id) { const s = this.stage(id).stage; return s === "learning" || s === "testing" || s === "on"; }
+
+  // An audit: on a share of turns a part that is on is checked against the old way (the verifier, the router).
+  audit(share) { return this.random() < share; }
+
+  // Re-judges every part from the outcome log, and trains the router when it is due. Cheap (a few hundred records);
+  // at most once an hour unless forced. Returns the new state's parts.
+  judge({ force = false } = {}) {
+    const st = this.#state();
+    if (!this.on()) return st.parts;
+    if (!force && st.judgedAt && this.now() - st.judgedAt < 3600 * 1000) return st.parts;
+    const all = this.outcomes.read({ linked: true });
+    const own = all.filter((r) => !r._from);
+    const iso = new Date(this.now()).toISOString();
+    // Each stage is judged on the evidence gathered since it began, so an old test can't decide a new one.
+    // The reader and verifier depend on this computer's own model: judged on its own turns only.
+    const since = (id) => { const pool = PARTS[id].local ? own : all; const at = st.parts[id]?.at; return at ? pool.filter((r) => r.at >= at) : pool; };
+    const move = (id, stage, why) => { st.parts[id] = { ...(st.parts[id] ?? {}), stage, why, at: iso }; };
+    const note = (id, why) => { st.parts[id] = { stage: PARTS[id].start, ...(st.parts[id] ?? {}), why }; };
+    for (const id of ["playbooks", "reader", "verifier"]) {
+      const cur = st.parts[id]?.stage ?? PARTS[id].start;
+      // A paused part tries again after a month: models and the person's work change.
+      if (cur === "paused") { if (this.now() - Date.parse(st.parts[id].at) >= RETRY_MS) move(id, PARTS[id].start, "trying again"); continue; }
+      const verdict = id === "verifier" ? judgeVerifier(verifierEvidence(since(id))) : judgeTest(compareArms(since(id), id));
+      if (cur === "on") { if (verdict.stage === "paused") move(id, "paused", verdict.why); continue; } // once on, only harm moves it
+      if (verdict.stage) move(id, verdict.stage, verdict.why); else note(id, verdict.why);
+    }
+    const records = all;
+    if (!st.trainedAt || this.now() - st.trainedAt >= BARS.router.trainEvery) {
+      st.trainedAt = this.now();
+      st.training = this.trainRouter(records);
+    }
+    {
+      const model = this.router.load();
+      const ev = routerEvidence(records, model);
+      const verdict = judgeRouter(ev);
+      const cur = st.parts.router?.stage ?? PARTS.router.start;
+      const same = (st.parts.router?.model ?? null) === (model?.trainedAt ?? null);
+      // A new model starts in shadow again: its own guesses must clear the bar. One that got less accurate goes back.
+      if (cur === "on" && !same) move("router", "learning", "new model");
+      else if (cur === "on" && ev.turns >= BARS.router.turns && (ev.auc < BARS.router.auc - 0.05 || ev.wrong > BARS.router.wrong * 1.5)) move("router", "learning", "less accurate");
+      else if (cur !== "on" && verdict.stage && verdict.stage !== cur) move("router", verdict.stage, verdict.why);
+      else if (cur !== "on") note("router", verdict.why);
+      st.parts.router.model = model?.trainedAt ?? null;
+    }
+    st.judgedAt = this.now();
+    this.#saveState();
+    return st.parts;
+  }
+
+  // Trains the router on this computer's outcome log; saves it only when cross-validation clears the bar (it then
+  // runs in shadow until its live guesses clear the higher one in judgeRouter).
+  trainRouter(records = this.outcomes.read({ linked: true })) {
+    const feedback = records.filter((r) => r.type === "feedback");
+    const turns = records.filter((r) => r.type === "turn" && labelOf(r, feedback) !== null);
+    const rows = trainingRows(records);
+    const negatives = rows.filter((r) => r.y === 0).length;
+    const bar = BARS.router.train;
+    const report = { at: new Date(this.now()).toISOString(), labelled: rows.length, negatives, saved: false };
+    if (rows.length < bar.rows || negatives < bar.negatives) return report;
+    const cv = crossValidate(rows, { threads: turns.map((t) => t.thread) });
+    report.auc = cv?.auc ?? null;
+    if ((cv?.auc ?? 0) < bar.auc) return report;
+    this.router.save({ ...train(rows), crossValidated: cv });
+    report.saved = true;
+    return report;
+  }
+
+  // Judging after a turn, off the turn's path. `cwd`: the turn's folder (link/learning-sync.mjs shares its lessons).
+  afterTurn(cwd = null) {
+    if (this.on()) this.events.emit("turn", cwd);
+    if (this.judging || !this.on()) return;
+    this.judging = new Promise((resolve) => setImmediate(() => { try { this.judge(); } catch { /* next time */ } this.judging = null; resolve(); }));
+  }
+
+  // Everything for Settings: each part's stage and the evidence behind it, in plain numbers.
+  status() {
+    const records = this.outcomes.read({ linked: true });
+    const own = records.filter((r) => !r._from);
+    const model = this.router.load();
+    const parts = {};
+    for (const id of Object.keys(PARTS)) parts[id] = this.stage(id);
+    parts.playbooks.evidence = compareArms(records, "playbooks");
+    parts.reader.evidence = compareArms(own, "reader");
+    parts.verifier.evidence = verifierEvidence(own);
+    const st = this.#state();
+    parts.router.evidence = { ...routerEvidence(records, model), model: model ? { trainedAt: model.trainedAt ?? null, rows: model.rows ?? null } : null, training: st.training ?? null };
+    let lessons = 0, projects = 0;
+    try { for (const b of this.playbooks.all()) { projects += 1; lessons += b.items?.length ?? 0; } } catch { /* none */ }
+    parts.playbooks.lessons = lessons; parts.playbooks.projects = projects;
+    let sharing = null;
+    try { sharing = this.sharing(); } catch { /* not linked */ }
+    return { on: this.on(), summary: this.outcomes.summary(own), linkedTurns: records.filter((r) => r._from && r.type === "turn").length, sharing, parts, caps: this.caps() ?? {} };
+  }
+
+  // Everything learned, to download: the outcome log, the lessons and the router.
+  export() {
+    let playbooks = [];
+    try { playbooks = this.playbooks.all(); } catch { /* none */ }
+    return { v: LEARNING_VERSION, exported: new Date(this.now()).toISOString(), outcomes: this.outcomes.read({ linked: true }), playbooks, router: this.router.load(), state: this.#state().parts };
+  }
+
+  // Forgets everything learned on this computer: the log, the router, every project's lessons, draft memory and
+  // every part's verdict (paused parts start over). Shared learning is forgotten on every linked computer too
+  // (link/learning-sync.mjs), unless `quiet` (this is that message arriving).
+  clear({ quiet = false } = {}) {
+    this.outcomes.clear();
+    for (const p of [join(this.root, "router.json"), join(this.root, "playbooks"), this.draftMemoryDir, this.statePath]) rmSync(p, { recursive: true, force: true });
+    this.router.model = null; this.router.mtime = 0;
+    this.state = null;
+    if (!quiet) this.events.emit("clear");
+    return { ok: true };
+  }
+}
