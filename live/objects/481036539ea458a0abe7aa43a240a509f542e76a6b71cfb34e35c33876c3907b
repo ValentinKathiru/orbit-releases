@@ -1,0 +1,163 @@
+// Orbit's spreadsheet tool, for every mode: one `spreadsheet` tool with actions map, read, edit and check.
+//
+// Why it exists: a model that edits an Excel model through Python writes formulas it never sees computed (openpyxl
+// does not calculate), so a broken reference or a #DIV/0! in the output row goes unnoticed. Here every edit is
+// followed by a real recalculation (LibreOffice, headless, on a private copy; the user's file is never rewritten by
+// LibreOffice) and the result says which cells now show errors and which outputs changed. The map is compact: a
+// formula filled down 500 rows is one line, so a model learns a workbook in about a kilobyte.
+import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { SOFFICE } from "../artifacts.mjs";
+
+const HERE = import.meta.dirname;
+const SCRIPT = join(HERE, "sheets.py");
+export const SHEET_EXT = new Set([".xlsx", ".xlsm"]);
+
+function run(cmd, args, { input = null, timeoutMs = 120_000, cwd } = {}) {
+  return new Promise((done) => {
+    let out = "", err = "";
+    let child;
+    try { child = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }); } catch (e) { return done({ code: -1, out: "", err: e.message }); }
+    const t = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => { clearTimeout(t); done({ code: -1, out, err: e.message }); });
+    child.on("close", (code) => { clearTimeout(t); done({ code, out, err }); });
+    child.stdin.on("error", () => {}); // it quit before reading: the exit code says so
+    if (input != null) child.stdin.end(input);
+  });
+}
+
+export const SPREADSHEET_TOOL = {
+  type: "function",
+  function: {
+    name: "spreadsheet",
+    description: "Work with an Excel workbook (.xlsx/.xlsm) and see real computed results. map: sheets, headers, formula patterns (a filled-down formula is one line), inputs, named ranges and error cells. read: a range's values with formulas. edit: set values or formulas (a formula given for a range is filled across it, like dragging), keeping formatting; Orbit then recalculates and reports cells that now show errors and outputs that changed. check: recalculate and list error cells. Prefer this to Python for changing an existing workbook.",
+    parameters: { type: "object", properties: {
+      action: { type: "string", enum: ["map", "read", "edit", "check"] },
+      path: { type: "string", description: "The workbook, relative to the working folder or absolute" },
+      sheet: { type: "string", description: "Optional: sheet name (default: all for map/check, the first for read/edit)" },
+      range: { type: "string", description: "read: a range like A1:H40 or 'P&L'!A1:F60" },
+      edits: { type: "array", description: "edit: the changes", items: { type: "object", properties: {
+        cell: { type: "string", description: "A cell (B4) or range (D2:D200); may include a sheet: 'Inputs'!B4" },
+        value: { description: "A number or text" },
+        formula: { type: "string", description: "A formula, e.g. =B4*C4 (written for the first cell of a range)" } } } },
+    }, required: ["action", "path"] },
+  },
+};
+
+export class Sheets {
+  constructor({ python = () => null, scratch = join(tmpdir(), "orbit-sheets"), soffice = SOFFICE } = {}) {
+    Object.assign(this, { pythonFn: python, scratch, soffice });
+  }
+
+  python() { return this.pythonFn() ?? (process.platform === "win32" ? "python" : "python3"); }
+
+  async #py(request) {
+    const r = await run(this.python(), [SCRIPT], { input: JSON.stringify(request) });
+    if (r.code !== 0 && !r.out) {
+      if (/No module named .?openpyxl/.test(r.err)) return { error: "openpyxl is not installed for Python yet (Orbit's Python kit installs it in the background)." };
+      return { error: (r.err.trim().split("\n").pop() || "the spreadsheet helper failed").slice(0, 300) };
+    }
+    try { return JSON.parse(r.out); } catch { return { error: (r.err || r.out).trim().slice(0, 300) }; }
+  }
+
+  // A recalculated copy of the workbook (LibreOffice, headless, own profile), or null when LibreOffice is missing.
+  async recalculated(path) {
+    if (!this.soffice || !existsSync(this.soffice)) return null;
+    const dir = join(this.scratch, `recalc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    mkdirSync(join(dir, "in"), { recursive: true });
+    const src = join(dir, "in", basename(path).replace(/\.xlsm$/i, ".xlsx"));
+    copyFileSync(path, src);
+    const profile = `file://${join(this.scratch, "lo-profile").replace(/\\/g, "/").replace(/^([A-Za-z]):/, "/$1:")}`;
+    const r = await run(this.soffice, [`-env:UserInstallation=${profile}`, "--headless", "--norestore", "--calc", "--convert-to", "xlsx:Calc MS Excel 2007 XML", "--outdir", join(dir, "out"), src], { timeoutMs: 90_000 });
+    const out = join(dir, "out", basename(src));
+    return r.code === 0 && existsSync(out) ? { file: out, dir } : null;
+  }
+
+  // Computed values of output cells, from a recalculated copy: { "Sheet!D6": 140, ... } plus error cells.
+  async #snapshot(path, sheet) {
+    const re = await this.recalculated(path);
+    if (!re) return null;
+    try {
+      const map = await this.#py({ action: "map", path, values: re.file, sheet });
+      return map.error ? null : map;
+    } finally { try { rmSync(re.dir, { recursive: true, force: true }); } catch { /* temp */ } }
+  }
+
+  async call(cwd, input = {}) {
+    const raw = String(input.path ?? "").trim();
+    if (!raw) return { text: "spreadsheet needs a path.", isError: true };
+    const path = isAbsolute(raw) ? raw : resolve(cwd, raw);
+    const action = String(input.action ?? "map");
+    if (!SHEET_EXT.has(extname(path).toLowerCase())) return { text: `${raw} is not an .xlsx or .xlsm workbook. For .csv use the data tools; save .xls as .xlsx first.`, isError: true };
+    if (action !== "edit" && !existsSync(path)) return { text: `No such file: ${raw}`, isError: true };
+    if (action === "map" || action === "check") {
+      const snap = await this.#snapshot(path, input.sheet);
+      const map = snap ?? await this.#py({ action: "map", path, sheet: input.sheet });
+      if (map.error) return { text: map.error, isError: true };
+      return { text: action === "check" ? formatErrors(map, snap) : formatMap(map, raw, Boolean(snap)), isError: false };
+    }
+    if (action === "read") {
+      const re = await this.recalculated(path);
+      try {
+        const r = await this.#py({ action: "read", path, range: input.range, sheet: input.sheet, values: re?.file });
+        return r.error ? { text: r.error, isError: true } : { text: `${r.sheet} (values${re ? ", recalculated" : ""}; [formula] after formula cells)\n${r.grid}`, isError: false };
+      } finally { if (re) try { rmSync(re.dir, { recursive: true, force: true }); } catch { /* temp */ } }
+    }
+    if (action === "edit") {
+      const edits = Array.isArray(input.edits) ? input.edits : [];
+      if (!edits.length) return { text: "edit needs edits: [{ cell, value | formula }].", isError: true };
+      if (!existsSync(path)) return { text: `No such file: ${raw}. Create the workbook first (python with openpyxl), then edit it here.`, isError: true };
+      const before = await this.#snapshot(path);
+      const r = await this.#py({ action: "edit", path, edits, sheet: input.sheet });
+      if (r.error) return { text: `Nothing changed: ${r.error}`, isError: true };
+      const after = await this.#snapshot(path);
+      return { text: `Edited ${r.edited.length} cell${r.edited.length === 1 ? "" : "s or ranges"} in ${raw}: ${r.edited.slice(0, 12).join(", ")}${r.edited.length > 12 ? ", …" : ""}.${compare(before, after)}`, isError: false };
+    }
+    return { text: `Unknown action ${action}. Use map, read, edit or check.`, isError: true };
+  }
+}
+
+const errorsOf = (map) => new Map((map?.sheets ?? []).flatMap((s) => (s.errors ?? []).filter((e) => !e.startsWith("[")).map((e) => [`${s.sheet}!${e.split(" ")[0]}`, e.split(" ").slice(1).join(" ")])));
+const samplesOf = (map) => new Map((map?.sheets ?? []).flatMap((s) => (s.formula_blocks ?? []).map((l) => { const m = l.match(/^([A-Z]+\d+)\S*\s+.*→ (.+)$/); return m ? [`${s.sheet}!${m[1]}`, m[2]] : null; }).filter(Boolean)));
+
+export function compare(before, after) {
+  if (!after) return "\n(LibreOffice is not installed, so the results were not recalculated here; Excel recalculates when the file is opened.)";
+  const was = errorsOf(before), now = errorsOf(after);
+  const fresh = [...now].filter(([k]) => !was.has(k));
+  const fixed = [...was].filter(([k]) => !now.has(k));
+  const b = samplesOf(before), a = samplesOf(after);
+  const changed = [...a].filter(([k, v]) => b.has(k) && b.get(k) !== v).slice(0, 12);
+  const parts = ["\nRecalculated."];
+  if (fresh.length) parts.push(`New error cells (${fresh.length}):\n${fresh.slice(0, 15).map(([k, v]) => `  ${k} ${v}`).join("\n")}`);
+  if (fixed.length) parts.push(`Errors fixed: ${fixed.slice(0, 10).map(([k]) => k).join(", ")}`);
+  if (changed.length) parts.push(`Changed results (first cell of each formula block): ${changed.map(([k, v]) => `${k} ${b.get(k)} → ${v}`).join("; ")}`);
+  if (now.size && !fresh.length) parts.push(now.size === 1 ? "1 error cell was already there." : `${now.size} error cells were already there.`);
+  if (!fresh.length && !now.size) parts.push("No error cells.");
+  return parts.join("\n");
+}
+
+export function formatMap(map, label, computed) {
+  const out = [`${label}${computed ? " (values recalculated)" : ""}`];
+  if (map.names?.length) out.push(`Named ranges: ${map.names.join("; ")}`);
+  for (const s of map.sheets ?? []) {
+    out.push(`\n## ${s.sheet}  ${s.range} (${s.rows} rows × ${s.cols} cols)`);
+    if (s.header) out.push(`Header ${s.header}`);
+    out.push(`${s.formulas}; ${s.constants} constant cells${s.merged ? `; ${s.merged} merged ranges` : ""}`);
+    for (const l of s.formula_blocks ?? []) out.push(`  ${l}`);
+    if (s.inputs) out.push(s.inputs);
+    if (s.errors?.length) out.push(`Error cells: ${s.errors.join("; ")}`);
+  }
+  return out.join("\n");
+}
+
+export function formatErrors(map, computed) {
+  const errs = (map.sheets ?? []).flatMap((s) => (s.errors ?? []).map((e) => `${s.sheet}!${e}`));
+  const head = computed ? "Recalculated." : "(Not recalculated: LibreOffice is not installed; showing the values saved in the file.)";
+  return errs.length ? `${head} ${errs.length} error cell${errs.length === 1 ? "" : "s"}:\n${errs.join("\n")}` : `${head} No error cells.`;
+}

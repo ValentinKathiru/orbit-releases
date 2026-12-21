@@ -1,0 +1,512 @@
+// Skills, tools and tool servers (MCP), for every mode: Chat, Code and Agents.
+//
+// One registry decides what each mode sees. It stores only switches, in DATA_DIR/capabilities.json:
+//   { servers: { <name>: { modes: { chat, code, agents }, off: [tool names] } },
+//     skills:  { <name>: { modes: { chat, code, agents } } },
+//     builtins: { <tool>: false } }
+// Servers themselves live in mcp.json (Orbit's own ~/.orbit/mcp.json; LM Studio's is read but never written).
+// Skills are folders with a SKILL.md: Orbit's own (harness-package/skills, read-only) and the user's (~/.orbit/skills).
+//
+// How each mode gets them:
+//   Chat   McpHub.tools() with this registry's filter; a skills index in the system prompt and a read_skill tool.
+//   Code   the mcp-bridge Pi extension asks /api/capabilities/tools?mode=code and calls tools through Orbit; the
+//          skills index lists the skills switched on for Code.
+//   Agents Hermes's own config.yaml gets the servers switched on for Agents (mcp_servers) and a folder of the
+//          skills switched on for Agents (skills.external_dirs). Written whenever a switch changes.
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { inflateRawSync } from "node:zlib";
+import { DATA_DIR, HARNESS_DIR, MCP_CONFIG, ORBIT_MCP_CONFIG, USER_SKILLS_DIR } from "./config.mjs";
+import { readSkill, skillsIn } from "./code-prompt.mjs";
+import { PRESETS, installPreset, installedLaunch, presetById, presetEntry, uninstallPreset } from "./mcp-install.mjs";
+import { searchRegistry } from "./registry.mjs";
+
+export const MODES = ["chat", "code", "agents"];
+const MODE_NAMES = { chat: "Chat", code: "Code", agents: "Agents" };
+const STATE_FILE = join(DATA_DIR, "capabilities.json");
+const BUILTIN_SKILLS_DIR = join(HARNESS_DIR, "skills");
+const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SERVER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+// Chat's own tools that a person can switch off.
+export const BUILTIN_TOOLS = [
+  { id: "python", name: "Run Python", blurb: "Exact math, data and charts, on this computer. Asks first." },
+  { id: "read_file", name: "Read files", blurb: "Read text, code and PDF files you point to." },
+  { id: "write_file", name: "Save files", blurb: "Make pages, documents and data files in the chat's folder, shown in Preview." },
+  { id: "search", name: "Web search", blurb: "Search the web when the question needs today's facts." },
+  { id: "spreadsheet", name: "Spreadsheets", blurb: "Map, read and change Excel workbooks, with every change recalculated and checked for errors." },
+  { id: "delegate", name: "Helpers", blurb: "Split a big job: Orbit hands parts to helper threads that work at the same time, on a cheaper model for routine parts." },
+];
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return fallback; } };
+function writeJsonAtomic(file, value) {
+  mkdirSync(resolve(file, ".."), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n");
+  renameSync(tmp, file);
+}
+const allOn = () => ({ chat: true, code: true, agents: true });
+const cleanModes = (m, base) => Object.fromEntries(MODES.map((k) => [k, typeof m?.[k] === "boolean" ? m[k] : base[k]]));
+
+export class Capabilities {
+  constructor({ hub, stateFile = STATE_FILE, configPath = MCP_CONFIG, writePath = ORBIT_MCP_CONFIG, userSkillsDir = USER_SKILLS_DIR,
+    builtinSkillsDir = BUILTIN_SKILLS_DIR, dataDir = DATA_DIR, hermes = null, installer = installPreset, oauth = null, fetchImpl = fetch, shippedClient = null } = {}) {
+    // shippedClient(name) -> { id, secret }: Orbit's own sign-in client for a service (Google), from the account service.
+    Object.assign(this, { hub, stateFile, configPath, writePath, userSkillsDir, builtinSkillsDir, dataDir, hermes, installer, oauth, fetchImpl, shippedClient });
+    this.shipped = new Map();
+    this.found = new Map(); // registry results seen in a search, by id, so "Add" needs no second lookup
+    this.installs = new Map(); // preset id -> { state, error }
+    this.listeners = new Set();
+  }
+
+  state() {
+    const s = readJson(this.stateFile, {});
+    return { servers: s.servers ?? {}, skills: s.skills ?? {}, builtins: s.builtins ?? {} };
+  }
+  #save(state) { writeJsonAtomic(this.stateFile, state); this.#changed(); }
+  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  #changed() { this.syncSkillFolders(); for (const fn of this.listeners) { try { fn(); } catch { /* a listener's own problem */ } } }
+
+  // ---------- servers ----------
+
+  // A catalog connector, a registry server found in a search, or one saved from the registry in mcp.json.
+  #preset(id, entry = null) {
+    if (!id) return null;
+    return presetById(id) ?? this.found.get(id) ?? entry?.orbitRegistry ?? Object.values(this.hub.config()).find((e) => e.orbitPreset === id && e.orbitRegistry)?.orbitRegistry ?? null;
+  }
+
+  #serverDefaultModes(name, entry) {
+    const preset = this.#preset(entry?.orbitPreset ?? (entry?.orbitDefault ? name : ""), entry);
+    return preset ? preset.modes : allOn();
+  }
+  serverModes(name, entry = this.hub.config()[name]) { return cleanModes(this.state().servers[name]?.modes, this.#serverDefaultModes(name, entry)); }
+  serverOn(mode) { const config = this.hub.config(); return (name) => this.serverModes(name, config[name])[mode] !== false; }
+  toolOn(server, tool) { return !(this.state().servers[server]?.off ?? []).includes(tool); }
+  filter(mode) { return { serverOn: this.serverOn(mode), toolOn: (server, tool) => this.toolOn(server, tool) }; }
+
+  // Tools for one mode, as OpenAI-style definitions (each carries its server name).
+  toolsFor(mode) { return this.hub.tools(this.filter(mode)); }
+
+  listServers() {
+    const config = this.hub.config();
+    const live = new Map(this.hub.status().map((s) => [s.name, s]));
+    const st = this.state();
+    return Object.entries(config).map(([name, entry]) => {
+      const preset = this.#preset(entry.orbitPreset ?? (entry.orbitDefault ? name : ""), entry);
+      const l = live.get(name);
+      return { name, title: preset?.name ?? name, blurb: preset?.blurb ?? (entry.url ? entry.url : [entry.command, ...(entry.args ?? [])].map((x) => basename(String(x))).join(" ").slice(0, 120)),
+        icon: preset?.icon ?? (entry.url ? "cloud" : "plug"), remote: Boolean(entry.url), builtin: Boolean(entry.orbitDefault), editable: !entry.orbitDefault && this.#inWritable(name),
+        signedIn: entry.oauth ? Boolean(this.oauth?.has(name)) : null,
+        modes: this.serverModes(name, entry), off: st.servers[name]?.off ?? [], running: Boolean(l?.running), error: l?.error ?? null, tools: l?.toolNames ?? null };
+    });
+  }
+
+  gallery() {
+    const have = new Set(Object.values(this.hub.config()).map((e) => e.orbitPreset).filter(Boolean));
+    return PRESETS.filter((p) => !p.builtin).map((p) => this.#card(p, have));
+  }
+  #card(p, have) {
+    return { id: p.id, name: p.name, blurb: p.blurb, icon: p.icon ?? "tool", category: p.category ?? "Other", remote: p.kind === "remote", local: p.kind !== "remote",
+      auth: p.kind === "remote" ? (p.auth ?? (p.ask ? "key" : "open")) : null, client: Boolean(p.client), clientHelp: p.clientHelp ?? null,
+      ask: (p.ask ?? []).map(({ key, label, type, help, optional }) => ({ key, label, type, help, optional: Boolean(optional) })),
+      ...(p.registryName ? { registryName: p.registryName, publisher: p.publisher, verified: p.verified, website: p.website, version: p.version } : {}),
+      added: have.has(p.id), installing: this.installs.get(p.id)?.state === "running" };
+  }
+
+  // Servers in the official MCP registry that match a search, as gallery cards.
+  async searchRegistry(q, cursor = null) {
+    const { results, next } = await searchRegistry(q, { cursor, fetchImpl: this.fetchImpl });
+    const have = new Set(Object.values(this.hub.config()).map((e) => e.orbitPreset).filter(Boolean));
+    const known = new Set(PRESETS.filter((p) => p.url).map((p) => p.url.replace(/\/+$/, "")));
+    const out = [];
+    for (const r of results) {
+      if (r.url && known.has(r.url.replace(/\/+$/, ""))) continue; // already in the catalog
+      this.found.set(r.id, r);
+      out.push(this.#card(r, have));
+    }
+    if (this.found.size > 2000) this.found = new Map([...this.found].slice(-1000));
+    return { results: out, next };
+  }
+
+  // One button for every connector: sign in (OAuth), or add it with the answers given (key, folder...).
+  // Returns { name, check } once added, or { signIn: { url, state } } when the browser must open a sign-in page.
+  async connect(id, answers = {}) {
+    const preset = this.#preset(id);
+    if (!preset || preset.builtin) throw httpError(404, "Orbit does not know that tool.");
+    if (preset.kind === "remote" && preset.auth === "oauth") return { signIn: await this.#signIn(this.#nameFor(preset), preset.url, preset, answers) };
+    const result = await this.addPreset(id, answers);
+    // An online server that didn't say how it signs in: if it refuses Orbit, it wants a sign-in.
+    if (preset.kind === "remote" && preset.auth === "detect" && !result.check.ok && /HTTP 401/.test(result.check.error ?? "") && this.oauth) {
+      this.#writeUser((servers) => { delete servers[result.name]; });
+      this.hub.restart(result.name);
+      return { signIn: await this.#signIn(result.name, preset.url, preset, answers) };
+    }
+    return result;
+  }
+
+  // Sign in again to a server added with OAuth (a revoked or expired sign-in).
+  async signInAgain(name) {
+    const entry = this.hub.config()[name];
+    if (!entry?.url) throw httpError(404, `No online tool server called ${name}.`);
+    const preset = this.#preset(entry.orbitPreset, entry);
+    const own = preset?.client ? this.oauth?.client(name) : null;
+    return { signIn: await this.#signIn(name, entry.url, preset, own ? { clientId: own.client_id, clientSecret: own.client_secret } : {}) };
+  }
+
+  #nameFor(preset) {
+    let name = preset.id; const taken = this.hub.config();
+    for (let i = 2; taken[name] && taken[name].orbitPreset !== preset.id; i += 1) name = `${preset.id}-${i}`;
+    return name;
+  }
+
+  async #signIn(name, url, preset, answers) {
+    if (!this.oauth) throw httpError(501, "Sign-in for tool servers isn't available here.");
+    // The person's own client (Slack), else the one Orbit ships for that service (Google).
+    const own = String(answers.clientId ?? "").trim();
+    let clientId = own || preset?.oauth?.clientId || null;
+    let clientSecret = own ? (String(answers.clientSecret ?? "").trim() || null) : (preset?.oauth?.clientSecret ?? null);
+    if (!own && !clientId && preset?.oauth?.shipped) ({ id: clientId, secret: clientSecret } = await this.#shipped(preset.oauth.shipped, preset.name));
+    if (preset?.client && !clientId) throw httpError(400, `${preset.name} needs your own sign-in client id. ${preset.clientHelp ?? ""}`.trim());
+    try {
+      return await this.oauth.start({ name, url, preset: preset ? { id: preset.id, registry: preset.registryName ? preset : null } : null, clientId, clientSecret, endpoints: preset?.oauth ?? null });
+    } catch (error) { throw httpError(error.status ?? 502, `Couldn't start the sign-in for ${preset?.name ?? name}: ${error.message}`); }
+  }
+
+  // Orbit's own client for a service, asked once per run from the account service (it is never in the code).
+  async #shipped(name, label) {
+    if (this.shipped.has(name)) return this.shipped.get(name);
+    let c = null;
+    try { c = this.shippedClient ? await this.shippedClient(name) : null; }
+    catch (error) {
+      if (error.status === 401 || error.status === 403) throw httpError(400, `Sign in to your Orbit account to connect ${label}.`);
+      throw httpError(503, `Orbit couldn't reach its server to start the ${label} sign-in. Check your connection and try again.`);
+    }
+    if (!c?.id) throw httpError(503, `${label} sign-in isn't available right now. Try again later.`);
+    const client = { id: c.id, secret: c.secret ?? null };
+    this.shipped.set(name, client);
+    return client;
+  }
+
+  // Called when a sign-in finishes: save the server (its token stays in the keychain) and start it.
+  async signedIn({ name, url, preset }) {
+    const p = preset?.registry ?? (preset?.id ? presetById(preset.id) : null);
+    const existed = Boolean(this.hub.config()[name]);
+    this.#writeUser((servers) => { servers[name] = { url, oauth: true, ...(p ? { orbitPreset: p.id } : {}), ...(preset?.registry ? { orbitRegistry: preset.registry } : {}) }; });
+    if (!existed) this.#setServer(name, { modes: p?.modes ?? allOn() });
+    this.hub.restart(name);
+    return this.hub.check(name);
+  }
+
+  // The user's servers file. Adding a server copies LM Studio's mcp.json into Orbit's own the first time, so LM
+  // Studio's file is never changed.
+  #readUser() { return readJson(existsSync(this.writePath) ? this.writePath : this.configPath, {}); }
+  #inWritable(name) { return Boolean(this.#readUser().mcpServers?.[name]); }
+  #writeUser(mutate) {
+    const doc = this.#readUser();
+    doc.mcpServers ??= {};
+    mutate(doc.mcpServers);
+    writeJsonAtomic(this.writePath, doc);
+    if (this.hub.configPath !== this.writePath) this.hub.configPath = this.writePath;
+  }
+
+  async addPreset(id, answers = {}) {
+    const preset = this.#preset(id);
+    if (!preset || preset.builtin) throw httpError(404, "Orbit does not know that tool.");
+    if (preset.kind !== "remote" && !installedLaunch(preset.id)) await this.install(preset.id);
+    const entry = { ...presetEntry(preset, answers), ...(preset.registryName ? { orbitRegistry: preset } : {}) };
+    if (entry.oauth) delete entry.oauth; // saved with oauth only once a sign-in finishes (signedIn)
+    const name = this.#nameFor(preset);
+    this.#writeUser((servers) => { servers[name] = entry; });
+    this.#setServer(name, { modes: preset.modes });
+    return { name, check: await this.hub.check(name) };
+  }
+
+  // A server the person describes themself: a command to run, or a URL.
+  async addCustom({ name, command, args, env, url, token, modes }) {
+    name = String(name ?? "").trim().replace(/\s+/g, "-");
+    if (!SERVER_NAME.test(name)) throw httpError(400, "Give it a short name: letters, numbers and dashes.");
+    if (this.hub.config()[name]) throw httpError(409, `There is already a tool server called ${name}.`);
+    let entry;
+    if (url) {
+      let u; try { u = new URL(String(url)); } catch { throw httpError(400, "That address does not look like a web address."); }
+      if (!/^https?:$/.test(u.protocol)) throw httpError(400, "The address must start with https://");
+      if (u.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname)) throw httpError(400, "Use https:// for a server on the internet, so your token is not sent in the clear.");
+      entry = { url: u.href, ...(token ? { headers: { Authorization: `Bearer ${String(token).trim()}` } } : {}) };
+    } else {
+      if (!command) throw httpError(400, "Give the command that starts the server, or its web address.");
+      const list = Array.isArray(args) ? args.map(String) : String(args ?? "").match(/"[^"]*"|\S+/g)?.map((a) => a.replace(/^"|"$/g, "")) ?? [];
+      entry = { command: String(command).trim(), args: list, ...(env && Object.keys(env).length ? { env } : {}) };
+    }
+    this.#writeUser((servers) => { servers[name] = entry; });
+    this.#setServer(name, { modes: cleanModes(modes, allOn()) });
+    const check = await this.hub.check(name);
+    // An address with no token that answers 401 wants a sign-in: offer it instead of a failed server.
+    if (url && !token && !check.ok && /HTTP 401/.test(check.error ?? "") && this.oauth) {
+      this.#writeUser((servers) => { delete servers[name]; });
+      this.hub.restart(name);
+      return { name, signIn: await this.#signIn(name, entry.url, null, {}) };
+    }
+    return { name, check };
+  }
+
+  removeServer(name) {
+    const entry = this.hub.config()[name];
+    if (!entry) throw httpError(404, `No tool server called ${name}.`);
+    if (entry.orbitDefault) {
+      // Orbit's defaults are switched off everywhere rather than deleted, so they can be turned back on.
+      this.#setServer(name, { modes: { chat: false, code: false, agents: false } });
+      return { ok: true };
+    }
+    if (!this.#inWritable(name)) throw httpError(409, "That server is set up in LM Studio's settings; change it there.");
+    this.#writeUser((servers) => { delete servers[name]; });
+    this.hub.restart(name);
+    if (entry.oauth) this.oauth?.forget(name);
+    const st = this.state(); delete st.servers[name]; this.#save(st);
+    const stillUsed = Object.values(this.hub.config()).some((e) => e.orbitPreset === entry.orbitPreset);
+    if (entry.orbitPreset && !stillUsed) uninstallPreset(entry.orbitPreset);
+    return { ok: true };
+  }
+
+  #setServer(name, patch) {
+    const st = this.state();
+    const cur = st.servers[name] ?? {};
+    st.servers[name] = { ...cur, ...patch, ...(patch.modes ? { modes: cleanModes(patch.modes, cur.modes ?? allOn()) } : {}) };
+    this.#save(st);
+  }
+  setServerModes(name, modes) {
+    if (!this.hub.config()[name]) throw httpError(404, `No tool server called ${name}.`);
+    this.#setServer(name, { modes: { ...this.serverModes(name), ...modes } });
+    return { ok: true, modes: this.serverModes(name) };
+  }
+  setToolOn(server, tool, on) {
+    const st = this.state();
+    const off = new Set(st.servers[server]?.off ?? []);
+    on ? off.delete(tool) : off.add(tool);
+    st.servers[server] = { ...(st.servers[server] ?? {}), off: [...off] };
+    this.#save(st);
+    return { ok: true };
+  }
+
+  // Download a gallery server once. Runs in the background; installStatus() reports progress.
+  install(id) {
+    const preset = this.#preset(id);
+    if (!preset) throw httpError(404, "Orbit does not know that tool.");
+    const job = this.installs.get(id);
+    if (job?.state === "running") return job.promise;
+    const promise = this.installer(preset).then(() => { this.installs.set(id, { state: "done" }); this.#changed(); },
+      (error) => { this.installs.set(id, { state: "failed", error: error.message }); throw error; });
+    this.installs.set(id, { state: "running", promise });
+    return promise;
+  }
+  installStatus() { return Object.fromEntries([...this.installs].map(([id, j]) => [id, { state: j.state, error: j.error ?? null }])); }
+
+  // ---------- skills ----------
+
+  // Orbit's own skills are on for Code; one whose SKILL.md says `modes: chat code` (instructions only, no scripts
+  // Chat cannot run) is on for Chat as well. The person's own skills are on everywhere.
+  #skillDefaultModes(builtin, declared = "") {
+    if (!builtin) return allOn();
+    const says = String(declared ?? "").toLowerCase();
+    return { chat: /\bchat\b/.test(says), code: true, agents: /\bagents\b/.test(says) };
+  }
+  skillModes(name, builtin, declared) { return cleanModes(this.state().skills[name]?.modes, this.#skillDefaultModes(builtin, declared)); }
+
+  listSkills() {
+    const out = [], seen = new Set();
+    for (const [dir, builtin] of [[this.userSkillsDir, false], [this.builtinSkillsDir, true]]) {
+      for (const s of skillsIn(dir)) {
+        if (seen.has(s.name)) continue; seen.add(s.name);
+        out.push({ name: s.name, description: s.description, folder: join(dir, s.folder), builtin, modes: this.skillModes(s.name, builtin, s.modes) });
+      }
+    }
+    return out;
+  }
+  skillsFor(mode) { return this.listSkills().filter((s) => s.modes[mode]); }
+
+  setSkillModes(name, modes) {
+    const skill = this.listSkills().find((s) => s.name === name);
+    if (!skill) throw httpError(404, `No skill called ${name}.`);
+    const st = this.state();
+    st.skills[name] = { modes: cleanModes({ ...skill.modes, ...modes }, skill.modes) };
+    this.#save(st);
+    return { ok: true, modes: st.skills[name].modes };
+  }
+
+  // A new skill from a name, a one-line "when to use it" and the instructions.
+  createSkill({ name, description, instructions }) {
+    name = String(name ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    description = String(description ?? "").replace(/\s+/g, " ").trim();
+    instructions = String(instructions ?? "").trim();
+    if (!SKILL_NAME.test(name)) throw httpError(400, "Give the skill a short name.");
+    if (!description) throw httpError(400, "Say in one line when Orbit should use this skill.");
+    if (!instructions) throw httpError(400, "Write what Orbit should do.");
+    if (this.listSkills().some((s) => s.name === name)) throw httpError(409, `There is already a skill called ${name}.`);
+    const dir = join(this.userSkillsDir, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${instructions}\n`);
+    this.#changed();
+    return { ok: true, name };
+  }
+
+  // Copy a skill folder (one with a SKILL.md) into the user's skills. Also accepts a folder holding several skills.
+  importSkillFolder(path) {
+    const src = resolve(String(path ?? ""));
+    if (!existsSync(src) || !lstatSync(src).isDirectory()) throw httpError(400, "Pick a folder.");
+    const found = existsSync(join(src, "SKILL.md")) ? [src]
+      : readdirSync(src, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(src, d.name, "SKILL.md"))).map((d) => join(src, d.name));
+    if (!found.length) throw httpError(400, "That folder has no SKILL.md, so it is not a skill.");
+    const added = [];
+    for (const dir of found) {
+      const meta = readSkill(join(dir, "SKILL.md"));
+      if (!meta || !SKILL_NAME.test(meta.name)) throw httpError(400, `${basename(dir)}: its SKILL.md needs a name (lowercase letters, numbers and dashes) and a description.`);
+      if (this.listSkills().some((s) => s.name === meta.name && !s.folder.startsWith(this.userSkillsDir))) throw httpError(409, `Orbit already has a skill called ${meta.name}.`);
+      const dest = join(this.userSkillsDir, meta.name);
+      rmSync(dest, { recursive: true, force: true });
+      cpSync(dir, dest, { recursive: true, dereference: true, filter: (p) => !/[\\/](\.git|node_modules|\.venv|__pycache__)$/.test(p) });
+      added.push(meta.name);
+    }
+    this.#changed();
+    return { ok: true, added };
+  }
+
+  // A .zip or .skill file (a zip archive of one skill folder) sent from the browser.
+  importSkillArchive(buffer) {
+    const files = unzip(buffer);
+    const skillMd = [...files.keys()].filter((n) => /(^|\/)SKILL\.md$/.test(n)).sort((a, b) => a.length - b.length)[0];
+    if (!skillMd) throw httpError(400, "That file has no SKILL.md inside, so it is not a skill.");
+    const root = skillMd.slice(0, -"SKILL.md".length);
+    const staging = join(this.dataDir, "skill-import", String(Date.now()));
+    try {
+      for (const [name, data] of files) {
+        if (!name.startsWith(root) || name.endsWith("/")) continue;
+        const rel = name.slice(root.length);
+        const dest = resolve(staging, rel);
+        if (!dest.startsWith(staging + (process.platform === "win32" ? "\\" : "/"))) throw httpError(400, "That file tries to write outside its folder.");
+        mkdirSync(resolve(dest, ".."), { recursive: true });
+        writeFileSync(dest, data);
+      }
+      return this.importSkillFolder(staging);
+    } finally { rmSync(staging, { recursive: true, force: true }); }
+  }
+
+  deleteSkill(name) {
+    const skill = this.listSkills().find((s) => s.name === name);
+    if (!skill) throw httpError(404, `No skill called ${name}.`);
+    if (skill.builtin) throw httpError(409, "Orbit's own skills can be switched off but not deleted.");
+    rmSync(skill.folder, { recursive: true, force: true });
+    const st = this.state(); delete st.skills[name]; this.#save(st);
+    return { ok: true };
+  }
+
+  readSkillText(name) {
+    const skill = this.skillsFor("chat").find((s) => s.name === name) ?? this.listSkills().find((s) => s.name === name);
+    if (!skill) return null;
+    try { return { folder: skill.folder, text: readFileSync(join(skill.folder, "SKILL.md"), "utf8") }; } catch { return null; }
+  }
+
+  // DATA_DIR/skills-on/<mode>/<name> -> the skill's folder, for the modes that read skills from one folder
+  // (Code's skills index, Hermes's external_dirs). Rebuilt on every change.
+  skillFolder(mode) { return join(this.dataDir, "skills-on", mode); }
+  syncSkillFolders() {
+    for (const mode of ["code", "agents"]) {
+      const dir = this.skillFolder(mode);
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+        for (const s of this.skillsFor(mode)) {
+          try { symlinkSync(s.folder, join(dir, basename(s.folder)), process.platform === "win32" ? "junction" : "dir"); }
+          catch { cpSync(s.folder, join(dir, basename(s.folder)), { recursive: true }); }
+        }
+      } catch { /* the next change tries again */ }
+    }
+    this.syncHermes();
+  }
+
+  // ---------- builtins ----------
+
+  builtinOn(id) { return this.state().builtins[id] !== false; }
+  setBuiltin(id, on) {
+    if (!BUILTIN_TOOLS.some((t) => t.id === id)) throw httpError(404, "No such tool.");
+    const st = this.state(); st.builtins[id] = Boolean(on); this.#save(st);
+    return { ok: true };
+  }
+
+  // ---------- Agents (Hermes) ----------
+
+  // Write the servers and skills switched on for Agents into Hermes's config.yaml. Hermes has PyYAML; Orbit does not,
+  // so its own Python edits the file. Only entries Orbit wrote before (orbit_managed) are replaced, so servers the
+  // person added inside Hermes stay.
+  syncHermes() {
+    const runtime = this.hermes?.();
+    if (!runtime?.available) return { ok: false, reason: "Agents are not installed" };
+    const config = this.hub.config();
+    const servers = {};
+    for (const [name, entry] of Object.entries(config)) {
+      if (!this.serverModes(name, entry).agents || entry.disabled) continue;
+      // Signed-in servers' tokens live in the keychain and expire within hours; never copied into Hermes's file.
+      if (entry.oauth) continue;
+      const { orbitPreset, orbitDefault, orbitRegistry, ...rest } = entry;
+      const off = this.state().servers[name]?.off ?? [];
+      servers[name] = { ...rest, ...(off.length ? { tools: { exclude: off } } : {}) };
+    }
+    const payload = JSON.stringify({ servers, skillsDir: this.skillFolder("agents"), home: runtime.home });
+    const script = `
+import json, os, sys, yaml
+p = json.loads(sys.stdin.read())
+path = os.path.join(p["home"], "config.yaml")
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f: cfg = yaml.safe_load(f) or {}
+managed = set(cfg.get("orbit_managed_mcp") or [])
+mcp = {k: v for k, v in (cfg.get("mcp_servers") or {}).items() if k not in managed}
+mcp.update(p["servers"])
+if mcp: cfg["mcp_servers"] = mcp
+else: cfg.pop("mcp_servers", None)
+cfg["orbit_managed_mcp"] = sorted(p["servers"].keys())
+skills = cfg.get("skills") or {}
+dirs = [d for d in (skills.get("external_dirs") or []) if d != p["skillsDir"]]
+dirs.append(p["skillsDir"])
+skills["external_dirs"] = dirs
+cfg["skills"] = skills
+tmp = path + ".orbit.tmp"
+with open(tmp, "w") as f: yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+os.replace(tmp, path)
+`;
+    const r = spawnSync(runtime.command, ["-c", script], { input: payload, env: runtime.env, encoding: "utf8", timeout: 20000 });
+    return r.status === 0 ? { ok: true } : { ok: false, reason: (r.stderr || r.error?.message || "").trim().split("\n").pop() };
+  }
+
+  // Everything the Skills and tools page shows.
+  overview() {
+    return { modes: MODES.map((id) => ({ id, name: MODE_NAMES[id] })), servers: this.listServers(), gallery: this.gallery(), installs: this.installStatus(),
+      skills: this.listSkills().map(({ folder, ...s }) => ({ ...s, folder })), builtins: BUILTIN_TOOLS.map((t) => ({ ...t, on: this.builtinOn(t.id) })),
+      agentsReady: Boolean(this.hermes?.()?.available) };
+  }
+}
+
+// Minimal zip reader (stored and deflated entries), enough for a skill archive.
+export function unzip(buf) {
+  const out = new Map();
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw httpError(400, "That file is not a zip archive.");
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  let total = 0;
+  for (let n = 0; n < count; n += 1) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(p + 10), size = buf.readUInt32LE(p + 20), full = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28), extraLen = buf.readUInt16LE(p + 30), commentLen = buf.readUInt16LE(p + 32), local = buf.readUInt32LE(p + 42);
+    const name = buf.toString("utf8", p + 46, p + 46 + nameLen).replace(/\\/g, "/");
+    p += 46 + nameLen + extraLen + commentLen;
+    if (name.startsWith("__MACOSX/") || name.split("/").includes("..")) continue;
+    total += full;
+    if (total > 50 * 1024 * 1024) throw httpError(400, "That skill is too big (over 50 MB unpacked).");
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    out.set(name, method === 0 ? Buffer.from(data) : inflateRawSync(data));
+  }
+  return out;
+}

@@ -1,0 +1,673 @@
+// Model providers a person connects to Orbit: sign in, paste a key, run models on this computer, or (last) point
+// Orbit at an endpoint they run themselves.
+//
+// Every cloud provider becomes one entry in the Code agent's models.json (an OpenAI-compatible endpoint), so Chat,
+// Code and the model pickers all see it the same way. Orbit's own notes about each one (what kind it is, how it was
+// connected) live next to it in providers.json; models.json stays in the format the Code agent reads.
+//
+// Sign-in is offered only where the provider officially lets other apps use it: OpenRouter's OAuth PKCE, which hands
+// back a key owned by the person, and OpenAI's "Sign in with ChatGPT" for open-source and local apps (chatgpt.mjs).
+// Claude subscription logins are not offered: Anthropic does not allow third-party apps to use them.
+//
+// Keys: on macOS a key goes into the login Keychain and models.json holds only the command that reads it back
+// ("!security find-generic-password ..."), the same form the Code agent already understands. Elsewhere the key is
+// written into models.json, which is kept readable by this user only.
+import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname, join, win32 } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { totalmem } from "node:os";
+import { FLAVOR_RANK, LLAMA_PIN, accelFor, buildNumber, freeBytes, listDevices, nvidiaInfo, ownBuilds } from "./llama-engine.mjs";
+
+// Every provider a person can connect with a key (or, for OpenRouter, by signing in). `group` decides where it shows:
+// "popular" gets a tile, "more" is in the searchable list, "local" is found on this computer. All of them speak the
+// OpenAI chat API at baseUrl, so adding one is only a matter of listing it here.
+export const PRESETS = {
+  anthropic: { slug: "my-anthropic", label: "Anthropic (Claude)", short: "Anthropic", group: "popular", baseUrl: "https://api.anthropic.com/v1", keyUrl: "https://console.anthropic.com/settings/keys", keyHint: "sk-ant-" },
+  openai: { slug: "my-openai", label: "OpenAI (GPT)", short: "OpenAI", group: "popular", baseUrl: "https://api.openai.com/v1", keyUrl: "https://platform.openai.com/api-keys", keyHint: "sk-" },
+  google: { slug: "my-gemini", label: "Google (Gemini)", short: "Gemini", group: "popular", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", keyUrl: "https://aistudio.google.com/apikey", keyHint: "AIza" },
+  openrouter: { slug: "my-openrouter", label: "OpenRouter", short: "OpenRouter", group: "popular", baseUrl: "https://openrouter.ai/api/v1", keyUrl: "https://openrouter.ai/settings/keys", keyHint: "sk-or-", signIn: true },
+  groq: { slug: "my-groq", label: "Groq", note: "Very fast open models", group: "more", baseUrl: "https://api.groq.com/openai/v1", keyUrl: "https://console.groq.com/keys", keyHint: "gsk_" },
+  mistral: { slug: "my-mistral", label: "Mistral", note: "Mistral and Codestral", group: "more", baseUrl: "https://api.mistral.ai/v1", keyUrl: "https://console.mistral.ai/api-keys" },
+  xai: { slug: "my-xai", label: "xAI (Grok)", short: "xAI", note: "Grok", group: "more", baseUrl: "https://api.x.ai/v1", keyUrl: "https://console.x.ai", keyHint: "xai-" },
+  deepseek: { slug: "my-deepseek", label: "DeepSeek", note: "Low-cost chat and reasoning", group: "more", baseUrl: "https://api.deepseek.com/v1", keyUrl: "https://platform.deepseek.com/api_keys", keyHint: "sk-" },
+  huggingface: { slug: "my-huggingface", label: "Hugging Face", note: "Thousands of open models", group: "more", baseUrl: "https://router.huggingface.co/v1", keyUrl: "https://huggingface.co/settings/tokens", keyHint: "hf_", check: "https://huggingface.co/api/whoami-v2" },
+  together: { slug: "my-together", label: "Together AI", short: "Together", note: "Open models", group: "more", baseUrl: "https://api.together.xyz/v1", keyUrl: "https://api.together.ai/settings/api-keys" },
+  fireworks: { slug: "my-fireworks", label: "Fireworks AI", short: "Fireworks", note: "Open models", group: "more", baseUrl: "https://api.fireworks.ai/inference/v1", keyUrl: "https://fireworks.ai/account/api-keys", keyHint: "fw_" },
+  cerebras: { slug: "my-cerebras", label: "Cerebras", note: "Very fast open models", group: "more", baseUrl: "https://api.cerebras.ai/v1", keyUrl: "https://cloud.cerebras.ai", keyHint: "csk-" },
+  moonshot: { slug: "my-moonshot", label: "Moonshot (Kimi)", short: "Kimi", note: "Kimi models", group: "more", baseUrl: "https://api.moonshot.ai/v1", keyUrl: "https://platform.moonshot.ai/console/api-keys", keyHint: "sk-", logo: "moonshot" },
+  qwen: { slug: "my-qwen", label: "Alibaba Cloud (Qwen)", short: "Qwen", note: "Qwen models", group: "more", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", keyUrl: "https://modelstudio.console.alibabacloud.com/", keyHint: "sk-" },
+  zai: { slug: "my-zai", label: "Z.ai (GLM)", short: "Z.ai", note: "GLM models", group: "more", baseUrl: "https://api.z.ai/api/paas/v4", keyUrl: "https://z.ai/manage-apikey/apikey-list" },
+  minimax: { slug: "my-minimax", label: "MiniMax", note: "MiniMax models", group: "more", baseUrl: "https://api.minimax.io/v1", keyUrl: "https://www.minimax.io/platform/user-center/basic-information/interface-key" },
+  cohere: { slug: "my-cohere", label: "Cohere", note: "Command models", group: "more", baseUrl: "https://api.cohere.ai/compatibility/v1", keyUrl: "https://dashboard.cohere.com/api-keys" },
+  vercel: { slug: "my-vercel", label: "Vercel AI Gateway", short: "Vercel", note: "One key for many providers", group: "more", baseUrl: "https://ai-gateway.vercel.sh/v1", keyUrl: "https://vercel.com/docs/ai-gateway" },
+  ollama: { slug: "my-ollama", label: "Ollama", group: "local", baseUrl: "http://127.0.0.1:11434/v1", local: true },
+};
+
+// Models Orbit can set up on this computer, smallest first. The one picked for a person is the biggest their memory
+// fits (minGB, in GiB of total memory). Each comes with its image reader (mmproj) so it can see pictures too.
+const HF = "https://huggingface.co";
+export const LOCAL_MODELS = [
+  { id: "small", name: "Qwen3.5 4B", note: "Quick and light. Fine for 8 GB of memory.", minGB: 0,
+    files: [{ repo: "unsloth/Qwen3.5-4B-GGUF", file: "Qwen3.5-4B-Q4_K_M.gguf", bytes: 2740937888 }, { repo: "unsloth/Qwen3.5-4B-GGUF", file: "mmproj-F16.gguf", bytes: 672423616 }] },
+  { id: "medium", name: "Qwen3.5 9B", note: "Smarter and still quick. Best with 16 GB or more.", minGB: 15,
+    files: [{ repo: "unsloth/Qwen3.5-9B-GGUF", file: "Qwen3.5-9B-Q4_K_M.gguf", bytes: 5680522464 }, { repo: "unsloth/Qwen3.5-9B-GGUF", file: "mmproj-F16.gguf", bytes: 918166080 }] },
+  { id: "large", name: "Gemma 4 26B", note: "The smartest of the three. Needs 32 GB or more.", minGB: 30,
+    files: [{ repo: "unsloth/gemma-4-26B-A4B-it-GGUF", file: "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", bytes: 16947541728 }, { repo: "unsloth/gemma-4-26B-A4B-it-GGUF", file: "mmproj-F16.gguf", bytes: 1193058784 }] },
+];
+export const pickLocalModel = (memGB) => [...LOCAL_MODELS].reverse().find((m) => memGB >= m.minGB) ?? LOCAL_MODELS[0];
+// The engine: llama.cpp's own builds from GitHub, the one that fits this computer.
+const LLAMA_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
+export function llamaAsset(platform = process.platform, arch = process.arch) {
+  if (platform === "darwin") return arch === "arm64" ? /-bin-macos-arm64\.tar\.gz$/ : /-bin-macos-x64\.tar\.gz$/;
+  if (platform === "win32") return arch === "arm64" ? /-bin-win-cpu-arm64\.zip$/ : /-bin-win-vulkan-x64\.zip$/;
+  if (platform === "linux") return arch === "arm64" ? /-bin-ubuntu-arm64\.tar\.gz$/ : /-bin-ubuntu-x64\.tar\.gz$/;
+  return null;
+}
+
+const OPENROUTER_AUTH = "https://openrouter.ai/auth";
+const OPENROUTER_EXCHANGE = "https://openrouter.ai/api/v1/auth/keys";
+// OpenRouter has hundreds of models. These are the ones a new person is most likely to want; each pattern keeps
+// the newest model that matches it.
+const OPENROUTER_PICKS = [/^anthropic\/claude-opus/, /^anthropic\/claude-sonnet/, /^anthropic\/claude-haiku/, /^openai\/gpt-\d+(\.\d+)?$/, /^openai\/gpt-\d+(\.\d+)?-mini$/,
+  /^google\/gemini-[\d.]+-pro/, /^google\/gemini-[\d.]+-flash(?!-lite)/, /^deepseek\/deepseek-(chat|v)/, /^moonshotai\/kimi-k/, /^qwen\/qwen3/, /^x-ai\/grok-\d/, /^mistralai\/mistral-(large|medium)/];
+
+const MAX_MODELS = { preset: 16, custom: 60 };
+// Model ids that are not for chat: speech, embeddings, images, moderation and the like.
+const NOT_CHAT = /(embed|whisper|tts|speech|transcri|audio|realtime|guard|moderat|rerank|image|dall-e|flux|stable-diffusion|sdxl|ocr|vision-only|playai|bge-|e5-|clip)/i;
+const chatModel = (m) => !NOT_CHAT.test(m.id) && (!m.type || /chat|language|llm|text/i.test(m.type)) && m.object !== "embedding";
+
+export class Providers {
+  constructor({ modelsPath, metaPath, modelsDir, llamaDir = null, hasEngine = () => true, memGB = totalmem() / 2 ** 30, fetchImpl = fetch, platform = process.platform, arch = process.arch, llamaPin = LLAMA_PIN, gpuInfo = nvidiaInfo, checkDevices = listDevices, keychain, freeSpace = freeBytes, onChange = () => {}, stallMs = 60_000, retryMs = 1000 }) {
+    this.stallMs = stallMs; this.retryMs = retryMs; // downloads: how long silence may last, and the first wait before going on
+    this.arch = arch; this.llamaPin = llamaPin; this.gpuInfo = gpuInfo; this.checkDevices = checkDevices;
+    this.llamaDir = llamaDir;
+    this.hasEngine = hasEngine;
+    this.memGB = memGB;
+    this.modelsPath = modelsPath;
+    this.metaPath = metaPath;
+    this.modelsDir = modelsDir;
+    this.freeSpace = freeSpace;
+    this.fetch = fetchImpl;
+    this.platform = platform;
+    this.keychain = keychain !== undefined ? keychain : platform === "darwin" ? macKeychain : null; // null: no Keychain
+    this.onChange = onChange;
+    this.download = null;
+    this.pending = new Map(); // OpenRouter sign-ins in progress: state -> { verifier, at }
+  }
+
+  // ---------- files ----------
+  #models() { try { return JSON.parse(readFileSync(this.modelsPath, "utf8")); } catch { return { providers: {} }; } }
+  #saveModels(data) {
+    mkdirSync(dirname(this.modelsPath), { recursive: true });
+    const tmp = `${this.modelsPath}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, this.modelsPath);
+    try { chmodSync(this.modelsPath, 0o600); } catch { /* not supported here */ }
+  }
+  meta() { try { return JSON.parse(readFileSync(this.metaPath, "utf8")); } catch { return { providers: {} }; } }
+  #saveMeta(meta) { mkdirSync(dirname(this.metaPath), { recursive: true }); writeFileSync(this.metaPath, `${JSON.stringify(meta, null, 2)}\n`); }
+
+  // Endpoints added before this module existed (for example a local proxy wired up by hand) are treated as plain
+  // custom endpoints: same label, same disclaimer, nothing specific to any tool.
+  adopt() {
+    const data = this.#models();
+    const meta = this.meta();
+    meta.providers ??= {};
+    let changed = false;
+    for (const [slug, p] of Object.entries(data.providers ?? {})) {
+      if (slug === "lmstudio" || meta.providers[slug] || !p?.baseUrl) continue;
+      meta.providers[slug] = { kind: "custom", label: genericLabel(p.baseUrl), via: "existing", at: Date.now() };
+      p.name = meta.providers[slug].label;
+      changed = true;
+    }
+    if (changed) { this.#saveModels(data); this.#saveMeta(meta); }
+    return changed;
+  }
+
+  // ---------- reading ----------
+  list() {
+    const data = this.#models();
+    const meta = this.meta().providers ?? {};
+    return Object.entries(data.providers ?? {}).filter(([slug, p]) => slug !== "lmstudio" && p?.baseUrl).map(([slug, p]) => {
+      const m = meta[slug] ?? { kind: "custom" };
+      return { slug, kind: m.kind, label: m.label || p.name || slug, via: m.via ?? "key", models: (p.models ?? []).length,
+        modelIds: (p.models ?? []).map((x) => x.id), baseUrl: m.kind === "custom" ? p.baseUrl : null, at: m.at ?? null };
+    });
+  }
+
+  status({ local = {} } = {}) {
+    const meta = this.meta();
+    return { providers: this.list(), presets: Object.entries(PRESETS).map(([id, p]) => ({ id, label: p.label, short: p.short ?? p.label, note: p.note ?? "", group: p.group, keyUrl: p.keyUrl ?? null, keyHint: p.keyHint ?? "", signIn: Boolean(p.signIn) })),
+      local: { ...local, memGB: Math.round(this.memGB), recommended: pickLocalModel(this.memGB).id, engineReady: Boolean(this.hasEngine()),
+        choices: LOCAL_MODELS.map((m) => ({ id: m.id, name: m.name, note: m.note, bytes: m.files.reduce((n, f) => n + f.bytes, 0), installed: this.#installed(m), fits: this.memGB >= m.minGB, modelId: this.localId(m) })),
+        download: this.downloadStatus() },
+      onboarded: Boolean(meta.onboarded) };
+  }
+
+  markOnboarded(value = true) { const meta = this.meta(); meta.onboarded = value ? Date.now() : null; this.#saveMeta(meta); return { ok: true }; }
+
+  // ---------- connecting ----------
+  // Checks the key, finds the models, then saves. Nothing is saved when the key does not work.
+  async add({ kind, key = "", baseUrl = "", label = "", via = "key" }) {
+    const preset = PRESETS[kind];
+    if (!preset && kind !== "custom") throw httpError(400, "Pick a provider first.");
+    key = String(key ?? "").trim();
+    if (preset && !preset.local && !key) throw httpError(400, "Paste your key first.");
+    let base = preset ? preset.baseUrl : normalizeBase(baseUrl);
+    if (!base) throw httpError(400, "Type the address of your endpoint, like http://localhost:8080/v1");
+    let found;
+    if (kind === "custom") ({ base, models: found } = await this.detect({ baseUrl: base, key }));
+    else found = await this.#presetModels(kind, base, key);
+    if (!found.length) throw httpError(422, "That worked, but there are no models to use there.");
+    const slug = preset ? this.#presetSlug(kind, preset, key, via) : uniqueSlug(`custom-${slugify(label || new URL(base).hostname)}`, this.#models().providers ?? {});
+    const nth = preset && slug !== preset.slug ? Number(slug.slice(preset.slug.length + 1)) : 0;
+    const name = preset ? (String(label).trim().slice(0, 40) || (nth ? `${preset.label} ${nth}` : preset.label)) : (String(label).trim().slice(0, 40) || genericLabel(base));
+    const apiKey = key ? this.#storeKey(slug, key) : "none";
+    const data = this.#models();
+    data.providers ??= {};
+    const before = data.providers[slug];
+    data.providers[slug] = { ...(before ?? {}), name, baseUrl: base, api: "openai-completions", apiKey,
+      models: found.slice(0, MAX_MODELS[preset ? "preset" : "custom"]).map((m) => ({ ...(before?.models ?? []).find((x) => x.id === m.id), ...m })) };
+    this.#saveModels(data);
+    const meta = this.meta();
+    meta.providers ??= {};
+    meta.providers[slug] = { kind, label: name, via, at: Date.now() };
+    this.#saveMeta(meta);
+    this.onChange(slug);
+    return { ok: true, provider: this.list().find((p) => p.slug === slug) };
+  }
+
+  // A person can connect several accounts or keys of one provider. The same key again updates the account it
+  // belongs to; a different key becomes a new account (my-anthropic, my-anthropic-2, ...). A Hugging Face sign-in
+  // keeps its one slot, because refreshing its token is tied to it.
+  #presetSlug(kind, preset, key, via) {
+    const taken = this.#models().providers ?? {};
+    if (!taken[preset.slug] || (kind === "huggingface" && via === "signin")) return preset.slug;
+    const kinds = this.meta().providers ?? {};
+    const mine = Object.keys(taken).filter((s) => (s === preset.slug || s.startsWith(`${preset.slug}-`)) && (kinds[s]?.kind ?? kind) === kind);
+    const same = mine.find((s) => this.#keyOf(s, taken[s]) === key);
+    return same ?? uniqueSlug(preset.slug, taken);
+  }
+  #keyOf(slug, p) { const k = p?.apiKey; return typeof k === "string" && k.startsWith("!security") ? this.getSecret(slug) : k; }
+
+  remove(slug) {
+    const data = this.#models();
+    if (!data.providers?.[slug] || slug === "lmstudio") throw httpError(404, "That account is not connected.");
+    delete data.providers[slug];
+    this.#saveModels(data);
+    const meta = this.meta();
+    delete meta.providers?.[slug];
+    this.#saveMeta(meta);
+    try { this.keychain?.remove(keyService(slug)); } catch { /* nothing stored there */ }
+    this.onChange(slug);
+    return { ok: true };
+  }
+
+  // A custom endpoint: try the address as typed, then with /v1, and list whatever models it offers.
+  async detect({ baseUrl, key = "" }) {
+    const base = normalizeBase(baseUrl);
+    if (!base) throw httpError(400, "Type the address of your endpoint, like http://localhost:8080/v1");
+    const tries = /\/v\d[\w.]*$/.test(base) ? [base] : [base, `${base}/v1`];
+    let last = null;
+    for (const candidate of tries) {
+      try {
+        const res = await this.fetch(`${candidate}/models`, { headers: authHeaders(key), signal: AbortSignal.timeout(8000) });
+        if (res.status === 401 || res.status === 403) throw httpError(401, "The endpoint answered, but it did not accept that key.");
+        if (!res.ok) { last = `It answered with error ${res.status}.`; continue; }
+        const list = ((await res.json())?.data ?? []).map((m) => String(m?.id ?? "")).filter(Boolean);
+        return { base: candidate, models: list.map((id) => ({ id })) };
+      } catch (error) {
+        if (error.status) throw error;
+        last = /timeout|abort/i.test(String(error?.name) + error?.message) ? "It did not answer in time." : "Nothing answered at that address. Is it running?";
+      }
+    }
+    throw httpError(422, last ?? "Could not reach that address.");
+  }
+
+  async #presetModels(kind, base, key) {
+    const get = async (url, headers) => {
+      let res;
+      try { res = await this.fetch(url, { headers, signal: AbortSignal.timeout(10000) }); }
+      catch { throw httpError(502, `Could not reach ${PRESETS[kind].label}. Check your internet connection.`); }
+      if (res.status === 401 || res.status === 403 || (res.status === 400 && /key|auth|token/i.test(await res.clone().text().catch(() => "")))) throw httpError(401, "That key did not work. Copy it again and paste the whole thing.");
+      if (!res.ok) throw httpError(502, `${PRESETS[kind].label} answered with error ${res.status}. Try again in a minute.`);
+      return res.json();
+    };
+    if (kind === "openrouter") {
+      await get(`${base}/key`, { authorization: `Bearer ${key}` }); // checks the key itself; the model list is public
+      return pickOpenRouter((await get(`${base}/models`, {})).data ?? []);
+    }
+    if (kind === "anthropic") {
+      const list = (await get(`${base}/models?limit=100`, { "x-api-key": key, "anthropic-version": "2023-06-01" })).data ?? [];
+      return newestFirst(list.filter((m) => /^claude-/.test(m.id))).map((m) => withSizes(m));
+    }
+    if (kind === "openai") {
+      const list = (await get(`${base}/models`, { authorization: `Bearer ${key}` })).data ?? [];
+      return newestFirst(list.filter((m) => /^(gpt-\d|o\d)/.test(m.id) && !/(audio|realtime|tts|transcribe|image|search|embedding|instruct|codex|\d{4}-\d{2}-\d{2})/.test(m.id))).map((m) => ({ id: m.id }));
+    }
+    if (kind === "google") {
+      const list = (await get(`${base}/models`, { authorization: `Bearer ${key}` })).data ?? [];
+      return list.map((m) => ({ ...m, id: String(m.id).replace(/^models\//, "") }))
+        .filter((m) => /^gemini-/.test(m.id) && !/(embedding|tts|image|live|audio|aqa|exp|preview-\d)/.test(m.id))
+        .sort((a, b) => b.id.localeCompare(a.id, undefined, { numeric: true })).map((m) => ({ id: m.id }));
+    }
+    // Everyone else lists models the OpenAI way. Some return a bare array, some { data }, some { models }.
+    const preset = PRESETS[kind];
+    const headers = preset.local ? {} : { authorization: `Bearer ${key}` };
+    if (preset.check) await get(preset.check, headers);
+    const raw = await get(`${base}/models`, headers);
+    const list = (Array.isArray(raw) ? raw : raw?.data ?? raw?.models ?? []).map((m) => ({ ...m, id: String(m?.id ?? m?.name ?? "").replace(/^models\//, "") })).filter((m) => m.id);
+    if (kind === "vercel") { const picked = pickOpenRouter(list.map((m) => ({ ...m, id: m.id.replace(/^xai\//, "x-ai/") }))).map((m) => ({ ...m, id: m.id.replace(/^x-ai\//, "xai/") })); if (picked.length) return picked; }
+    return newestFirst(list.filter((m) => chatModel(m))).map((m) => ({ id: m.id, ...(Number(m.context_length ?? m.context_window) > 0 ? { contextWindow: Number(m.context_length ?? m.context_window) } : {}) }));
+    return [];
+  }
+
+  // The key of a connected provider, read back from where it was stored (the Keychain command or the file), or null.
+  apiKey(slug) {
+    const raw = this.#models().providers?.[slug]?.apiKey;
+    if (!raw) return null;
+    if (!String(raw).startsWith("!")) return String(raw);
+    try { return execFileSync("/bin/sh", ["-c", String(raw).slice(1)], { encoding: "utf8", timeout: 10000 }).trim() || null; } catch { return null; }
+  }
+
+  // Secrets other parts of Orbit keep (ChatGPT's sign-in tokens): the Keychain on a Mac, else a file only this user
+  // can read.
+  #secretsFile() { return join(dirname(this.metaPath), "secrets.json"); }
+  getSecret(slug) {
+    if (this.keychain?.get) { try { return this.keychain.get(keyService(slug)) || null; } catch { /* not stored there */ } }
+    try { return JSON.parse(readFileSync(this.#secretsFile(), "utf8"))[slug] ?? null; } catch { return null; }
+  }
+  setSecret(slug, value) {
+    if (this.keychain?.get) { try { this.keychain.set(keyService(slug), value); return; } catch { /* locked: use the file */ } }
+    let all = {};
+    try { all = JSON.parse(readFileSync(this.#secretsFile(), "utf8")); } catch { /* first one */ }
+    all[slug] = value;
+    mkdirSync(dirname(this.#secretsFile()), { recursive: true });
+    writeFileSync(this.#secretsFile(), JSON.stringify(all), { mode: 0o600 });
+  }
+  removeSecret(slug) {
+    try { this.keychain?.remove(keyService(slug)); } catch { /* not there */ }
+    try { const all = JSON.parse(readFileSync(this.#secretsFile(), "utf8")); delete all[slug]; writeFileSync(this.#secretsFile(), JSON.stringify(all), { mode: 0o600 }); } catch { /* no file */ }
+  }
+
+  #storeKey(slug, key) {
+    if (this.keychain) {
+      try { this.keychain.set(keyService(slug), key); return `!security find-generic-password -s '${keyService(slug)}' -w`; }
+      catch { /* Keychain locked or unavailable: fall back to the file, which only this user can read */ }
+    }
+    return key;
+  }
+
+  // ---------- model apps already running on this computer ----------
+  // Today that is Ollama. (LM Studio's downloaded models are read straight from its folder, so they need no step.)
+  async scanLocal() {
+    const connected = this.#models().providers ?? {};
+    const found = [];
+    for (const [id, p] of Object.entries(PRESETS).filter(([, p]) => p.local)) {
+      try {
+        const res = await this.fetch(`${p.baseUrl}/models`, { signal: AbortSignal.timeout(1500) });
+        if (!res.ok) continue;
+        const models = ((await res.json())?.data ?? []).filter((m) => m?.id && chatModel({ id: String(m.id) }));
+        found.push({ id, label: p.label, models: models.length, connected: Boolean(connected[p.slug]) });
+      } catch { /* not running */ }
+    }
+    return { found };
+  }
+
+  // ---------- ChatGPT (written by chatgpt.mjs after the person signs in) ----------
+  saveChatGPT({ slug, baseUrl, apiKey, models }) {
+    const data = this.#models();
+    data.providers ??= {};
+    data.providers[slug] = { name: "ChatGPT", baseUrl, api: "openai-completions", apiKey, models };
+    this.#saveModels(data);
+    const meta = this.meta();
+    meta.providers ??= {};
+    meta.providers[slug] = { kind: "chatgpt", label: "ChatGPT", via: "signin", at: Date.now() };
+    this.#saveMeta(meta);
+    this.onChange(slug);
+    return this.list().find((p) => p.slug === slug);
+  }
+  updateKey(slug, key) { const data = this.#models(); const p = data.providers?.[slug]; if (!p) return; p.apiKey = this.#storeKey(slug, key); this.#saveModels(data); this.onChange(slug); }
+  rebase(slug, baseUrl) { const data = this.#models(); const p = data.providers?.[slug]; if (p && p.baseUrl !== baseUrl) { p.baseUrl = baseUrl; this.#saveModels(data); } }
+  saveMetaPart(key, value) { const meta = this.meta(); if (value == null) delete meta[key]; else meta[key] = value; this.#saveMeta(meta); }
+
+  // ---------- OpenRouter sign-in (OAuth PKCE) ----------
+  // Orbit opens OpenRouter's page in the person's browser. After they approve, OpenRouter sends the browser to
+  // `callback` (Orbit's own /auth/openrouter/callback) with a one-time code; Orbit's server trades it, with the
+  // secret it kept, for a key on the person's own account. The app waits for that with openrouterPoll(): the browser
+  // tab is not the app, so nothing has to come back through it.
+  openrouterStart({ callback }) {
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const state = randomBytes(12).toString("base64url");
+    for (const [k, v] of this.pending) if (Date.now() - v.at > 30 * 60 * 1000) this.pending.delete(k);
+    this.pending.set(state, { verifier, at: Date.now(), result: null });
+    const back = new URL(callback);
+    back.searchParams.set("orbit_state", state);
+    const url = `${OPENROUTER_AUTH}?${new URLSearchParams({ callback_url: back.toString(), code_challenge: challenge, code_challenge_method: "S256" })}`;
+    return { url, state };
+  }
+
+  // The browser lands here. Returns { ok, error } for the page shown in that tab; a reload shows the same answer.
+  async openrouterCallback(query) {
+    const pending = this.pending.get(query.get("orbit_state") ?? "");
+    if (!pending) return { ok: false, error: "That sign-in expired. Go back to Orbit and try again." };
+    if (pending.result) return pending.result;
+    if (pending.working) return pending.working;
+    const code = query.get("code");
+    if (!code) return (pending.result = { ok: false, error: query.get("error") === "access_denied" ? "You cancelled the sign-in." : "OpenRouter did not finish the sign-in. Try again." });
+    pending.working = this.#openrouterExchange(code, pending.verifier)
+      .then((r) => ({ ok: true, provider: r.provider }), (error) => ({ ok: false, error: error.message }))
+      .then((result) => { pending.result = result; pending.working = null; return result; });
+    return pending.working;
+  }
+
+  openrouterPoll(state) {
+    const pending = this.pending.get(state);
+    if (!pending) return { done: true, ok: false, error: "That sign-in expired. Try again." };
+    if (!pending.result) return { done: false };
+    this.pending.delete(state);
+    return { done: true, ...pending.result };
+  }
+
+  async #openrouterExchange(code, verifier) {
+    let res;
+    try {
+      res = await this.fetch(OPENROUTER_EXCHANGE, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: "S256" }), signal: AbortSignal.timeout(15000) });
+    } catch { throw httpError(502, "Could not reach OpenRouter. Check your internet connection and try again."); }
+    if (!res.ok) throw httpError(502, "OpenRouter did not finish the sign-in. Try again.");
+    const { key } = await res.json();
+    if (!key) throw httpError(502, "OpenRouter did not send a key back. Try again.");
+    return this.add({ kind: "openrouter", key, via: "signin" });
+  }
+
+  // ---------- setting up a model on this computer ----------
+  // One button does everything: fetch the engine if this computer has none, then the model and its image reader.
+  // Progress covers all of it as one bar.
+  #filePath(f) { return join(this.modelsDir, ...f.repo.split("/"), f.file); }
+  #installed(m) { return m.files.every((f) => existsSync(this.#filePath(f))); }
+  localId(m) { return `${m.files[0].repo}/${m.files[0].file}`.toLowerCase(); } // how the local engine names it
+  downloadStatus() {
+    const d = this.download;
+    if (!d) return null;
+    return { state: d.state, got: d.got, total: d.total, phase: d.phase, model: d.model, modelId: d.modelId, error: d.error ?? null };
+  }
+  startDownload({ model } = {}) {
+    const m = LOCAL_MODELS.find((x) => x.id === model) ?? pickLocalModel(this.memGB);
+    return this.downloadFiles({ name: m.name, modelId: this.localId(m),
+      files: m.files.map((f) => ({ url: `${HF}/${f.repo}/resolve/main/${f.file}`, target: this.#filePath(f), bytes: f.bytes })) });
+  }
+
+  // Downloads model files (each { url, target, bytes, sha256? }) one after another, after making sure there is room,
+  // and sets up the engine first if this computer has none. Used by first-run setup and by the model library.
+  downloadFiles({ name, modelId, files: all, headers = null }) {
+    if (this.download?.state === "running") {
+      if (this.download.modelId === modelId) return this.downloadStatus();
+      throw httpError(409, `${this.download.model} is still downloading. Wait for it to finish, or cancel it first.`);
+    }
+    const files = all.filter((f) => !existsSync(f.target));
+    const needEngine = !this.hasEngine() && this.llamaDir;
+    const total = files.reduce((n, f) => n + f.bytes, 0) + (needEngine ? 30e6 : 0);
+    // Checked before a byte is fetched: a download that fills the disk fails near the end and leaves the computer
+    // short of space. Room for the files plus 2 GB for everything else.
+    const where = existsSync(this.modelsDir) ? this.modelsDir : dirname(this.modelsDir);
+    const free = this.freeSpace(where);
+    if (files.length && free < total + 2 * 2 ** 30) {
+      const gb = (n) => (n / 2 ** 30).toFixed(1);
+      this.download = { state: "failed", got: 0, total, phase: "model", model: name, modelId,
+        error: `Not enough free disk space for ${name}: it needs ${gb(total + 2 * 2 ** 30)} GB and ${gb(Math.max(0, free))} GB is free. Free up some space and try again.` };
+      return this.downloadStatus();
+    }
+    const job = this.download = { state: "running", got: 0, total,
+      phase: needEngine ? "engine" : "model", model: name, modelId, controller: new AbortController() };
+    job.ended = (async () => {
+      if (needEngine) { await this.#installEngine(job); job.phase = "model"; }
+      for (const f of files) await this.#fetchTo(f.url, f.target, job, f.bytes, f.sha256 ?? null, headers);
+      job.state = "done";
+      job.got = job.total;
+      this.onChange("local");
+      // The first setup fetched the build that runs anywhere; the graphics card's own build (CUDA) follows quietly.
+      if (needEngine) this.upgradeEngine().catch(() => {});
+    })().catch((error) => {
+      job.state = job.controller.signal.aborted ? "cancelled" : "failed";
+      job.error = job.state === "failed" ? (error?.message || "The download failed.") : null;
+    });
+    return this.downloadStatus();
+  }
+
+  // Downloads url to target through a .part file, counting into job.got. Leaves nothing behind when it fails. Models are
+  // many GB, so a connection that drops or goes silent is picked up where it stopped; only when nothing more arrives
+  // for several tries in a row does the download fail.
+  async #fetchTo(url, target, job, expected = 0, hash = null, headers = null) {
+    const part = `${target}.part`;
+    mkdirSync(dirname(target), { recursive: true });
+    const start = job.got;
+    let sha = hash ? createHash("sha256") : null, size = expected, have = 0, fails = 0, file = null, tag = null;
+    try {
+      file = await open(part, "w");
+      while (true) {
+        const stall = new AbortController();
+        const signal = AbortSignal.any([job.controller.signal, stall.signal]);
+        let quiet, before = have;
+        const alive = () => { clearTimeout(quiet); quiet = setTimeout(() => stall.abort(new Error("The connection went silent.")), this.stallMs); };
+        try {
+          alive();
+          const res = await this.fetch(url, { signal, headers: { ...headers, ...(have ? { range: `bytes=${have}-`, ...(tag ? { "if-range": tag } : {}) } : {}) } });
+          if (!res.ok || !res.body) throw Object.assign(new Error(`The download failed (error ${res.status}). Check your internet connection and try again.`), { final: res.status < 500 && res.status !== 429 && res.status !== 408 });
+          if (have && res.status !== 206) { // this server starts over instead of going on
+            if (sha) sha = createHash("sha256");
+            job.got = start; have = before = 0;
+            await file.truncate(0);
+          }
+          if (!have) {
+            tag = res.headers.get("etag")?.startsWith("W/") ? null : res.headers.get("etag") ?? null;
+            const says = Number(res.headers.get("content-length"));
+            if (says && says !== size) { if (size) job.total += says - size; size = says; }
+          }
+          for await (const chunk of res.body) {
+            alive();
+            for (let at = 0; at < chunk.length;) {
+              const { bytesWritten } = await file.write(chunk, at, chunk.length - at, have + at).catch((error) => { throw Object.assign(error, { final: true }); });
+              at += bytesWritten;
+            }
+            sha?.update(chunk);
+            have += chunk.length; job.got += chunk.length;
+          }
+          if (size && have < size) throw new Error("The download stopped early. Try again.");
+          break;
+        } catch (error) {
+          if (job.controller.signal.aborted) throw error;
+          if (error?.code === "ENOSPC") throw new Error("The disk is full. Free up some space and try again.");
+          fails = have > before ? 1 : fails + 1;
+          if (error?.final) throw error;
+          if (fails > 5) throw /^The download/.test(error?.message ?? "") ? error : new Error("The download stopped early. Check your internet connection and try again.");
+          await sleep(Math.min(15_000, this.retryMs * 2 ** (fails - 1)), null, { signal: job.controller.signal });
+        } finally { clearTimeout(quiet); }
+      }
+      await file.close(); file = null;
+      if (sha && sha.digest("hex") !== hash) throw new Error("The download was damaged on the way. Try again.");
+      renameSync(part, target);
+    } catch (error) {
+      job.got = start;
+      await file?.close().catch(() => {});
+      try { rmSync(part, { force: true }); } catch { /* already gone */ }
+      throw error;
+    }
+  }
+
+  // llama.cpp's newest build for this computer, checked against GitHub's checksum and unpacked into llamaDir/<build>.
+  // The pinned build (LLAMA_PIN) when this computer has one; otherwise GitHub's newest that fits.
+  async #installEngine(job) {
+    const pattern = llamaAsset(this.platform, this.arch);
+    if (!pattern) throw new Error("Orbit can't set up models on this kind of computer yet.");
+    const pin = this.llamaPin?.assets?.[`${this.platform}-${this.arch}`];
+    if (pin) return this.#installBuild(job, this.llamaPin.tag, [pin]);
+    let releases;
+    try { releases = await (await this.fetch(LLAMA_RELEASES, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(15000) })).json(); }
+    catch { throw new Error("Could not reach GitHub to get the model engine. Check your internet connection."); }
+    const release = (Array.isArray(releases) ? releases : []).find((r) => r.assets?.some((a) => pattern.test(a.name)));
+    const asset = release?.assets.find((a) => pattern.test(a.name));
+    if (!asset) throw new Error("Could not find the model engine for this computer. Try again later.");
+    return this.#installBuild(job, release.tag_name, [{ name: asset.name, size: asset.size, sha256: String(asset.digest ?? "").replace(/^sha256:/, "") || null, url: asset.browser_download_url }]);
+  }
+
+  // Downloads `files` of release `tag` (each checked against its SHA-256), unpacks them and puts the result in
+  // llamaDir/<dir>: the first file holds llama-server, the others are libraries it needs (CUDA's), copied beside it.
+  async #installBuild(job, tag, files, dir = tag) {
+    job.total += files.reduce((n, f) => n + f.size, 0) - 30e6;
+    const work = join(this.llamaDir, `.setup-${dir}`);
+    rmSync(work, { recursive: true, force: true });
+    const exe = this.platform === "win32" ? "llama-server.exe" : "llama-server";
+    let root = null;
+    try {
+      for (const [i, f] of files.entries()) {
+        const archive = join(work, f.name), into = join(work, String(i));
+        await this.#fetchTo(f.url ?? `https://github.com/ggml-org/llama.cpp/releases/download/${tag}/${f.name}`, archive, job, f.size, f.sha256 ?? null);
+        mkdirSync(into, { recursive: true });
+        execFileSync(TAR, ["-xf", archive, "-C", into], { stdio: "ignore", timeout: 600000 });
+        rmSync(archive, { force: true });
+        if (i === 0) {
+          root = (function find(d, depth) {
+            for (const e of readdirSync(d, { withFileTypes: true })) {
+              const p = join(d, e.name);
+              if (e.isFile() && e.name === exe) return d;
+              if (e.isDirectory() && depth < 4) { const r = find(p, depth + 1); if (r) return r; }
+            }
+            return null;
+          })(into, 0);
+          if (!root) throw new Error("The model engine download did not look right. Try again.");
+        } else {
+          (function copy(d, depth) {
+            for (const e of readdirSync(d, { withFileTypes: true })) {
+              const p = join(d, e.name);
+              if (e.isDirectory() && depth < 4) copy(p, depth + 1);
+              else if (e.isFile() || e.isSymbolicLink()) cpSync(p, join(root, e.name), { verbatimSymlinks: true, force: true });
+            }
+          })(into, 0);
+        }
+      }
+      const target = join(this.llamaDir, dir);
+      rmSync(target, { recursive: true, force: true });
+      renameSync(root, target);
+      if (this.platform !== "win32") chmodSync(join(target, exe), 0o755);
+      return target;
+    } finally { rmSync(work, { recursive: true, force: true }); }
+  }
+
+  // Orbit runs its own tested llama.cpp build, not whatever Homebrew or an older install has: when this computer has a
+  // pinned build and Orbit's own copies are older (or missing while a system one is used), fetch it in the background.
+  // Then the build for this computer's graphics card (CUDA on NVIDIA), if there is one and it really finds the card.
+  // Quiet: on failure the current binary keeps working and the next start tries again.
+  async upgradeEngine() {
+    const pin = this.llamaPin?.assets?.[`${this.platform}-${this.arch}`];
+    if (!pin || !this.llamaDir || this.upgrading || this.download?.state === "running") return null;
+    const want = buildNumber(this.llamaPin.tag);
+    const builds = ownBuilds(this.llamaDir, null, null);
+    // Current means the pinned build, of at least the pinned kind (a Linux CPU-only build is replaced by Vulkan).
+    const current = builds.some((b) => b.build >= want && FLAVOR_RANK[b.flavor] >= (FLAVOR_RANK[pin.flavor] ?? 0));
+    if (!builds.length && !this.hasEngine()) return null; // nothing installed: the first model download sets it up, with progress
+    this.upgrading = true;
+    try {
+      const done = [];
+      if (!current) { await this.#retry(() => this.#installBuild({ got: 0, total: 0, controller: new AbortController() }, this.llamaPin.tag, [pin])); done.push(this.llamaPin.tag); }
+      const accel = await this.#accelBuild();
+      if (accel) done.push(accel);
+      return done.length ? done.join(", ") : null;
+    } finally { this.upgrading = false; }
+  }
+
+  // The CUDA build, into llamaDir/<tag>-<variant>, when this computer has an NVIDIA card it supports. Kept only if it
+  // finds the card (a driver too old for it would make it run on the CPU); a failed check isn't retried for this build.
+  async #accelBuild() {
+    const spec = accelFor(this.llamaPin, this.platform, this.arch, await this.gpuInfo().catch(() => null));
+    if (!spec) return null;
+    const dir = `${this.llamaPin.tag}-${spec.variant}`;
+    const target = join(this.llamaDir, dir);
+    const failed = join(this.llamaDir, `.${dir}-no-device`);
+    if (existsSync(join(target, this.platform === "win32" ? "llama-server.exe" : "llama-server")) || existsSync(failed)) return null;
+    await this.#retry(() => this.#installBuild({ got: 0, total: 0, controller: new AbortController() }, this.llamaPin.tag, spec.files, dir));
+    const devices = await this.checkDevices(join(target, this.platform === "win32" ? "llama-server.exe" : "llama-server"));
+    if (!devices.some((d) => /^cuda$/i.test(d.backend))) {
+      rmSync(target, { recursive: true, force: true });
+      writeFileSync(failed, new Date().toISOString());
+      throw new Error(`the ${spec.variant} build of llama.cpp found no graphics card here; staying on the current build`);
+    }
+    return dir;
+  }
+
+  // A dropped connection is common on laptops: three tries, a little apart.
+  async #retry(fn) {
+    for (let attempt = 1; ; attempt += 1) {
+      try { return await fn(); }
+      catch (error) { if (attempt >= 3 || /damaged/.test(error.message)) throw error; await new Promise((r) => setTimeout(r, this.retryMs ?? 20000)); }
+    }
+  }
+
+  async cancelDownload() { const job = this.download; job?.controller?.abort(); await job?.ended; return { ok: true }; }
+}
+
+// ---------- helpers ----------
+// Windows' own tar (bsdtar, which unpacks the .zip builds), never another `tar` found first on the PATH: Git for
+// Windows puts GNU tar there, which can't read zip files, and the engine setup failed with "tar -xf ... .zip".
+export function tarFor(platform = process.platform, env = process.env) {
+  return platform === "win32" ? win32.join(env.SystemRoot || env.windir || "C:\\Windows", "System32", "tar.exe") : "tar";
+}
+const TAR = tarFor();
+const keyService = (slug) => `orbit-provider-${slug}`;
+
+export const macKeychain = {
+  set(service, key) {
+    try { execFileSync("security", ["delete-generic-password", "-s", service], { stdio: "ignore", timeout: 5000 }); } catch { /* not there yet */ }
+    execFileSync("security", ["add-generic-password", "-s", service, "-a", "orbit", "-w", key], { stdio: "ignore", timeout: 5000 });
+  },
+  get(service) { return execFileSync("security", ["find-generic-password", "-s", service, "-w"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim(); },
+  remove(service) { execFileSync("security", ["delete-generic-password", "-s", service], { stdio: "ignore", timeout: 5000 }); },
+};
+
+function httpError(status, message) { return Object.assign(new Error(message), { status }); }
+function authHeaders(key) { return key ? { authorization: `Bearer ${key}`, "x-api-key": key, "anthropic-version": "2023-06-01" } : {}; }
+
+export function normalizeBase(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && !/^https?:\/\//i.test(s)) return "";
+  if (!/^https?:\/\//i.test(s)) s = `${/^(localhost|127\.|\[::1\]|0\.0\.0\.0)/i.test(s) ? "http" : "https"}://${s}`;
+  try {
+    const u = new URL(s);
+    if (!/^https?:$/.test(u.protocol)) return "";
+    return `${u.origin}${u.pathname}`.replace(/\/(chat\/completions|completions|models)\/?$/, "").replace(/\/+$/, "");
+  } catch { return ""; }
+}
+
+export function genericLabel(baseUrl) {
+  try {
+    const u = new URL(baseUrl);
+    return /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname) ? `Custom endpoint (localhost:${u.port || (u.protocol === "https:" ? 443 : 80)})` : `Custom endpoint (${u.hostname})`;
+  } catch { return "Custom endpoint"; }
+}
+
+const slugify = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "endpoint";
+function uniqueSlug(base, taken) { let s = base, n = 2; while (taken[s]) s = `${base}-${n++}`; return s; }
+const when = (m) => (m.created_at ? Date.parse(m.created_at) : 0) || Number(m.created ?? 0) * 1000;
+const newestFirst = (list) => [...list].sort((a, b) => when(b) - when(a));
+function withSizes(m) {
+  const out = { id: m.id };
+  if (Number(m.max_input_tokens) > 0) out.contextWindow = Number(m.max_input_tokens);
+  if (Number(m.max_tokens) > 0) out.maxTokens = Math.min(Number(m.max_tokens), 64000);
+  return out;
+}
+
+export function pickOpenRouter(list) {
+  const live = list.filter((m) => m?.id && !/:free$|-preview|beta|:extended/.test(m.id));
+  const sorted = [...live].sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
+  const picked = [];
+  for (const re of OPENROUTER_PICKS) {
+    const hit = sorted.find((m) => re.test(m.id) && !picked.some((p) => p.id === m.id));
+    if (hit) picked.push({ id: hit.id, ...(hit.context_length ? { contextWindow: hit.context_length } : {}), ...(hit.top_provider?.max_completion_tokens ? { maxTokens: Math.min(hit.top_provider.max_completion_tokens, 64000) } : {}) });
+  }
+  return picked;
+}

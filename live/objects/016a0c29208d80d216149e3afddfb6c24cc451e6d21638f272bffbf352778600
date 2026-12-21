@@ -1,0 +1,100 @@
+// The files of a folder that matter, and searching them, without ripgrep. Most computers don't have ripgrep, and Windows
+// has no grep and a different `find`, so Orbit can always do this itself: .gitignore is respected through git in a
+// repository, and elsewhere hidden and dependency folders are left out.
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+
+const SKIP_DIRS = new Set(["node_modules", "__pycache__", "venv", "site-packages"]);
+const MAX_LISTED = 200_000;
+const MAX_FILE = 8 * 1024 * 1024; // larger files are data, not something to search line by line
+const SEARCH_MS = 25_000;
+
+const slashes = (p) => p.replace(/\\/g, "/");
+const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+
+// Asked before running git: on a Mac without the developer tools, git opens an install window.
+const inRepo = (dir) => { for (let d = dir; ; d = dirname(d)) { if (existsSync(join(d, ".git"))) return true; if (dirname(d) === d) return false; } };
+
+// Paths relative to root, with forward slashes.
+export function filesIn(root) {
+  const git = inRepo(root) && spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28, timeout: 20_000, windowsHide: true });
+  if (git.status === 0 && git.stdout) return [...new Set(git.stdout.split("\0").filter(Boolean))].filter((f) => !f.split("/").some((part) => part.startsWith(".")));
+  const files = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (files.length >= MAX_LISTED) return;
+      if (e.name.startsWith(".")) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(p); } else if (e.isFile()) files.push(slashes(relative(root, p)));
+    }
+  };
+  walk(root);
+  return files;
+}
+
+// A glob as ripgrep reads it: without a slash it matches the file's name in any folder, with one the whole path.
+export function globMatcher(glob) {
+  let g = slashes(String(glob).trim());
+  const not = g.startsWith("!");
+  if (not) g = g.slice(1);
+  const whole = g.includes("/");
+  g = g.replace(/^\.?\//, "");
+  let re = "", depth = 0;
+  for (let i = 0; i < g.length; i += 1) {
+    const c = g[i];
+    if (c === "*") {
+      if (g[i + 1] === "*") {
+        i += 1;
+        if (g[i + 1] === "/") { i += 1; re += "(?:.*/)?"; } else re += ".*";
+      } else re += "[^/]*";
+    } else if (c === "?") re += "[^/]";
+    else if (c === "{") { depth += 1; re += "(?:"; }
+    else if (c === "}" && depth) { depth -= 1; re += ")"; }
+    else if (c === "," && depth) re += "|";
+    else if (c === "[" && g.indexOf("]", i + 2) > 0) {
+      const end = g.indexOf("]", i + 2);
+      re += `[${g.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
+      i = end;
+    } else re += c.replace(/[.+^$()|\\{}[\]]/g, "\\$&");
+  }
+  const exp = new RegExp(`^${re}${")".repeat(depth)}$`);
+  return (path) => exp.test(whole ? path : path.split("/").pop()) !== not;
+}
+
+// Lines matching a pattern under `where` (a file or folder), as path:line:text with path joined to `where`.
+export function searchFiles(where, { pattern, glob, ignoreCase, literal, context = 0, max = 5000 }) {
+  let source = literal ? String(pattern).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : String(pattern);
+  let flags = ignoreCase ? "i" : "";
+  const inline = literal ? null : source.match(/^\(\?([ims]+)\)/); // (?i) at the start, as ripgrep writes it
+  if (inline) { source = source.slice(inline[0].length); flags = [...new Set(flags + inline[1])].join(""); }
+  const re = new RegExp(source, flags);
+  const folder = isDir(where);
+  const wanted = glob ? globMatcher(glob) : () => true;
+  const files = folder ? filesIn(where).filter(wanted).sort() : [null];
+  const until = Date.now() + SEARCH_MS;
+  const lines = [];
+  let cut = false;
+  for (const f of files) {
+    if (lines.length > max || Date.now() > until) { cut = true; break; }
+    const full = f === null ? where : join(where, f);
+    let buf;
+    try { if (folder && statSync(full).size > MAX_FILE) continue; buf = readFileSync(full); } catch { continue; }
+    if (buf.subarray(0, 8000).includes(0)) continue;
+    const rows = buf.toString("utf8").split(/\r?\n/);
+    if (rows.at(-1) === "") rows.pop();
+    let last = -1; // last line already printed, for context
+    for (let i = 0; i < rows.length; i += 1) {
+      if (!re.test(rows[i])) continue;
+      const from = Math.max(last + 1, i - context);
+      if (context && lines.length && from > last + 1) lines.push("--");
+      for (let k = from; k < i; k += 1) lines.push(`${full}-${k + 1}-${rows[k]}`);
+      if (i > last) lines.push(`${full}:${i + 1}:${rows[i]}`);
+      last = Math.max(last, i);
+      for (let k = i + 1; k <= Math.min(rows.length - 1, i + context) && !re.test(rows[k]); k += 1) { lines.push(`${full}-${k + 1}-${rows[k]}`); last = k; }
+    }
+  }
+  return { lines, cut };
+}

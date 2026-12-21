@@ -1,0 +1,358 @@
+// Orbit's coding tools: read, write, edit, bash, grep, find, ls. They run inside Orbit's own agent loop, for every
+// model and provider alike.
+//
+// Token discipline is built into the tools rather than asked of the model:
+// - read: an unscoped read of a large file returns a slice plus the file's real size and how to read on; documents
+//   (PDF, Word, Excel, PowerPoint) come back as text; images come back as images.
+// - bash: long output is cut to its head, the lines that look like failures, and its tail, with the full log on disk.
+// - grep / find / ls: results are capped and long lines clipped, with a count of what was left out.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { DOCUMENT_KINDS, documentText } from "./documents.mjs";
+import { OUTPUT_TOOL } from "./background.mjs";
+import { filesIn, globMatcher, searchFiles } from "./files.mjs";
+import { LEFT_RUNNING, killTree, spawnShell } from "./spawn.mjs";
+import { isMedia } from "./transcribe.mjs";
+import { squeeze, worthFolding } from "./squeeze.mjs";
+
+export const CODE_TOOL_NAMES = ["read", "write", "edit", "bash", "output", "grep", "find", "ls"];
+const READ_GUARD_BYTES = 24 * 1024; // an unscoped read above this returns a slice
+const READ_SLICE_BYTES = 12 * 1024;
+const MAX_LINE = 2000; // characters per line in a read
+const OUTPUT_GUARD_BYTES = 8 * 1024; // bash output above this is compacted
+const RESULT_LINES = 120; // grep / find / ls
+const IMAGES = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+const FAILURE = /error|fail|✗|✖|panic|exception|traceback|not ok|assert|denied|fatal|cannot|undefined|expected/i;
+
+const fn = (name, description, properties, required) => ({ type: "function", function: { name, description, parameters: { type: "object", properties, required } } });
+
+export function codeToolDefs({ platform = process.platform } = {}) {
+  const shell = platform === "win32" ? "PowerShell" : "bash";
+  return [
+    fn("read", "Read a file. Text files come back as text; PDF, Word, Excel and PowerPoint files as their extracted text; images as images; audio and video files as a timestamped transcript made on this computer. Read the part you need with offset and limit (line numbers, 1-based). A large file read without them returns its first part and says how to read on.",
+      { path: { type: "string", description: "File path, relative to the working folder or absolute" }, offset: { type: "integer", description: "First line to read (1-based)" }, limit: { type: "integer", description: "How many lines to read" } }, ["path"]),
+    fn("write", "Create a file or replace its whole contents. Parent folders are created. Use edit to change part of an existing file.",
+      { path: { type: "string" }, content: { type: "string", description: "The complete file contents" } }, ["path", "content"]),
+    fn("edit", "Change parts of an existing file by exact replacement. One call can carry several edits; each oldText must appear exactly once in the file as it was before this call, be as short as is still unique, and not overlap another edit.",
+      { path: { type: "string" }, edits: { type: "array", description: "The replacements", items: { type: "object", properties: { oldText: { type: "string", description: "Exact text to replace" }, newText: { type: "string", description: "Replacement text" } }, required: ["oldText", "newText"] } } }, ["path", "edits"]),
+    fn("bash", `Run a ${shell} command in the working folder and return its output and exit code. Each call starts a fresh shell (cd and variables do not carry over). Long output is cut to its head, failure lines and tail, with the full log saved; for noisy commands you can also prefix \`run-quiet --\`. Repeated log lines are folded into patterns with counts. For a dev server, watcher or anything that keeps running, set background: true and read it with output.`,
+      { command: { type: "string" }, timeout: { type: "integer", description: "Seconds before the command is stopped (default 120, at most 1800)" }, background: { type: "boolean", description: "Start it and return at once with an id; read its output later with the output tool" } }, ["command"]),
+    OUTPUT_TOOL,
+    fn("grep", "Search file contents with a regular expression (ripgrep syntax), respecting .gitignore. Returns matching lines as path:line:text.",
+      { pattern: { type: "string" }, path: { type: "string", description: "File or folder to search (default: the working folder)" }, glob: { type: "string", description: "Only files matching this glob, e.g. *.ts" }, ignoreCase: { type: "boolean" }, literal: { type: "boolean", description: "Treat the pattern as plain text" }, context: { type: "integer", description: "Lines of context around each match" }, limit: { type: "integer", description: `Most matches to return (default ${RESULT_LINES})` } }, ["pattern"]),
+    fn("find", "Find files by glob pattern (e.g. **/*.py or src/**/test_*.ts), respecting .gitignore. Returns paths.",
+      { pattern: { type: "string" }, path: { type: "string", description: "Folder to search (default: the working folder)" }, limit: { type: "integer" } }, ["pattern"]),
+    fn("ls", "List a folder's entries (folders end with /).", { path: { type: "string" }, limit: { type: "integer" } }, []),
+  ];
+}
+
+const clipLine = (line, max = 300) => (line.length > max ? `${line.slice(0, max)}…` : line);
+const pathOf = (cwd, p) => {
+  const raw = String(p ?? "").trim().replace(/^~(?=[\\/]|$)/, () => homedir());
+  return isAbsolute(raw) ? raw : resolve(cwd, raw || ".");
+};
+const has = (cmd) => spawnSync(process.platform === "win32" ? "where" : "sh", process.platform === "win32" ? [cmd] : ["-c", `command -v ${cmd}`], { stdio: "ignore", timeout: 3000 }).status === 0;
+let rgCache;
+const hasRg = () => (rgCache ??= has("rg"));
+
+// A text file's contents and how to write it back unchanged. Windows programs still save UTF-16 (PowerShell's `>`) and
+// older code pages; read as UTF-8, every accent in those would be lost for good on the next edit.
+function decode(buf) {
+  if (buf[0] === 0xff && buf[1] === 0xfe) return { text: buf.subarray(2).toString("utf16le"), encode: (t) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(t, "utf16le")]) };
+  const text = buf.toString("utf8");
+  if (!text.includes("\ufffd") || Buffer.from(text).equals(buf)) return { text, encode: (t) => Buffer.from(t) };
+  return { text: buf.toString("latin1"), encode: (t) => (/[^\0-\xff]/.test(t) ? null : Buffer.from(t, "latin1")) };
+}
+
+// ---------- read ----------
+
+function countLines(text) { let n = 0; for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) n += 1; return text.length && !text.endsWith("\n") ? n + 1 : n; }
+
+export function readTool(cwd, { path, offset, limit } = {}) {
+  const full = pathOf(cwd, path);
+  if (!existsSync(full)) return { text: `No such file: ${path}`, isError: true };
+  const st = statSync(full);
+  if (st.isDirectory()) return lsTool(cwd, { path });
+  const ext = extname(full).toLowerCase();
+  if (IMAGES[ext]) {
+    if (st.size > 5 * 1024 * 1024) return { text: `${path} is an image of ${Math.round(st.size / 1048576)} MB, too large to view.`, isError: true };
+    return { text: `Image: ${path} (${Math.round(st.size / 1024)} KB)`, isError: false, images: [{ mimeType: IMAGES[ext], data: readFileSync(full).toString("base64") }] };
+  }
+  let text, kind = null;
+  if (DOCUMENT_KINDS.has(ext)) {
+    try { text = documentText(full); kind = ext.slice(1).toUpperCase(); } catch (error) { return { text: `Could not read the text of ${path}: ${String(error.message).split("\n")[0]}`, isError: true }; }
+    if (!text.trim()) return { text: `${path} has no text layer (it is likely scanned images).`, isError: false };
+  } else {
+    const buf = readFileSync(full);
+    const utf16 = buf[0] === 0xff && buf[1] === 0xfe;
+    if (!utf16 && buf.subarray(0, 8000).includes(0)) return { text: `${path} is a binary file (${buf.length} bytes); read it with a tool made for its format.`, isError: true };
+    text = decode(buf).text;
+  }
+  const lines = text.split("\n");
+  if (text.endsWith("\n")) lines.pop();
+  const total = lines.length;
+  let from = Math.max(1, Number(offset) || 1);
+  let count = Number(limit) > 0 ? Number(limit) : null;
+  let note = "";
+  if (count == null && from === 1 && Buffer.byteLength(text) > READ_GUARD_BYTES && /\.(log|out|err)$|[\\/]logs?[\\/]/i.test(full) && worthFolding(lines)) {
+    return { text: squeeze(text, { note: `Read exact lines with offset and limit, or grep ${path}.` }), isError: false };
+  }
+  if (count == null && Buffer.byteLength(text) > READ_GUARD_BYTES && from === 1) {
+    const avg = Buffer.byteLength(text) / Math.max(1, total);
+    count = Math.max(80, Math.floor(READ_SLICE_BYTES / Math.max(1, avg)));
+    if (count < total) note = `\n\n[${path} has ${total} lines (${Math.round(Buffer.byteLength(text) / 1024)} KB); showed lines 1-${count}. Read on with offset=${count + 1}, or grep for what you need.]`;
+  }
+  if (from > total && total > 0) return { text: `${path} has only ${total} lines.`, isError: true };
+  const to = count == null ? total : Math.min(total, from - 1 + count);
+  let body = lines.slice(from - 1, to).map((l) => clipLine(l, MAX_LINE)).join("\n");
+  if (!note && to < total) note = `\n\n[Lines ${from}-${to} of ${total}. Read on with offset=${to + 1}.]`;
+  if (kind) body = `[text of ${kind} file]\n${body}`;
+  return { text: body + note, isError: false };
+}
+
+// ---------- write and edit ----------
+
+export function writeTool(cwd, { path, content } = {}) {
+  if (!String(path ?? "").trim()) return { text: "write needs a path.", isError: true };
+  const full = pathOf(cwd, path);
+  try {
+    mkdirSync(dirname(full), { recursive: true });
+    const text = String(content ?? "");
+    const existed = existsSync(full);
+    writeFileSync(full, text);
+    return { text: `${existed ? "Replaced" : "Created"} ${full} (${countLines(text)} lines).`, isError: false };
+  } catch (error) { return { text: `Could not write ${path}: ${String(error.message).split("\n")[0]}`, isError: true }; }
+}
+
+// Where `needle` occurs in `hay`: all start offsets (stops after two).
+function occurrences(hay, needle) {
+  const out = [];
+  for (let i = hay.indexOf(needle); i >= 0 && out.length < 2; i = hay.indexOf(needle, i + 1)) out.push(i);
+  return out;
+}
+
+export function editTool(cwd, input = {}) {
+  const full = pathOf(cwd, input.path);
+  if (!existsSync(full)) return { text: `No such file: ${input.path}. Use write to create it.`, isError: true };
+  const edits = Array.isArray(input.edits) && input.edits.length ? input.edits : input.oldText != null || input.old_string != null ? [{ oldText: input.oldText ?? input.old_string, newText: input.newText ?? input.new_string }] : [];
+  if (!edits.length) return { text: "edit needs edits: [{ oldText, newText }].", isError: true };
+  const { text: original, encode } = decode(readFileSync(full));
+  // Files with Windows line endings: match on \n; new text gets the file's usual ending, and everything outside the
+  // edits stays exactly as it was (a file can mix both).
+  const source = original.replace(/\r\n/g, "\n");
+  const crs = []; // where in `source` each dropped \r stood
+  for (let i = original.indexOf("\r\n"); i >= 0; i = original.indexOf("\r\n", i + 2)) crs.push(i - crs.length);
+  const crlf = crs.length * 2 > source.split("\n").length - 1;
+  const inOriginal = (pos) => { let lo = 0, hi = crs.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (crs[mid] < pos) lo = mid + 1; else hi = mid; } return pos + lo; };
+  const spans = [];
+  for (const [i, e] of edits.entries()) {
+    const oldText = String(e.oldText ?? "").replace(/\r\n/g, "\n");
+    if (!oldText) return { text: `Edit ${i + 1}: oldText is empty. To add text, include a nearby unique line in oldText and repeat it in newText.`, isError: true };
+    let hits = occurrences(source, oldText);
+    let matched = oldText;
+    if (!hits.length) {
+      // A near miss in trailing whitespace only (models often drop it): whole lines that match once are accepted.
+      const want = oldText.replace(/\n$/, "").split("\n").map((l) => l.replace(/\s+$/, ""));
+      const lines = source.split("\n");
+      const found = [];
+      for (let s = 0; s + want.length <= lines.length && found.length < 2; s += 1) if (want.every((w, k) => lines[s + k].replace(/\s+$/, "") === w)) found.push(s);
+      if (found.length === 1) {
+        const start = lines.slice(0, found[0]).reduce((n, l) => n + l.length + 1, 0);
+        let end = start + lines.slice(found[0], found[0] + want.length).join("\n").length;
+        if (oldText.endsWith("\n") && source[end] === "\n") end += 1;
+        hits = [start];
+        matched = source.slice(start, end);
+      }
+    }
+    if (!hits.length) return { text: `Edit ${i + 1}: oldText was not found in ${input.path}. Read the file again and copy the text exactly.`, isError: true };
+    if (hits.length > 1) return { text: `Edit ${i + 1}: oldText appears more than once in ${input.path}. Include more surrounding text so it is unique.`, isError: true };
+    spans.push({ start: hits[0], end: hits[0] + matched.length, newText: String(e.newText ?? "").replace(/\r\n/g, "\n"), i });
+  }
+  spans.sort((a, b) => a.start - b.start);
+  for (let k = 1; k < spans.length; k += 1) if (spans[k].start < spans[k - 1].end) return { text: `Edits ${spans[k - 1].i + 1} and ${spans[k].i + 1} overlap. Merge them into one edit.`, isError: true };
+  let out = "", at = 0;
+  for (const s of spans) { out += original.slice(at, inOriginal(s.start)) + (crlf ? s.newText.replace(/\n/g, "\r\n") : s.newText); at = inOriginal(s.end); }
+  out += original.slice(at);
+  const bytes = encode(out);
+  if (!bytes) return { text: `${input.path} is saved in an older text encoding that cannot hold some characters of the new text. Use plain characters, or convert the file to UTF-8 first.`, isError: true };
+  writeFileSync(full, bytes);
+  const firstLine = source.slice(0, spans[0].start).split("\n").length;
+  return { text: `Edited ${full}: ${spans.length} change${spans.length === 1 ? "" : "s"}, first at line ${firstLine}.`, isError: false };
+}
+
+// ---------- bash ----------
+
+// Head, failure-looking lines and tail of a long output, with where the full log is.
+export function compactOutput(text, logPath) {
+  const lines = text.split("\n");
+  if (worthFolding(lines)) {
+    const TAIL = 12;
+    return [squeeze(text, { note: `Full output: ${logPath}` }), `--- last ${Math.min(TAIL, lines.length)} lines ---`, ...lines.slice(-TAIL).map((l) => clipLine(l))].join("\n");
+  }
+  const HEAD = 10, TAIL = 30;
+  const head = lines.slice(0, HEAD);
+  const tailStart = Math.max(HEAD, lines.length - TAIL);
+  const seen = new Set(), failures = [];
+  let hidden = 0;
+  for (let i = HEAD; i < tailStart; i += 1) {
+    if (!FAILURE.test(lines[i])) continue;
+    const line = clipLine(lines[i].trim());
+    if (seen.has(line) || failures.length >= 40) { hidden += 1; continue; }
+    seen.add(line); failures.push(`${i + 1}: ${line}`);
+  }
+  return [`[${lines.length} lines, ${Math.round(Buffer.byteLength(text) / 1024)} KB of output; showing the head, failure lines and the tail. Full output: ${logPath}]`,
+    ...head.map((l) => clipLine(l)), ...(failures.length ? [`--- failure lines (${failures.length}${hidden ? `, ${hidden} more hidden` : ""}) ---`, ...failures] : []),
+    `--- last ${lines.length - tailStart} lines ---`, ...lines.slice(tailStart).map((l) => clipLine(l))].join("\n");
+}
+
+export function bashTool(cwd, { command, timeout } = {}, { signal, env = process.env, binDir = null, logDir = join(tmpdir(), "orbit-logs") } = {}) {
+  const cmd = String(command ?? "");
+  if (!cmd.trim()) return Promise.resolve({ text: "bash needs a command.", isError: true });
+  const seconds = Math.min(1800, Math.max(1, Number(timeout) || 120));
+  if (!existsSync(cwd)) return Promise.resolve({ text: `The working folder ${cwd} is not there any more.`, isError: true });
+  const path = `${binDir ? `${binDir}${delimiter}` : ""}${env.PATH ?? env.Path ?? ""}`;
+  return new Promise((resolveRun) => {
+    let out = "", done = false, killedFor = null, left = null, lastData = 0;
+    const child = spawnShell(cmd, { cwd, env: { ...env, PATH: path } });
+    const kill = () => killTree(child);
+    const timer = setTimeout(() => { killedFor = `stopped after ${seconds} s`; kill(); }, seconds * 1000);
+    const onAbort = () => { killedFor = "stopped by the user"; kill(); };
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const add = (d) => { lastData = Date.now(); if (!done && out.length < 20 * 1024 * 1024) out += d; };
+    for (const stream of [child.stdout, child.stderr]) { stream?.setEncoding("utf8"); stream?.on("data", add); }
+    const finish = (code, error) => {
+      if (done) return;
+      done = true; clearTimeout(timer); clearInterval(left); signal?.removeEventListener("abort", onAbort);
+      let text = out.replace(/\s+$/, "");
+      if (Buffer.byteLength(text) > OUTPUT_GUARD_BYTES) {
+        mkdirSync(logDir, { recursive: true });
+        const logPath = join(logDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 8)}.log`);
+        writeFileSync(logPath, out);
+        text = compactOutput(text, logPath);
+      }
+      const status = error ? `Could not run the command: ${error.message}` : killedFor ? `[${killedFor}]` : code ? `[exit code ${code}]` : "";
+      resolveRun({ text: [text || (status ? "" : "(no output)"), status].filter(Boolean).join("\n"), isError: Boolean(error || killedFor || code), stopped: killedFor === "stopped by the user" });
+    };
+    child.on("error", (error) => finish(null, error));
+    child.on("close", (code) => { LEFT_RUNNING.delete(child); finish(code); });
+    // "npm start &" ends at once but its server keeps the output open: answer when the shell is done and it has gone
+    // quiet, instead of waiting out the whole timeout and then killing the server.
+    child.on("exit", (code) => {
+      if (killedFor) return;
+      const ended = Date.now();
+      left = setInterval(() => {
+        if (Date.now() - Math.max(ended, lastData) < 400 && Date.now() - ended < 3000) return;
+        LEFT_RUNNING.add(child);
+        for (const stream of [child.stdout, child.stderr]) stream?.unref?.();
+        finish(code);
+      }, 100);
+    });
+  });
+}
+
+// ---------- grep, find, ls ----------
+
+function runCapture(cmd, args, cwd, timeoutMs = 30000) {
+  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26, windowsHide: true });
+  return { out: r.stdout ?? "", err: r.stderr ?? "", status: r.status };
+}
+
+// Paths in answers use forward slashes on every system (Windows takes them too): a backslash in a path gets lost as
+// soon as a model writes it into a string.
+const slashed = (line) => (sep === "/" ? line : line.replace(/^(.*?)(?=[:-]\d+[:-])/, (path) => path.replaceAll(sep, "/")));
+
+export function grepTool(cwd, { pattern, path, glob, ignoreCase, literal, context, limit } = {}, { rg = hasRg() } = {}) {
+  if (!String(pattern ?? "")) return { text: "grep needs a pattern.", isError: true };
+  const where = path ? pathOf(cwd, path) : cwd;
+  const max = Math.min(500, Number(limit) || RESULT_LINES);
+  if (!existsSync(where)) return { text: `No such file or folder: ${path}`, isError: true };
+  const around = Math.min(10, Math.max(0, Math.floor(Number(context) || 0)));
+  let found, cut = false;
+  if (rg) {
+    const args = ["--line-number", "--with-filename", "--no-heading", "--color", "never", "--max-columns", "300", "--max-columns-preview"];
+    if (ignoreCase) args.push("-i");
+    if (literal) args.push("-F");
+    if (glob) args.push("-g", String(glob));
+    if (around) args.push("-C", String(around));
+    // Run from the folder searched: ripgrep reads globs from where it runs, and matches none of them when that folder
+    // was reached through a link (macOS's /tmp and /var are links).
+    const folder = statSync(where).isDirectory();
+    args.push("-e", String(pattern), folder ? "." : where);
+    const r = runCapture("rg", args, folder ? where : cwd);
+    if (r.status > 1 && !r.out) return { text: `grep failed: ${r.err.trim().split("\n")[0]}`, isError: true };
+    found = r.out.split(/\r?\n/);
+    if (folder) found = found.map((l) => (/^\.[\\/]/.test(l) ? join(where, sep) + l.slice(2) : l));
+  } else {
+    try { ({ lines: found, cut } = searchFiles(where, { pattern, glob, ignoreCase, literal, context: around })); }
+    catch (error) { return { text: `grep failed: ${error.message}`, isError: true }; }
+  }
+  while (found.length && !found.at(-1)) found.pop();
+  if (!found.length) return { text: cut ? "No matches in the files searched before the time ran out; name a smaller folder." : "No matches.", isError: false };
+  const prefix = cwd.endsWith(sep) ? cwd : cwd + sep;
+  const lines = found.map((l) => clipLine(slashed(l.startsWith(prefix) ? l.slice(prefix.length) : l), 400));
+  const shown = lines.slice(0, max);
+  return { text: shown.join("\n") + (lines.length > max ? `\n[${lines.length - max} more matching lines; narrow the pattern, path or glob]` : ""), isError: false };
+}
+
+export function findTool(cwd, { pattern, path, limit } = {}, { rg = hasRg() } = {}) {
+  const where = path ? pathOf(cwd, path) : cwd;
+  const max = Math.min(1000, Number(limit) || RESULT_LINES * 2);
+  const glob = String(pattern ?? "*");
+  if (!existsSync(where)) return { text: `No such folder: ${path}`, isError: true };
+  // Globs are read from the folder being searched, whatever the working folder is.
+  let found;
+  if (rg) {
+    const r = runCapture("rg", ["--files", "--color", "never", "-g", glob], where);
+    if (r.status > 1 && !r.out) return { text: `find failed: ${r.err.trim().split("\n")[0]}`, isError: true };
+    found = r.out.split(/\r?\n/).filter(Boolean);
+  } else found = filesIn(where).filter(globMatcher(glob));
+  const files = found.map((l) => (relative(cwd, join(where, l)) || l).replaceAll(sep, "/")).sort();
+  if (!files.length) return { text: "No files matched.", isError: false };
+  return { text: files.slice(0, max).join("\n") + (files.length > max ? `\n[${files.length - max} more files]` : ""), isError: false };
+}
+
+export function lsTool(cwd, { path, limit } = {}) {
+  const dir = pathOf(cwd, path ?? ".");
+  if (!existsSync(dir)) return { text: `No such folder: ${path ?? "."}`, isError: true };
+  if (!statSync(dir).isDirectory()) return { text: `${path} is a file.`, isError: true };
+  const max = Math.min(2000, Number(limit) || 500);
+  const entries = readdirSync(dir, { withFileTypes: true }).map((d) => (d.isDirectory() ? `${d.name}/` : d.name)).sort((a, b) => a.localeCompare(b));
+  if (!entries.length) return { text: "(empty folder)", isError: false };
+  return { text: entries.slice(0, max).join("\n") + (entries.length > max ? `\n[${entries.length - max} more entries]` : ""), isError: false };
+}
+
+// Runs one coding tool. `ctx`: { signal, env, binDir, logDir }.
+export async function runCodeTool(name, input, cwd, ctx = {}) {
+  try {
+    switch (name) {
+      case "read": {
+        // Audio and video: a transcript made on this computer, read like a text file (offset and limit work).
+        if (isMedia(input?.path ?? "")) {
+          if (!ctx.transcribe) return { text: "Transcription is not available here.", isError: true };
+          const full = pathOf(cwd, input.path);
+          if (!existsSync(full)) return { text: `No such file: ${input.path}`, isError: true };
+          try {
+            const t = await ctx.transcribe(full);
+            if (!t.text.trim()) return { text: `${input.path} has no speech Orbit could hear.`, isError: false };
+            const r = readTool(cwd, { ...input, path: t.file });
+            return { ...r, text: `[transcript of ${input.path}, made on this computer; [mm:ss] marks where each part starts]\n${r.text.split(t.file).join(input.path)}` };
+          } catch (error) { return { text: `Couldn't transcribe ${input.path}: ${error.message}`, isError: true }; }
+        }
+        return readTool(cwd, input);
+      }
+      case "write": return writeTool(cwd, input);
+      case "edit": return editTool(cwd, input);
+      case "bash":
+        if (input?.background) return ctx.jobs ? ctx.jobs.start(cwd, input.command) : { text: "Background commands are not available here.", isError: true };
+        return await bashTool(cwd, input, ctx);
+      case "output": return ctx.jobs ? await ctx.jobs.read(input) : { text: "No background commands have been started in this thread.", isError: true };
+      case "grep": return grepTool(cwd, input);
+      case "find": return findTool(cwd, input);
+      case "ls": return lsTool(cwd, input);
+      default: return { text: `Unknown tool ${name}.`, isError: true };
+    }
+  } catch (error) { return { text: `${name} failed: ${String(error.message).split("\n")[0]}`, isError: true }; }
+}
