@@ -1,0 +1,66 @@
+// What changed in a folder since its last commit, for the Changes tab: git's own diff, plus the files git doesn't track
+// yet, which its diff leaves out (a new file is a change like any other to the person looking).
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"; // compared with in a repository without commits
+const BULK = /(^|\/)(node_modules|\.?venv|__pycache__|\.next|dist|build|target)\/$/; // shown as one folder, never opened
+const MAX_IN_FOLDER = 200, MAX_NEW_BYTES = 100_000, MAX_DIFF = 250_000;
+
+// `git status -z` entries: [{ code, path }]. A rename carries its old name in the next entry, which is not a file of its own.
+export function parseStatus(text) {
+  const out = [], parts = String(text ?? "").split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i].length < 4) continue;
+    const code = parts[i].slice(0, 2);
+    out.push({ code, path: parts[i].slice(3) });
+    if (/[RC]/.test(code)) i += 1;
+  }
+  return out;
+}
+
+// A new file as a diff, or null for one that is binary or too long to read here.
+function newFile(root, path) {
+  const full = join(root, path);
+  try {
+    const st = statSync(full);
+    if (!st.isFile() || st.size > MAX_NEW_BYTES) return null;
+    const bytes = readFileSync(full);
+    if (bytes.includes(0)) return null;
+    const text = bytes.toString("utf8"), lines = text.replace(/\n$/, "").split("\n");
+    const add = text ? lines.length : 0;
+    return { add, diff: `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n${add ? `@@ -0,0 +1,${add} @@\n${lines.map((l) => `+${l}`).join("\n")}\n` : ""}` };
+  } catch { return null; }
+}
+
+export function gitInfo(cwd) {
+  if (!cwd || !existsSync(cwd)) return { git: false };
+  const git = (...a) => spawnSync("git", ["-C", cwd, "-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+  const top = git("rev-parse", "--show-toplevel");
+  if (top.status !== 0) return { git: false };
+  const root = top.stdout.trim();
+  const base = git("rev-parse", "--verify", "-q", "HEAD").status === 0 ? "HEAD" : EMPTY_TREE;
+  const branch = git("symbolic-ref", "--short", "-q", "HEAD").stdout.trim() || git("rev-parse", "--short", "HEAD").stdout.trim();
+  // The files inside a new folder, unless it is a pile nobody wants to scroll through.
+  const status = parseStatus(git("status", "--porcelain=v1", "-z").stdout).flatMap((s) => {
+    if (s.code !== "??" || !s.path.endsWith("/") || BULK.test(s.path)) return [s];
+    const files = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "-z", "--", s.path], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024, windowsHide: true }).stdout?.split("\0").filter(Boolean) ?? [];
+    return files.length && files.length <= MAX_IN_FOLDER ? files.map((path) => ({ code: s.code, path })) : [s];
+  });
+  const stat = git("diff", base, "--numstat", "-z", "--no-renames").stdout.split("\0").filter(Boolean).map((line) => {
+    const [add, del, path] = line.split("\t");
+    return { add: Number(add) || 0, del: Number(del) || 0, path };
+  });
+  let diff = git("diff", base, "--no-color", "--no-ext-diff").stdout;
+  for (const s of status) {
+    if (s.code !== "??" || diff.length > MAX_DIFF) continue;
+    const made = newFile(root, s.path);
+    if (made) { stat.push({ add: made.add, del: 0, path: s.path }); diff += made.diff; }
+  }
+  const log = git("log", "-5", "--pretty=format:%h\t%s\t%cr").stdout.split("\n").filter(Boolean).map((line) => {
+    const [hash, subject, when] = line.split("\t");
+    return { hash, subject, when };
+  });
+  return { git: true, branch, status, stat, log, diff: diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n… diff truncated` : diff };
+}

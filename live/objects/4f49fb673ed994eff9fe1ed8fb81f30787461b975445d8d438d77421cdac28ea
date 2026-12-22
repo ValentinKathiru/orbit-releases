@@ -1,0 +1,136 @@
+// Chat projects (Claude-style): a folder with standing instructions, reference files and running notes.
+// Same on-disk format as the workbench MCP server's `project` tool, so the model and the UI share them:
+//   <workspace>/Projects/<name>/PROJECT.md   instructions ("# Project: <name>" header + text)
+//                               notes.md     decisions and facts recorded over time
+//                               files/       reference material
+//                               outputs/     deliverables
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
+import { WORKSPACE as WORKSPACE_DIR } from "./config.mjs";
+
+export const WORKSPACE = WORKSPACE_DIR;
+export const PROJECTS = join(WORKSPACE, "Projects");
+const safeName = (name) => {
+  const n = String(name ?? "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "").trim().replace(/^[. ]+|[. ]+$/g, "").slice(0, 80);
+  if (!n) throw new Error("A project name is required.");
+  return n;
+};
+const read = (path, fallback = "") => { try { return readFileSync(path, "utf8"); } catch { return fallback; } };
+const stripHeader = (text) => text.replace(/^# Project:.*\n+/, "").trim();
+
+export function projectOfCwd(cwd) {
+  if (!cwd) return null;
+  const target = resolve(cwd).toLowerCase();
+  const root = PROJECTS.toLowerCase() + sep;
+  if (!target.startsWith(root)) return null;
+  const name = resolve(cwd).slice(root.length).split(/[\\/]/)[0];
+  return name && existsSync(join(PROJECTS, name)) ? name : null;
+}
+
+export function projectPath(name) {
+  const path = join(PROJECTS, safeName(name));
+  if (!existsSync(path)) throw Object.assign(new Error(`No project named ${name}`), { status: 404 });
+  return path;
+}
+
+function filesOf(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith("~$"))
+    .map((e) => { const st = statSync(join(dir, e.name)); return { name: e.name, path: join(dir, e.name), size: st.size, mtime: st.mtimeMs }; })
+    .sort((a, b) => b.mtime - a.mtime);
+}
+
+export function listProjects() {
+  mkdirSync(PROJECTS, { recursive: true });
+  return readdirSync(PROJECTS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => {
+    const path = join(PROJECTS, e.name);
+    const instructions = stripHeader(read(join(path, "PROJECT.md")));
+    return { name: e.name, path, description: instructions.split("\n").find((l) => l.trim())?.replace(/^[#>*\-\s]+/, "").slice(0, 160) ?? "",
+      files: filesOf(join(path, "files")).length, mtime: statSync(path).mtimeMs };
+  }).sort((a, b) => b.mtime - a.mtime);
+}
+
+export function getProject(name) {
+  const path = projectPath(name);
+  return { name: basename(path), path, instructions: stripHeader(read(join(path, "PROJECT.md"))), notes: read(join(path, "notes.md")).replace(/^# Notes.*\n+/, "").trim(),
+    files: filesOf(join(path, "files")), outputs: filesOf(join(path, "outputs")) };
+}
+
+export function createProject({ name, instructions = "" }) {
+  const path = join(PROJECTS, safeName(name));
+  if (existsSync(path)) throw Object.assign(new Error("A project with that name already exists."), { status: 409 });
+  for (const sub of ["files", "outputs"]) mkdirSync(join(path, sub), { recursive: true });
+  writeFileSync(join(path, "PROJECT.md"), `# Project: ${basename(path)}\n\n${instructions.trim()}\n`);
+  writeFileSync(join(path, "notes.md"), `# Notes and decisions: ${basename(path)}\n`);
+  return getProject(basename(path));
+}
+
+export function updateProject({ name, instructions, notes }) {
+  const path = projectPath(name);
+  if (instructions !== undefined) writeFileSync(join(path, "PROJECT.md"), `# Project: ${basename(path)}\n\n${String(instructions).trim()}\n`);
+  if (notes !== undefined) writeFileSync(join(path, "notes.md"), `# Notes and decisions: ${basename(path)}\n\n${String(notes).trim()}\n`);
+  return getProject(name);
+}
+
+const BIN = join(WORKSPACE, ".versions", "deleted");
+const binFolder = () => { const dir = join(BIN, new Date().toISOString().replace(/[:.]/g, "-")); mkdirSync(dir, { recursive: true }); return dir; };
+
+// A project's folder is its name, so a new name moves the folder. The caller points the project's chats at the new
+// path (server.mjs moveProjectChats).
+export function renameProject({ name, to }) {
+  const from = projectPath(name), next = join(PROJECTS, safeName(to));
+  if (basename(next) === basename(from)) return getProject(name);
+  // Only the capitals changed: on a disk that ignores them, the "existing" folder is this one.
+  if (existsSync(next) && next.toLowerCase() !== from.toLowerCase()) throw Object.assign(new Error("A project with that name already exists."), { status: 409 });
+  renameSync(from, next);
+  const { instructions, notes } = getProject(basename(next));
+  return updateProject({ name: basename(next), instructions, notes });
+}
+
+// Deleting moves the whole folder to the workspace's deleted files, so Undo (and a person who looks there) can bring it back.
+export function deleteProject(name) {
+  const from = projectPath(name), kept = join(binFolder(), basename(from));
+  renameSync(from, kept);
+  return { name: basename(from), kept: relative(BIN, kept) };
+}
+export function restoreProject({ kept }) {
+  const from = resolve(BIN, String(kept ?? ""));
+  if (!kept || !from.startsWith(BIN + sep) || !existsSync(join(from, "PROJECT.md"))) throw Object.assign(new Error("That project is no longer in the deleted files."), { status: 404 });
+  const to = join(PROJECTS, basename(from));
+  if (existsSync(to)) throw Object.assign(new Error("A project with that name already exists."), { status: 409 });
+  mkdirSync(PROJECTS, { recursive: true });
+  renameSync(from, to);
+  return getProject(basename(to));
+}
+
+export function removeProjectFile({ name, file }) {
+  const dir = join(projectPath(name), "files");
+  const target = join(dir, basename(String(file)));
+  if (!existsSync(target)) throw new Error("file not found");
+  renameSync(target, join(binFolder(), basename(target)));
+  return { ok: true };
+}
+
+// Today in the user's own time zone (an upload at 10 PM belongs to today, not to tomorrow in UTC).
+const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+// Save an uploaded file (base64) into a project's files/ or the workspace uploads folder. Never overwrites.
+export function saveUpload({ name, data, project }) {
+  const clean = basename(String(name ?? "file")).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 150) || "file";
+  const dir = project ? join(projectPath(project), "files") : join(WORKSPACE, "uploads", localDay());
+  mkdirSync(dir, { recursive: true });
+  let target = join(dir, clean);
+  for (let i = 2; existsSync(target); i += 1) target = join(dir, `${basename(clean, extname(clean))} (${i})${extname(clean)}`);
+  writeFileSync(target, Buffer.from(String(data ?? ""), "base64"));
+  return { path: target, name: basename(target), size: statSync(target).size };
+}
+
+// Context block for the system prompt of a chat running inside a project.
+export function projectContext(cwd) {
+  const name = projectOfCwd(cwd);
+  if (!name) return "";
+  const p = getProject(name);
+  const notes = p.notes.length > 6000 ? `…(older notes omitted)…\n${p.notes.slice(-6000)}` : p.notes;
+  const files = p.files.slice(0, 60).map((f) => `- files/${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`).join("\n");
+  return `\n\n## Project: ${p.name}\nThis chat belongs to the project "${p.name}" (folder: ${p.path}). Follow its instructions for everything in this chat.\n\n### Project instructions\n${p.instructions || "(none yet)"}\n\n### Notes and decisions so far\n${notes || "(none yet)"}\n\n### Reference files (${p.files.length})\n${files || "(none)"}\n\nRead reference files with read_document (path relative to the project folder or absolute), search across them with search_documents(folder="${p.path}"), record important decisions with project action=add_note name="${p.name}", and save deliverables in ${join(p.path, "outputs")}.`;
+}
