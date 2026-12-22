@@ -1,0 +1,96 @@
+// What models cost, so Orbit can choose by price and capability instead of by name. Every provider and model is
+// treated the same way: a model's own price in Pi's models.json wins; otherwise the public catalog (OpenRouter's
+// model list, which covers the major providers) is used, matched on the model's name without vendor prefix, date
+// suffix or punctuation differences. A snapshot ships in profiles/model-catalog.json and Orbit refreshes it daily.
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { ORBIT_HOME, PROFILES_DIR } from "./config.mjs";
+
+const CACHE = join(ORBIT_HOME, "cache", "model-catalog.json");
+const BUNDLED = join(PROFILES_DIR, "model-catalog.json");
+const SOURCE = "https://openrouter.ai/api/v1/models";
+
+// "anthropic/claude-haiku-4.5", "claude-haiku-4-5-20251001" and "Claude-Haiku-4.5" are the same model.
+export const normId = (id) => String(id ?? "").toLowerCase().split("/").pop().split(":")[0]
+  .replace(/-(20\d{6}|\d{4})$/, "").replace(/[._]/g, "-");
+
+let table = null;
+function index(models) {
+  const out = new Map();
+  for (const [id, [input, output, created, context, tools]] of Object.entries(models ?? {})) {
+    const key = normId(id); const prev = out.get(key);
+    // Several vendors can list the same name; the newest listing wins.
+    if (!prev || created > prev.created) out.set(key, { input, output, created, context, tools: Boolean(tools) });
+  }
+  return out;
+}
+function load() {
+  if (table) return table;
+  for (const path of [CACHE, BUNDLED]) {
+    try { table = index(JSON.parse(readFileSync(path, "utf8")).models); if (table.size) return table; } catch {}
+  }
+  return (table = new Map());
+}
+export function setCatalog(models) { table = index(models); }
+
+// Refreshed at most once a day, in the background; a failure keeps what Orbit already has.
+export async function refreshCatalog(fetchImpl = fetch) {
+  try { if (existsSync(CACHE) && Date.now() - statSync(CACHE).mtimeMs < 86_400_000) return false; } catch {}
+  try {
+    const res = await fetchImpl(SOURCE, { signal: AbortSignal.timeout(20000) });
+    if (!res.ok) return false;
+    const models = {};
+    for (const m of (await res.json()).data ?? []) {
+      if (!m?.id || m.id.includes(":") || m.id.startsWith("~")) continue;
+      const input = Number(m.pricing?.prompt) * 1e6, output = Number(m.pricing?.completion) * 1e6;
+      if (!(input > 0 || output > 0)) continue;
+      models[m.id] = [input, output, m.created ?? 0, m.context_length ?? 0, (m.supported_parameters ?? []).includes("tools") ? 1 : 0];
+    }
+    if (Object.keys(models).length < 20) return false;
+    mkdirSync(dirname(CACHE), { recursive: true });
+    writeFileSync(CACHE, JSON.stringify({ source: SOURCE, models }));
+    table = index(models);
+    return true;
+  } catch { return false; }
+}
+
+// { input, output ($ per million tokens), created, context, tools } for a model entry or id, or null when unknown.
+export function modelFacts(model) {
+  const m = typeof model === "string" ? { id: model } : model ?? {};
+  const known = load().get(normId(m.id));
+  const own = m.cost && (m.cost.input > 0 || m.cost.output > 0) ? { input: m.cost.input, output: m.cost.output } : null;
+  if (!known && !own) return null;
+  return { input: own?.input ?? known.input, output: own?.output ?? known.output, created: known?.created ?? 0,
+    context: m.contextWindow ?? known?.context ?? 0, tools: known ? known.tools : true };
+}
+
+// When a model came out, in seconds, for showing the newest first. The catalog's date when it lists the model; else a
+// date in the id itself; else a guess from its relatives, so a model that came out today isn't sorted last: a variant
+// ("...-high") counts as the model it is made from, a version between two known ones as just after the lower one, and a
+// version above every known one as newer than the whole catalog (which is refreshed daily). 0 = unknown.
+const versionOf = (key) => { const parts = key.split("-"); return { family: parts.filter((x) => !/^\d+$/.test(x)).join("-"), nums: parts.filter((x) => /^\d+$/.test(x)).map(Number) }; };
+const compareVersions = (a, b) => { for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; } return 0; };
+export function releasedAt(id) {
+  const all = load(), key = normId(id);
+  const known = all.get(key)?.created;
+  if (known) return known;
+  const day = /(?:^|\D)(20\d\d)-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])(?!\d)/.exec(String(id ?? ""));
+  if (day) return Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3])) / 1000;
+  for (let k = key; /-[a-z]+$/.test(k);) { k = k.replace(/-[a-z]+$/, ""); const base = all.get(k)?.created; if (base) return base; }
+  const me = versionOf(key);
+  if (!me.nums.length) return 0;
+  let before = null, after = null;
+  for (const [k, v] of all) {
+    if (!v.created) continue;
+    const other = versionOf(k);
+    if (other.family !== me.family || !other.nums.length) continue;
+    const d = compareVersions(other.nums, me.nums);
+    if (d < 0 && (!before || compareVersions(other.nums, before.nums) > 0)) before = { nums: other.nums, created: v.created };
+    if (d > 0 && (!after || compareVersions(other.nums, after.nums) < 0)) after = { nums: other.nums, created: v.created };
+  }
+  if (before && !after) return Math.max(...[...all.values()].map((v) => v.created)) + 1;
+  return before ? before.created + 1 : after ? after.created - 1 : 0;
+}
+
+// One number to compare models by: agent work reads far more than it writes, so input counts three times.
+export const blendedPrice = (f) => (f ? 3 * f.input + f.output : null);
