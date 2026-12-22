@@ -1,0 +1,176 @@
+// Learned router: predicts, before a turn, whether Relay's cheap worker will do it well, from how past turns went
+// (the outcome log, outcomes.mjs).
+//
+// Today Relay asks the lead model every turn (triage) and reviews the worker afterwards. Both calls are paid at the
+// lead's price. A model trained on real outcomes can make the routine calls itself: send the turns it is sure about
+// straight to the worker, and the ones it is sure the worker would get wrong straight to Guided Relay, skipping the
+// triage call either way. Until it has passed the quality check it runs in shadow: it predicts on every Relay turn
+// and the prediction is recorded next to what actually happened, so its accuracy is measured on real use before it
+// is allowed to act.
+//
+// Model agnostic by construction: the inputs describe the task's shape and the price gap between the two models,
+// never which model is which. Privacy: features are counts and yes/no flags computed on this computer; the words
+// themselves are never stored (outcomes.mjs).
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export const ROUTER_VERSION = 1;
+
+// Kinds of work the lead is told the worker is weaker at (relay.mjs, TRIAGE_SYSTEM), plus the everyday kinds, as
+// word families. Each becomes a 0/1 flag. English only for now; other languages fall back on the shape features.
+const KINDS = {
+  fix: /\b(fix|bug|broken|crash|error|fails?|failing|debug|traceback|exception)\b/i,
+  build: /\b(build|implement|add|create|make|write (?:a|an|the) (?:script|program|function|class|tool|app))\b/i,
+  refactor: /\b(refactor|restructure|rewrite|clean ?up|rename|migrate|port)\b/i,
+  explain: /^\s*(what|why|how|when|where|who|which|explain|is|are|can|does|do)\b|\bexplain\b/i,
+  research: /\b(research|sources?|cite|compare|comparison|pros and cons|survey|literature|papers?)\b/i,
+  write: /\b(draft|essay|email|letter|report|summar(?:y|ize|ise)|proposal|blog|memo)\b/i,
+  data: /\b(csv|json|spreadsheet|xlsx|dataset|table|analy[sz]e|statistics|chart|plot|sql|query)\b/i,
+  test: /\b(tests?|unit tests?|pytest|coverage|assert)\b/i,
+  perf: /\b(performance|faster|slow|optimi[sz]e|latency|memory|benchmark)\b/i,
+  concurrency: /\b(concurren\w*|thread\w*|race|async|parallel|lock|deadlock)\b/i,
+  design: /\b(design|architect\w*|system|schema|api)\b/i,
+  keep: /\b(keep|preserve|without (?:changing|breaking)|backward|compatib\w*|must not|don't change|same behaviou?r)\b/i,
+  careful: /\b(careful\w*|thorough\w*|exact\w*|precise\w*|rigorous\w*|production|critical)\b/i,
+};
+
+// The task's shape, from the request and the turn's context. Numbers are squashed (log) so one huge paste can't
+// dominate the model.
+export function taskFeatures(text, { images = false, namedFiles = 0, priorTurns = 0, surface = "chat" } = {}) {
+  const t = String(text ?? "");
+  const f = {
+    len: Math.log1p(t.length) / 10,
+    lines: Math.log1p(t.split("\n").length) / 5,
+    code: /```|^\s{4,}\S/m.test(t) ? 1 : 0,
+    paths: Math.min(5, (t.match(/[\w.-]+\/[\w./-]+|\b[\w-]+\.(?:py|js|mjs|ts|tsx|jsx|go|rs|java|rb|php|c|cc|cpp|h|cs|swift|kt|sql|sh|md|json|ya?ml|toml|csv|html|css)\b/g) ?? []).length) / 5,
+    urls: Math.min(3, (t.match(/https?:\/\//g) ?? []).length) / 3,
+    question: /\?\s*$/.test(t) ? 1 : 0,
+    named: Math.min(3, namedFiles) / 3,
+    images: images ? 1 : 0,
+    followUp: priorTurns > 0 ? 1 : 0,
+    code_surface: surface === "code" ? 1 : 0,
+    research_surface: surface === "research" ? 1 : 0,
+  };
+  for (const [k, re] of Object.entries(KINDS)) f[`k_${k}`] = re.test(t) ? 1 : 0;
+  return f;
+}
+
+// How far apart the two models are: the further the worker is below the lead, the more a hard turn risks.
+export function pairFeatures({ leadPrice = null, workerPrice = null } = {}) {
+  const ratio = leadPrice && workerPrice ? workerPrice / leadPrice : 0.2;
+  return { price_ratio: Math.min(1, ratio) };
+}
+
+export const FEATURES = [...Object.keys(taskFeatures("")), ...Object.keys(pairFeatures())];
+const vector = (features) => FEATURES.map((k) => Number(features?.[k] ?? 0) || 0);
+
+// Whether a worker turn went well, from its outcome record and later feedback: 1 when it finished with no failed
+// review, no handoff to the lead and no retry or edit afterwards; 0 when any of those happened; null when the turn
+// tells us nothing about the worker (the lead did it, or it was stopped or broke).
+export function labelOf(turn, feedback = []) {
+  if (!turn?.route?.worker || !turn.task?.features) return null;
+  if (turn.result?.status === "aborted" || turn.result?.status === "error") return null;
+  const h = turn.handoff ?? {};
+  if (h.takeover || h.stepLimit || h.timeLimit || h.refusal || (turn.review?.failed ?? 0) > 0) return 0;
+  if (turn.tests?.last === false) return 0;
+  if (feedback.some((f) => f.thread === turn.thread && f.turn === turn.turn && f.at > turn.at)) return 0;
+  return 1;
+}
+
+// Training rows from outcome records: { x: features, y: 0|1 }.
+export function trainingRows(records) {
+  const feedback = records.filter((r) => r.type === "feedback");
+  const rows = [];
+  for (const r of records) {
+    if (r.type !== "turn") continue;
+    const y = labelOf(r, feedback);
+    if (y === null) continue;
+    rows.push({ x: { ...r.task.features, ...(r.route?.pair ?? {}) }, y });
+  }
+  return rows;
+}
+
+const sigmoid = (z) => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+
+// L2-regularised logistic regression by full-batch gradient descent: tiny, dependency-free, and hard to overfit on
+// the few hundred rows a person's own use gives. Classes are not reweighted, so the output stays a calibrated
+// probability: the thresholds the router acts on (0.9, 0.2) mean what they say.
+export function train(rows, { l2 = 0.05, epochs = 800, rate = 0.5 } = {}) {
+  const n = rows.length, d = FEATURES.length;
+  if (!n) return null;
+  const X = rows.map((r) => vector(r.x)), y = rows.map((r) => r.y);
+  const pos = y.filter(Boolean).length, neg = n - pos;
+  const w = new Array(d).fill(0);
+  let b = Math.log((pos + 1) / (neg + 1));
+  for (let e = 0; e < epochs; e += 1) {
+    const g = new Array(d).fill(0); let gb = 0;
+    for (let i = 0; i < n; i += 1) {
+      const p = sigmoid(b + X[i].reduce((s, v, j) => s + v * w[j], 0));
+      const err = p - y[i];
+      for (let j = 0; j < d; j += 1) g[j] += err * X[i][j];
+      gb += err;
+    }
+    for (let j = 0; j < d; j += 1) w[j] -= rate * (g[j] / n + l2 * w[j]);
+    b -= rate * (gb / n);
+  }
+  return { v: ROUTER_VERSION, features: FEATURES, weights: w, bias: b, rows: n, positives: pos, trainedAt: new Date().toISOString() };
+}
+
+// P(the worker does this turn well), or null without a usable model.
+export function predict(model, features) {
+  if (!model || model.v !== ROUTER_VERSION || !Array.isArray(model.weights)) return null;
+  const x = model.features.map((k) => Number(features?.[k] ?? 0) || 0);
+  return sigmoid(model.bias + x.reduce((s, v, j) => s + v * (model.weights[j] ?? 0), 0));
+}
+
+// Area under the ROC curve: how often a good turn is ranked above a bad one (0.5 is chance).
+export function auc(scored) {
+  const pos = scored.filter((s) => s.y === 1), neg = scored.filter((s) => s.y === 0);
+  if (!pos.length || !neg.length) return null;
+  let wins = 0;
+  for (const p of pos) for (const q of neg) wins += p.p > q.p ? 1 : p.p === q.p ? 0.5 : 0;
+  return wins / (pos.length * neg.length);
+}
+
+// k-fold cross-validation, folds by thread so turns of one conversation never sit on both sides.
+export function crossValidate(rows, { k = 5, threads = null, ...opts } = {}) {
+  if (rows.length < k * 2) return null;
+  const keys = threads ?? rows.map((_, i) => String(i));
+  const unique = [...new Set(keys)];
+  const fold = new Map(unique.map((t, i) => [t, i % k]));
+  const scored = [];
+  for (let f = 0; f < k; f += 1) {
+    const trainSet = rows.filter((_, i) => fold.get(keys[i]) !== f), test = rows.filter((_, i) => fold.get(keys[i]) === f);
+    if (!test.length || !trainSet.length) continue;
+    const model = train(trainSet, opts);
+    for (const r of test) scored.push({ p: predict(model, r.x), y: r.y });
+  }
+  const base = rows.filter((r) => r.y).length / rows.length;
+  // The decisions it would take at the thresholds it would act on: how many turns it would route itself, and how
+  // often those calls are wrong.
+  const at = (lo, hi) => {
+    const sure = scored.filter((s) => s.p >= hi || s.p <= lo);
+    const wrong = sure.filter((s) => (s.p >= hi ? s.y === 0 : s.y === 1)).length;
+    return { decided: sure.length / scored.length, wrong: sure.length ? wrong / sure.length : 0 };
+  };
+  return { rows: rows.length, auc: auc(scored), baseRate: base, at_0_2_0_9: at(0.2, 0.9), at_0_1_0_95: at(0.1, 0.95) };
+}
+
+// The trained model on disk, next to the outcome log. Reloaded when the file changes.
+export class RouterStore {
+  constructor(path) { this.path = path; this.mtime = 0; this.model = null; }
+  load() {
+    try {
+      const mtime = statSync(this.path).mtimeMs;
+      if (mtime !== this.mtime) { this.model = JSON.parse(readFileSync(this.path, "utf8")); this.mtime = mtime; }
+    } catch { this.model = null; this.mtime = 0; }
+    return this.model;
+  }
+  save(model) {
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(model, null, 1));
+    renameSync(tmp, this.path);
+    this.model = model; this.mtime = 0;
+  }
+}
