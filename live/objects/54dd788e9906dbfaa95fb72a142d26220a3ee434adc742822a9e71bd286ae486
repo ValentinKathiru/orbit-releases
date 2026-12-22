@@ -1,0 +1,105 @@
+// Model names and the model list, shared by Orbit's window (state.js) and by the phone's view of a computer
+// (link/remote-view.mjs), so a model has the same name and place everywhere. No DOM, no state: pure functions.
+// People-friendly names for the local models (file names like "rvn-q4_k_m-mtp.gguf" mean nothing to a reader).
+const FRIENDLY_MODELS = [
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*mtp/i, "Qwen 27B Uncensored"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor).*multilingual/i, "Qwen 27B Uncensored (no speed-up)"],
+  [/qwen3\.8-27b.*(heretic|abliterat|uncensor)/i, "Qwen 27B Uncensored (older copy)"],
+  [/qwen\/qwen3\.8-27b|^qwen3\.8-27b$/i, "Qwen 27B (standard)"],
+];
+// "claude-opus-4-5-20251101" -> { family: "opus", name: "Claude Opus 4.5", version: [4, 5] }. Not a Claude id -> null.
+function claudeInfo(id) {
+  const last = String(id || "").split(/[/:]/).pop();
+  let m = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[-.](\d))?(?:-\d{8})?$/i.exec(last), family, major, minor;
+  if (m) [family, major, minor] = [m[1], m[2], m[3]];
+  else if ((m = /^claude-(\d+)-(\d)-(fable|opus|sonnet|haiku)(?:-\d{8})?$/i.exec(last))) [family, major, minor] = [m[3], m[1], m[2]];
+  else return null;
+  family = family.toLowerCase(); major = Number(major); minor = minor === undefined ? 0 : Number(minor);
+  return { family, version: [major, minor], name: `Claude ${family[0].toUpperCase()}${family.slice(1)} ${minor ? `${major}.${minor}` : major}` };
+}
+const CLAUDE_NOTES = { fable: "Most capable, for the hardest work", opus: "Top quality for long, complex tasks", sonnet: "Balanced speed and quality", haiku: "Fastest, and lightest on your limits" };
+// Readable name for a local model file: "qwen3.5-9b-gguf/Qwen3.5-9B-Q4_K_M.gguf" -> "Qwen 3.5 9B".
+function localName(id) {
+  const file = String(id || "").split("/").pop().replace(/\.gguf$/i, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "").replace(/[-_.](?:i?q\d[\w]*|f16|bf16|fp16|mtp|gguf)$/gi, "");
+  const m = /^([a-z]+)[-_ ]?(\d+(?:\.\d+)?)[-_ ](\d+(?:\.\d+)?)b\b(.*)$/i.exec(file);
+  if (!m) return file;
+  const brand = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+  const rest = m[4].replace(/[-_]+/g, " ").trim();
+  return `${brand} ${m[2]} ${m[3]}B${rest ? ` ${rest.replace(/\b\w/g, (c) => c.toUpperCase())}` : ""}`;
+}
+const modelShort = (id) => {
+  const s = String(id || "");
+  const claude = claudeInfo(s);
+  if (claude) return claude.name;
+  for (const [re, name] of FRIENDLY_MODELS) if (re.test(s)) return name;
+  if (/\.gguf$/i.test(s) || /^lmstudio\//.test(s) || /gguf/i.test(s)) return localName(s.replace(/^lmstudio\//, ""));
+  return s.split(/[/:]/).pop();
+};
+// A Chat model written "<provider>:<id>" runs in the cloud through one of your accounts; anything else runs on this Mac.
+// "remote:<device>:<id>" is a model on another of your computers (link/remote-gpu.mjs): yours, not the cloud's.
+const isRemoteModel = (id) => /^remote:[0-9a-z]{16}:/.test(String(id || ""));
+const isCloudModel = (id) => /^[a-z0-9_-]+:/i.test(String(id || "")) && !/^lmstudio:/i.test(String(id || "")) && !isRemoteModel(id);
+
+// Every model Orbit can use, for one picker in Chat and Code. scope "chat" values are what the Chat engine takes
+// (local id, or "<provider>:<id>"); scope "code" values are what the coding agent takes ("<provider>/<id>").
+// Within a provider the newest models come first (on this computer: the one running, then the latest download). The
+// first NEWEST of each provider are shown up front; the rest are "older", behind "See more".
+// Context sizes arrive as numbers (Chat) or text like "200K" / "1M" (the coding agent's list).
+function parseCtx(value) {
+  if (typeof value === "number") return value || null;
+  const m = /^([\d.]+)\s*([KM])?$/i.exec(String(value ?? "").trim());
+  return m ? Math.round(Number(m[1]) * (m[2]?.toUpperCase() === "M" ? 1e6 : m[2] ? 1e3 : 1)) : null;
+}
+const fmtCtx = (n) => (!n ? "" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1e3)}K`);
+const NEWEST = 5;
+// Splits a list, newest first, into what shows up front and what waits behind "See more". `keep(item)` holds an item up
+// front whatever its age (the model in use). A second listing of the same name never takes one of the places.
+function newestFew(list, { keep = () => false, n = NEWEST } = {}) {
+  const names = new Set(), shown = new Set();
+  for (const m of list) { if (names.size >= n) break; if (!names.has(m.name)) { names.add(m.name); shown.add(m); } }
+  const rest = list.filter((m) => !shown.has(m) && !keep(m));
+  return { shown: list.filter((m) => !rest.includes(m)), rest };
+}
+// A sensible first pick from a list of { id, released }: quick, capable and not the priciest, the newest of its kind.
+const BALANCED = [/sonnet/i, /gpt-\d+(\.\d+)?-mini/i, /flash(?!.*lite)/i];
+function balancedModel(models) {
+  for (const re of BALANCED) {
+    const hits = models.filter((m) => re.test(m.id));
+    if (hits.length) return hits.reduce((best, m) => ((m.released ?? 0) > (best.released ?? 0) ? m : best));
+  }
+  return models[0] ?? null;
+}
+// `runs: false` marks a model Orbit has no connection for: the picker keeps those behind a row of their own.
+// A custom endpoint can serve several pools (accounts or plans) and tell them apart by a name in front of the model,
+// such as "team/claude-opus-4-5" and "max/claude-opus-4-5" (CLIProxyAPI calls it a prefix). When an endpoint's
+// models carry two or more such names, each one gets its own heading, so the same model from two pools is never
+// listed twice under one name. `pooled`: the slugs of custom endpoints.
+function endpointPools(models, pooled) {
+  const out = new Map();
+  for (const slug of pooled) {
+    const prefixes = new Set(models.filter((m) => m.provider === slug).map((m) => String(m.id).match(/^([^/]+)\/./)?.[1] ?? ""));
+    if (prefixes.size > 1) out.set(slug, true);
+  }
+  return out;
+}
+
+function buildCatalog({ models = [], scope = "chat", label = (slug) => slug, here = "this Mac", pooled = [] }) {
+  const local = models.filter((m) => m.engine === "local").map((m) => ({ value: scope === "chat" ? m.id : `lmstudio/${m.id}`, name: modelShort(m.id), note: `Runs on ${here}. Private and free.`, group: "local", raw: m.id, bytes: m.bytes ?? null, repo: m.repo ?? null, loaded: m.loaded, ctx: parseCtx(m.contextWindow ?? m.context), added: m.added ?? 0 }))
+    .sort((a, b) => Number(Boolean(b.loaded)) - Number(Boolean(a.loaded)) || b.added - a.added);
+  // Another computer's models: Chat only (the coding agent runs its own model connections).
+  const remote = scope !== "chat" ? [] : models.filter((m) => m.engine === "remote").map((m) => ({ value: m.id, name: modelShort(m.model ?? m.id.replace(/^remote:[0-9a-z]{16}:/, "")),
+    note: m.online === false ? `On ${m.deviceName}, which is off or asleep.` : `Runs on ${m.deviceName}. Private and free.`, group: `remote:${m.device}`, groupName: m.deviceName, raw: m.model, loaded: m.loaded, ctx: parseCtx(m.contextWindow ?? m.context), device: m.device, offline: m.online === false }));
+  const cloudRaw = models.filter((m) => m.engine === "pi" && m.provider !== "lmstudio");
+  const split = endpointPools(cloudRaw, pooled);
+  const pool = (m) => { if (!split.has(m.provider)) return null; const [, prefix, rest] = String(m.id).match(/^([^/]+)\/(.+)$/) ?? []; return { prefix: prefix ?? "", rest: rest ?? String(m.id) }; };
+  const cloud = cloudRaw.map((m, pos) => { const p = pool(m); return { value: scope === "chat" ? `${m.provider}:${m.id}` : `${m.provider}/${m.id}`, name: modelShort(p ? p.rest : m.id),
+    note: CLAUDE_NOTES[claudeInfo(p ? p.rest : m.id)?.family] ?? label(m.provider), group: p ? `${m.provider}/${p.prefix}` : m.provider,
+    ...(p ? { groupLabel: p.prefix ? `${label(m.provider)} · ${p.prefix}` : label(m.provider), pool: p.prefix } : {}),
+    raw: m.id, ctx: parseCtx(m.contextWindow ?? m.context), released: m.released ?? 0, pos, ...(m.runs === false ? { runs: false } : {}) }; })
+    .sort((a, b) => b.released - a.released || a.pos - b.pos);
+  const all = [...local, ...remote, ...cloud];
+  for (const g of new Set(all.map((m) => m.group))) for (const m of newestFew(all.filter((x) => x.group === g)).rest) m.older = true;
+  return all;
+}
+
+export { endpointPools, FRIENDLY_MODELS, claudeInfo, CLAUDE_NOTES, localName, modelShort, isCloudModel, isRemoteModel, parseCtx, fmtCtx, newestFew, balancedModel, buildCatalog };
