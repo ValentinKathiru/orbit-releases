@@ -1,0 +1,585 @@
+// Thread view: loading, live subscription (SSE), event reducer, sending, queue, approvals.
+import { $, $$, api, describeError, esc, fail, keys, reportShown, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, modelLabel, refresh } from "./state.js";
+import { parseRoute } from "./router.js";
+import { Composer } from "./composer.js";
+import { editHermesMessage, startInlineEdit } from "./thread-blocks.js";
+import { dispatchHermesHost, getHermesHost, handleHermesEvent } from "./hermes-thread.js";
+import { host, partialArgs } from "./tool-steps.js";
+import { paintThreadChrome, renderLive, renderSettled, renderThread, scrollToBottom } from "./timeline.js";
+import { openArtifact, repaintPreviewSoon } from "./preview.js";
+import { openBrowserPanel } from "./browser-panel.js";
+import { paintInspector, refreshGitSoon } from "./inspector.js";
+import { refreshCost } from "./meters.js";
+import { chatProjectOf, isChatThread } from "./chat.js";
+import { permissionLabel, pickPermission } from "./pickers.js";
+
+// What the person answered to a question of Orbit's, in plain words.
+const answeredText = (request, answer) => {
+  if (/^yes \(/.test(answer)) return "Allowed by your permission setting";
+  if (request?.method === "confirm" || !request) { if (answer === "yes") return "You allowed this"; if (answer === "no") return "You didn't allow this"; }
+  return answer === "dismissed" ? "Not answered" : answer === "timed out" ? "Not answered in time" : `You answered: ${answer}`;
+};
+
+function newThreadState(init) {
+  return { engine: "pi", hermesSessionId: null, profile: null, file: null, liveId: null, cwd: null, project: null, title: "Thread", status: "saved", messages: [], tools: new Map(),
+    streaming: null, approvals: new Map(), stats: null, state: null, queue: null, seq: 0, es: null, limit: 30, commands: null,
+    ready: null, readyResolve: null, hermesActivity: null, ...init };
+}
+function ThreadView(r) {
+  let t = S.thread && ((r.liveId && S.thread.liveId === r.liveId) || (r.file && S.thread.file === r.file)) ? S.thread : null;
+  if (!t) {
+    const row = S.data.threads.find((x) => (r.file && x.file === r.file) || (r.liveId && x.liveId === r.liveId)) || (S.pendingFirstPrompt?.liveId === r.liveId ? S.pendingFirstPrompt.live : null) || (S.startingSession?.id === r.liveId ? S.startingSession : null);
+    // A live link outlives its session (e.g. after Orbit restarts): open the saved thread, or go home.
+    if (r.liveId && !row && S.lastData) {
+      const saved = S.data.threads.find((x) => x.file === `local:${r.liveId}`);
+      location.replace(saved ? `#/t/${encodeURIComponent(saved.file)}` : S.section === "code" ? "#/code" : "#/");
+      return { unmount() {} };
+    }
+    t = newThreadState({ engine: row?.engine || (r.file?.startsWith("local:") ? "local" : "pi"), hermesSessionId: row?.hermesSessionId || null, profile: row?.profile || null, status: (r.liveId ?? row?.liveId) ? row?.status || "starting" : "saved", file: r.file ?? row?.file ?? row?.sessionFile ?? null, liveId: r.liveId ?? row?.liveId ?? null, cwd: row?.cwd ?? null, project: row?.project ?? null, kind: row?.kind ?? null, title: row?.title ?? "Thread", model: row?.model, provider: row?.provider, thinking: row?.thinking, efficiency: row?.efficiency ?? null });
+    S.thread = t;
+  }
+  $("#view").innerHTML = `<div class="thread"><div class="timeline" id="timeline"><div class="timeline-inner"><div id="tl-settled"></div><div id="tl-live"></div><div id="thread-approvals" aria-live="polite"></div><div id="hermes-thread-activity" aria-live="polite"></div><details class="hermes-host-pane ${t.engine === "hermes" ? "" : "hidden"}" id="hermes-host-pane"><summary>${icon("terminal", 15)}Terminal and preview</summary><div id="hermes-host-status" class="muted small">Terminal output comes from real agent processes. Some preview and window actions require Orbit’s Mac app.</div><div id="hermes-host-terminal"></div><div id="hermes-host-preview"></div><form id="hermes-host-shell"><label class="hermes-field"><span>Run a command in the agent profile</span><textarea id="hermes-shell-command" rows="2" placeholder="Enter a command…" required autocomplete="off"></textarea></label><div class="row"><span id="hermes-shell-status" class="muted small grow"></span><button class="btn sm" type="submit">Run command</button></div></form></details></div></div>
+    <div class="composer-wrap"><div id="queue-tray"></div><div id="thread-composer"></div></div></div>`;
+  const composer = Composer({ context: "thread", placeholder: "Reply to Orbit…", getThread: () => S.thread, draftKey: () => [t.file && `thread:${t.file}`, t.hermesSessionId && `hermes:${t.hermesSessionId}`, t.liveId && `live:${t.liveId}`] });
+  $("#thread-composer").append(composer.el);
+  composer.onSubmit = (payload) => sendToThread(payload);
+  composer.onStop = () => stopThread();
+  composer.onModel = async (value) => {
+    await ensureLive();
+    const [provider, ...rest] = (value || `${S.defaultModel?.provider}/${S.defaultModel?.model}`).split("/");
+    await api("/api/live/model", { id: S.thread.liveId, provider, model: rest.join("/") });
+    toast(`Switched to ${modelLabel(rest.join("/"))}`);
+  };
+  composer.onThinking = async (level) => { await ensureLive(); await api("/api/live/thinking", { id: S.thread.liveId, level: level || (S.thread?.engine === "local" ? "default" : "medium") }); };
+  composer.pickPermission = (anchor) => openPermissionPicker(anchor);
+  composer.onRelay = async (on) => { await ensureLive(); const r = await api("/api/live/relay", { id: S.thread.liveId, mode: on ? "auto" : "off" }); toast(on ? "Relay is on in this chat" : "Relay is off in this chat. Your model does all the work."); return r; };
+  composer.onContext = async (limit) => { await ensureLive(); await api("/api/live/context", { id: S.thread.liveId, limit }); };
+  S.threadComposer = composer;
+  $("#queue-tray").addEventListener("click", async (e) => {
+    const now = e.target.closest("[data-q-now]"), ed = e.target.closest("[data-q-edit]"), del = e.target.closest("[data-q-del]");
+    try {
+      if (now) { now.disabled = true; await sendQueueNow(); }
+      if (ed || del) { const [kind, i] = (ed || del).dataset[ed ? "qEdit" : "qDel"].split(":"); (ed || del).disabled = true; await editQueued(kind, Number(i), Boolean(ed)); }
+    } catch (error) { fail(error); renderQueue(); }
+  });
+
+  const tl = $("#timeline");
+  // Remember only what the user opened or closed, so auto-expanded groups collapse when work ends.
+  tl.addEventListener("click", (e) => {
+    const summary = e.target.closest("summary");
+    const d = summary?.parentElement;
+    if (!d?.dataset?.g) return;
+    setTimeout(() => {
+      if (d.open) { S.openGroups.add(d.dataset.g); S.closedGroups.delete(d.dataset.g); } else { S.closedGroups.add(d.dataset.g); S.openGroups.delete(d.dataset.g); }
+      const turnKey = d.dataset.turnblock;
+      if (turnKey) { if (d.open) { S.openTurns.add(turnKey); S.closedTurns.delete(turnKey); } else { S.closedTurns.add(turnKey); S.openTurns.delete(turnKey); } }
+    }, 0);
+  });
+  tl.addEventListener("click", (e) => {
+    const more = e.target.closest("#show-earlier");
+    if (more) { S.thread.limit += 20; renderThread(); }
+    const apMode = e.target.closest("[data-ap-mode]"); if (apMode) openPermissionPicker(apMode);
+    const ap = e.target.closest("[data-ap]");
+    if (ap && ap.type !== "submit") answerApproval(ap.dataset.ap, ap.dataset.answer, ap);
+    const edit = e.target.closest("[data-edit-user]"); if (edit) editHermesMessage(edit.dataset.editUser);
+    // Chat (local) message actions: inline edit, version arrows, retry, branch, and artifact cards.
+    const editLocal = e.target.closest("[data-edit-local]"); if (editLocal) startInlineEdit(editLocal.dataset.editLocal);
+    const ver = e.target.closest("[data-ver]");
+    if (ver && !ver.disabled) { const [uid, index] = ver.dataset.ver.split(":"); ensureLive().then(() => api("/api/live/version", { id: S.thread.liveId, uid, index: Number(index) })).catch(fail); }
+    // Buttons on a notice that tell the person what fixes a problem on their side (local-sessions.mjs errorNotice).
+    const act = e.target.closest("[data-notice-act]");
+    if (act) {
+      const what = act.dataset.noticeAct;
+      if (what === "models") { const pick = document.querySelector('#view [data-c="model"]') ?? document.querySelector('[data-c="model"]'); if (pick) pick.click(); else location.hash = "#/settings/models"; }
+      else if (what === "settings") location.hash = "#/settings/models";
+      else if (["retry", "continue", "retry-more-room"].includes(what)) { act.disabled = true; (what === "retry-more-room" ? ensureLive().then(() => api("/api/live/retry-more-room", { id: S.thread.liveId })) : carryOn()).catch(fail).finally(() => { act.disabled = false; }); }
+    }
+    const retry = e.target.closest("[data-retry]");
+    if (retry) ensureLive().then(() => api("/api/live/retry", { id: S.thread.liveId, uid: retry.dataset.retry })).catch(fail);
+    const branch = e.target.closest("[data-branch]");
+    if (branch) ensureLive().then(() => api("/api/live/fork", { id: S.thread.liveId, uid: branch.dataset.branch })).then(async (r) => { await refresh(); toast("Branched into a new chat."); location.hash = `#/t/${encodeURIComponent(r.file)}`; }).catch(fail);
+    const art = e.target.closest("[data-open-artifact]"); if (art) openArtifact(art.dataset.openArtifact);
+    // Save a block of an answer as a file (and open it in Preview): see codeBlock in markdown.js.
+    const block = e.target.closest("[data-block-save],[data-block-open]");
+    if (block) {
+      const code = block.closest(".codewrap")?.querySelector("pre code")?.textContent ?? "";
+      const open = block.hasAttribute("data-block-open");
+      const lang = block.dataset.blockOpen ?? block.dataset.blockSave ?? "";
+      block.disabled = true;
+      ensureLive().then(() => api("/api/live/save-block", { id: S.thread.liveId, code, lang }))
+        .then((r) => { const name = r.path.split(/[\\/]/).pop(); if (open) openArtifact(r.path); else toast(r.existed ? `Already saved as ${name}.` : `Saved ${name} in the chat's folder.`); })
+        .catch(fail).finally(() => { block.disabled = false; });
+    }
+    if (e.target.closest("[data-hermes-transcript]") && t.hermesActivity?.transcript) composer.setText(t.hermesActivity.transcript);
+    // The work box header collapses everything between your message and the lead.
+    const toggle = e.target.closest("[data-turn-toggle]");
+    if (toggle) {
+      const key = toggle.dataset.turnToggle;
+      const box = toggle.closest(".work");
+      const willOpen = !box.classList.contains("open");
+      box.classList.toggle("open", willOpen);
+      toggle.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) { S.openTurns.add(key); S.closedTurns.delete(key); } else { S.closedTurns.add(key); S.openTurns.delete(key); }
+      S.thread._settledHtml = null;
+    }
+  });
+  tl.addEventListener("submit", (event) => {
+    const form = event.target.closest("[data-ap-form]");
+    if (!form) return;
+    event.preventDefault(); answerApproval(form.dataset.apForm, "submit", $('[data-answer="submit"]', form));
+  });
+  const hostPane = $("#hermes-host-pane");
+  hostPane.addEventListener("toggle", () => { if (hostPane.open && t.engine === "hermes") getHermesHost().catch((error) => { $("#hermes-host-status").textContent = error.message; }); });
+  $("#hermes-host-shell").onsubmit = async (event) => {
+    event.preventDefault();
+    const field = $("#hermes-shell-command"), button = $('button[type="submit"]', event.target), status = $("#hermes-shell-status");
+    const command = field.value.trim(); if (!command || t.engine !== "hermes") return;
+    button.disabled = true; status.textContent = "Running…";
+    try {
+      await ensureLive();
+      const host = await getHermesHost();
+      const result = await api("/api/hermes/rpc", { method: "shell.exec", params: { command }, sessionId: t.liveId });
+      if (S.thread !== t) return;
+      const processId = `orbit-shell-${Date.now()}`;
+      host.handleEvent({ method: "agent.terminal.output", params: { process_id: processId, chunk: `$ ${command}\n${result.stdout || ""}${result.stderr || ""}\n[exit ${result.code}]\n`, session_id: t.hermesSessionId } });
+      status.textContent = `Finished · exit ${result.code}`; field.value = "";
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+
+  t._settledHtml = null; t._liveHtml = null; // fresh timeline DOM: render everything once
+  paintThreadChrome();
+  renderSettled(); renderLive();
+  if (t.liveId) subscribe();
+  else if (t.file && !t.messages.length) loadSaved();
+  else if (!t.file) $("#tl-settled").innerHTML = '<div class="empty">This chat could not be found. It may have been moved or deleted.</div>';
+  setTimeout(() => composer.focus(), 30);
+
+  const update = () => {
+    const row = S.data.threads.find((x) => (t.file && x.file === t.file) || (t.liveId && x.liveId === t.liveId));
+    if (row) { t.project = row.project; t.kind = row.kind ?? t.kind; t.engine = row.engine || t.engine; t.hermesSessionId = row.hermesSessionId || t.hermesSessionId; t.profile = row.profile || t.profile; t.efficiency = row.efficiency ?? t.efficiency; if (!t.renaming && row.title && row.title !== t.title && !t.titleLocked) { t.title = row.title; paintThreadChrome(); } }
+  };
+  return {
+    update, composer,
+    unmount() { S.threadComposer = null; if (S.thread) { S.thread.es?.close(); S.thread.es = null; clearInterval(S.thread.activityTimer); S.thread.activityTimer = null; } wipeApprovalFields($("#thread-approvals")); S.thread = null; $("#inspector").innerHTML = ""; },
+  };
+}
+async function loadSaved() {
+  const t = S.thread;
+  $("#tl-settled").innerHTML = '<div class="empty" role="status"><span class="spin"></span>Loading conversation…</div>';
+  t._settledHtml = null;
+  try {
+    const data = await api(`/api/thread?file=${encodeURIComponent(t.file)}`);
+    if (S.thread !== t) return;
+    Object.assign(t, { engine: data.engine || t.engine, liveId: data.liveId || t.liveId, hermesSessionId: data.hermesSessionId || t.hermesSessionId, profile: data.profile || t.profile, stats: data.stats || t.stats, thinking: data.thinking || t.thinking, messages: data.messages, cwd: data.cwd, title: t.title || data.title, model: data.model, provider: data.provider,
+      // Preserve the running state reported by the server (an external terminal session can be live here).
+      // NOTE: `externalStreaming` is the external-activity flag; `streaming` is the live RPC event object.
+      status: data.status || "saved", external: Boolean(data.external), pid: data.pid ?? null,
+      externalStreaming: Boolean(data.streaming), lastTool: data.lastTool ?? null, permission: data.permission ?? t.permission ?? null });
+    if (data.title && t.title === "Thread") t.title = data.title;
+    renderSettled(true); renderLive(); paintThreadChrome();
+    refreshCost(t);
+    if (t.engine === "hermes" && t.liveId && !t.es) subscribe();
+    if (t.external) startActivityPoll(t);
+    if (data.interrupted) offerCarryOn(t, data.interrupted);
+  } catch (error) { $("#tl-settled").innerHTML = `<div class="empty">${esc(error.message)}</div>`; }
+}
+
+// This chat's last reply was cut off (Orbit or the computer stopped in the middle of it). After a crash a moment ago it
+// simply goes on; otherwise the person decides.
+function offerCarryOn(t, { why, auto }) {
+  const offer = () => {
+    t.messages.push({ role: "notice", level: "info", text: why === "failed" ? "This reply wasn't finished." : "Orbit closed before this reply was finished.", actions: [{ id: "continue", label: "Carry on" }] });
+    renderSettled(true);
+  };
+  if (auto) carryOn().catch(() => { if (S.thread === t && t.status !== "working") offer(); });
+  else offer();
+}
+// Goes on from the last finished step. With nothing to go on from, the last message is answered again.
+async function carryOn() {
+  const { liveId: id } = await ensureLive();
+  const r = await api("/api/live/continue", { id });
+  if (!r.ok && r.reason === "finished") await api("/api/live/retry", { id });
+}
+
+// Poll a thread that is being driven by an external Pi process (a terminal session) so the UI reflects
+// new messages and the current tool as they happen, without owning the process.
+function startActivityPoll(t) {
+  clearInterval(t.activityTimer);
+  t.activitySeen = t.messages?.length ?? 0;
+  t.activityTimer = setInterval(async () => {
+    if (S.thread !== t) { clearInterval(t.activityTimer); return; }
+    try {
+      const data = await api(`/api/thread?file=${encodeURIComponent(t.file)}`);
+      if (S.thread !== t) return;
+      t.status = data.status || t.status;
+      t.external = Boolean(data.external);
+      t.pid = data.pid ?? null;
+      t.externalStreaming = Boolean(data.streaming);
+      t.lastTool = data.lastTool ?? t.lastTool;
+      const messages = data.messages ?? [];
+      if (messages.length !== t.messages.length) {
+        t.messages = messages;
+        renderSettled(true);
+      }
+      paintThreadChrome();
+      if (!t.external) { clearInterval(t.activityTimer); t.activityTimer = null; }
+    } catch { /* keep polling */ }
+  }, 2000);
+}
+
+function subscribe() {
+  const t = S.thread;
+  t.es?.close();
+  t.ready = t.ready || new Promise((res) => { t.readyResolve = res; });
+  const es = new EventSource(`/api/live/stream?id=${encodeURIComponent(t.liveId)}&since=${t.seq}`);
+  t.es = es;
+  // Coalesce bursts of events: the timeline re-renders at most every 60ms, chrome only on non-delta events.
+  let queued = false;
+  const flush = () => {
+    queued = false;
+    if (S.thread !== t) return;
+    renderThread();
+    if (t.dirtyChrome) { t.dirtyChrome = false; paintThreadChrome(); renderQueue(); }
+  };
+  es.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.seq < t.seq) return; // already applied (reconnect overlap)
+    t.seq = ev.seq + 1;
+    reduce(t, ev);
+    if (ev.type !== "delta") t.dirtyChrome = true;
+    if (!queued) { queued = true; setTimeout(flush, 60); }
+  };
+  es.onerror = () => {
+    es.close();
+    if (t.es === es) t.es = null;
+    if (S.thread !== t || t.status === "ended") return;
+    // Reconnect from the last applied event (the browser's own retry would replay from the original offset).
+    // If the server no longer knows the session, fall back to the saved file.
+    const again = async () => {
+      if (S.thread !== t || t.es || !t.liveId) return;
+      // null: Orbit's server didn't answer (it is restarting); that says nothing about the chat, so ask again.
+      const alive = await api("/api/live").then((list) => list.some((s) => s.id === t.liveId && s.status !== "ended")).catch(() => null);
+      if (S.thread !== t || t.es || !t.liveId) return;
+      if (alive === null) { setTimeout(again, 2000); return; }
+      if (alive) { subscribe(); return; }
+      t.liveId = null; t.status = "saved";
+      if (t.file) loadSaved(); else renderThread();
+      paintThreadChrome();
+    };
+    setTimeout(again, 1000);
+  };
+}
+
+function reduce(t, ev) {
+  switch (ev.type) {
+    case "status":
+      t.status = ev.status;
+      if (ev.status === "ready") { t.readyResolve?.(); if (t.streaming) { t.streaming = null; } refreshGitSoon(); refreshCost(t); }
+      if (ev.status === "ended") { t.approvals.clear(); wipeApprovalFields($("#thread-approvals")); t.es?.close(); t.es = null; t.liveId = null; t.dirtySettled = true; }
+      break;
+    case "state":
+      t.state = { ...t.state, ...ev.state };
+      if (ev.state.engine) t.engine = ev.state.engine;
+      if (ev.state.hermesSessionId) t.hermesSessionId = ev.state.hermesSessionId;
+      if (ev.state.profile) t.profile = ev.state.profile;
+      if (ev.state.efficiency != null) t.efficiency = ev.state.efficiency;
+      if (ev.state.sessionFile && !t.file) {
+        t.file = ev.state.sessionFile;
+        history.replaceState(null, "", `#/t/${encodeURIComponent(t.file)}`);
+        S.route = parseRoute();
+      }
+      if (ev.state.sessionName) t.title = ev.state.sessionName;
+      if (!t.hasHistory && !t.resuming) t.readyResolve?.();
+      for (const request of t.approvals.values()) if (request.nativeHost) dispatchHermesHost(t, request);
+      break;
+    case "history": t.messages = ev.messages; t.hasHistory = true; t.dirtySettled = true; t.readyResolve?.(); refreshCost(t); break;
+    case "message_row": {
+      const message = [...t.messages].reverse().find((m) => m.role === (ev.role || "user") && m.rowId == null && !m.pending);
+      if (message) { message.rowId = ev.rowId; t.dirtySettled = true; }
+      break;
+    }
+    case "stats": t.stats = ev.stats; t.statsAt = ev.at ?? Date.now(); break;
+    case "queue": t.queue = ev.queue; break;
+    case "composer_prefill": if (S.thread === t && ev.text != null) S.threadComposer?.setText(ev.text); break;
+    case "thinking": if (t.state) t.state.thinking = ev.level; break;
+    case "renamed": if (ev.name || ev.title) { t.title = ev.name || ev.title; paintThreadChrome(); refresh(); } break;
+    case "stream_start": t.streaming = { parts: [], startedAt: ev.at }; break;
+    case "delta": {
+      if (!t.streaming) t.streaming = { parts: [] };
+      const p = t.streaming.parts;
+      if (ev.kind === "tool") {
+        // Tool calls stream in: first the name, then the arguments piece by piece (Chat engine only).
+        const prev = p[ev.index];
+        const argsRaw = (prev?.argsRaw || "") + (ev.argsDelta || "");
+        p[ev.index] = { kind: "tool", id: ev.id || prev?.id, name: ev.name || prev?.name, input: partialArgs(argsRaw), argsRaw, preparing: true };
+      }
+      else { p[ev.index] = p[ev.index] || { kind: ev.kind, text: "" }; p[ev.index].text += ev.delta; }
+      break;
+    }
+    case "message": {
+      const m = ev.message;
+      if (m.role === "assistant") t.streaming = null;
+      if (m.role === "user") {
+        const text = (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+        // Match the optimistic bubble; skill commands expand, so fall back to the oldest pending one.
+        let i = t.messages.findIndex((x) => x.pending && x.text === text);
+        if (i < 0) i = t.messages.findIndex((x) => x.pending);
+        if (i >= 0) t.messages.splice(i, 1);
+      }
+      if (m.role === "toolResult") { const prev = t.tools.get(m.toolCallId); t.tools.set(m.toolCallId, { status: m.isError ? "error" : "ok", text: m.text, startedAt: prev?.startedAt, at: prev?.at ?? ev.at, card: m.card, changed: m.changed }); }
+      m.receivedAt = ev.at;
+      t.messages.push(m);
+      t.dirtySettled = true;
+      if (m.role === "assistant" && m.usage?.totalTokens) refreshCost(t); // each billed reply updates the $
+      break;
+    }
+    case "tool_start": t.tools.set(ev.id, { status: "running", text: "", startedAt: ev.at }); t.dirtySettled = true;
+      // The agent started using a web page: show it live in the side panel.
+      if (/^browser_(open|act|tabs|window)$/.test(String(ev.name || "").split("__").pop()) && Date.now() - (ev.at || 0) < 15000 && S.thread === t) openBrowserPanel(paintThreadChrome, paintInspector);
+      break;
+    case "tool_update": { const x = t.tools.get(ev.id) || { status: "running" }; x.text = ev.text; t.tools.set(ev.id, x); t.dirtySettled = true; break; }
+    case "tool_end": t.tools.set(ev.id, { status: ev.isError ? "error" : "ok", text: ev.text, startedAt: t.tools.get(ev.id)?.startedAt, at: ev.at }); t.dirtySettled = true; repaintPreviewSoon(Date.now() - (ev.at || 0) < 15000); break;
+    case "ui_request": t.approvals.set(String(ev.request.id), { ...ev.request, id: String(ev.request.id) }); if (ev.request.nativeHost) dispatchHermesHost(t, ev.request); else notifyApproval(t, ev.request); break;
+    case "hermes_event": handleHermesEvent(t, ev); break;
+    case "ui_request_cancel":
+      t.approvals.delete(String(ev.id)); wipeApprovalFields($(`[data-ap-card="${CSS.escape(String(ev.id))}"]`)); break;
+    case "ui_resolved": {
+      const request = t.approvals.get(String(ev.id));
+      t.approvals.delete(String(ev.id));
+      wipeApprovalFields($(`[data-ap-card="${CSS.escape(String(ev.id))}"]`));
+      if (t.engine !== "hermes" && !request?.sensitive) t.messages.push({ role: "notice", level: "info", text: answeredText(request, ev.answer) });
+      t.dirtySettled = true; break;
+    }
+    case "notice": {
+      // A failed turn carries its Orbit code: give it a ref (and report it, when it just happened) so the footer shows both.
+      let coded = {};
+      if (ev.errorCode) { const shown = { message: String(ev.text ?? ""), name: "ChatError", errorCode: ev.errorCode }; if (Date.now() - (ev.at || Date.now()) < 10 * 60_000) reportShown(shown); else describeError(shown); coded = { errorCode: shown.errorCode, ref: shown.ref }; }
+      t.messages.push({ role: "notice", level: ev.level, text: ev.text, ...coded, ...(ev.actions ? { actions: ev.actions } : {}), ...(ev.relay ? { relay: ev.relay } : {}) }); t.dirtySettled = true; break;
+    }
+    case "crash": {
+      t.crash = ev.crash; t.streaming = null;
+      const shown = { message: String(ev.text ?? ""), name: "EngineCrash", errorCode: "ORB-CHAT-03" };
+      if (Date.now() - (ev.at || Date.now()) < 10 * 60_000) reportShown(shown); else describeError(shown);
+      t.messages.push({ role: "notice", level: "error", text: `${ev.text} Send a message to resume where it stopped.`, errorCode: shown.errorCode, ref: shown.ref });
+      t.dirtySettled = true; break;
+    }
+    default: break;
+  }
+}
+function notifyApproval(t, request) {
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") new Notification("Orbit needs your approval", { body: request.sensitive ? "Secure input requested" : request.title || request.message || "" });
+}
+
+async function ensureLive() {
+  const t = S.thread;
+  if (t.liveId && t.status !== "ended") return t;
+  if (!t.file) throw new Error("This chat has nothing saved to continue from yet.");
+  t.resuming = true; t.hasHistory = false; t.ready = null; t.seq = 0;
+  const live = await api("/api/threads", { engine: t.engine || "pi", resumeFile: t.file, cwd: t.cwd || undefined, richFormatting: store.get("richFormatting", true) });
+  t.liveId = live.id; t.status = live.status; t.efficiency = live.efficiency; t.engine = live.engine || t.engine; t.hermesSessionId = live.hermesSessionId || t.hermesSessionId; t.profile = live.profile || t.profile;
+  subscribe();
+  await Promise.race([t.ready, new Promise((res) => setTimeout(res, 20000))]);
+  t.resuming = false;
+  refresh();
+  return t;
+}
+
+async function sendToThread({ text, images, behavior, mode }) {
+  const t = S.thread;
+  const working = t.status === "working";
+  if (working && t.engine === "hermes" && behavior === "now" && t.liveId) {
+    await api("/api/live/abort", { id: t.liveId });
+    await api("/api/live/prompt", { id: t.liveId, message: text, images: images.map(({ mimeType, data }) => ({ mimeType, data })) });
+    return;
+  }
+  if (working && t.liveId) {
+    if (t.engine === "hermes") {
+      await api("/api/live/prompt", { id: t.liveId, message: text, images: images.map(({ mimeType, data }) => ({ mimeType, data })), behavior: behavior === "followUp" ? "followUp" : "steer" });
+      return;
+    }
+    // Pi only reads a queued message between steps; it waits in the tray until then (or until "Send now").
+    const kind = behavior === "followUp" ? "followUp" : "steering";
+    t.queue = { steering: [...(t.queue?.steering ?? [])], followUp: [...(t.queue?.followUp ?? [])] };
+    t.queue[kind].push(text);
+    renderQueue();
+    try {
+      await api("/api/live/prompt", { id: t.liveId, message: text, images: images.map(({ mimeType, data }) => ({ mimeType, data })), behavior: kind === "followUp" ? "followUp" : "steer" });
+    } catch (error) {
+      const i = t.queue[kind].lastIndexOf(text);
+      if (i >= 0) t.queue[kind].splice(i, 1);
+      renderQueue();
+      throw error;
+    }
+    if (behavior === "now") await sendQueueNow();
+    return;
+  }
+  t.messages.push({ role: "user", pending: true, steer: working, text, timestamp: Date.now(), ...(mode ? { mode } : {}), parts: [{ kind: "text", text }, ...images.map((im) => ({ kind: "image", mimeType: im.mimeType, data: im.data }))] });
+  renderSettled(); scrollToBottom(true);
+  await ensureLive();
+  await t.ready;
+  try {
+    await api("/api/live/prompt", { id: t.liveId, message: text, images: images.map(({ mimeType, data }) => ({ mimeType, data })), behavior: working ? behavior : undefined, ...(mode && !working ? { mode } : {}) });
+  } catch (error) {
+    const i = t.messages.findIndex((x) => x.pending && x.text === text);
+    if (i >= 0) t.messages.splice(i, 1);
+    renderSettled();
+    throw error;
+  }
+}
+// Send the queue now: take the queued messages out, stop the running step, then send them as a fresh
+// prompt. (A bare abort hands the queue to the run being aborted, which then drops it.)
+async function sendQueueNow() {
+  const t = S.thread;
+  if (!t?.liveId) return;
+  const id = t.liveId;
+  try {
+    const data = await api("/api/live/clear-queue", { id });
+    const steering = data.steering ?? [], followUp = data.followUp ?? [];
+    await api("/api/live/abort", { id });
+    t.queue = { steering: [], followUp };
+    renderQueue();
+    // Wait until Pi has fully settled; a prompt sent while the stopped run is still winding down gets
+    // attached to that run and dropped with it.
+    for (let i = 0; i < 60; i += 1) {
+      const live = await api("/api/live").then((list) => list.find((x) => x.id === id)).catch(() => null);
+      if (!live || live.status !== "working") break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    if (steering.length) await api("/api/live/prompt", { id, message: `${steering.join("\n\n")}\n\n(I stopped your last step to send this — read it, then carry on with the work.)` });
+    for (const message of followUp) await api("/api/live/prompt", { id, message, behavior: "followUp" });
+    toast("Stopped the current step. Orbit is reading your message now.");
+  } catch (error) { fail(error); }
+}
+// Pi's queue can only be cleared as a whole, so remove one entry by clearing and re-queueing the rest in order.
+async function editQueued(kind, index, edit) {
+  const t = S.thread;
+  if (!t?.liveId) return;
+  if (t.engine === "hermes") throw new Error("The agent retains its own queue. Use its session controls to manage queued work.");
+  const data = await api("/api/live/clear-queue", { id: t.liveId });
+  const queue = { steering: [...(data.steering ?? [])], followUp: [...(data.followUp ?? [])] };
+  const [removed] = queue[kind].splice(index, 1);
+  t.queue = queue;
+  renderQueue();
+  for (const message of queue.steering) await api("/api/live/prompt", { id: t.liveId, message, behavior: "steer" });
+  for (const message of queue.followUp) await api("/api/live/prompt", { id: t.liveId, message, behavior: "followUp" });
+  if (edit && removed != null) S.threadComposer?.setText(removed);
+}
+function renderQueue() {
+  const t = S.thread; const box = $("#queue-tray");
+  if (!t || !box) return;
+  const items = [...(t.queue?.steering ?? []).map((text, i) => ["steering", i, text]), ...(t.queue?.followUp ?? []).map((text, i) => ["followUp", i, text])];
+  if (!items.length) { box.innerHTML = ""; return; }
+  const working = t.status === "working";
+  box.innerHTML = `<div class="queue-tray"><div class="qt-head">${icon("clock", 15)}<b>Queued for Orbit</b><span class="muted">${working ? "· read after the current step finishes" : "· delivering…"}</span><span class="spacer"></span>
+    ${t.engine !== "hermes" && working && (t.queue?.steering ?? []).length ? `<button class="btn sm primary" data-q-now title="${keys("Interrupt the running step so Orbit reads this now (⌘↵ when typing)")}">${icon("up", 14)}Send now</button>` : ""}</div>
+    ${items.map(([kind, i, text]) => `<div class="qt-item"><span class="pill ${kind === "steering" ? "accent" : ""}">${kind === "steering" ? "next" : "when done"}</span><span class="qt-text" title="${esc(text)}">${esc(text)}</span>
+      ${t.engine !== "hermes" ? `<button class="icon-btn" data-q-edit="${kind}:${i}" title="Edit (moves it back to the composer)">${icon("edit", 15)}</button><button class="icon-btn" data-q-del="${kind}:${i}" title="Delete">${icon("x", 15)}</button>` : ""}</div>`).join("")}${t.engine === "hermes" ? '<p class="muted small">The agent retains its queue; controls are available in the session panel.</p>' : ""}</div>`;
+}
+async function stopThread() {
+  const t = S.thread;
+  if (!t?.liveId) return;
+  try { await api("/api/live/abort", { id: t.liveId }); toast("Stopped."); } catch (error) { fail(error); }
+}
+// Permission mode for this thread (manual / auto / bypass), for it, its project, or back to the default.
+function openPermissionPicker(anchor) {
+  const t = S.thread;
+  const p = t?.state?.permission ?? t?.permission ?? { mode: "auto", source: "default" };
+  const code = Boolean(t) && !isChatThread(t);
+  pickPermission(anchor, { ...p, project: code ? null : chatProjectOf(t?.cwd), code, onPick: async ({ scope, mode }) => {
+    try {
+      await ensureLive();
+      const next = await api("/api/live/permission", { id: S.thread.liveId, scope, mode });
+      S.thread.state = { ...S.thread.state, permission: next };
+      S.threadComposer?.paint?.();
+      toast(scope === "project" ? `${permissionLabel(next.mode)} for every ${code ? "thread in this folder" : "chat in this project"}.` : mode ? `${permissionLabel(next.mode)} in this ${code ? "thread" : "chat"}.` : `This ${code ? "thread" : "chat"} follows ${next.source === "project" ? "its project" : "the default"} again: ${permissionLabel(next.mode)}.`);
+    } catch (error) { fail(error); }
+  } });
+}
+async function answerApproval(requestId, answer, button) {
+  const t = S.thread;
+  const request = t?.approvals.get(String(requestId));
+  if (!request) return;
+  const card = $(`[data-ap-card="${CSS.escape(String(requestId))}"]`);
+  if (t.engine === "hermes") {
+    await answerHermesRequest(request, answer, button, card, (payload) => api("/api/live/ui-response", { id: t.liveId, requestId, answer: payload }));
+    return;
+  }
+  let payload;
+  if (answer === "__cancel") payload = { cancelled: true };
+  else if (request.method === "confirm") payload = { confirmed: answer === "yes" };
+  else if (request.method === "select") payload = { value: answer };
+  else payload = { value: $(`[data-ap-input="${CSS.escape(requestId)}"]`)?.value ?? "" };
+  button.disabled = true;
+  try { await api("/api/live/ui-response", { id: t.liveId, requestId, answer: payload }); } catch (error) { fail(error); button.disabled = false; }
+}
+
+const HERMES_SECRET_REQUESTS = new Set(["sudo", "secret", "vault.code", "vault.unlock_prompt", "vault.save_login", "display.install.sudo"]);
+function wipeApprovalFields(root) {
+  if (!root) return;
+  $$("input, textarea", root).forEach((input) => { input.value = ""; if (input.type === "checkbox" || input.type === "radio") input.checked = false; });
+}
+function readClarifyAnswer(root, qid) {
+  const question = $(`[data-ap-question="${CSS.escape(qid)}"]`, root);
+  if (!question) return "";
+  const values = $$('input[type="radio"]:checked, input[type="checkbox"]:checked', question).map((i) => i.value);
+  const free = $('[data-ap-free]', question)?.value.trim();
+  return [...values, ...(free ? [free] : [])].join(", ");
+}
+function hermesRequestResult(request, answer, card) {
+  const p = request.params || {};
+  if (request.method === "connection") {
+    const targets = (p.targets || []).map((target) => {
+      const root = $(`[data-ap-target="${CSS.escape(target.name)}"]`, card);
+      const status = $('input[type="radio"]:checked', root)?.value || "skipped";
+      const env = {};
+      if (status === "approved") for (const field of $$("[data-ap-env]", root)) {
+        if (field.dataset.apRequired === "true" && !field.value) throw new Error(`Enter ${field.dataset.apEnv} or skip ${target.name}.`);
+        if (field.value) env[field.dataset.apEnv] = field.value;
+      }
+      return { name: target.name, status, ...(Object.keys(env).length ? { env } : {}) };
+    });
+    return { targets, settled_by: "continue" };
+  }
+  if (request.method === "approval") {
+    const allowed = p.choices?.length ? p.choices : ["once", ...(p.allow_session ? ["session"] : []), ...(p.allow_permanent ? ["always"] : []), "deny"];
+    if (!["once", "session", "always", "deny"].includes(answer) || !allowed.includes(answer)) throw new Error("This approval choice is not allowed by the agent.");
+    return { choice: answer };
+  }
+  if (request.method === "clarify") {
+    if (Array.isArray(p.questions)) return { answers: Object.fromEntries(p.questions.map((q) => [q.qid, p.answers?.[q.qid] ?? readClarifyAnswer(card, String(q.qid))])) };
+    return { answer: readClarifyAnswer(card, "single") };
+  }
+  if (request.method === "vault.save_login") {
+    const identifier = $('[data-ap-identifier]', card)?.value || "";
+    const password = $('[data-ap-secret]', card)?.value || "";
+    if (!password) throw new Error("Enter the login password or cancel the request.");
+    return { value: JSON.stringify({ identifier, password }) };
+  }
+  if (HERMES_SECRET_REQUESTS.has(request.method)) return { value: $('[data-ap-secret]', card)?.value || "" };
+  throw new Error("This request needs a native Orbit bridge that is not connected.");
+}
+async function answerHermesRequest(request, answer, button, card, respond) {
+  if (!card || card.dataset.sending === "true") return;
+  const sensitive = request.sensitive || HERMES_SECRET_REQUESTS.has(request.method) || request.method === "connection";
+  try {
+    const payload = answer === "__cancel" ? { cancelled: true } : { result: hermesRequestResult(request, answer, card) };
+    card.dataset.sending = "true";
+    $$("button", card).forEach((b) => { b.disabled = true; });
+    // Passwords stay only in the input and this one transport payload. Clearing the DOM happens
+    // before awaiting the network; no reply is added to messages, logs, notifications, or storage.
+    if (sensitive) wipeApprovalFields(card);
+    await respond(payload);
+    wipeApprovalFields(card); card.remove();
+  } catch (error) {
+    card.dataset.sending = "false";
+    $$("button", card).forEach((b) => { b.disabled = false; });
+    const output = $('[data-ap-error]', card);
+    if (output) output.textContent = sensitive ? "Secure response failed. Enter the value again or cancel." : error.message;
+  }
+}
+
+export { HERMES_SECRET_REQUESTS, ThreadView, answerHermesRequest, ensureLive, loadSaved, sendToThread, wipeApprovalFields };
