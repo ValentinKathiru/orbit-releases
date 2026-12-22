@@ -1,0 +1,179 @@
+// The record of agent work: status names, the list on the Agents page, and the page for one piece of work.
+import { morph } from "./js/util.js";
+import { modelShort } from "./js/model-names.js";
+const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+const list = (value) => Array.isArray(value) ? value : [];
+const text = (value) => typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+const glyph = (kind = "agent") => `<svg class="i" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${kind === "flow" ? '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 5h3a7 7 0 0 1 7 5"/>' : kind === "tool" ? '<path d="m14.7 6.3-2.6 2.6.6 2.4 2.4.6 2.6-2.6a4 4 0 0 1-5.4 5.4L6 21l-3-3 6.3-6.3a4 4 0 0 1 5.4-5.4z"/>' : kind === "clock" ? '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>' : '<rect x="5" y="6" width="14" height="12" rx="4"/><path d="M12 3v3M9 11h.01M15 11h.01M9 15h6M2 10v4M22 10v4"/>'}</svg>`;
+
+export function agentStatus(value, { configured = false } = {}) {
+  const status = String(value || (configured ? "configured" : "unknown")).toLowerCase();
+  const labels = { working: "Running", running: "Running", streaming: "Running", starting: "Starting", queued: "Queued", pending: "Pending", ready: "Ready", idle: "Idle", configured: "Configured", saved: "Saved", recorded: "Recorded", scheduled: "Scheduled", disabled: "Disabled", interrupted: "Interrupted", completed: "Completed", complete: "Completed", done: "Done", review: "Needs review", waiting: "Waiting", blocked: "Blocked", attention: "Needs you", needs_approval: "Needs approval", paused: "Paused", stopped: "Stopped", ended: "Ended", cancelled: "Cancelled", failed: "Failed", error: "Error", unavailable: "Unavailable", unknown: "Not reported" };
+  const active = ["working", "running", "streaming", "starting"].includes(status);
+  const attention = ["review", "waiting", "blocked", "attention", "needs_approval", "failed", "error"].includes(status);
+  const tone = active ? "accent" : ["failed", "error"].includes(status) ? "bad" : attention || status === "unavailable" ? "warn" : ["done", "completed", "complete"].includes(status) ? "ok" : "";
+  return { status, label: labels[status] || status.replace(/_/g, " "), active, attention, tone };
+}
+
+const pill = (status, options) => { const value = agentStatus(status, options); return `<span class="pill ${value.tone}"><span class="ag-status-dot ${value.active ? "active" : ""}"></span>${escape(value.label)}</span>`; };
+const timestamp = (value) => {
+  if (value == null || value === "") return "";
+  const number = typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
+  if (!Number.isFinite(number)) return "";
+  return new Date(number).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+};
+
+// A local route may be supplied by the server. Never navigate to arbitrary URLs from a run record.
+export function agentConversationHref(run) {
+  const href = run?.conversationHref || run?.href;
+  if (typeof href === "string" && /^#\/(?:t|l|task)\/[^\s]+$/.test(href)) return href;
+  if (run?.sessionFile) return `#/t/${encodeURIComponent(run.sessionFile)}`;
+  if (run?.liveId) return `#/l/${encodeURIComponent(run.liveId)}`;
+  return null;
+}
+
+// Follow only explicit parent IDs. A shared profile, title, or folder is not a flow edge.
+function agentGraph(runs, edges = []) {
+  const byId = new Map(list(runs).filter((run) => run?.id).map((run) => [String(run.id), run]));
+  const parents = new Map();
+  for (const [id, run] of byId) {
+    const parent = run.parentId == null ? null : String(run.parentId);
+    if (parent && parent !== id && byId.has(parent)) parents.set(id, parent);
+  }
+  for (const edge of list(edges)) {
+    const parent = String(edge.parentId || ""), child = String(edge.childId || "");
+    if (parent && child && parent !== child && byId.has(parent) && byId.has(child) && !parents.has(child)) parents.set(child, parent);
+  }
+  // Ignore malformed cycles rather than creating a relationship or recursing indefinitely.
+  for (const id of parents.keys()) {
+    const visited = new Set([id]); let parent = parents.get(id);
+    while (parent) {
+      if (visited.has(parent)) { parents.delete(id); break; }
+      visited.add(parent); parent = parents.get(parent);
+    }
+  }
+  const children = new Map();
+  for (const [id, parent] of parents) { const values = children.get(parent) || []; values.push(id); children.set(parent, values); }
+  const build = (id) => ({ run: byId.get(id), children: (children.get(id) || []).map(build) });
+  return { byId, parents, build, roots: [...byId.keys()].filter((id) => !parents.has(id)).map(build) };
+}
+
+export function agentFlow(runs, selectedId, edges = []) {
+  const graph = agentGraph(runs, edges);
+  if (!graph.byId.has(String(selectedId))) return null;
+  let rootId = String(selectedId);
+  while (graph.parents.has(rootId)) rootId = graph.parents.get(rootId);
+  const root = graph.build(rootId);
+  const count = (node) => 1 + node.children.reduce((sum, child) => sum + count(child), 0);
+  return { root, count: count(root) };
+}
+
+export function agentsFlowHtml(runs, selectedId, { edges = [], navigableIds = null, fullForest = false } = {}) {
+  const flow = agentFlow(runs, selectedId, edges), roots = !fullForest && flow ? [flow.root] : agentGraph(runs, edges).roots;
+  if (!roots.length) return '<p class="ag-quiet">Nothing recorded yet.</p>';
+  const node = ({ run, children }) => {
+    const href = agentConversationHref(run);
+    const navigable = !navigableIds || navigableIds.has(String(run.id)) || !!href;
+    const tag = navigable ? "button" : "div", selected = String(run.id) === String(selectedId);
+    const action = href && navigableIds && !navigableIds.has(String(run.id)) ? `data-ag-open="${escape(href)}"` : `data-ag-run="${escape(run.id)}" aria-pressed="${selected}"`;
+    return `<li><${tag} ${navigable ? `type="button" ${action}` : ""} class="ag-flow-node ${selected ? "selected" : ""}"><span class="ag-flow-label">${escape(run.title || run.name || "Untitled")}</span>${pill(run.status)}${run.model ? `<small>${escape(modelShort(run.model))}</small>` : ""}${href && navigableIds && !navigableIds.has(String(run.id)) ? '<span class="ag-flow-open">Open conversation ↗</span>' : ""}</${tag}>${children.length ? `<ol>${children.map(node).join("")}</ol>` : ""}</li>`;
+  };
+  return `<div class="ag-flow" aria-label="Who worked on it"><ol>${roots.map(node).join("")}</ol></div>`;
+}
+
+export function agentsSnapshot(raw = {}) {
+  return { ...raw, roster: list(raw.roster), runs: list(raw.runs), tasks: list(raw.tasks), jobs: list(raw.jobs), sources: list(raw.sources) };
+}
+
+// Work that is stopped until the person does something. A failed run is finished, so it is not waiting.
+export const agentWaiting = (run) => { const state = agentStatus(run.status); return Boolean(run.pendingApprovals) || (state.attention && state.tone !== "bad"); };
+
+// The work list on the Agents page: what is running first, then the newest.
+export function visibleAgentRuns(snapshot, { ownerId = "", query = "", status = "all" } = {}) {
+  const needle = String(query).trim().toLowerCase(), at = (run) => Date.parse(run.updatedAt || run.startedAt) || 0;
+  const active = (run) => agentStatus(run.status).active;
+  return list(snapshot.runs).filter((run) => {
+    if (ownerId && run.ownerId !== ownerId) return false;
+    if (status === "active" && !active(run) && run.status !== "queued") return false;
+    return !needle || [run.title, run.name, run.profile, run.model, run.status].filter(Boolean).join(" ").toLowerCase().includes(needle);
+  }).sort((a, b) => active(b) - active(a) || at(b) - at(a));
+}
+
+const metadataHtml = (run) => {
+  const fields = [["Agent", run.profile], ["Model", run.model && modelShort(run.model)], ["Messages", run.messageCount], ["Tools used", run.toolCount], ["Started", timestamp(run.startedAt)], ["Updated", timestamp(run.updatedAt || run.lastActivity)], ["Folder", run.cwd]];
+  return `<dl class="ag-metadata">${fields.filter(([, value]) => value != null && value !== "").map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>`;
+};
+
+// "web_search" -> "Web search"; the two sides of a conversation by who they are.
+const stepName = (name) => ({ user: "You", assistant: "Agent" })[name] ?? String(name || "").replace(/[_-]+/g, " ").trim().replace(/^./, (c) => c.toUpperCase());
+
+export function agentActivityHtml(detail = {}) {
+  const activity = list(detail.activity);
+  if (!activity.length) return '<p class="ag-quiet">No steps recorded yet.</p>';
+  const names = { message: "Message", tool: "Tool step", progress: "Progress", summary: "Summary", thinking: "Reasoning", event: "Event" };
+  return `<ol class="ag-activity">${activity.map((entry) => `<li><span class="ag-activity-glyph">${glyph(entry.kind === "tool" ? "tool" : "clock")}</span><div><div class="ag-activity-top"><b>${escape(entry.title || stepName(entry.name) || names[entry.kind] || "Activity")}</b>${entry.status ? pill(entry.status) : ""}</div>${entry.text || entry.summary ? entry.kind === "thinking" ? `<details><summary>Show reasoning</summary><p>${escape(text(entry.text || entry.summary))}</p></details>` : `<p>${escape(text(entry.text || entry.summary))}</p>` : ""}<time>${escape(timestamp(entry.at || entry.timestamp || entry.startedAt))}</time></div></li>`).join("")}</ol>`;
+}
+
+// Only problems are worth saying: which part of the record could not be read.
+function sourceIssuesHtml(sources) {
+  const issues = list(sources).filter((source) => ["error", "unavailable"].includes(source.status));
+  return issues.length ? `<details class="ag-sources"><summary>Some of this could not be read</summary><ul>${issues.map((source) => `<li><b>${escape(source.label || source.id)}</b>${source.message ? `<p>${escape(source.message)}</p>` : ""}</li>`).join("")}</ul></details>` : "";
+}
+
+// One piece of work: what it was, who helped, and every step it took.
+export function agentRunHtml(snapshot, state, detail) {
+  const content = detail?.run && String(detail.run.id) === String(state.runId) ? detail : null;
+  const listed = snapshot.runs.find((item) => String(item.id) === String(state.runId));
+  const run = listed ? { ...content?.run, ...listed } : content?.run;
+  const problem = state.detailError || state.error;
+  if (!run) return state.loading || state.detailLoading ? '<div class="empty" role="status"><span class="spin"></span>Opening…</div>'
+    : `<div class="empty"><b>This work isn't here any more.</b>${problem ? `<p>${escape(problem)}</p>` : ""}<p><button class="btn sm" type="button" data-ag-retry>Try again</button></p></div>`;
+  const href = agentConversationHref(run), owner = snapshot.roster.find((item) => item.id === run.ownerId);
+  const nodes = content?.nodes?.length ? content.nodes : snapshot.runs;
+  const flow = content?.nodes?.length ? null : agentFlow(nodes, run.id, content?.edges);
+  const selectedNode = nodes.some((node) => String(node.id) === String(run.id)) ? run.id : run.nativeId;
+  const profile = owner?.profile || (run.engine === "hermes" ? run.profile : null);
+  const incomplete = [run, ...nodes].some((node) => node.relationshipIssue) || list(content?.relationshipWarnings).length;
+  const helpers = content?.nodes?.length || flow?.count > 1;
+  return `<div class="page-head"><div><h1>${escape(run.title || run.name || "Untitled")}</h1><p class="sub">${pill(run.status)}</p></div><div class="page-head-acts">${profile ? `<button class="btn sm" type="button" data-ag-new-thread="${escape(profile)}">New chat with this agent</button>` : ""}${href ? `<button class="btn sm primary" type="button" data-ag-open="${escape(href)}">Open conversation</button>` : ""}</div></div>
+    ${problem ? `<p class="ag-inline-error" role="alert">${escape(problem)}${content ? " Showing what was read last." : ""} <button class="btn sm" type="button" data-ag-retry>Try again</button></p>` : ""}
+    ${metadataHtml(run)}
+    ${helpers ? `<h2>Who worked on it</h2>${incomplete ? '<p class="ag-quiet">Some helpers may be missing from this list.</p>' : ""}${agentsFlowHtml(nodes, selectedNode, { edges: content?.edges, navigableIds: new Set(snapshot.runs.map((item) => String(item.id))), fullForest: Boolean(content?.nodes?.length) })}` : ""}
+    <h2>Steps</h2>${content ? agentActivityHtml(content) : state.detailLoading ? '<p class="ag-quiet"><span class="spin"></span> Reading the steps…</p>' : '<p class="ag-quiet">No steps were recorded.</p>'}
+    ${sourceIssuesHtml(content?.sources)}`;
+}
+
+// The page for one piece of work. It refreshes while open, and leaves the page alone when nothing changed.
+export function createAgentRun({ root, api, runId, onOpen, onNewThread, onTitle = () => {}, pollMs = 5000 }) {
+  let snapshot = agentsSnapshot(), detail = null, alive = true, timer = null, task = null;
+  const state = { runId: String(runId), loading: true, error: null, detailLoading: true, detailError: null };
+  const paint = () => {
+    if (!alive) return;
+    morph(root, agentRunHtml(snapshot, state, detail));
+    const run = snapshot.runs.find((item) => String(item.id) === state.runId) ?? detail?.run;
+    if (run) onTitle(run.title || run.name || "Untitled");
+  };
+  function refresh() {
+    if (!alive || task) return task ?? Promise.resolve();
+    clearTimeout(timer);
+    task = Promise.allSettled([api("/api/agents"), api(`/api/agents/run?id=${encodeURIComponent(state.runId)}`)]).then(([overview, one]) => {
+      if (overview.status === "fulfilled") { snapshot = agentsSnapshot(overview.value); state.error = null; } else state.error = overview.reason?.message || "This work could not be read.";
+      if (one.status === "fulfilled") { detail = one.value; state.detailError = null; } else state.detailError = one.reason?.message || "The steps could not be read.";
+      state.loading = false; state.detailLoading = false; task = null; paint();
+      if (alive) timer = setTimeout(tick, pollMs);
+    });
+    return task;
+  }
+  const tick = () => { if (document.hidden) timer = setTimeout(tick, pollMs); else refresh(); };
+  const onClick = (event) => {
+    const target = event.target.closest("[data-ag-run], [data-ag-open], [data-ag-retry], [data-ag-new-thread]");
+    if (!target) return;
+    if (target.hasAttribute("data-ag-run")) onOpen(`#/agents/activity/${encodeURIComponent(target.getAttribute("data-ag-run"))}`);
+    else if (target.hasAttribute("data-ag-open")) { const href = agentConversationHref({ conversationHref: target.getAttribute("data-ag-open") }); if (href) onOpen(href); }
+    else if (target.hasAttribute("data-ag-new-thread")) onNewThread(target.getAttribute("data-ag-new-thread"));
+    else refresh();
+  };
+  root.addEventListener("click", onClick);
+  paint(); refresh();
+  return { dispose() { alive = false; clearTimeout(timer); root.removeEventListener("click", onClick); } };
+}

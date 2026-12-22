@@ -1,0 +1,494 @@
+import { modelShort } from "./js/model-names.js";
+import { THIS_COMPUTER, examplePath } from "./js/util.js";
+import { agentStatus, agentConversationHref, agentActivityHtml, agentsFlowHtml } from "./agents.js";
+
+const THIS_COMPUTER_NAME = THIS_COMPUTER.replace(/^t/, "T"); // to start a line with
+
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+const rows = (value) => Array.isArray(value) ? value : [];
+const label = (value) => typeof value === "string" ? value : "";
+const stamp = (value) => {
+  const number = typeof value === "number" ? value < 1e12 ? value * 1000 : value : Date.parse(value);
+  return Number.isFinite(number) ? new Date(number).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+};
+const icon = (kind = "worker") => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${kind === "project" ? '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>' : kind === "channel" ? '<path d="M8 3 6 21M18 3l-2 18M3 8h18M2 16h18"/>' : kind === "computer" ? '<rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8M12 16v5"/>' : kind === "coordinator" ? '<path d="m12 3 3 6 6 1-4.5 4.5L18 21l-6-3-6 3 1.5-6.5L3 10l6-1z"/>' : '<rect x="5" y="6" width="14" height="12" rx="4"/><path d="M12 3v3M9 11h.01M15 11h.01M9 15h6M2 10v4M22 10v4"/>'}</svg>`;
+const statusPill = (value) => { const state = agentStatus(value); return `<span class="pill ${state.tone}"><span class="ag-status-dot ${state.active ? "active" : ""}"></span>${esc(state.label)}</span>`; };
+
+export function workersSnapshot(value = {}) {
+  return { ...value, teams: rows(value.teams), workers: rows(value.workers), jobs: rows(value.jobs), runs: rows(value.runs), sources: rows(value.sources), capabilities: value.capabilities || {} };
+}
+
+export function newWorkerTeamDraft({ alwaysOn = false } = {}) {
+  return { name: "", project: "", runMode: alwaysOn ? "always_on" : "on_demand", workers: [
+    { name: "", role: "coordinator", instructions: "", model: "", provider: "", toolsets: null, approvalPolicy: "autonomous" },
+    { name: "", role: "worker", instructions: "", model: "", provider: "", toolsets: null, approvalPolicy: "autonomous" },
+  ] };
+}
+
+export function validateWorkerTeamDraft(draft, step = 3) {
+  if (!draft.name?.trim()) return { step: 0, message: "Name this team." };
+  if (!draft.project?.trim()) return { step: 0, message: "Choose the project folder this team will work in." };
+  if (step === 0) return null;
+  const workers = rows(draft.workers);
+  if (workers.length < 1 || workers.length > 6) return { step: 1, message: "Add one individual worker or a team of up to 6 workers." };
+  if (workers.length > 1 && workers.filter((worker) => worker.role === "coordinator").length !== 1) return { step: 1, message: "Choose exactly one coordinator for the team." };
+  const names = new Set();
+  for (const worker of workers) {
+    if (!worker.name?.trim()) return { step: 1, message: "Give every worker a name." };
+    const key = worker.name.trim().toLowerCase();
+    if (names.has(key)) return { step: 1, message: "Use a different name for each worker." };
+    names.add(key);
+    if (!worker.instructions?.trim()) return { step: 1, message: `Describe ${worker.name.trim()}’s responsibilities.` };
+    if (!["coordinator", "worker"].includes(worker.role)) return { step: 1, message: "Choose Coordinator or Worker for each worker." };
+  }
+  return null;
+}
+
+export function workerTeamPayload(draft, { alwaysOn = true } = {}) {
+  const problem = validateWorkerTeamDraft(draft);
+  if (problem) throw new Error(problem.message);
+  if (!["always_on", "on_demand"].includes(draft.runMode)) throw new Error("Choose when this team runs.");
+  if (draft.runMode === "always_on" && !alwaysOn) throw new Error("Connect an always-on server first, or let the team run while Orbit is open.");
+  return { name: draft.name.trim(), project: draft.project.trim(), runMode: draft.runMode,
+    workers: draft.workers.map((worker) => ({ name: worker.name.trim(), role: worker.role, instructions: worker.instructions.trim(),
+      ...(worker.model ? { model: worker.model } : {}), ...(worker.provider ? { provider: worker.provider } : {}),
+      ...(Array.isArray(worker.toolsets) ? { toolsets: [...new Set(worker.toolsets)] } : {}), approvalPolicy: worker.approvalPolicy === "autonomous" ? "autonomous" : "normal",
+    })),
+    ...(draft.workers.some((worker) => worker.approvalPolicy === "autonomous") ? { confirmAutonomy: true } : {}),
+  };
+}
+
+function modelChoices(options = {}) {
+  const choices = rows(options.models).map((model) => ({ ...model, name: model.name || model.model }));
+  for (const provider of rows(options.providers)) for (const model of rows(provider.models)) {
+    const id = typeof model === "string" ? model : model.id || model.model;
+    if (id) choices.push({ provider: provider.slug || provider.id || provider.name || "", model: id, name: typeof model === "string" ? model : model.name || model.label || id });
+  }
+  return choices;
+}
+
+function modelField(worker, index, options) {
+  const choices = modelChoices(options), current = JSON.stringify({ provider: worker.provider || "", model: worker.model || "" });
+  const present = choices.some((choice) => choice.model === worker.model && choice.provider === worker.provider);
+  const providers = rows(options.providerOptions).length ? rows(options.providerOptions).map((provider) => ({ id: provider.id, name: provider.name || provider.label || provider.id })) : rows(options.providers).map((provider) => typeof provider === "string" ? { id: provider, name: provider } : { id: provider.id || provider.slug, name: provider.name || provider.id });
+  return `<label class="wk-field"><span>Model</span><select data-wk-model="${index}"><option value="">${options.editing ? "Keep configured model" : "Choose later"}</option>${worker.model && !present ? `<option value="${esc(current)}" selected>${esc(worker.provider)} · ${esc(worker.model)}</option>` : ""}${choices.map((choice) => `<option value="${esc(JSON.stringify({ provider: choice.provider, model: choice.model }))}" ${choice.model === worker.model && choice.provider === worker.provider ? "selected" : ""}>${esc(choice.provider)} · ${esc(choice.name)}</option>`).join("")}</select></label><details class="wk-custom-model" ${!choices.length ? "open" : ""}><summary>Set an exact provider and model</summary><div class="wk-person-fields"><label class="wk-field"><span>Provider</span><input data-wk-provider="${index}" value="${esc(worker.provider)}" placeholder="Provider ID" list="wk-provider-choices-${index}" autocomplete="off"><datalist id="wk-provider-choices-${index}">${providers.filter((provider) => provider.id).map((provider) => `<option value="${esc(provider.id)}">${esc(provider.name)}</option>`).join("")}</datalist></label><label class="wk-field"><span>Model</span><input data-wk-model-id="${index}" value="${esc(worker.model)}" placeholder="Model ID" autocomplete="off"></label></div></details>${!choices.length ? '<p class="wk-note">No models found. Connect an account for this worker after the team is made.</p>' : ""}`;
+}
+
+export function workerToolPreset(options, preset) {
+  if (!["none", "files", "project"].includes(preset)) throw new Error("Choose a supported tool preset.");
+  return [...new Set(rows(options.toolsets).map((item) => typeof item === "string" ? item : item.name).filter((name) => preset !== "none" && (/^(file|files|filesystem)$/.test(name) || preset === "project" && name === "terminal")))];
+}
+
+function toolFields(worker, index, options) {
+  const toolsets = rows(options.toolsets).map((toolset) => typeof toolset === "string" ? { name: toolset } : toolset);
+  const summary = Array.isArray(worker.toolsets) ? worker.toolsets.length ? worker.toolsets.join(", ") : "Coordination only" : "The usual tools";
+  const hasFiles = toolsets.some((toolset) => /^(file|files|filesystem)$/.test(toolset.name));
+  const hasTerminal = toolsets.some((toolset) => toolset.name === "terminal");
+  return `<fieldset class="wk-tools"><legend>Tools</legend><p class="wk-tool-summary">${esc(summary)}</p><div class="wk-tool-presets"><button type="button" class="btn sm" data-wk-tools-preset="${index}" data-wk-preset="none">Coordination only</button>${hasFiles ? `<button type="button" class="btn sm" data-wk-tools-preset="${index}" data-wk-preset="files">Project files</button>` : ""}${hasFiles && hasTerminal ? `<button type="button" class="btn sm" data-wk-tools-preset="${index}" data-wk-preset="project">Files & terminal</button>` : ""}</div><details class="wk-tool-picker"><summary>Customize tools · ${toolsets.length} available</summary><label class="wk-check"><input type="checkbox" data-wk-tools-default="${index}" ${!Array.isArray(worker.toolsets) ? "checked" : ""}>${options.editing ? "Keep configured tools" : "Use the usual tools"}</label>${toolsets.length ? `<div class="wk-tool-options">${toolsets.map((toolset) => `<label class="wk-check"><input type="checkbox" data-wk-tool="${index}" value="${esc(toolset.name)}" ${worker.toolsets?.includes(toolset.name) ? "checked" : ""} ${!Array.isArray(worker.toolsets) ? "disabled" : ""}>${esc(toolset.label || toolset.name)}${toolset.description ? `<small>${esc(toolset.description)}</small>` : ""}</label>`).join("")}</div>` : '<p class="wk-note">Available toolsets have not been reported.</p>'}</details></fieldset>`;
+}
+
+function autonomyField(worker, index) {
+  return `<label class="wk-field"><span>Autonomy</span><select data-wk-autonomy="${index}"><option value="normal" ${worker.approvalPolicy !== "autonomous" ? "selected" : ""}>Ask for tool approval</option><option value="autonomous" ${worker.approvalPolicy === "autonomous" ? "selected" : ""}>Autonomous with allowed tools</option></select></label><p class="wk-note">Autonomous workers can execute their allowed tools without approval. This does not change which tools are allowed or whether the host stays online.</p>`;
+}
+
+export function workerTeamWizardHtml(draft, step, options = {}, { error = null, busy = false } = {}) {
+  const steps = ["Project", "Workers", "Setup", "Review"];
+  const nav = `<ol class="wk-wizard-steps">${steps.map((name, index) => `<li class="${index === step ? "current" : index < step ? "done" : ""}" ${index === step ? 'aria-current="step"' : ""}><span>${index + 1}</span>${name}</li>`).join("")}</ol>`;
+  let content = "";
+  if (step === 0) content = `<div class="wk-wizard-lead"><h4>Give your team a home.</h4><p>Workers keep their own role and instructions. The coordinator organizes their work in this project.</p></div><label class="wk-field"><span>Team name</span><input data-wk-draft="name" value="${esc(draft.name)}" placeholder="Research team" maxlength="120" autocomplete="off"></label><label class="wk-field"><span>Project folder</span><input data-wk-draft="project" value="${esc(draft.project)}" list="wk-project-folders" placeholder="Choose a project or enter its folder" autocomplete="off"><datalist id="wk-project-folders">${rows(options.projects).map((project) => `<option value="${esc(project.path || project.cwd || project.root_path)}">${esc(project.name || project.title)}</option>`).join("")}</datalist></label><p class="wk-note">The team works in this folder. It must be on the computer the team runs on.</p>`;
+  if (step === 1) content = `<div class="wk-wizard-lead"><h4>${draft.workers.length === 1 ? "Set up your individual worker." : "Choose who does what."}</h4><p>${draft.workers.length === 1 ? "A single worker has its own conversation. A team chat needs two to six workers." : "One coordinator owns the plan. Give each worker a clear, lasting responsibility."}</p></div><div class="wk-person-list">${draft.workers.map((worker, index) => `<article class="wk-person"><div class="wk-person-heading"><span class="wk-worker-avatar ${worker.role === "coordinator" ? "coordinator" : ""}">${icon(worker.role)}</span><b>${worker.role === "coordinator" ? "Coordinator" : `Worker ${index + 1}`}</b>${index > 0 ? `<button type="button" class="btn sm ghost" data-wk-remove-person="${index}">Remove</button>` : ""}</div><div class="wk-person-fields"><label class="wk-field"><span>Name</span><input data-wk-person-name="${index}" value="${esc(worker.name)}" placeholder="${worker.role === "coordinator" ? "Coordinator’s name" : "Worker’s name"}" maxlength="80" autocomplete="off"></label><label class="wk-field"><span>Role</span><select data-wk-person-role="${index}"><option value="coordinator" ${worker.role === "coordinator" ? "selected" : ""}>Coordinator</option><option value="worker" ${worker.role === "worker" ? "selected" : ""}>Worker</option></select></label></div><label class="wk-field"><span>Instructions & responsibilities</span><textarea data-wk-person-instructions="${index}" rows="3" placeholder="${worker.role === "coordinator" ? "Plan the work, coordinate the team, and report progress…" : "Describe what this worker owns and how it should work…"}">${esc(worker.instructions)}</textarea></label></article>`).join("")}</div><button type="button" class="btn sm" data-wk-add-person ${draft.workers.length >= 6 ? "disabled" : ""}>Add worker</button>`;
+  if (step === 2) content = `<div class="wk-wizard-lead"><h4>Set up the team’s capabilities.</h4><p>Each worker has its own model and tool permissions. These settings do not start work.</p></div><label class="wk-field"><span>Run mode</span><select data-wk-draft="runMode"><option value="always_on" ${draft.runMode === "always_on" ? "selected" : ""} ${options.capabilities?.alwaysOn === true ? "" : "disabled"}>Always on, on a server${options.capabilities?.alwaysOn === true ? "" : " (connect a server first)"}</option><option value="on_demand" ${draft.runMode === "on_demand" ? "selected" : ""}>On demand</option></select></label><p class="wk-note">Always on needs a connected server. Creating the team saves these choices; nothing starts yet.</p>${draft.workers.map((worker, index) => `<article class="wk-person"><div class="wk-person-heading"><b>${esc(worker.name || "Worker")}</b><span>${worker.role === "coordinator" ? "Coordinator" : "Worker"}</span></div>${modelField(worker, index, options)}${autonomyField(worker, index)}${toolFields(worker, index, options)}</article>`).join("")}`;
+  if (step === 3) content = `<div class="wk-wizard-lead"><h4>Ready to create ${esc(draft.name)}?</h4><p>This saves the team. You start its work separately.</p></div><dl class="wk-review"><div><dt>Project</dt><dd>${esc(draft.project)}</dd></div><div><dt>Run mode</dt><dd>${draft.runMode === "always_on" ? "Always on, on a server" : "On demand"}</dd></div><div><dt>Workers</dt><dd>${draft.workers.length === 1 ? "1 individual worker · own conversation" : `${draft.workers.length} · one coordinator`}</dd></div></dl><div class="wk-review-people">${draft.workers.map((worker) => `<article><span class="wk-worker-avatar ${worker.role === "coordinator" ? "coordinator" : ""}">${icon(worker.role)}</span><div><b>${esc(worker.name)}</b><small>${worker.role === "coordinator" ? "Coordinator" : "Worker"} · ${esc(worker.model || "Choose a model before starting")}</small><p>${esc(worker.instructions)}</p><small>${worker.approvalPolicy === "autonomous" ? "Autonomous" : "Asks for tool approval"} · Tools: ${Array.isArray(worker.toolsets) ? esc(worker.toolsets.length ? worker.toolsets.join(", ") : "none selected") : "the usual ones"}</small></div></article>`).join("")}</div>`;
+  return `${nav}<div class="wk-wizard-content">${content}${options.error ? `<p class="wk-inline-error" role="status">${esc(options.error)}</p>` : ""}${error ? `<p class="wk-inline-error" role="alert">${esc(error)}</p>` : ""}</div><div class="wk-wizard-footer"><button type="button" class="btn" data-wk-wizard-cancel ${busy ? "disabled" : ""}>Cancel</button><span class="spacer"></span>${step > 0 ? `<button type="button" class="btn" data-wk-wizard-back ${busy ? "disabled" : ""}>Back</button>` : ""}<button type="button" class="btn primary" ${step === 3 ? "data-wk-wizard-create" : "data-wk-wizard-next"} ${busy ? "disabled" : ""}>${busy ? "Creating…" : step === 3 ? "Create team" : "Continue"}</button></div>`;
+}
+
+export function workerAction(target, action) {
+  const entry = rows(target?.actions).find((item) => item.action === action);
+  return { action, available: entry?.available === true, label: entry?.label || action.replace(/^./, (s) => s.toUpperCase()), reason: entry?.reason || "This action is not available in the current service.", requiresConfirmation: entry?.requiresConfirmation ?? (action === "start" || action === "resume"), confirmation: entry?.confirmation || null };
+}
+
+function actionButton(target, action, kind, compact = false) {
+  const item = workerAction(target, action);
+  const name = kind === "team" && action === "start" ? "Start team" : item.label;
+  return `<button type="button" class="btn ${compact ? "sm" : ""} ${action === "start" ? "primary" : ""}" data-wk-action="${action}" data-wk-target="${kind}" data-wk-id="${esc(target.id)}" ${item.available ? "" : `disabled title="${esc(item.reason)}"`}>${esc(name)}</button>`;
+}
+
+export function teamWorkers(snapshot, team) {
+  return team ? snapshot.workers.filter((worker) => rows(team.workerIds).includes(worker.id) || worker.teamId === team.id) : [];
+}
+
+export function workerHostHtml(hosts = { hosts: [], selectedHostId: null }) {
+  const host = rows(hosts.hosts).find((item) => item.id === hosts.selectedHostId);
+  if (!host && hosts.selectedHostId && hosts.selectedHostId !== "local") return `<div class="wk-host"><span class="wk-host-symbol">${icon("computer")}</span><div><b>Your server</b><p>Its details could not be read. Reconnect, or use ${THIS_COMPUTER}.</p></div><div class="wk-host-actions"><button type="button" class="btn sm" data-wk-connect-host>Manage connection</button><button type="button" class="btn sm ghost" data-wk-local-host>${THIS_COMPUTER_NAME}</button></div></div>`;
+  if (!host) return `<div class="wk-host"><span class="wk-host-symbol">${icon("computer")}</span><div><b>${THIS_COMPUTER_NAME}</b><p>Teams run here and stop when Orbit closes. Connect a server to keep them going.</p></div><button type="button" class="btn sm" data-wk-connect-host>Connect a server</button></div>`;
+  const persistence = host.service?.persistence;
+  return `<div class="wk-host ${host.status === "connected" ? "connected" : ""}"><span class="wk-host-symbol">${icon("computer")}</span><div><b>${esc(host.name || host.sshTarget)}</b><p>${host.status === "connected" ? persistence?.verified === true ? "Keeps teams running when Orbit is closed" : "Connected" : host.status === "connecting" ? "Connecting…" : host.status === "error" ? "The connection needs attention" : "Disconnected. Its teams may still be running."}</p>${host.error ? `<p class="wk-host-error">${esc(host.error.message)}${host.error.action ? ` ${esc(host.error.action)}` : ""}</p>` : ""}</div><div class="wk-host-actions">${host.status === "connected" ? `<button type="button" class="btn sm ghost" data-wk-disconnect-host="${esc(host.id)}">Disconnect</button>` : `<button type="button" class="btn sm" data-wk-reconnect-host="${esc(host.id)}">Reconnect</button>`}<button type="button" class="btn sm ghost" data-wk-connect-host>Manage connection</button><button type="button" class="btn sm ghost" data-wk-local-host title="Use ${THIS_COMPUTER} instead. Teams on the server keep running.">${THIS_COMPUTER_NAME}</button></div></div>`;
+}
+
+// Only problems are worth saying: which part of the team could not be read.
+function sourcesHtml(sources) {
+  const issues = rows(sources).filter((source) => ["error", "unavailable"].includes(source.status));
+  return issues.length ? `<details class="wk-sources"><summary>Some of this could not be read</summary>${issues.map((source) => `<p><b>${esc(source.label || source.id)}</b>${source.message ? ` · ${esc(source.message)}` : ""}</p>`).join("")}</details>` : "";
+}
+
+// The Teams part of the Agents page: every team, and the computer they run on.
+export function teamsSectionHtml(snapshot, state, hosts) {
+  const head = `<div class="ov-section-head"><h2>Teams</h2><button type="button" class="btn sm" data-wk-create-team>New team</button></div>`;
+  if (!state.updatedAt) return `${head}<div class="list"><div class="empty">${state.error ? `Teams could not be read. ${esc(state.error)} <button type="button" class="btn sm" data-wk-refresh>Try again</button>` : '<span class="spin"></span>Loading teams…'}</div></div>`;
+  const list = snapshot.teams.map((team) => {
+    const workers = teamWorkers(snapshot, team), active = workers.filter((worker) => agentStatus(worker.status).active).length;
+    const meta = [team.project?.name || team.project?.path, `${workers.length} ${workers.length === 1 ? "worker" : "workers"}`, active ? `${active} working now` : ""].filter(Boolean).join(" · ");
+    return `<a class="li" href="#/agents/teams/${encodeURIComponent(team.id)}"><div class="grow"><div class="main-t">${esc(team.name)}</div><div class="meta">${esc(meta)}</div></div><div class="right">${statusPill(team.status)}</div></a>`;
+  }).join("");
+  return `${head}${state.error ? `<p class="wk-inline-error" role="alert">${esc(state.error)} <button type="button" class="btn sm" data-wk-refresh>Try again</button></p>` : ""}
+    <div class="list">${list || '<div class="empty">A coordinator and workers with lasting roles on one project. No teams yet.</div>'}</div>${workerHostHtml(hosts)}`;
+}
+
+
+export function workerCardHtml(worker, selected = false) {
+  const tools = rows(worker.currentTools), computer = worker.computer;
+  const computerSignal = computer?.status === "active" ? "Computer in use" : computer?.status === "observed" && rows(computer.activity).length ? "Computer activity recorded" : "";
+  const signals = [tools.length ? `${tools.length} tool${tools.length === 1 ? "" : "s"} active` : "", computerSignal].filter(Boolean);
+  const work = worker.currentWork?.title || "Nothing right now";
+  return `<button type="button" class="wk-worker ${selected ? "selected" : ""}" data-wk-worker="${esc(worker.id)}" aria-pressed="${selected}"><span class="wk-worker-top"><span class="wk-worker-avatar ${worker.role === "coordinator" ? "coordinator" : ""}">${icon(worker.role)}</span><span class="wk-worker-name"><b title="${esc(worker.name)}">${esc(worker.name)}</b><span class="wk-worker-meta"><small>${worker.role === "coordinator" ? "Coordinator" : "Worker"}</small>${statusPill(worker.status)}</span></span></span><span class="wk-current-work" title="${esc(work)}">${esc(work)}</span>${signals.length ? `<span class="wk-worker-signals">${signals.map((signal) => `<span>${esc(signal)}</span>`).join("")}</span>` : ""}</button>`;
+}
+
+function monitorHtml(snapshot, state) {
+  const team = snapshot.teams.find((item) => item.id === state.teamId);
+  if (!team) return '<section class="wk-monitor"><div class="wk-empty"><h3>This team isn\'t here any more.</h3><p>It may live on another computer. Check where teams run on the Agents page.</p><a class="btn" href="#/agents/overview">Back to Agents</a></div></section>';
+  const workers = teamWorkers(snapshot, team), startAction = team.status === "paused" && workerAction(team, "resume").available ? "resume" : "start", start = workerAction(team, startAction);
+  const coordinator = workers.find((worker) => worker.id === team.coordinatorId);
+  const active = workers.filter((worker) => agentStatus(worker.status).active).length;
+  const jobs = snapshot.jobs.filter((job) => job.teamId === team.id);
+  return `<section class="wk-monitor"><header class="page-head"><div><h1>${esc(team.name)}</h1><p class="sub wk-project-path" title="${esc(team.project?.path)}">${esc(team.project?.path || team.project?.name || "")}</p></div><div class="page-head-acts">${statusPill(team.status)}${team.status === "running" ? actionButton(team, "pause", "team", true) : actionButton(team, startAction, "team", true)}</div></header><div class="wk-team-state"><span>${workers.length} ${workers.length === 1 ? "worker" : "workers"} · ${active} running</span><span>${team.runMode === "always_on" ? snapshot.capabilities.alwaysOn === true ? "Keeps running when Orbit is closed" : "Needs an always-on server" : "Runs while Orbit is open"}</span></div>${!start.available && team.status !== "running" ? `<p class="wk-action-reason">${esc(start.reason)}</p>` : ""}<div class="wk-workers-grid">${workers.map((worker) => workerCardHtml(worker, worker.id === state.workerId)).join("") || '<p class="wk-note">This team’s workers could not be read.</p>'}</div>${coordinator ? `<div class="wk-coordinator-kickoff"><div><b>Start with your coordinator</b><p>Tell ${esc(coordinator.name)} what you need, and they organize the team.</p></div><button type="button" class="btn sm primary" data-wk-action="start" data-wk-target="worker" data-wk-id="${esc(coordinator.id)}" ${workerAction(coordinator, "start").available ? "" : `disabled title="${esc(workerAction(coordinator, "start").reason)}"`}>Start coordinator</button></div>` : ""}${jobs.length ? `<div class="wk-jobs"><h3>Team jobs</h3>${jobs.map((job) => `<article><div><b>${esc(job.title || job.name)}</b><small>${esc(job.schedule || "")}</small>${job.executionReason ? `<p class="wk-note">${esc(job.executionReason)}</p>` : ""}</div>${statusPill(job.status)}${rows(job.actions).length ? actionButton(job, job.status === "paused" ? "resume" : "pause", "job", true) : ""}</article>`).join("")}</div>` : ""}</section>`;
+}
+
+export function workerChannelEvents(value) {
+  const labels = { "turn.settled": "Worker turn completed", "room.activity": "Team activity", "room.stop_requested": "Team pause requested", "room.started": "Team service started", "room.paused": "Team service paused", "room.error": "Team service needs attention" };
+  return rows(value).filter((event) => !(String(event.sender?.id || event.sender?.name || "").startsWith("install:") && !label(event.text).trim() && ["turn.settled", "room.activity"].includes(event.kind))).map((event) => ({ ...event,
+    displaySender: String(event.sender?.id || event.sender?.name || "").startsWith("install:") ? "Team service" : event.sender?.role === "user" && ["desktop", "user"].includes(event.sender?.name) ? "You" : event.sender?.name || "Team service",
+    displayRole: event.sender?.role === "gateway" ? "Service" : event.sender?.role === "user" ? "You" : event.sender?.role === "member" ? "Worker" : event.sender?.role || "Event",
+    displayText: label(event.text).trim() ? event.text : labels[event.kind] || label(event.kind).replace(/[._]/g, " ").replace(/^./, (char) => char.toUpperCase()) || "Team event recorded",
+  }));
+}
+
+export function workersUiRequests(value) {
+  return rows(value).map((request) => request.nativeHost ? { ...request, hostUnavailable: true, title: "Computer request needs host support", message: "This worker requested a computer action. This workspace has no live host connection for it. Cancel the request or use a supported worker host." } : request);
+}
+
+export function workerChannelHtml(team, channel, state) {
+  const available = channel?.teamId === team.id && channel.available === true;
+  const canSend = available && channel.capabilities?.send === true;
+  const events = channel?.teamId === team.id ? workerChannelEvents(channel.events) : [];
+  return `<section class="wk-channel"><div class="wk-section-head"><h2>${icon("channel")}Team chat</h2></div>${state.channelError ? `<p class="wk-inline-error" role="alert">${esc(state.channelError)}${events.length ? " Showing what was read last." : ""}</p>` : ""}${!available ? `<div class="wk-channel-unavailable"><b>${state.channelLoading ? "Opening the team chat…" : "Team chat is off."}</b><p>${esc(channel?.reason || team.channel?.reason || "Start the team to use it.")}</p></div>` : ""}<div class="wk-channel-events" data-wk-scroll="channel">${events.map((event) => `<article class="wk-channel-event"><span class="wk-event-avatar ${event.sender?.role === "coordinator" ? "coordinator" : ""}">${icon(event.sender?.role)}</span><div><div class="wk-channel-event-head"><b>${esc(event.displaySender)}</b>${event.displayRole === event.displaySender ? "" : `<small>${esc(event.displayRole)}</small>`}<time>${esc(stamp(event.at))}</time></div><p>${esc(event.displayText)}</p>${event.status ? statusPill(event.status) : ""}</div></article>`).join("") || (available ? '<div class="wk-empty compact"><p>No messages yet.</p></div>' : "")}</div><form class="wk-channel-composer" data-wk-send-form><label class="sr-only" for="wk-channel-message">Message your team</label><textarea id="wk-channel-message" rows="2" placeholder="Message the team…" ${!canSend || state.sending ? "disabled" : ""}>${esc(state.message || "")}</textarea><div><span>${canSend ? "A message can start work." : available ? "Start the team to send a message." : ""}</span><button type="submit" class="btn sm primary" ${!canSend || state.sending ? "disabled" : ""}>${state.sending ? "Sending…" : "Send to team"}</button></div></form>${channel?.sources?.length ? sourcesHtml(channel.sources) : ""}</section>`;
+}
+
+export function workerDetailHtml(snapshot, state, detail) {
+  const content = detail?.worker?.id === state.workerId ? detail : null;
+  const listed = snapshot.workers.find((worker) => worker.id === state.workerId), worker = listed ? { ...content?.worker, ...listed } : content?.worker;
+  if (!worker) return `<aside class="wk-inspector" data-wk-scroll="worker"><div class="wk-section-head"><h2>Worker</h2></div><div class="wk-empty compact"><p>${state.detailLoading ? "Opening…" : state.workerId ? "This worker isn’t here any more." : "Select a worker to see its responsibilities and activity."}</p></div></aside>`;
+  const runs = rows(content?.runs || worker.runs), tools = rows(worker.currentTools), computer = worker.computer;
+  const hasModelSelection = Boolean(worker.provider && worker.model);
+  const providerNote = !hasModelSelection ? "Choose a model for this worker first." : worker.auth?.ready === true ? "Connected for this worker only." : `This worker needs its own account before it can run.`;
+  const computerNote = computer?.status === "active" ? "Using the computer now." : computer?.status === "observed" ? "What it did on the computer:" : computer?.status === "unavailable" ? "This worker can’t use the computer." : computer?.status === "no_activity" ? "Not used yet." : "Not used yet.";
+  return `<aside class="wk-inspector" data-wk-scroll="worker"><div class="wk-worker-detail-heading"><span class="wk-worker-avatar ${worker.role === "coordinator" ? "coordinator" : ""}">${icon(worker.role)}</span><div><small>${worker.role === "coordinator" ? "Coordinator" : "Worker"}</small><h3>${esc(worker.name)}</h3></div>${statusPill(worker.status)}</div><div class="wk-worker-detail-actions">${rows(worker.actions).some((action) => action.action === "pause" || action.action === "resume" || action.action === "start") ? actionButton(worker, agentStatus(worker.status).active ? "pause" : worker.status === "paused" ? "resume" : "start", "worker", true) : ""}<button type="button" class="btn sm" data-wk-manage-worker="${esc(worker.id)}">Manage</button></div><div class="wk-worker-section"><h2>Model account</h2><p class="wk-note">${esc(providerNote)}</p><button type="button" class="btn sm" ${hasModelSelection ? "data-wk-auth" : "data-wk-manage-worker"}="${esc(worker.id)}">${!hasModelSelection ? "Choose a model" : worker.auth?.ready === true ? "Change account" : "Connect account"}</button></div><div class="wk-worker-section"><h2>Responsibilities</h2><p class="wk-instructions">${esc(worker.instructions || "No instructions yet.")}</p><dl class="wk-worker-config"><div><dt>Model</dt><dd>${esc(worker.model ? modelShort(worker.model) : "Not set")}</dd></div><div><dt>Provider</dt><dd>${esc(worker.provider || "Not set")}</dd></div><div><dt>Autonomy</dt><dd>${worker.approvalPolicy === "autonomous" ? "Works without asking" : "Asks for tool approval"}</dd></div><div><dt>Tools</dt><dd>${Array.isArray(worker.toolsets) ? esc(worker.toolsets.join(", ") || "None configured") : "Not set"}</dd></div></dl></div><div class="wk-worker-section"><h2>Current work</h2><p>${esc(worker.currentWork?.title || "Nothing right now")}</p>${worker.currentWork?.status ? statusPill(worker.currentWork.status) : ""}<h2>Tools in use</h2>${tools.length ? `<ul class="wk-active-tools">${tools.map((tool) => `<li>${esc(typeof tool === "string" ? tool : tool.name)}${tool.startedAt ? `<time>${esc(stamp(tool.startedAt))}</time>` : ""}</li>`).join("")}</ul>` : '<p class="wk-note">None in use.</p>'}<h2>${icon("computer")}Computer</h2><p class="wk-note">${esc(computerNote)}</p>${rows(computer?.activity).length ? `<ul class="wk-computer-activity">${computer.activity.map((entry) => `<li>${esc(entry.text || entry.name || entry.kind)}<time>${esc(stamp(entry.at))}</time></li>`).join("")}</ul>` : ""}</div><div class="wk-worker-section"><div class="wk-section-head"><h2>Steps</h2>${state.detailLoading ? '<span class="spin" role="status" aria-label="Reading activity"></span>' : ""}</div>${state.detailError ? `<p class="wk-inline-error" role="alert">${esc(state.detailError)}<button type="button" class="btn sm" data-wk-detail-retry>Retry</button></p>` : ""}${content ? agentActivityHtml(content) : '<p class="wk-note">Reading the steps…</p>'}${content?.nodes?.length ? `<details class="wk-flow-details"><summary>Who worked on it</summary>${agentsFlowHtml(content.nodes, null, { edges: content.edges, navigableIds: new Set(), fullForest: true })}</details>` : ""}${runs.length ? `<div class="wk-worker-runs">${runs.map((run) => `<div><b>${esc(run.title || "Run")}</b>${statusPill(run.status)}${agentConversationHref(run) ? `<button type="button" class="btn sm" data-wk-open="${esc(agentConversationHref(run))}">Open run</button>` : ""}</div>`).join("")}</div>` : ""}</div>${content?.sources?.length ? sourcesHtml(content.sources) : ""}</aside>`;
+}
+
+function workspaceParts(snapshot, state, detail, channel, hosts) {
+  const team = snapshot.teams.find((item) => item.id === state.teamId);
+  return {
+    host: hosts.selectedHostId && hosts.selectedHostId !== "local" ? workerHostHtml(hosts) : "",
+    error: state.error ? `<div class="wk-inline-error" role="alert"><b>This team could not refresh.</b> ${esc(state.error)}${state.updatedAt ? " Showing what was read last." : ""}<button type="button" class="btn sm" data-wk-refresh>Retry</button></div>` : "",
+    monitor: state.updatedAt ? monitorHtml(snapshot, state) : '<div class="wk-empty" role="status"><span class="spin"></span><p>Opening the team…</p></div>',
+    channel: state.updatedAt && team ? workerChannelHtml(team, channel, state) : "",
+    detail: state.updatedAt && team ? workerDetailHtml(snapshot, state, detail) : "",
+    sources: state.updatedAt ? sourcesHtml(snapshot.sources) : "",
+  };
+}
+
+export function workersWorkspaceHtml(snapshot, state, detail, channel, hosts) {
+  const parts = workspaceParts(snapshot, state, detail, channel, hosts), slot = (key) => `<div data-wk-slot="${key}">${parts[key]}</div>`;
+  return `${slot("host")}${slot("error")}<section class="wk-requests" aria-label="Worker requests" hidden><div id="wk-worker-requests"></div></section><div class="wk-layout"><div class="wk-center">${slot("monitor")}${slot("channel")}</div>${slot("detail")}</div>${slot("sources")}`;
+}
+
+export function workersSourceGuard(source) {
+  if (!source || !Object.hasOwn(source, "hostId") || (source.hostId !== null && typeof source.hostId !== "string")) throw new Error("Refresh the worker source before making this change.");
+  return { selectedHostId: source.hostId, ...(source.epoch != null ? { expectedSourceEpoch: source.epoch } : {}) };
+}
+const sameSource = (a, b) => a?.hostId === b?.hostId && a?.epoch === b?.epoch;
+
+export function createWorkersRenderer(root, document) {
+  let mounted = false; const previous = new Map();
+  return (snapshot, state, detail, channel, hosts) => {
+    const parts = workspaceParts(snapshot, state, detail, channel, hosts);
+    if (!mounted) { root.innerHTML = workersWorkspaceHtml(snapshot, state, detail, channel, hosts); mounted = true; for (const [key, value] of Object.entries(parts)) previous.set(key, value); return; }
+    const scroll = [...root.querySelectorAll("[data-wk-scroll]")].map((node) => ({ key: node.getAttribute("data-wk-scroll"), top: node.scrollTop, left: node.scrollLeft }));
+    const parent = root.parentElement, top = parent?.scrollTop;
+    const active = document?.activeElement, focused = root.contains(active), inputId = focused ? active?.id : null;
+    const focusAttr = focused ? ["data-wk-team", "data-wk-worker", "data-wk-manage-worker", "data-wk-action", "data-wk-open", "data-wk-create-team", "data-wk-connect-host"].find((key) => active.hasAttribute(key)) : null;
+    const focusValue = focusAttr ? active.getAttribute(focusAttr) : null;
+    const start = inputId ? active.selectionStart : null, end = inputId ? active.selectionEnd : null;
+    for (const [key, value] of Object.entries(parts)) if (previous.get(key) !== value) { const node = root.querySelector(`[data-wk-slot="${key}"]`); if (node) node.innerHTML = value; previous.set(key, value); }
+    if (inputId && !root.contains(active)) { const input = root.querySelector(`#${inputId}`); input?.focus({ preventScroll: true }); if (Number.isInteger(start) && input?.setSelectionRange) input.setSelectionRange(start, end); }
+    else if (focusAttr && !root.contains(active)) [...root.querySelectorAll(`[${focusAttr}]`)].find((node) => node.getAttribute(focusAttr) === focusValue)?.focus({ preventScroll: true });
+    for (const value of scroll) { const node = [...root.querySelectorAll("[data-wk-scroll]")].find((item) => item.getAttribute("data-wk-scroll") === value.key); if (node) { node.scrollTop = value.top; node.scrollLeft = value.left; } }
+    if (parent && top != null) parent.scrollTop = top;
+  };
+}
+
+export function createWorkersWorkspace({ root, api, initial = {}, onSelection = () => {}, onOpen = () => {}, openDialog, renderRequests = () => {}, clearRequests = () => {}, document = globalThis.document, setTimer = globalThis.setTimeout, clearTimer = globalThis.clearTimeout, pollMs = 5000, render = createWorkersRenderer(root, document) }) {
+  let alive = true, snapshot = workersSnapshot(), detail = null, channel = null, hosts = { hosts: [], selectedHostId: null }, timer = null, pending = null, generation = 0, detailEpoch = 0, channelEpoch = 0, detailTask = null, channelTask = null;
+  const dialogs = new Set();
+  let requestsTimer = null, requestsBusy = false;
+  const state = { teamId: initial.teamId || null, workerId: initial.workerId || null, hostId: initial.hostId ?? "local", loading: true, detailLoading: false, channelLoading: false, sending: false, message: "", error: null, detailError: null, channelError: null, updatedAt: null };
+  const paint = () => { if (alive) render(snapshot, { ...state }, detail, channel, hosts); };
+  const remember = () => onSelection({ teamId: state.teamId, workerId: state.workerId, hostId: snapshot.source?.hostId ?? hosts.selectedHostId });
+  const schedule = () => { clearTimer(timer); if (alive) timer = setTimer(() => { timer = null; if (document?.hidden) schedule(); else refresh(); }, pollMs); };
+  const modal = (config) => { if (!openDialog) throw new Error("The worker dialog is unavailable."); let dialog; dialog = openDialog({ ...config, onClose: () => { dialogs.delete(dialog); config.onClose?.(); } }); dialogs.add(dialog); return dialog; };
+  const guardBody = (body, source) => ({ ...body, ...workersSourceGuard(source) });
+  const wipeRequests = () => { const box = root.querySelector("#wk-worker-requests"); if (box) { clearRequests(box); box.parentElement.hidden = true; } };
+  async function pollRequests() {
+    if (!alive) return;
+    if (!requestsBusy && !document?.hidden && state.teamId && snapshot.source) {
+      requestsBusy = true;
+      const id = state.teamId, current = generation, source = snapshot.source;
+      try {
+        const result = await api(`/api/workers/requests?teamId=${encodeURIComponent(id)}`);
+        if (!alive || current !== generation || id !== state.teamId || !sameSource(source, snapshot.source) || !sameSource(result.source, source)) return;
+        const box = root.querySelector("#wk-worker-requests");
+        if (box) {
+          const requests = rows(result.requests);
+          box.parentElement.hidden = requests.length === 0;
+          renderRequests(requests, box, (request, answer) => api("/api/workers/respond", guardBody({ teamId: request.teamId || id, requestId: request.id, answer }, source)));
+        }
+      } catch { /* Overview/source errors remain the durable availability indicator. */ }
+      finally { requestsBusy = false; }
+    }
+    if (alive) requestsTimer = setTimer(pollRequests, 1500);
+  }
+  function loadDetail() {
+    if (!alive || !state.workerId) return Promise.resolve();
+    if (detailTask?.id === state.workerId && detailTask.generation === generation && detailTask.epoch === detailEpoch) return detailTask.promise;
+    const id = state.workerId, epoch = ++detailEpoch, current = generation, source = snapshot.source;
+    state.detailLoading = !detail; paint();
+    const promise = Promise.resolve().then(() => api(`/api/workers/worker?id=${encodeURIComponent(id)}`)).then((result) => {
+      if (!alive || current !== generation || epoch !== detailEpoch || id !== state.workerId || !sameSource(source, snapshot.source)) return;
+      if (!sameSource(result.source, source) || result.worker?.id !== id) throw new Error("The worker source changed. Refresh to inspect the current worker.");
+      detail = result; state.detailError = null;
+    }).catch((error) => { if (alive && current === generation && epoch === detailEpoch && id === state.workerId) state.detailError = error.message; }).finally(() => { if (alive && current === generation && epoch === detailEpoch && id === state.workerId) { detailTask = null; state.detailLoading = false; paint(); } });
+    detailTask = { id, epoch, generation: current, promise }; return promise;
+  }
+  function loadChannel() {
+    if (!alive || !state.teamId) return Promise.resolve();
+    if (channelTask?.id === state.teamId && channelTask.generation === generation && channelTask.epoch === channelEpoch) return channelTask.promise;
+    const id = state.teamId, epoch = ++channelEpoch, current = generation, source = snapshot.source;
+    state.channelLoading = !channel; paint();
+    const promise = Promise.resolve().then(() => api(`/api/workers/channel?teamId=${encodeURIComponent(id)}`)).then((result) => {
+      if (!alive || current !== generation || epoch !== channelEpoch || id !== state.teamId || !sameSource(source, snapshot.source)) return;
+      if (!sameSource(result.source, source) || result.teamId !== id) throw new Error("The team source changed. Refresh to read its channel.");
+      channel = result; state.channelError = null;
+    }).catch((error) => { if (alive && current === generation && epoch === channelEpoch && id === state.teamId) state.channelError = error.message; }).finally(() => { if (alive && current === generation && epoch === channelEpoch && id === state.teamId) { channelTask = null; state.channelLoading = false; paint(); } });
+    channelTask = { id, epoch, generation: current, promise }; return promise;
+  }
+  function refresh(force = false) {
+    if (!alive) return Promise.resolve();
+    if (pending) return force ? pending.then(() => refresh()) : pending;
+    const current = generation; clearTimer(timer); state.loading = true; paint();
+    pending = Promise.resolve().then(() => api("/api/worker-hosts")).then(async (result) => {
+      if (!alive || current !== generation) return;
+      hosts = { ...result, hosts: rows(result.hosts) }; paint();
+      const data = await api("/api/workers");
+      if (!alive || current !== generation) return;
+      if (data.source?.hostId !== (hosts.selectedHostId ?? "local")) throw new Error("The selected worker host changed. Refresh to read the current host.");
+      const hostChanged = state.hostId !== data.source.hostId;
+      if (hostChanged) { state.teamId = null; state.workerId = null; state.message = ""; detail = null; channel = null; ++detailEpoch; ++channelEpoch; wipeRequests(); }
+      if (!sameSource(snapshot.source, data.source)) { detail = null; channel = null; ++detailEpoch; ++channelEpoch; wipeRequests(); }
+      snapshot = workersSnapshot(data); state.hostId = data.source.hostId; state.updatedAt = data.generatedAt || new Date().toISOString(); state.error = null; state.loading = false;
+      const team = snapshot.teams.find((item) => item.id === state.teamId);
+      if (!state.workerId) state.workerId = team?.coordinatorId || teamWorkers(snapshot, team)[0]?.id || null;
+      remember(); paint(); await Promise.all([loadDetail(), loadChannel()]);
+    }).catch((error) => { if (alive && current === generation) state.error = error.message; }).finally(() => { pending = null; if (alive) { state.loading = false; paint(); schedule(); } });
+    return pending;
+  }
+  function selectTeam(id) {
+    if (!alive) return Promise.resolve();
+    const team = snapshot.teams.find((item) => item.id === id);
+    if (!team) return Promise.resolve();
+    state.teamId = id; state.workerId = team.coordinatorId || teamWorkers(snapshot, team)[0]?.id || null; state.message = "";
+    detail = null; channel = null; state.detailError = null; state.channelError = null; ++detailEpoch; ++channelEpoch; wipeRequests(); remember(); paint();
+    return Promise.all([loadDetail(), loadChannel()]);
+  }
+  function selectWorker(id) {
+    if (!alive || !snapshot.workers.some((worker) => worker.id === id)) return Promise.resolve();
+    state.workerId = id; detail = null; state.detailError = null; ++detailEpoch; remember(); paint(); return loadDetail();
+  }
+  async function control(targetKind, id, action) {
+    const target = targetKind === "team" ? snapshot.teams.find((item) => item.id === id) : targetKind === "job" ? snapshot.jobs.find((item) => item.id === id) : snapshot.workers.find((item) => item.id === id);
+    const item = workerAction(target, action);
+    if (!target || !item.available) throw new Error(item.reason);
+    const source = snapshot.source, body = guardBody({ ...(targetKind === "job" ? { teamId: target.teamId } : {}), [targetKind === "team" ? "teamId" : targetKind === "job" ? "jobId" : "workerId"]: id, action }, source);
+    let dialog;
+    const execute = async () => { const mission = dialog?.el.querySelector("#wk-kickoff-mission")?.value.trim(); if (targetKind === "worker" && action === "start" && !mission) throw new Error("Give this worker a mission to start with."); await api("/api/workers/control", { ...body, ...(mission ? { message: mission } : {}), ...(item.requiresConfirmation ? { confirmExecution: true } : {}) }); if (alive) await refresh(true); };
+    const actionName = targetKind === "team" && action === "start" ? "Start team" : item.label;
+    if (item.requiresConfirmation) dialog = modal({ title: `${actionName} ${target.name || target.title || "team"}?`, body: `<p class="wk-confirm-text">${esc(item.confirmation || `${actionName} lets the team work with its models and tools, which can use your account.`)}</p>${targetKind === "worker" && action === "start" ? `<label class="wk-field"><span>Mission to start with</span><textarea id="wk-kickoff-mission" rows="5" maxlength="16000">${esc(target.instructions)}</textarea></label>` : ""}<p class="wk-note">Project: ${esc(target.project?.path || snapshot.teams.find((team) => team.id === target.teamId)?.project?.path || "Reported worker project")}</p>`, confirm: actionName, onConfirm: execute });
+    else await execute();
+  }
+  function sendMessage() {
+    const message = state.message.trim(), team = snapshot.teams.find((item) => item.id === state.teamId);
+    if (!message || !team || channel?.teamId !== team.id || channel.available !== true || channel.capabilities?.send !== true || state.sending) return;
+    const body = guardBody({ teamId: team.id, message, confirmExecution: true }, channel.source);
+    modal({ title: `Send to ${team.name}?`, body: `<p class="wk-confirm-text">The team sees this message and may start work.</p><p class="wk-confirm-message">${esc(message)}</p>`, confirm: "Send to team", onConfirm: async () => {
+      state.sending = true; paint();
+      try { await api("/api/workers/channel", body); if (state.message.trim() === message) state.message = ""; if (alive) await refresh(true); }
+      finally { state.sending = false; paint(); }
+    } });
+  }
+
+  async function connectExistingHost(id) {
+    const current = ++generation;
+    try { const result = await api("/api/worker-hosts/connect", { id }); if (alive && current === generation) hosts.selectedHostId = result.selectedHostId; }
+    catch (error) { if (alive && current === generation) throw error; }
+    finally { if (alive && current === generation) await refresh(true); }
+  }
+  async function selectLocalHost() {
+    const current = ++generation;
+    try { const result = await api("/api/worker-hosts/select", { id: "local" }); if (alive && current === generation) hosts = { ...result, hosts: rows(result.hosts) }; }
+    catch (error) { if (alive && current === generation) throw error; }
+    finally { if (alive && current === generation) await refresh(true); }
+  }
+  function openHostDialog() {
+    const host = hosts.hosts.find((item) => item.id === hosts.selectedHostId), sourceId = host?.id;
+    let dialog;
+    dialog = modal({ title: "Connect a server", wide: false, body: `<p class="wk-confirm-text">Orbit reaches the server over SSH, with the access you already have.</p>${hosts.hosts.length ? `<label class="wk-field"><span>Saved connections</span><select id="wk-host-saved"><option value="">New connection</option>${hosts.hosts.map((item) => `<option value="${esc(item.id)}" ${item.id === sourceId ? "selected" : ""}>${esc(item.name || item.sshTarget)}</option>`).join("")}</select></label>` : ""}<label class="wk-field"><span>Connection name</span><input id="wk-host-name" value="${esc(host?.name || "")}" placeholder="My server" autocomplete="off"></label><label class="wk-field"><span>SSH target</span><input id="wk-host-target" value="${esc(host?.sshTarget || "")}" placeholder="username@server-address or SSH alias" autocomplete="off"></label><p class="wk-note">Uses existing SSH keys and known-host verification. No passwords or private keys are entered here.</p><details class="wk-custom-model"><summary>Connection options</summary><label class="wk-field"><span>SSH port</span><input id="wk-host-port" type="number" min="1" max="65535" value="${host?.sshPort ?? ""}" placeholder="Use SSH configuration"></label></details><p class="wk-note">Orbit’s worker service must already be installed there. Disconnecting does not stop its teams.</p>`, confirm: "Save & connect", onConfirm: async () => {
+      const name = dialog.el.querySelector("#wk-host-name").value.trim(), sshTarget = dialog.el.querySelector("#wk-host-target").value.trim(), port = dialog.el.querySelector("#wk-host-port").value.trim();
+      if (!name || !sshTarget) throw new Error("Enter a connection name and SSH target.");
+      if (/\s|[;|&`$]/.test(sshTarget) || sshTarget.startsWith("-")) throw new Error("Use an SSH alias or username@server-address.");
+      const sshPort = port ? Number(port) : null;
+      if (port && (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535)) throw new Error("SSH port must be between 1 and 65535.");
+      const id = dialog.el.querySelector("#wk-host-saved")?.value || null;
+      const saved = await api("/api/worker-hosts/save", { ...(id ? { id } : {}), name, sshTarget, ...(port ? { sshPort } : {}) });
+      const probe = await api("/api/worker-hosts/probe", { id: saved.host.id });
+      if (probe.host.error) throw new Error(`${probe.host.error.message}${probe.host.error.action ? ` ${probe.host.error.action}` : ""}`);
+      await connectExistingHost(probe.host.id);
+    } });
+    dialog.el.querySelector("#wk-host-saved")?.addEventListener("change", (event) => {
+      const selected = hosts.hosts.find((item) => item.id === event.target.value);
+      dialog.el.querySelector("#wk-host-name").value = selected?.name || ""; dialog.el.querySelector("#wk-host-target").value = selected?.sshTarget || ""; dialog.el.querySelector("#wk-host-port").value = selected?.sshPort ?? "";
+    });
+  }
+  function openProjectDialog(options, draft, redraw) {
+    const source = options.source;
+    let dialog;
+    dialog = modal({ title: "Add a worker project", body: `<p class="wk-confirm-text">This folder is registered on the selected worker host.</p><label class="wk-field"><span>Project name</span><input id="wk-project-name" placeholder="My project" autocomplete="off"></label><label class="wk-field"><span>Absolute folder path</span><input id="wk-project-path" placeholder="${esc(examplePath("code", "my-project"))}" autocomplete="off"></label><label class="wk-check"><input id="wk-project-create" type="checkbox">Create the folder if it does not exist</label>`, confirm: "Add project", onConfirm: async () => {
+      const path = dialog.el.querySelector("#wk-project-path").value.trim(), name = dialog.el.querySelector("#wk-project-name").value.trim(), create = dialog.el.querySelector("#wk-project-create").checked;
+      if (!/^(\/|[a-z]:[\\/])/i.test(path)) throw new Error(`Enter the whole folder path, like ${examplePath("code", "my-project")}.`);
+      const result = await api("/api/workers/projects", guardBody({ path, ...(name ? { name } : {}), create }, source));
+      if (alive) { options.projects = [...rows(options.projects).filter((project) => project.path !== result.project.path), result.project]; draft.project = result.project.path; redraw(); }
+    } });
+  }
+  async function openTeamWizard() {
+    const draft = newWorkerTeamDraft(); let step = 0, options = { projects: [], source: snapshot.source, capabilities: snapshot.capabilities }, error = null, busy = false, closed = false;
+    const dialog = modal({ title: "Create a worker team", wide: true, body: '<div class="wk-empty" role="status"><span class="spin"></span>Reading worker setup…</div>', onClose: () => { closed = true; } });
+    const body = dialog.el.querySelector(".modal-b");
+    const draw = () => { if (!alive || closed) return; body.innerHTML = workerTeamWizardHtml(draft, step, options, { error, busy }); if (step === 0) body.querySelector(".wk-wizard-content").insertAdjacentHTML("beforeend", '<button type="button" class="btn sm" data-wk-add-project>Add a folder</button>'); };
+    try { options = await api("/api/workers/options"); draft.runMode = options.capabilities?.alwaysOn === true ? "always_on" : "on_demand"; }
+    catch (failure) { options.error = failure.message; }
+    if (!alive || closed) return;
+    draw();
+    const collect = (event) => {
+      const input = event.target, index = (attr) => Number(input.getAttribute(attr));
+      if (input.hasAttribute("data-wk-draft")) draft[input.getAttribute("data-wk-draft")] = input.value;
+      for (const [attr, key] of [["data-wk-person-name", "name"], ["data-wk-person-role", "role"], ["data-wk-person-instructions", "instructions"], ["data-wk-provider", "provider"], ["data-wk-model-id", "model"], ["data-wk-autonomy", "approvalPolicy"]]) if (input.hasAttribute(attr)) draft.workers[index(attr)][key] = input.value;
+      if (input.hasAttribute("data-wk-model")) { const worker = draft.workers[index("data-wk-model")], choice = input.value ? JSON.parse(input.value) : { provider: "", model: "" }; worker.provider = choice.provider; worker.model = choice.model; if (event.type === "change") draw(); }
+      if (input.hasAttribute("data-wk-tools-default")) { const worker = draft.workers[index("data-wk-tools-default")]; worker.toolsets = input.checked ? null : []; draw(); }
+      if (input.hasAttribute("data-wk-tool")) { const worker = draft.workers[index("data-wk-tool")]; worker.toolsets = [...body.querySelectorAll(`[data-wk-tool="${index("data-wk-tool")}"]:checked`)].map((field) => field.value); }
+    };
+    body.addEventListener("input", collect); body.addEventListener("change", collect);
+    body.addEventListener("click", async (event) => {
+      const target = event.target.closest("button"); if (!target || target.disabled || busy) return;
+      if (target.hasAttribute("data-wk-wizard-cancel")) { dialog.close(); return; }
+      if (target.hasAttribute("data-wk-wizard-back")) { step--; error = null; draw(); return; }
+      if (target.hasAttribute("data-wk-add-project")) { openProjectDialog(options, draft, draw); return; }
+      if (target.hasAttribute("data-wk-tools-preset")) { const worker = draft.workers[Number(target.getAttribute("data-wk-tools-preset"))], preset = target.getAttribute("data-wk-preset"); worker.toolsets = workerToolPreset(options, preset); draw(); return; }
+      if (target.hasAttribute("data-wk-add-person")) { draft.workers.push({ name: "", role: "worker", instructions: "", model: "", provider: "", toolsets: null, approvalPolicy: "autonomous" }); draw(); return; }
+      if (target.hasAttribute("data-wk-remove-person")) { draft.workers.splice(Number(target.getAttribute("data-wk-remove-person")), 1); draw(); return; }
+      if (target.hasAttribute("data-wk-wizard-next")) { const problem = validateWorkerTeamDraft(draft, step); if (problem) { error = problem.message; step = problem.step; } else { error = null; step++; } draw(); return; }
+      if (target.hasAttribute("data-wk-wizard-create")) {
+        try {
+          const payload = guardBody(workerTeamPayload(draft, { alwaysOn: options.capabilities?.alwaysOn === true }), options.source);
+          busy = true; error = null; draw();
+          const result = await api("/api/workers/teams", payload);
+          if (!alive || closed) return;
+          state.teamId = result.team?.id || result.id; state.workerId = result.team?.coordinatorId || null; remember(); dialog.close(); await refresh(true);
+        } catch (failure) { error = failure.message; busy = false; draw(); }
+      }
+    });
+  }
+  async function openManageWorker(id) {
+    const worker = snapshot.workers.find((item) => item.id === id); if (!worker) return;
+    const source = snapshot.source, editable = { ...worker, toolsets: Array.isArray(worker.toolsets) ? [...worker.toolsets] : null };
+    let options; try { options = { ...await api("/api/workers/options"), editing: true }; } catch { options = { editing: true }; }
+    if (!alive) return;
+    let dialog;
+    dialog = modal({ title: `Manage ${worker.name}`, wide: false, body: `<p class="wk-note">${worker.role === "coordinator" ? "Coordinator" : "Worker"} · ${esc(snapshot.teams.find((team) => team.id === worker.teamId)?.name || "Team")}</p><label class="wk-field"><span>Name</span><input id="wk-manage-name" value="${esc(worker.name)}" autocomplete="off"></label><label class="wk-field"><span>Instructions & responsibilities</span><textarea id="wk-manage-instructions" rows="5">${esc(worker.instructions)}</textarea></label>${modelField(editable, 0, options)}${autonomyField(editable, 0)}${toolFields(editable, 0, options)}`, confirm: "Save worker", onConfirm: async () => {
+      const body = dialog.el, name = body.querySelector("#wk-manage-name").value.trim(), instructions = body.querySelector("#wk-manage-instructions").value.trim();
+      if (!name || !instructions) throw new Error("Enter a worker name and responsibilities.");
+      const provider = body.querySelector('[data-wk-provider="0"]').value.trim(), model = body.querySelector('[data-wk-model-id="0"]').value.trim();
+      const defaults = body.querySelector('[data-wk-tools-default="0"]').checked;
+      const approvalPolicy = body.querySelector('[data-wk-autonomy="0"]').value;
+      const payload = { workerId: id, name, instructions, approvalPolicy, ...(approvalPolicy === "autonomous" ? { confirmAutonomy: true } : {}), ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(!defaults ? { toolsets: [...body.querySelectorAll('[data-wk-tool="0"]:checked')].map((input) => input.value) } : {}) };
+      await api("/api/workers/worker", guardBody(payload, source)); if (alive) await refresh(true);
+    } });
+    const body = dialog.el;
+    body.querySelector('[data-wk-model="0"]').addEventListener("change", (event) => { const choice = event.target.value ? JSON.parse(event.target.value) : { provider: worker.provider || "", model: worker.model || "" }; body.querySelector('[data-wk-provider="0"]').value = choice.provider; body.querySelector('[data-wk-model-id="0"]').value = choice.model; });
+    const updateToolSummary = () => { const defaults = body.querySelector('[data-wk-tools-default="0"]').checked, selected = [...body.querySelectorAll('[data-wk-tool="0"]:checked')].map((input) => input.value); body.querySelector(".wk-tool-summary").textContent = defaults ? "Keep configured tools" : selected.length ? selected.join(", ") : "Coordination only"; };
+    body.querySelector('[data-wk-tools-default="0"]').addEventListener("change", (event) => { for (const input of body.querySelectorAll('[data-wk-tool="0"]')) input.disabled = event.target.checked; updateToolSummary(); });
+    for (const input of body.querySelectorAll('[data-wk-tool="0"]')) input.addEventListener("change", updateToolSummary);
+    for (const button of body.querySelectorAll('[data-wk-tools-preset="0"]')) button.addEventListener("click", () => {
+      const selected = workerToolPreset(options, button.getAttribute("data-wk-preset"));
+      body.querySelector('[data-wk-tools-default="0"]').checked = false;
+      for (const input of body.querySelectorAll('[data-wk-tool="0"]')) { input.disabled = false; input.checked = selected.includes(input.value); }
+      updateToolSummary();
+    });
+  }
+  function openWorkerAuth(id) {
+    const worker = snapshot.workers.find((item) => item.id === id); if (!worker) return;
+    if (!worker.provider || !worker.model) { openManageWorker(id).catch(report); return; }
+    const source = snapshot.source; let dialog;
+    dialog = modal({ title: `Connect provider for ${worker.name}`, body: `<p class="wk-confirm-text">This key is saved only in ${esc(worker.name)}’s private worker profile. Saving it does not run a model request.</p><label class="wk-field"><span>Provider</span><input id="wk-auth-provider" value="${esc(worker.provider)}" readonly autocomplete="off"></label><label class="wk-field"><span>API key</span><input id="wk-auth-key" type="password" autocomplete="new-password" value=""></label><p class="wk-note">The key is cleared from this form before it is sent and is never added to the channel or activity.</p>${worker.auth?.setupCommand ? `<details class="wk-custom-model"><summary>Provider-specific login on the worker host</summary><p class="wk-note">To sign in on the server itself, run this there.</p><pre class="wk-login-command">${esc(worker.auth.setupCommand)}</pre></details>` : ""}`, confirm: "Save provider access", onClose: () => { const input = dialog?.el.querySelector("#wk-auth-key"); if (input) input.value = ""; }, onConfirm: async () => {
+      const provider = dialog.el.querySelector("#wk-auth-provider").value.trim(), input = dialog.el.querySelector("#wk-auth-key"), apiKey = input.value;
+      if (!provider || !apiKey) throw new Error("Enter the provider and its API key.");
+      input.value = "";
+      try { await api("/api/workers/auth", guardBody({ workerId: worker.id, provider, apiKey }, source)); }
+      catch { throw new Error("Provider access could not be saved. The key was cleared; refresh the worker source before retrying."); }
+      if (alive) await refresh(true);
+    } });
+  }
+  const report = (error) => { state.error = error.message; paint(); };
+  function onClick(event) {
+    const target = event.target?.closest?.("[data-wk-team], [data-wk-worker], [data-wk-refresh], [data-wk-detail-retry], [data-wk-create-team], [data-wk-connect-host], [data-wk-reconnect-host], [data-wk-local-host], [data-wk-disconnect-host], [data-wk-action], [data-wk-manage-worker], [data-wk-auth], [data-wk-open]");
+    if (!target || !root.contains(target) || target.disabled) return; event.preventDefault();
+    if (target.hasAttribute("data-wk-team")) selectTeam(target.getAttribute("data-wk-team"));
+    else if (target.hasAttribute("data-wk-worker")) selectWorker(target.getAttribute("data-wk-worker"));
+    else if (target.hasAttribute("data-wk-refresh")) refresh();
+    else if (target.hasAttribute("data-wk-detail-retry")) loadDetail();
+    else if (target.hasAttribute("data-wk-create-team")) openTeamWizard().catch(report);
+    else if (target.hasAttribute("data-wk-connect-host")) openHostDialog();
+    else if (target.hasAttribute("data-wk-local-host")) selectLocalHost().catch(report);
+    else if (target.hasAttribute("data-wk-reconnect-host")) connectExistingHost(target.getAttribute("data-wk-reconnect-host")).catch(report);
+    else if (target.hasAttribute("data-wk-disconnect-host")) { ++generation; api("/api/worker-hosts/disconnect", { id: target.getAttribute("data-wk-disconnect-host") }).then(() => refresh(true)).catch(report); }
+    else if (target.hasAttribute("data-wk-action")) control(target.getAttribute("data-wk-target"), target.getAttribute("data-wk-id"), target.getAttribute("data-wk-action")).catch(report);
+    else if (target.hasAttribute("data-wk-manage-worker")) openManageWorker(target.getAttribute("data-wk-manage-worker")).catch(report);
+    else if (target.hasAttribute("data-wk-auth")) openWorkerAuth(target.getAttribute("data-wk-auth"));
+    else if (target.hasAttribute("data-wk-open")) { const href = agentConversationHref({ conversationHref: target.getAttribute("data-wk-open") }); if (href) onOpen(href); }
+  }
+  const onInput = (event) => { if (event.target.id === "wk-channel-message") state.message = event.target.value; };
+  const onSubmit = (event) => { if (event.target.hasAttribute("data-wk-send-form")) { event.preventDefault(); try { sendMessage(); } catch (error) { report(error); } } };
+  const onVisibility = () => { if (!document?.hidden) refresh(); };
+  root.addEventListener("click", onClick); root.addEventListener("input", onInput); root.addEventListener("submit", onSubmit); document?.addEventListener("visibilitychange", onVisibility);
+  const ready = refresh(); requestsTimer = setTimer(pollRequests, 1500);
+  return { ready, refresh, selectTeam, selectWorker, control, sendMessage, openTeamWizard, openHostDialog, selectLocalHost,
+    get state() { return { ...state }; }, get snapshot() { return snapshot; }, get detail() { return detail; }, get channel() { return channel; },
+    dispose() { alive = false; ++generation; ++detailEpoch; ++channelEpoch; clearTimer(timer); clearTimer(requestsTimer); wipeRequests(); for (const dialog of dialogs) dialog.close(); root.removeEventListener("click", onClick); root.removeEventListener("input", onInput); root.removeEventListener("submit", onSubmit); document?.removeEventListener("visibilitychange", onVisibility); },
+  };
+}
