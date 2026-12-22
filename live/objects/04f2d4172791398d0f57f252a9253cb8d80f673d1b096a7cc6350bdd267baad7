@@ -1,0 +1,155 @@
+// Cards under an answer for what connected tools sent back (made by tool-cards.mjs): lists, small tables, and one line
+// for each thing a tool changed. Everything in them comes from the tool, not from the model. A tool can also let the
+// person tick a task off right there (docs/result-cards.md); Orbit then calls it, without the model.
+import { api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+
+const SHOWN_ROWS = 8, MAX_CARDS = 6;
+
+// A day without a time is that day everywhere, so it is read as local and never shifted by the time zone.
+function when(value, now = Date.now()) {
+  const dayOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const d = new Date(dayOnly ? `${value}T00:00` : value);
+  if (Number.isNaN(d.getTime())) return null;
+  const midnight = (t) => { const x = new Date(t); x.setHours(0, 0, 0, 0); return x.getTime(); };
+  const days = Math.round((midnight(d) - midnight(now)) / 86400000);
+  const day = days === 0 ? "Today" : days === 1 ? "Tomorrow" : days === -1 ? "Yesterday"
+    : days > 1 && days < 7 ? d.toLocaleDateString(undefined, { weekday: "long" })
+    : d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }) });
+  return { text: dayOnly ? day : `${day}, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`, past: dayOnly ? days < 0 : d.getTime() < now };
+}
+const tone = (v) => (v?.tone ? ` t-${esc(v.tone)}` : "");
+function dateHtml(item) {
+  // A tool's own words ("Today, 4 PM") stay as sent; the day itself is in the tooltip.
+  if (item.date) return `<span class="xc-when${tone(item.date)}"${item.date.day ? ` title="${esc(item.date.day)}"` : ""}>${esc(item.date.text)}</span>`;
+  const w = when(item.due ?? item.start ?? item.at ?? "");
+  if (!w) return "";
+  return `<span class="xc-when${item.due && w.past && !item.done ? " bad" : item.at ? " faint" : ""}">${esc(w.text)}</span>`;
+}
+const titleHtml = (i) => (i.url ? `<a class="xc-title" href="${esc(i.url)}" target="_blank" rel="noopener noreferrer">${esc(i.title)}</a>` : `<span class="xc-title">${esc(i.title)}</span>`);
+
+// data-g: the timeline keeps what the person opened when it draws again (thread.js).
+const fold = (key, cls, summary, body, open = false) => `<details class="${cls}" data-g="${esc(key)}" ${S.openGroups.has(key) || (open && !S.closedGroups.has(key)) ? "open" : ""}><summary>${summary}</summary>${body}</details>`;
+
+function progressHtml({ text, share }) {
+  return `<span class="xc-progress">${share == null ? "" : `<span class="xc-bar" aria-hidden="true"><i style="width:${Math.round(share * 100)}%"></i></span>`}<span>${esc(text)}</span></span>`;
+}
+// A step is a line to read, not a box to tick: a finished one has a check, the others a small dot.
+const stepsHtml = (steps) => `<ul class="xc-steps">${steps.map((x) => `<li${x.done ? ' class="done"' : ""}>${x.done ? icon("check", 13) : "<i></i>"}<span>${esc(x.text)}${x.done ? '<span class="sr-only"> (done)</span>' : ""}</span></li>`).join("")}</ul>`;
+
+// On a card that can be ticked off, each row starts with its button, its check, or an empty space of the same width.
+const ticking = new Set();
+const tickButton = (ref, item, done, cls, body, label) => {
+  const id = JSON.stringify([...ref, item.id, done]);
+  return `<button type="button" class="${cls}" data-tick="${esc(id)}" aria-label="${esc(label)}"${ticking.has(id) ? ' disabled aria-busy="true"' : ""}>${body}</button>`;
+};
+const markHtml = (item, ref) => (item.tick ? tickButton(ref, item, true, "xc-tick", icon("check", 11), `Mark “${item.title}” as done`)
+  : `<span class="xc-mark"${item.done ? ' title="Done"' : ""}>${item.done ? icon("check", 14) : ""}</span>`);
+const undoHtml = (item, ref) => (ref && item.ticked ? tickButton(ref, item, false, "xc-undo", "Undo", `Undo: “${item.title}” is not done`) : "");
+
+function rowHtml(item, key, ref) {
+  const sub = item.facts ?? [item.ref, item.status, ...(item.meta ?? [])].filter(Boolean).map((text) => ({ text }));
+  const main = `${ref ? markHtml(item, ref) : ""}<span class="xc-main"><span class="xc-line">${item.done && !ref ? `<span class="xc-done" title="Done">${icon("check", 13)}</span>` : ""}${titleHtml(item)}</span>${sub.length ? `<span class="xc-sub">${sub.map((x) => `<span class="xc-fact${tone(x)}">${esc(x.text)}</span>`).join("")}</span>` : ""}${item.progress ? progressHtml(item.progress) : ""}</span>${undoHtml(item, ref)}${dateHtml(item)}`;
+  const cls = `xc-row${item.done ? " done" : ""}`;
+  const more = (item.steps ? stepsHtml(item.steps) : "") + (item.note ? `<div class="xc-note">${esc(item.note)}</div>` : "");
+  return more ? fold(key, `${cls} has-note`, `${main}<span class="xc-chev">${icon("chevron", 14)}</span>`, more) : `<div class="${cls}">${main}</div>`;
+}
+function listBody(card, key, ref) {
+  let left = SHOWN_ROWS, n = 0;
+  const shown = [], rest = [];
+  for (const g of card.groups ?? []) {
+    const rows = (g.items ?? []).map((i) => rowHtml(i, `${key}-${n++}`, ref));
+    const head = g.title ? `<div class="xc-group${tone(g)}">${esc(g.title)}<span>${rows.length}</span></div>` : "";
+    const now = rows.slice(0, left), later = rows.slice(left);
+    left -= now.length;
+    if (now.length) shown.push(head + now.join(""));
+    if (later.length) rest.push((now.length ? "" : head) + later.join(""));
+  }
+  return shown.join("") + moreHtml(card, key, n, rest.join(""));
+}
+function moreHtml(card, key, sent, rest) {
+  const missing = (card.total ?? sent) - sent;
+  return (rest ? fold(`${key}-more`, "xc-more", `Show ${sent - SHOWN_ROWS} more`, rest) : "") + (missing > 0 ? `<div class="xc-left">${missing} more not shown here</div>` : "");
+}
+function tableBody(card, key) {
+  const cols = card.columns ?? [], rows = card.rows ?? [];
+  const cell = (v, c) => `<td${c.number ? ' class="num"' : ""}>${esc(typeof v === "number" ? v.toLocaleString(undefined, { maximumFractionDigits: 4, useGrouping: false }) : v)}</td>`;
+  const table = (part) => `<div class="xc-scroll"><table><thead><tr>${cols.map((c) => `<th${c.number ? ' class="num"' : ""}>${esc(c.name)}</th>`).join("")}</tr></thead><tbody>${part.map((r) => `<tr>${r.map((v, i) => cell(v, cols[i] ?? {})).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const wide = card.moreColumns ? `<div class="xc-left">${card.moreColumns} more column${card.moreColumns === 1 ? "" : "s"} not shown here</div>` : "";
+  return table(rows.slice(0, SHOWN_ROWS)) + moreHtml(card, key, rows.length, rows.length > SHOWN_ROWS ? table(rows.slice(SHOWN_ROWS)) : "") + wide;
+}
+const linkTo = (url, text) => (url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
+const appName = (card) => { const s = String(card.app ?? card.source ?? ""); return s ? s[0].toUpperCase() + s.slice(1) : ""; };
+const sourceHtml = (card, note) => [appName(card) && linkTo(card.url, appName(card)), note && esc(note)].filter(Boolean).join(" · ");
+const itemsOf = (card) => card.items ?? card.groups.flatMap((g) => g.items);
+function changeHtml(card, note) {
+  const item = itemsOf(card)[0], action = card.action ?? card.title ?? "Changed", gone = /^(Deleted|Archived)$/.test(action);
+  return `<div class="xc xc-change">${icon(gone ? "trash" : "check", 15)}<span class="xc-act">${esc(action)}</span>${titleHtml(item)}${item.facts ? `<span class="xc-aside">${item.facts.map((f) => esc(f.text)).join(" · ")}</span>` : ""}${dateHtml(item)}<span class="xc-src">${sourceHtml(card, note)}</span></div>`;
+}
+// The answer already names most of what the card lists: then the card starts closed, so nothing is read twice.
+function retold(card, answer) {
+  const titles = card.kind === "list" ? card.groups.flatMap((g) => g.items.map((i) => i.title.toLowerCase())).slice(0, 20) : [];
+  const text = answer.toLowerCase();
+  return titles.length > 0 && titles.filter((t) => text.includes(t)).length * 2 >= titles.length;
+}
+
+// A change to several things, or one that needs more said, is a small list with the outcome as its title.
+const isLine = (card) => card.kind === "change" && itemsOf(card).length === 1 && (card.total ?? 1) <= 1 && !card.footer && !card.groups?.[0].tone;
+function listHtml(card, { key, open, note, ref = null }) {
+  return fold(key, "xc xc-list", `<span class="xc-name">${esc(card.title || "Results")}</span>${card.kind === "change" ? "" : `<span class="xc-count">${card.total ?? 0}</span>`}<span class="xc-src">${sourceHtml(card, note)}</span><span class="xc-chev">${icon("chevron", 14)}</span>`,
+    `<div class="xc-body">${card.kind === "table" ? tableBody(card, key) : listBody(card, key, ref)}${card.footer ? `<div class="xc-left">${esc(card.footer)}</div>` : ""}</div>`, open);
+}
+
+function renderToolCards(turn) {
+  try {
+    const steps = [...turn.work, ...(turn.lead ? [turn.lead] : [])].filter((b) => b.type === "group").flatMap((b) => b.steps).filter((s) => s.result?.status === "ok");
+    const answer = turn.lead?.type === "text" ? turn.lead.text : "", today = new Date().toDateString();
+    const changes = [], lists = new Map();
+    steps.forEach((s, i) => (s.result.cards ?? []).forEach((card, n) => {
+      const key = `xc-${s.id}-${n}`;
+      // Words such as "Today" were true on the day of the answer, so a card from another day says which day that was.
+      const day = card.asOf ?? new Date(s.result.at ?? Date.now()).toISOString(), read = when(day);
+      // Only a card from today can be ticked off: an older one may show a repeating task that has moved on since.
+      const past = new Date(card.asOf ? `${day}T00:00` : day).toDateString() !== today && read?.past ? `as of ${read.text.replace("Yesterday", "yesterday")}` : "";
+      if (card.kind === "change") { changes.push({ card, key, note: card.own ? past : "" }); return; }
+      if (card.kind !== "list" && card.kind !== "table") return;
+      // The same list read again replaces the first one; one read before a change there is no longer how things are.
+      // A tool's own cards often share a title ("Your tasks") for different questions, so those must match in full.
+      const name = JSON.stringify([card.source, card.title ?? s.name, ...(card.own ? [n, s.name, s.input] : [])]);
+      const old = steps.slice(i + 1).some((x) => x.result.changed && x.result.changed === card.source);
+      lists.delete(name);
+      // Lists found on the way through longer work stay closed; a quick look-up shows its answer.
+      lists.set(name, { card, key, open: !old && (card.own || (steps.length <= 3 && !retold(card, answer))), note: old ? "before the change" : past, ref: card.tick && !past ? [s.id, n] : null });
+    }));
+    const parts = changes.slice(0, 6).map(({ card, ...how }) => (isLine(card) ? changeHtml(card, how.note) : listHtml(card, { ...how, open: true })));
+    if (changes.length > 6) parts.push(`<div class="xc xc-change"><span class="xc-act">and ${changes.length - 6} more changes</span></div>`);
+    for (const { card, ...how } of [...lists.values()].slice(-MAX_CARDS)) parts.push(listHtml(card, how));
+    return parts.length ? `<div class="xcs">${parts.join("")}</div>` : "";
+  } catch { return ""; } // a card that can't be drawn never costs the answer
+}
+
+// Cards of an earlier answer changed: kept in both places a step's result is read from.
+function applyCards(t, { id, cards }) {
+  const result = t.tools.get(id), message = t.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
+  if (result) result.cards = cards;
+  if (message) message.cards = cards;
+  t.dirtySettled = true;
+}
+async function tickCard(t, button, repaint) {
+  const key = button.dataset.tick, [call, card, item, done] = JSON.parse(key);
+  if (ticking.has(key) || !t?.file) return;
+  const focused = document.activeElement === button;
+  ticking.add(key); repaint();
+  try {
+    const r = await api("/api/live/card-tick", { file: t.file, call, card, item, done });
+    if (r.ok) for (const update of r.updates) applyCards(t, update); else toast(r.message, "error", { plain: true, ms: 8000 }); // the app's own words: not an Orbit error to report
+  } catch (error) { fail(error); }
+  ticking.delete(key);
+  if (S.thread !== t) return;
+  repaint();
+  // The button just used is gone or was off meanwhile, so the keyboard goes on from the one that takes its place.
+  if (focused) (document.querySelector(`[data-tick="${CSS.escape(JSON.stringify([call, card, item, !done]))}"]`) ?? document.querySelector(`[data-tick="${CSS.escape(key)}"]`))?.focus();
+}
+
+export { applyCards, renderToolCards, tickCard, when };
