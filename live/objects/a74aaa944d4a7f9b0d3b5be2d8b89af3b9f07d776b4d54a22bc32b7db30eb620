@@ -1,0 +1,37 @@
+// Where Orbit Link keeps its secrets: the device seed, the session token and the account's sync keys.
+// On a Mac: the login Keychain (written through `security -i` on stdin, so nothing shows in a process list).
+// Elsewhere: a file only this user can read, inside Orbit's data folder, so it is covered by encryption at rest.
+import { spawnSync } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+export function fileSecrets(file) {
+  return {
+    kind: "file",
+    load() { return readJsonFile(file); },
+    save(obj) {
+      writeFileSafe(file, JSON.stringify(obj), { mode: 0o600 });
+    },
+    clear() { if (existsSync(file)) rmSync(file); },
+  };
+}
+
+const SERVICE = "Orbit Link";
+export function macSecrets(account) {
+  return {
+    kind: "keychain",
+    load() {
+      const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
+      // 44: nothing saved yet. Anything else (the Keychain is locked, or didn't answer) says nothing about what is saved.
+      if (r.status !== 0) { if (r.status !== 44) this.unavailable = true; return null; }
+      try { return JSON.parse(Buffer.from(r.stdout.trim(), "base64url").toString("utf8")); } catch { return null; }
+    },
+    save(obj) {
+      const value = Buffer.from(JSON.stringify(obj)).toString("base64url");
+      const line = `add-generic-password -U -s "${SERVICE}" -a ${account} -l "${SERVICE}" -j "Orbit's device key and sync keys. Deleting it signs this Mac out of Orbit." -w ${value}\n`;
+      const r = spawnSync("/usr/bin/security", ["-i"], { input: line, encoding: "utf8" });
+      if (r.status !== 0 || /error|denied/i.test(r.stderr ?? "")) throw new Error(`Keychain refused to save Orbit's device key: ${(r.stderr || "").trim()}`);
+    },
+    clear() { spawnSync("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account], { encoding: "utf8" }); },
+  };
+}

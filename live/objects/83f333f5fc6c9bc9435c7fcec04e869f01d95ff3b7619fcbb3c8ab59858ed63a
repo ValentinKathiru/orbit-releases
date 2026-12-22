@@ -1,0 +1,151 @@
+// Project playbooks: short lessons Orbit learns from its own work in a project, and reads before the next task
+// there. After Agentic Context Engineering (Zhang et al., ICLR 2026): a reflector reads what happened on a turn and
+// proposes small, specific lessons; a curator merges them into the project's playbook item by item (never by
+// rewriting the whole thing, which loses detail), counts which lessons helped or hurt, and prunes. Nothing here is
+// tied to a model: any model can reflect, and the playbook is plain text in the system prompt.
+//
+// What a lesson is: something durable and specific about this project that would have saved time or avoided a
+// mistake ("tests run with `make check`, not pytest", "the API keeps `user_id` as a string"). Not a summary of the
+// turn, not general advice, never a secret.
+//
+// Storage: <dir>/<project id>.json, in Orbit's data folder (encrypted with it when that is on), never sent anywhere.
+// When it applies is decided by the learning layer (learning.mjs): tested on half of the threads, kept when it helps.
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const LIMITS = { items: 30, chars: 3000, addPerTurn: 3, itemChars: 240 };
+
+export const projectId = (cwd) => createHash("sha256").update(String(cwd)).digest("hex").slice(0, 20);
+
+const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9_./-]{3,}/g) ?? []);
+export function similar(a, b) {
+  const x = words(a), y = words(b);
+  if (!x.size || !y.size) return 0;
+  let both = 0;
+  for (const w of x) if (y.has(w)) both += 1;
+  return both / (x.size + y.size - both);
+}
+
+const score = (it) => (it.helpful ?? 0) - 2 * (it.harmful ?? 0);
+
+// Merges a reflection into a playbook. `delta`: { add: [text], helpful: [id], harmful: [id] }.
+// A lesson close to one already there counts as that one being confirmed, not as a new item. Lessons that hurt
+// more than they helped go; past the size limits, the weakest and oldest go first.
+export function curate(book, delta, { now = new Date().toISOString(), newId = () => Math.random().toString(36).slice(2, 8) } = {}) {
+  const items = (book?.items ?? []).map((it) => ({ ...it }));
+  const byId = new Map(items.map((it) => [it.id, it]));
+  for (const id of delta?.helpful ?? []) { const it = byId.get(id); if (it) { it.helpful = (it.helpful ?? 0) + 1; it.at = now; } }
+  for (const id of delta?.harmful ?? []) { const it = byId.get(id); if (it) it.harmful = (it.harmful ?? 0) + 1; }
+  for (const raw of (delta?.add ?? []).slice(0, LIMITS.addPerTurn)) {
+    const text = String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, LIMITS.itemChars);
+    if (text.length < 12) continue;
+    const twin = items.find((it) => similar(it.text, text) >= 0.6);
+    if (twin) { twin.helpful = (twin.helpful ?? 0) + 1; twin.at = now; continue; }
+    const item = { id: newId(), text, helpful: 0, harmful: 0, created: now, at: now };
+    items.push(item); byId.set(item.id, item);
+  }
+  let kept = items.filter((it) => !((it.harmful ?? 0) >= 2 && (it.harmful ?? 0) > (it.helpful ?? 0)));
+  kept.sort((a, b) => score(b) - score(a) || String(b.at).localeCompare(String(a.at)));
+  kept = kept.slice(0, LIMITS.items);
+  while (kept.reduce((n, it) => n + it.text.length, 0) > LIMITS.chars && kept.length) kept.pop();
+  return { v: 1, items: kept, updated: now, turns: (book?.turns ?? 0) + 1 };
+}
+
+// Two copies of a project's playbook, from two of the person's computers (link/learning-sync.mjs), as one. The same
+// lesson (same id, or worded alike) keeps the higher counts; everything else is kept, then pruned like curate().
+export function mergeBooks(a, b) {
+  const items = (a?.items ?? []).map((it) => ({ ...it }));
+  const byId = new Map(items.map((it) => [it.id, it]));
+  for (const raw of b?.items ?? []) {
+    if (!raw || typeof raw.text !== "string" || !raw.id) continue;
+    const twin = byId.get(raw.id) ?? items.find((it) => similar(it.text, raw.text) >= 0.6);
+    if (twin) {
+      twin.helpful = Math.max(twin.helpful ?? 0, raw.helpful ?? 0); twin.harmful = Math.max(twin.harmful ?? 0, raw.harmful ?? 0);
+      if (String(raw.at ?? "") > String(twin.at ?? "")) twin.at = raw.at;
+      continue;
+    }
+    const item = { id: String(raw.id).slice(0, 16), text: raw.text.replace(/\s+/g, " ").trim().slice(0, LIMITS.itemChars), helpful: raw.helpful ?? 0, harmful: raw.harmful ?? 0, created: raw.created ?? raw.at ?? null, at: raw.at ?? null };
+    items.push(item); byId.set(item.id, item);
+  }
+  let kept = items.filter((it) => !((it.harmful ?? 0) >= 2 && (it.harmful ?? 0) > (it.helpful ?? 0)));
+  kept.sort((x, y) => score(y) - score(x) || String(y.at).localeCompare(String(x.at)));
+  kept = kept.slice(0, LIMITS.items);
+  while (kept.reduce((n, it) => n + it.text.length, 0) > LIMITS.chars && kept.length) kept.pop();
+  const updated = [a?.updated, b?.updated].filter(Boolean).sort().pop() ?? null;
+  return { v: 1, items: kept, updated, turns: Math.max(a?.turns ?? 0, b?.turns ?? 0) };
+}
+
+// The playbook as it goes in the system prompt. Ids let the reflector say which lessons helped.
+export function block(book) {
+  const items = book?.items ?? [];
+  if (!items.length) return "";
+  return `## Lessons from earlier work in this project\nOrbit learned these from its own past work here. Follow them unless the user or the files say otherwise now.\n${items.map((it) => `- [${it.id}] ${it.text}`).join("\n")}`;
+}
+
+export const REFLECT_SYSTEM = `You maintain a short playbook of lessons for an AI assistant that works repeatedly in one project. You get a record of one turn of its work (the request, its actions with their results, its answer, and how it ended) and the current playbook.
+Write lessons only when this turn shows something durable and specific to this project that would make the next task here faster or more correct: how to build, run or test it; conventions and constraints of its code or documents; where things live; a mistake that was made and how to avoid it; a fact the user corrected. Not a summary of the turn, not general advice that holds for any project, never credentials, keys or personal data.
+Also say which existing lessons (by id) this turn actually used and that helped, and which ones misled it.
+Reply with JSON only, no prose:
+{"add": ["<lesson, one sentence, under 200 characters>", ...at most 3], "helpful": ["<id>", ...], "harmful": ["<id>", ...]}
+Most turns teach nothing new: then reply {"add": [], "helpful": [...], "harmful": []}.`;
+
+// What the reflector reads: the turn record (relay.mjs relayRecord) plus how the turn ended.
+export function reflectInput({ record, signals = [], book }) {
+  const current = (book?.items ?? []).map((it) => `[${it.id}] ${it.text}`).join("\n") || "(empty)";
+  return `CURRENT PLAYBOOK:\n${current}\n\nHOW THE TURN ENDED:\n${signals.length ? signals.map((s) => `- ${s}`).join("\n") : "- finished normally"}\n\n${record}`;
+}
+
+// The reflector's reply as a delta, or null when it is not usable JSON.
+export function parseReflection(raw) {
+  const text = String(raw ?? "");
+  const start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const j = JSON.parse(text.slice(start, end + 1));
+    const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+    return { add: list(j.add), helpful: list(j.helpful), harmful: list(j.harmful) };
+  } catch { return null; }
+}
+
+// Whether a turn is worth reflecting on: real work happened, or something went wrong (that's where lessons are).
+export function worthReflecting({ steps = 0, signals = [] }) { return steps >= 3 || signals.length > 0; }
+
+export class Playbooks {
+  // onChange(cwd, book): a project's lessons changed here (the learning layer shares them with linked computers).
+  constructor(dir, { onChange = null } = {}) { this.dir = dir; this.onChange = onChange; }
+  #path(cwd) { return join(this.dir, `${projectId(cwd)}.json`); }
+  read(cwd) { try { return JSON.parse(readFileSync(this.#path(cwd), "utf8")) ?? { v: 1, items: [], turns: 0 }; } catch { return { v: 1, items: [], turns: 0 }; } }
+  write(cwd, book) {
+    mkdirSync(this.dir, { recursive: true });
+    const p = this.#path(cwd), tmp = `${p}.tmp`;
+    writeFileSync(tmp, JSON.stringify(book, null, 1)); renameSync(tmp, p);
+  }
+  apply(cwd, delta, opts) {
+    const next = curate(this.read(cwd), delta, opts);
+    this.write(cwd, next);
+    try { this.onChange?.(cwd, next); } catch { /* sharing never breaks learning */ }
+    return next;
+  }
+  // Lessons from another computer merged into this project's playbook here. Returns the merged book.
+  merge(cwd, other) { const next = mergeBooks(this.read(cwd), other); this.write(cwd, next); return next; }
+  // Lessons for a project known by its repository (link/learning-sync.mjs), kept until a clone of it is used here.
+  #shared(key) { return join(this.dir, "shared", `${createHash("sha256").update(String(key)).digest("hex").slice(0, 20)}.json`); }
+  readShared(key) { try { return JSON.parse(readFileSync(this.#shared(key), "utf8")) ?? { v: 1, items: [], turns: 0 }; } catch { return { v: 1, items: [], turns: 0 }; } }
+  mergeShared(key, other) {
+    const next = mergeBooks(this.readShared(key), other);
+    const p = this.#shared(key);
+    mkdirSync(join(this.dir, "shared"), { recursive: true });
+    writeFileSync(`${p}.tmp`, JSON.stringify(next, null, 1)); renameSync(`${p}.tmp`, p);
+    return next;
+  }
+  clear(cwd) { rmSync(this.#path(cwd), { force: true }); }
+  // Every project's playbook (for Settings and the download). Projects are named by id only.
+  all() {
+    let names = [];
+    try { names = readdirSync(this.dir).filter((n) => n.endsWith(".json")); } catch { return []; }
+    const out = [];
+    for (const n of names) { try { out.push({ project: n.slice(0, -5), ...JSON.parse(readFileSync(join(this.dir, n), "utf8")) }); } catch { /* damaged: skipped */ } }
+    return out;
+  }
+}

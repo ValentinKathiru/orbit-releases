@@ -1,0 +1,189 @@
+// Usage statistics: one small, anonymous ping a day to Orbit's own server, so Orbit can see how many people use it,
+// on which versions and systems, and which features they use. What a ping may hold is fixed by
+// public/js/usage-stats-schema.js, and the collector (cloud/stats-collector.mjs) checks it again.
+//
+// What it is: counts for the day (turns, which features were used, which kinds of model provider and which public
+// models answered), a few on/off facts about the setup, Orbit's version, the OS and processor type, and three flags
+// the app works out itself: "new install", "first ping this week", "first ping this month". That is how active users
+// are counted with no id at all.
+// What it never is: a message, answer, file, folder or project name, a key, an email, an account or install id.
+//
+// Turned off in Settings > Privacy and data (or ORBIT_USAGE_STATS=off): today's counts are thrown away and nothing
+// more is sent. "See what's sent" downloads every ping this computer sent, exactly as sent.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { release } from "node:os";
+import { join } from "node:path";
+import { cleanPing, isCountKey, monthOf, PROVIDER_KINDS, STATS_VERSION, weekOf } from "./public/js/usage-stats-schema.js";
+import { modelFacts } from "./model-catalog.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+const SAVE_MS = 60_000;
+const CHECK_MS = 3600_000;
+const SENT_KEEP_BYTES = 256 * 1024;
+const MAX_PENDING = 7;
+const dayOf = (t) => new Date(t).toISOString().slice(0, 10);
+
+// "openai:gpt-5" / "openrouter:anthropic/claude-x" -> { provider, model } where model is a public catalog id or null.
+export function describeModel(id, { local = false, kindOf = () => null } = {}) {
+  if (local) return { provider: "local", model: null };
+  const s = String(id ?? "");
+  const i = s.indexOf(":");
+  const slug = i > 0 ? s.slice(0, i) : "";
+  const bare = i > 0 ? s.slice(i + 1) : s;
+  const kind = kindOf(slug) ?? (PROVIDER_KINDS.includes(slug) ? slug : slug ? "other" : "other");
+  let model = bare.split("/").pop().toLowerCase();
+  if (!modelFacts(bare) && !modelFacts(model)) model = null; // only models Orbit's public catalog knows
+  return { provider: PROVIDER_KINDS.includes(kind) ? kind : "other", model: model && isCountKey(`model.${model}`) ? model : null };
+}
+
+// Turns one finished turn record (outcomes.mjs TurnOutcome.finish) into counts. Nothing else of the record is kept.
+export function turnCounts(record, { kindOf } = {}) {
+  if (!record || record.type !== "turn") return {};
+  const c = { turn: 1 };
+  const add = (k, n = 1) => { if (n > 0 && isCountKey(k)) c[k] = (c[k] ?? 0) + n; };
+  const surface = record.task?.surface;
+  if (surface === "chat" || surface === "code" || surface === "research") add(`turn.${surface}`);
+  add(record.task?.local ? "turn.local" : "turn.cloud");
+  if (record.route?.mode && record.route.mode !== "off") add("turn.relay");
+  if (record.route?.worker) add("turn.relay_worker");
+  if (record.task?.images) add("turn.images");
+  if (record.result?.status === "error") add("turn.error");
+  if (record.result?.status === "aborted") add("turn.aborted");
+  add("review.pass", record.review?.passed ?? 0);
+  add("review.fail", record.review?.failed ?? 0);
+  add("tests.run", record.tests?.runs ?? 0);
+  add("tests.pass", record.tests?.passed ?? 0);
+  add("tools.calls", record.steps?.tools ?? 0);
+  add("files.written", record.files?.written ?? 0);
+  add("tokens.k", Math.round((record.tokens ?? 0) / 1000));
+  if (!record.task?.local && record.cost) add("cost.cents", Math.round(record.cost * 100));
+  const { provider, model } = describeModel(record.route?.lead, { local: record.task?.local, kindOf });
+  add(`provider.${provider}`);
+  if (model) add(`model.${model}`);
+  return c;
+}
+
+// Orbit's own API routes that mean "someone used this feature". Only these are counted, by name.
+export const ROUTE_COUNTS = {
+  "POST /api/threads": "thread.new", "POST /api/upload": "upload", "POST /api/live/edit": "edit", "POST /api/live/retry": "retry",
+  "POST /api/live/fork": "fork", "POST /api/live/compact": "compact", "POST /api/live/version": "version.switch",
+  "POST /api/live/model": "model.switch", "POST /api/live/relay": "relay.switch", "POST /api/live/thinking": "thinking.switch",
+  "POST /api/live/permission": "permission.change", "POST /api/permissions": "permission.change",
+  "POST /api/chat-projects": "chat_project.new", "POST /api/projects": "project.new", "GET /api/chat-search": "search.chats",
+  "POST /api/artifact/export": "artifact.export", "POST /api/artifact/restore": "artifact.restore", "POST /api/tasks": "task.new",
+  "POST /api/jobs": "job.new", "POST /api/jobs/run": "job.run", "POST /api/channels/telegram": "channel.telegram",
+  "POST /api/providers/add": "provider.add", "POST /api/providers/remove": "provider.remove", "POST /api/providers/local/download": "local_model.download",
+  "POST /api/repos/signin/start": "repo.signin", "POST /api/repos/clone": "repo.clone", "POST /api/capabilities/server/add": "mcp.add",
+  "POST /api/capabilities/skill/create": "skill.create", "POST /api/capabilities/skill/import": "skill.import",
+  "POST /api/capabilities/install": "capability.install", "POST /api/hermes/install": "agents.install",
+  "POST /api/worker-hosts/connect": "worker_host.connect", "POST /api/link/sync": "link.sync", "POST /api/link/approve": "device.approve",
+  "POST /api/memory": "memory.edit",
+};
+
+export function createUsageStats({ dir, url = null, appVersion = null, shellVersion = process.env.ORBIT_SHELL_VERSION || null,
+  env = process.env, fetchImpl = fetch, now = () => Date.now(), log = () => {}, platform = process.platform, arch = process.arch,
+  setup = () => ({}) } = {}) {
+  const stateFile = join(dir, "usage-stats.json");
+  const sentFile = join(dir, "logs", "usage-stats-sent.jsonl");
+  const endpoint = url ? `${String(url).replace(/\/+$/, "")}/v1/stats` : null;
+  const forcedOff = String(env.ORBIT_USAGE_STATS ?? "").toLowerCase() === "off";
+
+  const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return fallback; } };
+  const writeJson = (file, value) => { try { writeFileSafe(file, JSON.stringify(value)); } catch { /* best effort */ } };
+
+  // { enabled, installMonth, sentAny, lastWeek, lastMonth, day, counts, pending: [ping] }
+  let state = readJsonFile(stateFile);
+  if (!state.installMonth) state = { enabled: true, ...state, installMonth: monthOf(dayOf(now())) };
+  state.counts ??= {}; state.pending ??= [];
+  let dirty = true, saveTimer = null, checkTimer = null, sending = false;
+
+  const enabled = () => !forcedOff && state.enabled !== false;
+  const save = () => { dirty = false; writeJson(stateFile, state); };
+  const soon = () => { dirty = true; if (!saveTimer) { saveTimer = setTimeout(() => { saveTimer = null; if (dirty) save(); }, SAVE_MS); saveTimer.unref?.(); } };
+
+  // Moves a finished day's counts into a ping. Today's counts keep growing until the day is over.
+  function rollover() {
+    const today = dayOf(now());
+    if (!state.day) { state.day = today; save(); return; }
+    if (state.day === today) return;
+    const day = state.day, week = weekOf(day), month = monthOf(day);
+    let s = {};
+    try { s = setup() ?? {}; } catch { /* setup facts are optional */ }
+    const ping = cleanPing({
+      v: STATS_VERSION, day, app: appVersion, shell: shellVersion, os: platform, osMajor: Number.parseInt(release(), 10) || null, arch,
+      newInstall: !state.sentAny, firstOfWeek: state.lastWeek !== week, firstOfMonth: state.lastMonth !== month, installMonth: state.installMonth,
+      setup: s, counts: state.counts,
+    }, day);
+    if (ping) {
+      state.pending = [...state.pending, ping].slice(-MAX_PENDING);
+      // Marked when the ping is made, not when it reaches the server: a retry must not count the same week twice.
+      state.sentAny = true; state.lastWeek = week; state.lastMonth = month;
+    }
+    state.day = today; state.counts = {};
+    save();
+  }
+
+  // A day with Orbit open counts as active, even with nothing else done.
+  function touch() { if (!enabled()) return; rollover(); }
+
+  function count(key, n = 1) {
+    if (!enabled() || !isCountKey(key) || !(n > 0)) return;
+    rollover();
+    state.counts[key] = (state.counts[key] ?? 0) + Math.floor(n);
+    soon();
+  }
+  const countRoute = (method, path) => { const k = ROUTE_COUNTS[`${method} ${path}`]; if (k) count(k); };
+  function turn(record, opts) { if (!enabled()) return; for (const [k, n] of Object.entries(turnCounts(record, opts))) count(k, n); }
+
+  async function flush() {
+    if (!enabled() || !endpoint || sending) return { sent: 0 };
+    rollover();
+    if (!state.pending.length) return { sent: 0 };
+    sending = true;
+    try {
+      const batch = state.pending.slice();
+      const r = await fetchImpl(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pings: batch }), signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) throw new Error(`collector answered ${r.status}`);
+      state.pending = state.pending.filter((p) => !batch.includes(p));
+      keepSent(batch);
+      save();
+      return { sent: batch.length };
+    } catch (error) {
+      log(`usage stats: not sent, will retry (${error?.cause?.code ?? error?.name ?? "error"})`);
+      return { sent: 0, error: true };
+    } finally { sending = false; }
+  }
+
+  function keepSent(batch) {
+    try {
+      mkdirSync(join(dir, "logs"), { recursive: true });
+      if (existsSync(sentFile) && statSync(sentFile).size > SENT_KEEP_BYTES) renameSync(sentFile, `${sentFile}.1`);
+      appendFileSync(sentFile, batch.map((p) => JSON.stringify(p)).join("\n") + "\n");
+    } catch { /* best effort */ }
+  }
+  function sent(limit = 400) {
+    const lines = [];
+    for (const f of [`${sentFile}.1`, sentFile]) { try { lines.push(...readFileSync(f, "utf8").split("\n").filter(Boolean)); } catch { /* none yet */ } }
+    return lines.slice(-limit).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  }
+
+  // Checks once at start and then hourly: a day that ended gets sent.
+  function start() {
+    touch();
+    flush();
+    if (!checkTimer) { checkTimer = setInterval(() => { touch(); flush(); }, CHECK_MS); checkTimer.unref?.(); }
+  }
+
+  return {
+    count, countRoute, turn, touch, flush, sent, start, enabled,
+    // What Settings shows: on/off, where it goes, and today's counts so far (exactly what tomorrow's ping will carry).
+    status: () => ({ enabled: enabled(), forcedOff, destination: endpoint ? new URL(endpoint).host : null, today: enabled() ? { ...state.counts } : {}, pending: state.pending.length }),
+    setEnabled(on) {
+      state = { ...state, enabled: Boolean(on) };
+      if (!on) { state.counts = {}; state.pending = []; state.day = null; }
+      save();
+      return this.status();
+    },
+    stop() { if (saveTimer) clearTimeout(saveTimer); if (checkTimer) clearInterval(checkTimer); saveTimer = checkTimer = null; if (dirty) save(); },
+  };
+}

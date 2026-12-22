@@ -1,0 +1,184 @@
+// Error reports: every error Orbit shows or logs is sent, scrubbed, to Orbit's own error collector
+// (POST <account service>/v1/errors, cloud/error-collector.mjs), so problems get fixed without anyone having to write in.
+//
+// What a report holds: the Orbit error code (public/js/error-codes.js), the reference shown to the person, the error's
+// type, its message and stack trace after scrubText()/scrubStack() (no paths outside Orbit's code, emails, keys, URL
+// queries or quoted text), where it happened (route and status, or "ui"/"background"/"crash"), Orbit's and the app's
+// version, the OS, its release and the CPU architecture, a random id for this install, and the time. Never a prompt,
+// reply, file, folder name, memory or account. The person can turn reports off in Settings > Privacy and data, and
+// download the reports this computer sent.
+//
+// Light on purpose: one batch every 20 s at most, the same error from the same place counted rather than resent,
+// at most 60 reports an hour, a small queue on disk while offline.
+import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { release } from "node:os";
+import { join } from "node:path";
+import { classifyError, isExpected, isOrbitCode, isRef, newRef, scrubStack, scrubText } from "./public/js/error-codes.js";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+const FLUSH_MS = 20_000;
+const PER_HOUR = 60;
+const QUEUE_MAX = 200;
+const SENT_KEEP_BYTES = 512 * 1024;
+const COALESCE_MS = 10 * 60_000;
+// "GET /api/x?y" -> "GET /api/x": Orbit's own API routes only carry the method and path.
+export const cleanRoute = (route) => String(route).split(/[?#]/)[0].replace(/[^\w /.:-]/g, "").slice(0, 120);
+const randomRef = () => newRef((n) => randomBytes(n));
+
+export function createErrorReporter({ dir, url = null, appVersion = null, shellVersion = process.env.ORBIT_SHELL_VERSION || null,
+  env = process.env, fetchImpl = fetch, now = () => Date.now(), log = () => {}, platform = process.platform, arch = process.arch } = {}) {
+  const settingsFile = join(dir, "error-reports.json");
+  const queueFile = join(dir, "logs", "error-queue.json");
+  const sentFile = join(dir, "logs", "error-reports-sent.jsonl");
+  const endpoint = url ? `${String(url).replace(/\/+$/, "")}/v1/errors` : null;
+  const forcedOff = String(env.ORBIT_ERROR_REPORTS ?? "").toLowerCase() === "off";
+
+  const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return fallback; } };
+  const writeJson = (file, value) => { try { writeFileSafe(file, JSON.stringify(value)); } catch { /* best effort */ } };
+
+  let settings = readJsonFile(settingsFile);
+  if (!settings.installId) { settings = { enabled: true, ...settings, installId: randomBytes(12).toString("hex") }; writeJson(settingsFile, settings); }
+  let queue = readJson(queueFile, []);
+  if (!Array.isArray(queue)) queue = [];
+  const recent = new Map(); // fingerprint -> { report, at }
+  let sentTimes = [];
+  let timer = null, flushing = false;
+
+  const enabled = () => !forcedOff && settings.enabled !== false;
+  const sending = () => enabled() && Boolean(endpoint);
+
+  function base() {
+    return { app: appVersion, shell: shellVersion, os: platform, osRelease: release(), arch, install: settings.installId };
+  }
+
+  // report({ error | message, stack, name, code, errorCode, ref, where, route, status }) -> { code, ref, message }.
+  // Always returns the code and ref to show, even when reports are off.
+  function report(input = {}) {
+    const error = input.error ?? null;
+    const message = input.message ?? error?.message ?? String(error ?? "");
+    const status = input.status ?? error?.status ?? null;
+    const classified = classifyError({ message, status, code: input.code ?? error?.code ?? error?.cause?.code, name: input.name ?? error?.name, errorCode: input.errorCode ?? error?.errorCode });
+    const code = isOrbitCode(input.errorCode) ? input.errorCode : classified.code;
+    const ref = isRef(input.ref) ? input.ref : randomRef();
+    if (!enabled() || isExpected(code)) return { code, ref, message: classified.message, reported: false };
+    const event = {
+      code, ref, at: new Date(now()).toISOString(),
+      name: scrubText(input.name ?? error?.name ?? "Error", 60),
+      message: scrubText(message, 500),
+      stack: scrubStack(input.stack ?? error?.stack ?? ""),
+      where: scrubText(input.where ?? "server", 40),
+      ...(input.route ? { route: cleanRoute(input.route) } : {}),
+      ...(status ? { status: Number(status) || null } : {}),
+      ...base(),
+    };
+    // The same error from the same place within 10 minutes (numbers in the message aside: "blocked for 12s" and "for
+    // 40s" are one error) is counted, not sent again: on the queued report while it waits, otherwise on the next
+    // report of it once the 10 minutes are over.
+    const fingerprint = `${code}|${event.where}|${event.route ?? ""}|${event.name}|${event.message.replace(/\d+/g, "#").slice(0, 120)}|${event.stack.split("\n")[1] ?? ""}`;
+    const seen = recent.get(fingerprint);
+    if (seen && now() - seen.first < COALESCE_MS) {
+      if (queue.includes(seen.report)) {
+        seen.report.count = (seen.report.count ?? 1) + 1;
+        if (isRef(input.ref) && !seen.report.refs?.includes(ref) && (seen.report.refs?.length ?? 0) < 20) seen.report.refs = [...(seen.report.refs ?? []), ref];
+        schedule();
+      } else seen.held += 1;
+      return { code, ref: isRef(input.ref) ? ref : seen.report.ref, message: classified.message, reported: true };
+    }
+    if (seen?.held) event.count = 1 + seen.held;
+    recent.delete(fingerprint);
+    recent.set(fingerprint, { report: event, first: now(), held: 0 });
+    if (recent.size > 500) recent.delete(recent.keys().next().value);
+    queue.push(event);
+    if (queue.length > QUEUE_MAX) queue.splice(0, queue.length - QUEUE_MAX);
+    schedule();
+    return { code, ref, message: classified.message, reported: true };
+  }
+
+  function schedule() {
+    if (!sending()) { writeJson(queueFile, []); queue = []; return; }
+    writeJson(queueFile, queue);
+    if (!timer) { timer = setTimeout(() => { timer = null; flush(); }, FLUSH_MS); timer.unref?.(); }
+  }
+
+  async function flush() {
+    if (flushing || !queue.length || !sending()) return { sent: 0 };
+    flushing = true;
+    try {
+      sentTimes = sentTimes.filter((t) => now() - t < 3600_000);
+      const room = Math.max(0, PER_HOUR - sentTimes.length);
+      if (!room) { schedule(); return { sent: 0 }; }
+      const batch = queue.slice(0, Math.min(room, 20));
+      const r = await fetchImpl(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reports: batch }), signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) throw new Error(`collector answered ${r.status}`);
+      queue = queue.filter((e) => !batch.includes(e));
+      for (const e of batch) sentTimes.push(now());
+      keepSent(batch);
+      writeJson(queueFile, queue);
+      if (queue.length) schedule();
+      return { sent: batch.length };
+    } catch (error) {
+      log(`error reports: not sent, will retry (${error?.cause?.code ?? error?.name ?? "error"})`);
+      if (!timer) { timer = setTimeout(() => { timer = null; flush(); }, FLUSH_MS * 15); timer.unref?.(); }
+      return { sent: 0, error: true };
+    } finally { flushing = false; }
+  }
+
+  // The reports this computer sent, for Settings > Privacy and data > "See what's sent".
+  function keepSent(batch) {
+    try {
+      mkdirSync(join(dir, "logs"), { recursive: true });
+      if (existsSync(sentFile) && statSync(sentFile).size > SENT_KEEP_BYTES) renameSync(sentFile, `${sentFile}.1`);
+      appendFileSync(sentFile, batch.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    } catch { /* best effort */ }
+  }
+  function sent(limit = 200) {
+    const lines = [];
+    for (const f of [`${sentFile}.1`, sentFile]) { try { lines.push(...readFileSync(f, "utf8").split("\n").filter(Boolean)); } catch { /* none yet */ } }
+    return lines.slice(-limit).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  }
+
+  // Crash files that log.crash() wrote before the last exit: report each once, then mark it.
+  function reportCrashes(logDir = join(dir, "logs")) {
+    let names = [];
+    try { names = readdirSync(logDir).filter((n) => /^crash-.*\.json$/.test(n) && !n.endsWith(".reported.json")); } catch { return 0; }
+    for (const n of names) {
+      const file = join(logDir, n);
+      const c = readJson(file, null);
+      if (c) report({ errorCode: "ORB-APP-04", message: c.message, stack: c.stack, name: "Crash", where: `crash:${c.origin ?? "unknown"}` });
+      try { renameSync(file, file.replace(/\.json$/, ".reported.json")); } catch { /* leave it */ }
+    }
+    return names.length;
+  }
+
+  return {
+    report, flush, sent, reportCrashes, enabled,
+    status: () => ({ enabled: enabled(), forcedOff, destination: endpoint ? new URL(endpoint).host : null, queued: queue.length }),
+    setEnabled(on) {
+      settings = { ...settings, enabled: Boolean(on) };
+      writeJson(settingsFile, settings);
+      if (!on) { queue = []; writeJson(queueFile, []); }
+      return this.status();
+    },
+    stop() { if (timer) clearTimeout(timer); timer = null; },
+  };
+}
+
+// A blocked event loop (ORB-APP-14), told apart from a paused process. The wall clock alone can't: when a Mac sleeps,
+// or slows a background process to save power (App Nap), the gap between two ticks grows just the same. A loop that
+// is really blocked by JavaScript spends the whole gap on the CPU; a paused one spends almost none. So a gap counts
+// only when the process used the CPU for at least half of it.
+export function createLagCheck({ report, every = 1000, threshold = 5000, now = () => Date.now(), cpu = () => process.cpuUsage() } = {}) {
+  let last = now(), lastCpu = cpu();
+  function tick() {
+    const t = now(), c = cpu();
+    const gap = t - last - every;
+    const used = ((c.user - lastCpu.user) + (c.system - lastCpu.system)) / 1000; // ms of CPU since the last tick
+    last = t; lastCpu = c;
+    if (gap <= threshold || used < (gap + every) * 0.5) return null;
+    const s = gap / 1000, band = s < 10 ? "5-10" : s < 30 ? "10-30" : s < 120 ? "30-120" : "over 120";
+    report({ errorCode: "ORB-APP-14", message: `Orbit's server was blocked for ${band} s`, name: "EventLoopLag", where: "server" });
+    return gap;
+  }
+  return { tick, start: () => setInterval(tick, every).unref() };
+}

@@ -1,0 +1,84 @@
+// Which requests Orbit's HTTP server accepts.
+//
+// Only same-origin page requests: the Host must be local (blocks DNS rebinding) and POSTs must be JSON (a cross-site
+// form cannot send that without a preflight this server never approves). There is no per-launch token yet; see
+// docs/architecture.md (gap 2).
+export function trusted(request) {
+  const host = String(request.headers.host ?? "").replace(/:\d+$/, "");
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) return false;
+  if (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`) return false;
+  if (request.method === "POST" && !String(request.headers["content-type"] ?? "").startsWith("application/json")) return false;
+  return true;
+}
+
+// ---------- per-launch token (docs/architecture.md gap 2) ----------
+//
+// Each launch makes a random token. Every /api request must carry it, so another program or another user on this
+// computer cannot drive Orbit, read chats or answer its approval prompts. The window gets it once, by opening
+// /?orbit_token=<token> (the Mac app and the launcher do this): the server answers with an HttpOnly cookie and sends
+// the page to "/" so the token leaves the address bar. Scripts and the Code tool bridge send it as an x-orbit-token
+// header. The token is also written to <data>/server-token, readable only by this user, for the apps and tests.
+// ORBIT_AUTH=off turns the check off (development only).
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { writeFileSafe } from "./safe-files.mjs";
+
+export const COOKIE = "orbit_token";
+
+export function createAuth({ tokenFile, enabled = process.env.ORBIT_AUTH !== "off", token = randomBytes(32).toString("base64url") } = {}) {
+  if (tokenFile) {
+    try { writeFileSafe(tokenFile, token + "\n", { mode: 0o600 }); }
+    catch (error) {
+      // No room on the disk: the token of the last launch still stands in the file, so this launch uses it.
+      let last = "";
+      try { last = readFileSync(tokenFile, "utf8").trim(); } catch { /* none */ }
+      if (!/^[\w-]{40,}$/.test(last)) throw error;
+      token = last;
+    }
+  }
+  const same = (value) => {
+    const a = Buffer.from(String(value ?? "")), b = Buffer.from(token);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  const cookieOf = (request) => {
+    for (const part of String(request.headers.cookie ?? "").split(";")) {
+      const [k, ...v] = part.trim().split("=");
+      if (k === COOKIE) return decodeURIComponent(v.join("="));
+    }
+    return null;
+  };
+  return {
+    enabled, token,
+    // Paths that never need the token: the page itself and its files (no data in them), and sign-in callbacks a
+    // provider's site sends the browser back to. The ChatGPT bridge checks its own key.
+    open: (path) => !path.startsWith("/api/") || path.startsWith("/api/chatgpt/v1/"),
+    allowed(request) {
+      if (!enabled) return true;
+      return same(request.headers["x-orbit-token"]) || same(cookieOf(request));
+    },
+    // Opening /?orbit_token=…: set the cookie and drop the token from the address bar. Returns true if it answered.
+    handshake(request, response, url) {
+      const given = url.searchParams.get(COOKIE);
+      if (given == null) return false;
+      const ok = same(given);
+      const clean = new URL(url); clean.searchParams.delete(COOKIE);
+      response.writeHead(302, { location: `${clean.pathname}${clean.search}${clean.hash}` || "/", "cache-control": "no-store",
+        ...(ok ? { "set-cookie": `${COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict` } : {}) });
+      response.end();
+      return true;
+    },
+  };
+}
+
+// A request's JSON body. Decoded once it is complete: decoding piece by piece breaks any accent or emoji that falls
+// across two network packets, which long messages always have somewhere.
+export async function readJsonBody(request, { max = 32 * 1024 * 1024 } = {}) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > max) throw Object.assign(new Error(`request body exceeds ${Math.round(max / 1048576)} MiB`), { status: 413 });
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}

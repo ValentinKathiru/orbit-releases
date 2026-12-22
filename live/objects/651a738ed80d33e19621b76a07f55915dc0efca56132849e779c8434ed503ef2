@@ -1,0 +1,47 @@
+// Notices when the connections this computer had can't be alive any more: it slept and woke up, or it changed networks
+// (Wi-Fi to phone, VPN on or off). The other end is gone, but nothing says so: a reply being streamed would hang for
+// minutes. A stream that is quiet for a moment after such a change is dropped and asked for again (local-sessions.mjs).
+import { networkInterfaces } from "node:os";
+
+const EVERY_MS = 3000;
+const SLEPT_MS = 20_000; // a 3-second timer this late means the computer slept
+const QUIET_MS = 10_000;
+const QUIET_LOOPBACK_MS = 60_000; // a proxy on this computer survives the change itself; give it time to recover
+
+// The addresses connections run over. Temporary IPv6 addresses come and go by themselves, so they only count when
+// there is no IPv4 address.
+export function addresses(all = networkInterfaces()) {
+  const rows = Object.values(all).flat().filter((a) => a && !a.internal);
+  const of = (family) => rows.filter((a) => a.family === family || a.family === Number(family.slice(3)));
+  return new Set((of("IPv4").length ? of("IPv4") : of("IPv6")).map((a) => a.address));
+}
+
+export function createNetWatch({ now = () => Date.now(), read = addresses, everyMs = EVERY_MS, quietMs = QUIET_MS, quietLoopbackMs = QUIET_LOOPBACK_MS } = {}) {
+  let seen = null, tick = 0, timer = null, changedAt = 0;
+  const watching = new Set();
+  const look = () => {
+    const t = now();
+    let current = seen;
+    try { current = read(); } catch { /* keep the last known */ }
+    if (t - tick > SLEPT_MS + everyMs || [...seen].some((a) => !current.has(a))) changedAt = t;
+    seen = current; tick = t;
+    for (const w of [...watching]) {
+      if (changedAt > w.since && t - Math.max(changedAt, w.heard) >= (w.loopback ? quietLoopbackMs : quietMs)) { watching.delete(w); w.lost(); }
+    }
+    if (!watching.size) { clearInterval(timer); timer = null; }
+  };
+  return {
+    look,
+    // Watches one request. lost() is called once if its connection went with the old network. Call heard() for
+    // everything that arrives, and stop() at the end.
+    watch({ loopback = false, lost }) {
+      if (!timer) { try { seen = read(); } catch { seen = new Set(); } tick = now(); timer = setInterval(look, everyMs); timer.unref?.(); }
+      const w = { since: now(), heard: 0, loopback, lost };
+      watching.add(w);
+      return { heard: () => { w.heard = now(); }, stop: () => { watching.delete(w); } };
+    },
+  };
+}
+export const netWatch = createNetWatch();
+
+export const isLoopback = (url) => { try { return /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$)/.test(new URL(url).hostname); } catch { return false; } };
