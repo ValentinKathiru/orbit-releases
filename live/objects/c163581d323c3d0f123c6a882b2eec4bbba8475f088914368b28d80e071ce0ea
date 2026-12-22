@@ -1,0 +1,56 @@
+// Code home view and thread lists.
+import { $, $$, ago, esc } from "./util.js";
+import { profileName } from "./settings.js";
+import { icon } from "./icons.js";
+import { S, modelLabel, projectName, threadHref, threadStatus } from "./state.js";
+import { topbar } from "./router.js";
+import { Composer, startFromComposer } from "./composer.js";
+import { isChatThread } from "./chat.js";
+import { switchDialog } from "./meters.js";
+
+const CODE_CHIPS = [
+  ["alert", "Fix a bug", "I'm seeing this error. Find the cause and fix it:\n\n"],
+  ["spark", "Build a feature", "Implement the following feature, with tests:\n\n"],
+  ["search", "Review my changes", "Review the uncommitted changes in this repo for bugs, edge cases, and missing tests. Be specific."],
+  ["stack", "Explain this code", "Give me a tour of this codebase: the main modules, how data flows, and where to start for common changes."],
+];
+function HomeView() {
+  topbar(`<span class="spacer"></span>`);
+  $("#view").innerHTML = `<div class="chat-home code-home">
+    <div class="chat-hero"><h1>${greeting()}</h1><p class="sub">${S.draft.engine === "hermes" ? "Give an agent a job. It works on its own and reports back." : "Pick a folder, then say what to build, fix or change."}</p></div>
+    <div id="home-composer"></div>
+    <div class="chat-chips" id="code-chips">${CODE_CHIPS.map(([ic, label], i) => `<button class="chat-chip" data-i="${i}">${icon(ic, 15)}${esc(label)}</button>`).join("")}</div>
+    <div id="home-attention"></div>
+    <div class="chat-recent" id="home-recent"></div>
+  </div>`;
+  const composer = Composer({ context: "home", placeholder: "Describe what to build, fix or change…", draftKey: "new:code" });
+  composer.onSubmit = startFromComposer;
+  $("#home-composer").append(composer.el);
+  $$("#code-chips .chat-chip").forEach((b) => (b.onclick = () => composer.setText(CODE_CHIPS[b.dataset.i][2])));
+  setTimeout(() => composer.focus(), 30);
+  const update = () => {
+    const attention = [
+      ...(S.router?.alerts ?? []).map((a) => ({ href: "", alert: a.id, title: S.data.threads.find((t) => t.file === a.file)?.title ?? modelLabel(a.model), meta: `${a.reason === "cheaper host available" ? `${a.bestName ?? a.best} is ${Math.round(a.savingsPct ?? 0)}% cheaper per call` : a.reason} · pays back in ~${a.breakEven ?? "?"} calls`, pill: '<span class="pill ok">Save</span>' })),
+      ...S.data.threads.filter((t) => t.pendingApprovals).map((t) => ({ href: threadHref(t), title: t.title, meta: `Waiting for your approval · ${projectName(t.project)}`, pill: '<span class="pill warn">Approve</span>' })),
+      ...S.data.tasks.filter((t) => t.status === "review" && !t.archived).map((t) => ({ href: `#/task/${encodeURIComponent(t.id)}`, title: t.prompt.split("\n")[0], meta: `Task finished · ${projectName(t.project)} · ${ago(t.createdAt)}`, pill: '<span class="pill accent">Review</span>' })),
+      ...S.data.tasks.filter((t) => t.status === "failed" && !t.archived).slice(0, 3).map((t) => ({ href: `#/task/${encodeURIComponent(t.id)}`, title: t.prompt.split("\n")[0], meta: `Task failed · ${projectName(t.project)}`, pill: '<span class="pill bad">Failed</span>' })),
+    ];
+    // Only shown when something actually waits on the user.
+    $("#home-attention").innerHTML = attention.length ? `<div class="chat-recent attention-box"><div class="chat-recent-h">Needs your attention</div>${attention.map((i) => `<div class="chat-recent-row" ${i.alert ? `data-route-alert="${esc(i.alert)}"` : `data-href="${esc(i.href)}"`}><span class="tt">${esc(i.title)}</span><span class="faint">${esc(i.meta.split(" · ")[0])}</span>${i.pill}</div>`).join("")}</div>` : "";
+    $$("[data-route-alert]").forEach((el) => (el.onclick = () => { const a = (S.router?.alerts ?? []).find((x) => x.id === el.dataset.routeAlert); if (a) switchDialog(a); }));
+    const recent = S.data.threads.filter((t) => !t.archived && !isChatThread(t)).slice(0, 5);
+    $("#home-recent").innerHTML = recent.length ? `<div class="chat-recent-h">Recent</div>${recent.map((t) => `<div class="chat-recent-row" data-href="${esc(threadHref(t))}"><span class="sdot ${threadStatus(t)}"></span><span class="tt">${esc(t.title)}</span><span class="faint">${esc(projectName(t.project))} · ${ago(t.mtime)}</span></div>`).join("")}` : "";
+  };
+  update();
+  return { update, composer };
+}
+function greeting() { const h = new Date().getHours(); const name = profileName().split(/\s+/)[0]; return (h < 5 ? "Working late" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening") + (name ? `, ${name}` : ""); }
+function threadList(threads, { showProject = true } = {}) {
+  if (!threads.length) return `<div class="list"><div class="empty">No chats yet. Type above to start one.</div></div>`;
+  return `<div class="list">${threads.map((t) => `<div class="li ${t.archived ? "archived" : ""}" data-href="${esc(threadHref(t))}" data-ctx-thread="${esc(t.file || "")}">
+    <span class="sdot ${threadStatus(t)}"></span>
+    <div class="grow"><div class="main-t">${esc(t.title)}</div><div class="meta">${showProject ? esc(projectName(t.project)) + " · " : ""}${t.messages ? `${t.messages} messages · ` : ""}${esc(t.preview || "")}</div></div>
+    <div class="right">${t.model ? `<span class="faint">${esc(modelLabel(t.model))}</span>` : ""}<span>${ago(t.mtime)}</span></div></div>`).join("")}</div>`;
+}
+
+export { HomeView, greeting, threadList };

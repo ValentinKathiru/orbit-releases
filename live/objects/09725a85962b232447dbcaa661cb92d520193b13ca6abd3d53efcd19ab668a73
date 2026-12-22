@@ -1,0 +1,75 @@
+// Memory page.
+import { undoToast, $, api, debounce, emptyState, esc, fail, pageHead, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { topbar } from "./router.js";
+import { modal } from "./overlays.js";
+
+// ================= memory =================
+// What Orbit remembers about the user across chats (the memory server's knowledge graph), editable here, plus
+// search across past chats. Everything stays on this computer.
+function MemoryView() {
+  topbar('<span class="spacer"></span>');
+  $("#view").innerHTML = `<div class="page narrow mem-page">${pageHead("Memory", "What Orbit remembers about you across chats. It's saved only on this computer, and you can edit or delete anything here.")}
+    <div class="mem-toggles" id="mem-toggles"></div>
+    <section class="mem-add"><h2>Add a memory</h2><div class="row"><input id="mem-new" placeholder="e.g. I prefer metric units and short answers" autocomplete="off"><button class="btn sm primary" id="mem-add">Remember</button></div></section>
+    <section><h2>Remembered</h2><div id="mem-list"><div class="empty"><span class="spin"></span></div></div></section>
+    <section><h2>Search past chats</h2><div class="row"><input id="mem-q" placeholder="Search everything you've discussed…" autocomplete="off"></div><div id="mem-results"></div></section></div>`;
+  let data = null;
+  const paint = () => {
+    if (!data) return;
+    const s = data.settings;
+    $("#mem-toggles").innerHTML = `<label class="mem-toggle"><input type="checkbox" id="mem-on" ${s.memory ? "checked" : ""}><span><b>Use memory in chats</b><br><span class="muted small">Chats start with what's listed below, so you don't have to repeat yourself.</span></span></label>
+      <label class="mem-toggle"><input type="checkbox" id="mem-past" ${s.pastChats ? "checked" : ""}><span><b>Let chats search past conversations</b><br><span class="muted small">The model can look up earlier chats when you refer to them.</span></span></label>`;
+    const entities = [...data.entities].sort((a, b) => (/^user$/i.test(b.name) ? 1 : 0) - (/^user$/i.test(a.name) ? 1 : 0) || a.name.localeCompare(b.name));
+    $("#mem-list").innerHTML = entities.length ? entities.map((e) => `<div class="mem-ent"><div class="mem-ent-h"><b>${esc(e.name)}</b><span class="pill">${esc(e.entityType)}</span><span class="spacer"></span><button class="icon-btn" data-rm-ent="${esc(e.name)}" title="Forget everything about ${esc(e.name)}">${icon("trash", 14)}</button></div>
+        ${e.observations.map((o, i) => `<div class="mem-obs" data-ent="${esc(e.name)}" data-i="${i}"><span class="mem-text" contenteditable="true" spellcheck="false">${esc(o)}</span><button class="icon-btn" data-rm-obs title="Forget this" aria-label="Forget this">${icon("x", 13)}</button></div>`).join("") || '<div class="faint small">No details.</div>'}</div>`).join("")
+      : emptyState("brain", "Nothing remembered yet", "Tell a chat “remember that…”, or add something above. Everything stays on this computer.");
+  };
+  const load = async () => { try { data = await api("/api/memory"); paint(); } catch (error) { $("#mem-list").innerHTML = `<div class="empty">${esc(error.message)}</div>`; } };
+  const change = async (op) => { try { data = { ...data, ...(await api("/api/memory", op)) }; paint(); } catch (error) { fail(error); } };
+  const add = async () => { const v = $("#mem-new").value.trim(); if (!v) return; await change({ action: "add", name: "User", observation: v }); $("#mem-new").value = ""; toast("Remembered."); };
+  $("#mem-add").onclick = add;
+  $("#mem-new").addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+  const view = $(".mem-page"); // the page element is rebuilt per visit, so listeners never stack up
+  view.addEventListener("change", async (e) => {
+    const setting = { "mem-on": "memory", "mem-past": "pastChats", "mem-nodash": "noEmDash" }[e.target.id];
+    if (setting) {
+      try { data.settings = await api("/api/memory/settings", { [setting]: e.target.checked }); } catch (error) { fail(error); }
+    }
+  });
+  view.addEventListener("click", (e) => {
+    const rmObs = e.target.closest("[data-rm-obs]");
+    if (rmObs) {
+      const row = rmObs.closest(".mem-obs"), name = row.dataset.ent, text = row.querySelector(".mem-text")?.textContent ?? "";
+      change({ action: "remove-observation", name, index: Number(row.dataset.i) }).then(() => { if (text.trim()) undoToast("Forgotten", () => change({ action: "add", name, observation: text.trim() })); });
+    }
+    const rmEnt = e.target.closest("[data-rm-ent]");
+    if (rmEnt) modal({ title: `Forget ${rmEnt.dataset.rmEnt}?`, body: "<p>Everything remembered about this will be deleted.</p>", confirm: "Forget", danger: true, onConfirm: () => change({ action: "remove-entity", name: rmEnt.dataset.rmEnt }) });
+    const hit = e.target.closest("[data-chat]"); if (hit) location.hash = `#/t/${encodeURIComponent(hit.dataset.chat)}`;
+  });
+  // Edits save when the field loses focus; Enter commits, Escape reverts.
+  view.addEventListener("focusout", (e) => {
+    const text = e.target.closest?.(".mem-text"); if (!text) return;
+    const row = text.closest(".mem-obs"); const ent = data.entities.find((x) => x.name === row.dataset.ent);
+    const before = ent?.observations[Number(row.dataset.i)]; const after = text.textContent.trim();
+    if (ent && after !== before) change({ action: "update", name: ent.name, index: Number(row.dataset.i), observation: after });
+  });
+  view.addEventListener("keydown", (e) => {
+    const text = e.target.closest?.(".mem-text"); if (!text) return;
+    if (e.key === "Enter") { e.preventDefault(); text.blur(); }
+    if (e.key === "Escape") { e.preventDefault(); paint(); }
+  });
+  const search = debounce(async () => {
+    const q = $("#mem-q")?.value.trim(); const box = $("#mem-results"); if (!box) return;
+    if (!q) { box.innerHTML = ""; return; }
+    try {
+      const { results } = await api(`/api/chat-search?q=${encodeURIComponent(q)}`);
+      box.innerHTML = results.length ? results.map((r) => `<button class="mem-hit" data-chat="${esc(r.chat)}"><b>${esc(r.title)}</b><span class="faint small">${esc(r.date)} · ${r.role === "user" ? "you" : "Orbit"}</span><span class="mem-snip">${esc(r.snippet)}</span></button>`).join("") : '<div class="faint small" style="padding:8px 2px">No chats matched.</div>';
+    } catch (error) { box.innerHTML = `<div class="faint small">${esc(error.message)}</div>`; }
+  }, 250);
+  $("#mem-q").addEventListener("input", search);
+  load();
+  return { update() {} };
+}
+
+export { MemoryView };

@@ -1,0 +1,382 @@
+// The message composer and starting threads from it.
+import { $, $$, api, esc, fail, keys, morph, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, engineAvailability, engineName, loadEngines, kindIcon, modelCatalog, modelLabel, projectName, projectOf, refresh } from "./state.js";
+import { fmtCtx, isCloudModel, isRemoteModel, modelShort } from "./model-names.js";
+import { pickEngine, pickHermesModel, pickHermesProfile } from "./hermes-controls.js";
+import { permissionLabel, pickContext, pickLocalModel, pickModel, pickPermission, pickProject, pickThinking, thinkingLabel } from "./pickers.js";
+import { ensureLive } from "./thread.js";
+import { paintInspector } from "./inspector.js";
+import { composerMeter } from "./meters.js";
+import { fileCard, fileSize, fileType, isLongPaste, joinAttachments, pastedEntry } from "./attachments.js";
+import { clearDraft, readDraft, saveDraft } from "./drafts.js";
+
+// ================= composer =================
+// draftKey: where this box keeps what you type until you send it (a key, a key list, or a function that returns one).
+function Composer({ context, placeholder, getThread, draftKey = null }) {
+  const el = document.createElement("div");
+  el.className = "composer";
+  const chat = context === "chat";
+  el.className = `composer${chat ? " chat-composer" : ""}`;
+  el.innerHTML = `<div class="c-attach"></div><textarea rows="1" placeholder="${esc(placeholder)}"></textarea>
+    <div class="c-bar">
+      <button class="chip icon-chip" data-c="attach" title="Attach files or images (or paste / drop)">${icon("paperclip", 16)}</button>
+      ${context !== "thread" && !chat ? `<button class="chip" data-c="project" title="The folder Orbit works in"></button>` : ""}
+      ${context !== "thread" && !chat ? `<button class="chip engine-chip hidden" data-c="engine"></button>` : ""}
+      ${context !== "thread" && !chat ? `<button class="chip hidden" data-c="profile" title="Which agent profile the new chat uses"></button>` : ""}
+      <button class="chip" data-c="model"></button>
+      <button class="chip" data-c="thinking"></button>
+      <button class="chip hidden" data-c="context"></button>
+      ${context === "thread" ? '<button class="chip relay-chip hidden" data-c="relay"></button>' : ""}
+      ${context === "thread" ? '<button class="chip perm-chip hidden" data-c="permission"></button>' : ""}
+      <button class="chip research-chip hidden" data-c="research" title="Research: Orbit plans searches, reads many sources, and writes a cited answer">${icon("globe", 15)}Research</button>
+      ${context !== "thread" && !chat ? `<button class="chip hidden" data-c="mode" title="Orbit changes a copy of the folder. You check the changes before they are kept."></button>` : ""}
+      ${context !== "thread" && !chat ? `<button class="chip icon-chip" data-c="more" title="More options" aria-label="More options">${icon("more", 16)}</button>` : ""}
+      <span class="spacer"></span>
+      <span class="faint" data-c="hint" style="font-size:12px"></span>
+      ${context === "thread" ? '<span data-c="meter"></span>' : ""}
+      <button class="send" data-c="send" title="Send (Enter)"></button>
+    </div><input type="file" multiple class="hidden">`;
+  const ta = $("textarea", el);
+  const attachBox = $(".c-attach", el);
+  const images = [];
+  const files = []; // documents uploaded to the workspace: { name, path, size }, and long pastes: { name, pasted, text }
+  const c = { el, textarea: ta, onSubmit: null };
+  const draft = S.draft;
+  const draftKeys = () => (typeof draftKey === "function" ? draftKey() : draftKey);
+  const keepDraft = () => saveDraft(draftKeys(), { text: ta.value, images, files });
+
+  const autosize = () => { ta.style.height = "auto"; ta.style.height = Math.min(300, ta.scrollHeight) + "px"; };
+  const paintAttach = () => {
+    attachBox.innerHTML = images.map((im, i) => `<div class="att"><img src="data:${esc(im.mimeType)};base64,${im.data}"><button data-rm="${i}">×</button></div>`).join("")
+      + files.map((f, i) => fileCard(f, { open: false, cls: `att-file${f.path || f.pasted ? "" : " uploading"}`, sub: f.pasted ? null : f.path ? `${esc(fileType(f.name).label)}${f.size != null ? ` · ${fileSize(f.size)}` : ""}` : '<span class="spin"></span>Uploading…', extra: `<button class="fcard-x" data-rmf="${i}" title="Remove ${esc(f.name)}">${icon("x", 12)}</button>` })).join("");
+    $$("[data-rm]", attachBox).forEach((b) => (b.onclick = () => { images.splice(Number(b.dataset.rm), 1); paintAttach(); }));
+    $$("[data-rmf]", attachBox).forEach((b) => (b.onclick = () => { files.splice(Number(b.dataset.rmf), 1); paintAttach(); }));
+    paintBar();
+    keepDraft();
+  };
+  const readB64 = (file) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.readAsDataURL(file); });
+  const addFiles = async (list) => {
+    for (const file of list) {
+      if (file.type.startsWith("image/") && file.size < 8 * 1024 * 1024) { images.push({ name: file.name, mimeType: file.type, data: await readB64(file) }); paintAttach(); continue; }
+      if (currentEngine() !== "local") { toast(`${file.name}: documents can be attached in Chat (local engine) threads`, "error"); continue; }
+      if (file.size > 22 * 1024 * 1024) { toast(`${file.name} is larger than 22 MB`, "error"); continue; }
+      const entry = { name: file.name, path: null, size: file.size };
+      files.push(entry); paintAttach();
+      try { const saved = await api("/api/upload", { name: file.name, data: await readB64(file), project: draft.chatProject || getThread?.()?.chatProject || null }); entry.path = saved.path; }
+      catch (error) { files.splice(files.indexOf(entry), 1); fail(error); }
+      paintAttach();
+    }
+  };
+  const threadModel = () => { const t = getThread?.(); return t?.state?.model ? `${t.state.model.provider}/${t.state.model.id}` : t?.model ? `${t.provider}/${t.model}` : null; };
+  const threadThinking = () => getThread?.()?.state?.thinking ?? getThread?.()?.thinking ?? null;
+  const chatContext = (raw) => {
+    const t = context === "thread" ? getThread?.() : null;
+    const max = t?.state?.fullWindow || modelCatalog("chat").find((m) => m.value === raw)?.ctx || null;
+    return { limit: t ? t.state?.contextLimit ?? null : draft.localContext ?? null, max };
+  };
+  const currentEngine = () => context === "thread" ? getThread?.()?.engine || "pi" : chat ? "local" : draft.engine || "pi";
+  function paintBar() {
+    const t = getThread?.();
+    const working = t && (t.status === "working" || t.status === "starting");
+    const uploading = files.some((f) => !f.path && !f.pasted);
+    const hasText = ta.value.trim() || images.length || files.length;
+    const send = $('[data-c="send"]', el);
+    send.classList.toggle("stop", Boolean(working && !hasText));
+    send.innerHTML = working && !hasText ? icon("stop", 16) : icon("up", 18);
+    send.title = working && !hasText ? "Stop (Esc)" : working ? keys("Send. It reaches the model at its next step (⌘↵ stops and sends now)") : "Send (Enter)";
+    const engine = currentEngine(), hermes = engine === "hermes", local = engine === "local";
+    const availability = engineAvailability(engine);
+    send.disabled = uploading || (!working && !hasText) || (context !== "thread" && !availability.available);
+    if (context !== "thread" && !availability.available) send.title = availability.reason || "Engine setup is required.";
+    // The section picks who works on the message (Code: the coding agent). Only a different choice, made under
+    // More options, shows as a chip, so it is never a surprise.
+    const engineButton = $('[data-c="engine"]', el);
+    if (engineButton) {
+      engineButton.classList.toggle("hidden", engine === "pi");
+      engineButton.innerHTML = `${icon(hermes ? "spark" : "message", 15)}${esc(engineName(engine))}${!availability.available ? '<span class="sdot attention"></span>' : ""}<span class="chip-x" data-c="engine-reset" title="Back to the coding agent">${icon("x", 12)}</span>`;
+      engineButton.title = availability.available ? "Who works on this message" : "This needs setting up first";
+    }
+    const profileChip = $('[data-c="profile"]', el);
+    if (profileChip) { profileChip.classList.toggle("hidden", !hermes); profileChip.innerHTML = `${icon("agents", 15)}<span class="ellipsis">${esc(draft.hermes.profile || "Default profile")}</span>`; }
+    let cloudChat = false, chatModel = null;
+    if (local) {
+      const raw = context === "thread" ? (t?.state?.model?.provider && !["lmstudio", "remote"].includes(t.state.model.provider) ? `${t.state.model.provider}:${t.state.model.id}` : t?.state?.model?.id || t?.model) : draft.localModel || S.localDefault;
+      cloudChat = isCloudModel(raw); chatModel = raw;
+      const elsewhere = isRemoteModel(raw) ? S.models.find((m) => m.id === raw)?.deviceName ?? "your other computer" : null;
+      $('[data-c="model"]', el).innerHTML = `${icon(cloudChat ? "cloud" : "cpu", 15)}<span class="ellipsis">${esc(raw ? modelShort(raw) : "Choose a model")}${elsewhere ? ` <span class="faint">on ${esc(elsewhere)}</span>` : ""}</span>`;
+      $('[data-c="model"]', el).title = cloudChat ? "Model: runs through your account" : elsewhere ? `Model: runs on ${elsewhere}` : "Model: runs on this Mac";
+    } else {
+      const model = context === "thread" ? threadModel() : hermes ? draft.hermes.model : draft.model;
+      const shown = model || (!hermes && S.defaultModel ? `${S.defaultModel.provider}/${S.defaultModel.model}` : null);
+      $('[data-c="model"]', el).innerHTML = `${icon("cpu", 15)}<span class="ellipsis">${esc(shown ? modelLabel(shown) : hermes ? "Agent's model" : "Choose a model")}</span>`;
+      $('[data-c="model"]', el).title = "Model";
+    }
+    const research = $('[data-c="research"]', el);
+    if (research) { research.classList.toggle("hidden", !local); research.classList.toggle("on", Boolean(c.research)); research.setAttribute("aria-pressed", String(Boolean(c.research))); }
+    if (c.research && !working) ta.placeholder = "What should Orbit research? It searches the web, reads sources, and cites them.";
+    const thinking = context === "thread" ? threadThinking() : hermes ? draft.hermes.thinking : local ? draft.localThinking : draft.thinking;
+    $('[data-c="thinking"]', el).innerHTML = `${icon("bulb", 15)}Thinking: ${esc(thinkingLabel(thinking, { local: local && !cloudChat }))}`;
+    $('[data-c="thinking"]', el).title = "How much the model thinks before answering. Less is faster.";
+    // Cloud chat models: choose how much of the chat they keep in mind (their real window is the most).
+    const ctxChip = $('[data-c="context"]', el);
+    ctxChip.classList.toggle("hidden", !cloudChat);
+    if (cloudChat) {
+      const { limit, max } = chatContext(chatModel);
+      ctxChip.innerHTML = `${icon("brain", 15)}Keeps ${esc(fmtCtx(limit || max) || "all")}`;
+      ctxChip.title = "How much of this chat the model keeps in mind. Smaller is faster and uses less of your plan.";
+    }
+    // Relay: shown only where it can work, so the bar stays quiet for local models.
+    const relayChip = $('[data-c="relay"]', el);
+    if (relayChip) {
+      const r = getThread?.()?.state?.relay;
+      const cannot = !r || r.reason === "unavailable";
+      const globalOff = r?.mode === "off" && !r.threadOff;
+      relayChip.classList.toggle("hidden", cannot || globalOff);
+      if (r && !cannot && !globalOff) {
+        const off = r.threadOff;
+        const paused = !off && !r.ready && r.reason;
+        relayChip.classList.toggle("off", Boolean(off || paused));
+        relayChip.innerHTML = `${icon("relay", 15)}${off ? "Relay off" : paused ? "Relay paused" : "Relay"}`;
+        relayChip.title = off ? "Relay is off in this chat. Click to turn it back on."
+          : paused ? "Relay is sitting this turn out. Click to turn it off in this chat."
+          : "Relay is on. Click to turn it off in this chat.";
+        relayChip.setAttribute("aria-pressed", String(!off));
+      }
+    }
+    // Permission mode: shown for Chat and Code threads (Agents keep their own approval rules).
+    const permChip = $('[data-c="permission"]', el);
+    if (permChip) {
+      const p = t?.state?.permission ?? t?.permission;
+      permChip.classList.toggle("hidden", !p || hermes);
+      if (p) {
+        permChip.classList.toggle("warn", p.mode === "bypass");
+        permChip.innerHTML = `${icon("shield", 15)}${esc(permissionLabel(p.mode))}`;
+        permChip.title = `When Orbit asks before acting: ${permissionLabel(p.mode)} (${p.source === "chat" ? "set for this chat" : p.source === "project" ? "from this project" : "the default"}). Click to change.`;
+      }
+    }
+    const proj = $('[data-c="project"]', el);
+    if (proj) proj.innerHTML = `${draft.project ? kindIcon(projectOf(draft.project), 15) : icon("folder", 15)}<span class="ellipsis">${esc(draft.project ? projectName(draft.project) : "No folder")}</span>`;
+    const mode = $('[data-c="mode"]', el);
+    // Background tasks are a Pi feature. The agent runs its own long work from Agents (teams, jobs, goals).
+    // Working on a copy is chosen under More options; when on, it shows as a chip that can be turned off.
+    if (mode) { mode.classList.toggle("hidden", hermes || draft.mode !== "task"); mode.innerHTML = `${icon("copy", 15)}On a copy<span class="chip-x" data-c="mode-reset" title="Work in the folder instead">${icon("x", 12)}</span>`; }
+    const meterBox = $('[data-c="meter"]', el);
+    if (meterBox) {
+      const html = t ? composerMeter(t) : "";
+      // Patch the gauge in place so its arc eases to the new value instead of a new SVG popping in.
+      if (meterBox._html !== html) { morph(meterBox, html); meterBox._html = html; if (S.inspectorTab === "session" && S.inspectorOpen) paintInspector(); }
+    }
+    const hint = $('[data-c="hint"]', el);
+    const noProvider = hermes && S.hermesModels && !S.hermesModels.providers.length && !(context === "thread" ? threadModel() : draft.hermes.model);
+    // Nothing can answer yet: say what is missing, as a link to the page that fixes it.
+    if (context !== "thread" && !availability.available) hint.innerHTML = engine === "hermes" ? '<a class="linkish" data-href="#/agents/overview">Set up agents first</a>' : '<a class="linkish" data-href="#/settings/models/add">Connect a model first</a>';
+    else hint.textContent = noProvider ? "Choose a model first (model menu)"
+      : uploading ? "Uploading…" : working && hasText ? keys("↵ steer at next step · ⌘↵ stop & send now · ⌥↵ after it finishes") : "";
+    if (!c.research) ta.placeholder = draft.mode === "task" && context !== "thread" && !chat ? "Say what to change. Orbit works on a copy, and you check the changes before they are kept." : placeholder;
+  }
+  c.paint = paintBar;
+
+  // slash commands: harness skills (and live session commands when available)
+  let slash = null, slashIndex = 0;
+  const closeSlash = () => { slash?.remove(); slash = null; };
+  const slashOptions = () => {
+    const t = getThread?.();
+    const cmds = (t?.commands ?? []).map((cm) => ({ name: cm.name, description: cm.description ?? cm.source }));
+    const skills = currentEngine() !== "pi" ? [] : S.skills.map((s) => ({ name: `skill:${s.name}`, description: s.description }));
+    const seen = new Set();
+    return [...cmds, ...skills].filter((x) => !seen.has(x.name) && seen.add(x.name));
+  };
+  const paintSlash = () => {
+    const m = ta.value.match(/^\/(\S*)$/);
+    if (!m) return closeSlash();
+    const q = m[1].toLowerCase();
+    const list = slashOptions().filter((o) => o.name.toLowerCase().includes(q)).slice(0, 30);
+    if (!list.length) return closeSlash();
+    if (!slash) { slash = document.createElement("div"); slash.className = "slash-menu"; el.append(slash); }
+    slashIndex = Math.min(slashIndex, list.length - 1);
+    slash.innerHTML = list.map((o, i) => `<div class="opt ${i === slashIndex ? "on" : ""}" data-name="${esc(o.name)}"><span class="n">/${esc(o.name)}</span><span class="d">${esc(o.description || "")}</span></div>`).join("");
+    $$(".opt", slash).forEach((o) => (o.onmousedown = (e) => { e.preventDefault(); ta.value = `/${o.dataset.name} `; closeSlash(); ta.focus(); paintBar(); }));
+  };
+
+  ta.addEventListener("input", () => { autosize(); paintBar(); slashIndex = 0; paintSlash(); keepDraft(); });
+  ta.addEventListener("keydown", (e) => {
+    if (slash) {
+      const opts = $$(".opt", slash);
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { slashIndex = (slashIndex + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length; paintSlash(); e.preventDefault(); return; }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { const o = opts[slashIndex]; if (o) { ta.value = `/${o.dataset.name} `; closeSlash(); paintBar(); e.preventDefault(); return; } }
+      if (e.key === "Escape") { closeSlash(); e.preventDefault(); return; }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(e.metaKey || e.ctrlKey ? "now" : e.altKey ? "followUp" : "steer"); }
+    if (e.key === "Escape") { const t = getThread?.(); if (t && t.status === "working") { e.preventDefault(); c.onStop?.(); } }
+  });
+  // Copying from Word, Pages, Notes or a PDF puts the words and a picture of them on the clipboard. The words win;
+  // the files are taken only when there are no words, or the words are just their names (a copy in Finder).
+  // A long paste becomes a "Pasted text" card so it does not fill the text box.
+  ta.addEventListener("paste", (e) => {
+    const pasted = [...(e.clipboardData?.files || [])];
+    const text = e.clipboardData?.getData("text/plain") || "";
+    const words = text.trim() && !(pasted.length && pasted.every((f) => text.includes(f.name)));
+    if (words) {
+      if (isLongPaste(text)) { e.preventDefault(); files.push(pastedEntry(text.replace(/\r\n?/g, "\n"))); paintAttach(); }
+      return; // a short paste goes into the box as usual
+    }
+    if (pasted.length) { e.preventDefault(); addFiles(pasted); }
+  });
+  el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drag"); });
+  el.addEventListener("dragleave", () => el.classList.remove("drag"));
+  el.addEventListener("drop", (e) => { e.preventDefault(); el.classList.remove("drag"); addFiles([...e.dataTransfer.files]); });
+  $('input[type="file"]', el).addEventListener("change", (e) => { addFiles([...e.target.files]); e.target.value = ""; });
+  el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-c], [data-mode]");
+    if (!b) return;
+    if (b.dataset.mode) { draft.mode = b.dataset.mode; paintBar(); ta.focus(); return; }
+    const which = b.dataset.c;
+    if (which === "attach") $('input[type="file"]', el).click();
+    if (which === "permission") { c.pickPermission?.(b); return; }
+    if (which === "relay") { const r = getThread?.()?.state?.relay; c.onRelay?.(Boolean(r?.threadOff)).catch(fail); return; }
+    if (which === "research") { c.research = !c.research; paintBar(); ta.focus(); return; }
+    if (which === "send") {
+      const t = getThread?.();
+      if (t && t.status === "working" && !ta.value.trim() && !images.length) c.onStop?.(); else submit("steer");
+    }
+    if (which === "project") pickProject(b, draft.project, (path) => { draft.project = path; store.set("draftProject", path); paintBar(); ta.focus(); });
+    if (which === "mode-reset") { draft.mode = "chat"; paintBar(); ta.focus(); return; }
+    if (which === "mode") return;
+    if (which === "engine-reset") { draft.engine = "pi"; store.set("engine", "pi"); paintBar(); ta.focus(); return; }
+    if ((which === "engine" || which === "more") && context !== "thread") pickEngine(b, () => { paintBar(); ta.focus(); });
+    if (which === "profile") pickHermesProfile(b, draft.hermes.profile || "", (profile) => {
+      draft.hermes = profile === (draft.hermes.profile || "") ? draft.hermes : { provider: "", model: "", thinking: draft.hermes.thinking, profile };
+      store.set("hermesModel", draft.hermes); paintBar(); ta.focus();
+    });
+    if (which === "model") {
+      if (currentEngine() === "local") {
+        const t = getThread?.();
+        pickLocalModel(b, context === "thread" ? (t?.state?.model?.id || t?.model) : draft.localModel, async (value) => {
+          try {
+            if (context === "thread") { await ensureLive(); await api("/api/live/model", { id: S.thread.liveId, provider: "lmstudio", model: value }); }
+            else { draft.localModel = value; store.set("localModel", value); }
+          } catch (error) { fail(error); }
+          paintBar();
+        });
+        return;
+      }
+      if (currentEngine() === "hermes") {
+        const t = getThread?.();
+        pickHermesModel(b, context === "thread" ? { provider: t?.state?.model?.provider || t?.provider, model: t?.state?.model?.id || t?.model } : draft.hermes, async (value) => {
+          try {
+            if (context === "thread") { await ensureLive(); await api("/api/live/model", { id: S.thread.liveId, ...value }); }
+            else { draft.hermes = { ...draft.hermes, ...value }; store.set("hermesModel", draft.hermes); }
+          } catch (error) { fail(error); }
+          paintBar();
+        }, { inThread: context === "thread" });
+        return;
+      }
+      const current = context === "thread" ? threadModel() : draft.model;
+      pickModel(b, current, async (value) => {
+        if (context === "thread") { try { await c.onModel?.(value); } catch (error) { fail(error); } }
+        else { draft.model = value; store.set("model", value); }
+        paintBar();
+      });
+    }
+    if (which === "context") {
+      const t = getThread?.();
+      const raw = context === "thread" ? (t?.state?.model?.provider ? `${t.state.model.provider}:${t.state.model.name}` : t?.model) : draft.localModel || S.localDefault;
+      const { limit, max } = chatContext(raw);
+      pickContext(b, { current: limit, max, onPick: async (value) => {
+        if (context === "thread") { try { await c.onContext?.(value); } catch (error) { fail(error); } }
+        else { draft.localContext = value; store.set("localContext", value); }
+        paintBar();
+      } });
+    }
+    if (which === "thinking") {
+      const local = currentEngine() === "local" && !isCloudModel(context === "thread" ? null : draft.localModel || S.localDefault) && !(context === "thread" && getThread?.()?.state?.model?.provider && !["lmstudio", "remote"].includes(getThread()?.state?.model?.provider));
+      pickThinking(b, context === "thread" ? threadThinking() : currentEngine() === "hermes" ? draft.hermes.thinking : local ? draft.localThinking : draft.thinking, async (level) => {
+        if (context === "thread") { try { await c.onThinking?.(level); } catch (error) { fail(error); } }
+        else if (local) { draft.localThinking = level; store.set("localThinking", level); }
+        else if (currentEngine() === "hermes") { draft.hermes.thinking = level; store.set("hermesModel", draft.hermes); }
+        else { draft.thinking = level; store.set("thinking", level); }
+        paintBar();
+      }, { local });
+    }
+  });
+  let checking = false; // Enter pressed again while the engine check below runs must not send twice
+  async function submit(behavior) {
+    if (checking) return;
+    const typed = ta.value.trim();
+    if (!typed && !images.length && !files.length) return;
+    if (files.some((f) => !f.path && !f.pasted)) { toast("Wait for the upload to finish."); return; }
+    // Availability is cached from start-up; a model connected since then (onboarding, Settings) only shows after a
+    // fresh read, so ask the server again before refusing.
+    if (context !== "thread" && !engineAvailability(currentEngine()).available) { checking = true; try { await loadEngines(); } finally { checking = false; } }
+    if (context !== "thread" && !engineAvailability(currentEngine()).available) { fail(new Error(engineAvailability(currentEngine()).reason || "Engine setup is required.")); return; }
+    // Attached documents travel as workspace paths the model reads with its document tools.
+    const attached = files.splice(0);
+    const text = joinAttachments(typed, attached);
+    const working = ["working", "starting"].includes(getThread?.()?.status);
+    const payload = { text, images: images.splice(0), behavior, ...(c.research && currentEngine() === "local" && !working ? { mode: "research" } : {}) };
+    const sentFrom = draftKeys();
+    ta.value = ""; autosize(); paintAttach(); closeSlash(); clearDraft(sentFrom);
+    try { await c.onSubmit?.(payload); } catch (error) {
+      fail(error);
+      // Not sent: put it back, before anything typed since, and keep it as the draft again.
+      ta.value = [typed, ta.value.trim()].filter(Boolean).join("\n\n"); autosize(); images.unshift(...payload.images); files.unshift(...attached); paintAttach(); keepDraft();
+    }
+    paintBar();
+  }
+  c.focus = () => ta.focus();
+  c.setText = (text) => { ta.value = text; autosize(); paintBar(); keepDraft(); ta.focus(); ta.setSelectionRange(text.length, text.length); };
+  // Bring back what was typed here before (another chat was opened, or Orbit was restarted).
+  const saved = readDraft(draftKeys());
+  if (saved) {
+    ta.value = saved.text; images.push(...saved.images); files.push(...saved.files);
+    if (images.length || files.length) paintAttach();
+    setTimeout(() => ta.setSelectionRange(ta.value.length, ta.value.length), 0);
+  }
+  setTimeout(() => { autosize(); paintBar(); }, 0);
+  return c;
+}
+
+// Start a thread or a background task from a home/project composer.
+// Start a Chat (local engine), optionally inside a chat project.
+async function startChat({ text, images, mode }) {
+  const d = S.draft;
+  const live = await api("/api/threads", { engine: "local", provider: "lmstudio", model: d.localModel || undefined, thinking: d.localThinking || undefined, contextLimit: d.localContext || undefined, chatProject: d.chatProject || undefined });
+  S.startingSession = { ...live, engine: "local" };
+  S.pendingFirstPrompt = { liveId: live.id, live: { ...live, engine: "local" }, text, images, mode };
+  location.hash = `#/l/${live.id}`;
+}
+
+async function startFromComposer({ text, images, mode }) {
+  const d = S.draft;
+  const engine = d.engine || "pi";
+  if (engine === "local") {
+    const live = await api("/api/threads", { engine: "local", provider: "lmstudio", cwd: d.project || undefined, model: d.localModel || undefined, thinking: d.localThinking || undefined, contextLimit: d.localContext || undefined });
+    S.startingSession = { ...live, engine };
+    S.pendingFirstPrompt = { liveId: live.id, live: { ...live, engine }, text, images, mode };
+    location.hash = `#/l/${live.id}`;
+    return;
+  }
+  if (!engineAvailability(engine).available) await loadEngines();
+  if (!engineAvailability(engine).available) throw new Error(engineAvailability(engine).reason || "Engine setup is required.");
+  const [provider, ...rest] = d.model ? d.model.split("/") : [];
+  if (d.mode === "task") {
+    if (!d.project) throw new Error("Pick a folder first. Orbit makes a copy of it to work on.");
+    if (images.length) toast("Images can't be used when working on a copy, so they were left out.");
+    const modelId = d.model ? (provider === "openrouter" ? rest.join("/") : d.model) : undefined;
+    await api("/api/tasks", { project: d.project, prompt: text, model: modelId });
+    toast("Started. You can follow it under Sessions.");
+    location.hash = "#/tasks";
+    setTimeout(refresh, 800);
+    return;
+  }
+  const choice = engine === "hermes" ? d.hermes : { provider, model: rest.join("/"), thinking: d.thinking };
+  const live = await api("/api/threads", { engine, cwd: d.project || undefined, provider: choice.provider || undefined, model: choice.model || undefined, thinking: choice.thinking || undefined, ...(engine === "hermes" ? { profile: choice.profile || undefined } : {}), storage: S.settings.storage, richFormatting: store.get("richFormatting", true) });
+  // The server may run a Code thread on Orbit's own engine ("local"); follow what it started.
+  const started = live.engine || engine;
+  S.startingSession = { ...live, engine: started };
+  S.pendingFirstPrompt = { liveId: live.id, live: { ...live, engine: started }, text, images };
+  location.hash = `#/l/${live.id}`;
+}
+
+export { Composer, startChat, startFromComposer };
