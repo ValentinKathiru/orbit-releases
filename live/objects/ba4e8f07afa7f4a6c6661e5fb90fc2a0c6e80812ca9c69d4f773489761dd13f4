@@ -1,0 +1,269 @@
+// What a connected tool sent back, as a card the window can draw: a list, a small table, or one thing that changed.
+// The model still reads only the tool's text; a card is kept with the chat and never put in the model's history.
+//
+// Two sources, in this order:
+//   1. Cards the tool describes itself, in the result's `_meta` (MCP's field for the app, which the model never sees).
+//      The format is open to any tool: docs/result-cards.md.
+//   2. The tool's ordinary data (structuredContent, or text that is JSON). Field names differ from service to service,
+//      so FIELDS lists the common ones. No service gets code of its own here.
+// Anything not clearly recognised gives no card, and nothing here may throw: the answer goes out as it always did.
+// Cards are drawn by public/js/tool-cards.js.
+
+const MAX_ITEMS = 50, MAX_JSON = 2_000_000, MAX_COLS = 6;
+
+const FIELDS = {
+  title: ["title", "summary", "subject", "name", "displayName", "display_name", "full_name", "filename", "headline"],
+  ref: ["identifier", "key", "number"],
+  due: ["due", "dueDate", "due_date", "duedate", "due_on", "dueAt", "due_at", "deadline"],
+  start: ["start", "startTime", "start_time", "startDate", "start_date", "startsAt", "starts_at", "scheduledAt", "scheduled_at", "when", "date"],
+  at: ["updatedAt", "updated_at", "updated", "modifiedTime", "last_edited_time", "lastSeen", "timestamp", "createdAt", "created_at", "createdTime", "created"],
+  status: ["status", "state"],
+  place: ["project", "repository", "repo", "team", "location", "list", "calendar", "channel", "folder"],
+  person: ["assignee", "owner", "organizer", "author", "from", "sender", "customer"],
+  extra: ["priority", "repeat", "recurrence", "amount", "price"],
+  note: ["note", "notes", "description", "body", "snippet", "highlight", "excerpt"],
+  // The page a person opens comes before `url`, which some services use for their API.
+  url: ["html_url", "htmlLink", "web_url", "webUrl", "webViewLink", "permalink", "hosted_invoice_url", "url", "link"],
+};
+const DONE = /^(done|complete|completed|closed|merged|resolved|finished|cancell?ed)$/i;
+const ROUTINE = /^(confirmed|active|ok)$/i; // a status that says nothing
+const GENERIC = /^(results?|items|data|nodes|edges|records|rows|values?|entries|list|content|response|output)$/i;
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
+const isDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}|$)/.test(v) && !Number.isNaN(Date.parse(v));
+
+// A short string for a value: itself, the name inside it, or a few joined together.
+function words(v, max = 160) {
+  if (typeof v === "string") return cut(v.replace(/\s+/g, " ").trim(), max);
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  if (Array.isArray(v)) return cut(v.slice(0, 4).map((x) => words(x, 60)).filter(Boolean).join(", "), max);
+  if (isObject(v)) for (const k of ["displayName", "display_name", "name", "title", "plain_text", "content", "text", "value", "login", "email"]) if (typeof v[k] === "string" || typeof v[k] === "number") return words(v[k], max);
+  return "";
+}
+const pick = (rec, names, read = words) => { for (const k of names) { const v = rec[k] == null ? "" : read(rec[k]); if (v) return v; } return ""; };
+
+// A date as the tool sent it (a day stays a day, without a time zone); seconds since 1970 become a full date.
+function dateOf(v) {
+  if (isDate(v)) return v;
+  if (typeof v === "number" && v > 1e9 && v < 1e13) return new Date(v < 1e11 ? v * 1000 : v).toISOString();
+  if (isObject(v)) {
+    const at = dateOf(v.dateTime ?? v.date ?? v.start ?? null);
+    // Outlook names the time zone beside a time that has none of its own.
+    return /^(utc|gmt|z)$/i.test(v.timeZone ?? "") && /T[\d:.]+$/.test(at) ? `${at}Z` : at;
+  }
+  return "";
+}
+// Task services send a day something is due as midnight in Greenwich: that is the day, not the evening before it.
+const dueOf = (v) => dateOf(v).replace(/T00:00(:00(\.0+)?)?(Z|[+-]00:?00)$/, "");
+function linkOf(v) {
+  if (typeof v !== "string" || v.length > 2000) return "";
+  try { const u = new URL(v); return /^https?:$/.test(u.protocol) && !u.username && !u.hostname.startsWith("api.") ? u.href : ""; } catch { return ""; }
+}
+// Records often keep their fields one level down: { key, fields: {...} }, { node: {...} }.
+function flat(rec) {
+  let out = rec;
+  for (const k of ["node", "fields", "attributes", "properties"]) if (isObject(rec[k])) out = { ...out, ...rec[k] };
+  return out;
+}
+
+// One row.
+function itemOf(raw) {
+  if (!isObject(raw)) return null;
+  const r = flat(raw), title = pick(r, FIELDS.title);
+  if (!title) return null;
+  const item = { title };
+  const ref = pick(r, FIELDS.ref, (v) => (typeof v === "number" ? `#${v}` : typeof v === "string" && /^[\w#-]{1,24}$/.test(v) ? v : ""));
+  if (ref && ref !== title) item.ref = ref;
+  const due = pick(r, FIELDS.due, dueOf), start = pick(r, FIELDS.start, dateOf), at = pick(r, FIELDS.at, dateOf);
+  if (due) item.due = due; else if (start) item.start = start; else if (at) item.at = at;
+  const status = pick(r, FIELDS.status, (v) => words(v, 40)).replace(/_/g, " ");
+  if (r.done === true || r.completed === true || DONE.test(status)) item.done = true;
+  if (status && !ROUTINE.test(status)) item.status = status;
+  const meta = [FIELDS.place, FIELDS.person, ...FIELDS.extra.map((k) => [k])].map((names) => pick(r, names, (v) => words(v, 60)))
+    .filter((v) => v && v !== title && !/^(RRULE|https?):/.test(v));
+  if (meta.length) item.meta = [...new Set(meta)].slice(0, 3);
+  const note = pick(r, FIELDS.note, (v) => { const t = typeof v === "string" ? v : words(v, 600); return cut(t.replace(/<\/?[a-z][^>]*>/gi, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim(), 600); });
+  if (note && note !== title) item.note = note;
+  const url = pick(r, FIELDS.url, linkOf);
+  if (url) item.url = url;
+  return item;
+}
+
+// ---------- the tool's own name for what it did ----------
+const VERBS = [["Added", /^(create|add|new|insert|schedule)$/], ["Sent", /^(send|reply|post|publish)$/], ["Completed", /^(complete|finish)$/], ["Closed", /^close$/],
+  ["Deleted", /^(delete|remove|trash)$/], ["Archived", /^archive$/], ["Updated", /^(update|edit|set|move|change|rename|assign|reschedule|reopen|patch|save|upsert)$/]];
+const LOOKS = /^(list|get|search|find|query|read|fetch|show|retrieve|describe|run|execute)$/;
+const tokens = (name) => String(name ?? "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+// "Added" for create_issue or notion-create-pages, null for list_issues. The first word that is either decides.
+export function changeVerb(tool, annotations = null) {
+  if (annotations?.readOnlyHint === true) return null;
+  for (const t of tokens(tool)) {
+    if (LOOKS.test(t)) return null;
+    const hit = VERBS.find(([, re]) => re.test(t));
+    if (hit) return hit[0];
+  }
+  return null;
+}
+const heading = (s) => { const t = tokens(s).join(" "); return t ? t[0].toUpperCase() + t.slice(1) : ""; };
+
+// ---------- 1. cards the tool describes itself: docs/result-cards.md ----------
+const CARDS_KEY = "ai.quantarc.orbit/cards", MAX_BYTES = 60_000, MAX_CARDS = 6, MAX_GROUPS = 8, MAX_FACTS = 8, MAX_STEPS = 20, MAX_ACTION = 2000;
+const KINDS = new Set(["task", "event", "goal", "milestone", "project", "note"]);
+const listOf = (v) => (Array.isArray(v) ? v : []);
+const line = (v, max = 120) => (typeof v === "string" ? words(v, max) : "");
+const toneOf = (v) => (["danger", "warning", "success", "info"].includes(v?.tone) ? { tone: v.tone } : {});
+
+function ownItem(raw) {
+  if (!isObject(raw) || !KINDS.has(raw.kind)) return null;
+  const title = line(raw.title, 200);
+  if (!title) return null;
+  const item = { title };
+  if (typeof raw.id === "string" && raw.id && raw.id.length <= 200) item.id = raw.id;
+  if (raw.kind === "task" && raw.done === true) item.done = true;
+  if (raw.kind === "task" && raw.done === false && item.id && raw.tick !== false) item.tick = true;
+  if (isObject(raw.date)) {
+    const day = isDate(raw.date.value) ? raw.date.value.slice(0, 10) : "", text = line(raw.date.text) || day;
+    if (text) item.date = { text, ...(day ? { day } : {}), ...toneOf(raw.date) };
+  }
+  const facts = listOf(raw.facts).slice(0, MAX_FACTS).map((f) => ({ text: line(f?.text), ...toneOf(f) })).filter((f) => f.text);
+  if (facts.length) item.facts = facts;
+  const { value, max } = isObject(raw.progress) ? raw.progress : {};
+  if (Number.isFinite(value) && Number.isFinite(max)) item.progress = { text: line(raw.progress.text) || `${value} of ${max}`, ...(max > 0 ? { share: Math.min(1, Math.max(0, value / max)) } : {}) };
+  const steps = listOf(raw.steps).slice(0, MAX_STEPS).map((x) => ({ text: line(x?.text), ...(typeof x?.done === "boolean" ? { done: x.done } : {}) })).filter((x) => x.text);
+  if (steps.length) item.steps = steps;
+  const note = typeof raw.note === "string" ? cut(raw.note.trim(), 1000) : "";
+  if (note) item.note = note;
+  return item;
+}
+function ownCard(raw) {
+  if (!isObject(raw) || !["list", "change"].includes(raw.kind)) return null;
+  const groups = []; let sent = 0, left = MAX_ITEMS;
+  for (const g of listOf(raw.groups).slice(0, MAX_GROUPS)) {
+    const items = listOf(g?.items); sent += items.length;
+    const kept = items.map(ownItem).filter(Boolean).slice(0, left); left -= kept.length;
+    if (kept.length) groups.push({ ...(line(g.title) ? { title: line(g.title) } : {}), ...toneOf(g), items: kept });
+  }
+  if (!groups.length) return null;
+  const title = line(raw.title, 200), footer = line(raw.footer);
+  // Whatever isn't drawn is counted, so the card never looks complete when it isn't.
+  const total = sent + (Number.isSafeInteger(raw.more) && raw.more > 0 ? raw.more : 0);
+  return { kind: raw.kind, ...(title ? { title } : {}), total, groups, ...(footer ? { footer } : {}) };
+}
+// How to tick a task off and take that back: { done: { tool, arguments }, undo: { tool, arguments } }. Both or neither,
+// because a button that changes real tasks must have a way back.
+function tickOf(raw) {
+  const [done, undo] = [raw?.done, raw?.undo].map((a) => (isObject(a) && typeof a.tool === "string" && a.tool && a.tool.length <= 128 && isObject(a.arguments) && JSON.stringify(a.arguments).length <= MAX_ACTION
+    ? { tool: a.tool, arguments: a.arguments } : null));
+  return done && undo ? { done, undo } : null;
+}
+// The action's arguments for one item: "$id" and "$date" (the day the card shows for it, or null) are filled in.
+export function tickArguments(action, item) {
+  const fill = (v) => (v === "$id" ? item.id : v === "$date" ? item.date?.day ?? null : Array.isArray(v) ? v.map(fill) : isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v);
+  return fill(action.arguments);
+}
+const itemsOf = (card) => listOf(card.groups).flatMap((g) => listOf(g.items));
+// A card that can't be ticked off is one to read only.
+export function withoutTicks(card) {
+  delete card.tick;
+  for (const item of itemsOf(card)) { delete item.tick; delete item.ticked; }
+  return card;
+}
+// A tool changed something, so what earlier cards of that server offer may no longer fit: ticking a repeating task twice
+// would tick its next day. Only the changed items stop being tickable when the tool names them, else all of them do.
+// Returns the messages whose cards changed.
+export function closeTicks(display, { changed, cards }) {
+  const own = listOf(cards).filter((c) => c.own && c.kind === "change"), named = own.flatMap(itemsOf);
+  const ids = own.length && named.every((i) => i.id) && own.every((c) => c.total === itemsOf(c).length) ? new Set(named.map((i) => i.id)) : null;
+  return display.filter((m) => {
+    let hit = false;
+    for (const card of listOf(m.cards)) {
+      if (card.source !== changed || !card.tick) continue;
+      for (const item of itemsOf(card)) if ((item.tick || item.ticked) && (!ids || ids.has(item.id))) { delete item.tick; delete item.ticked; hit = true; }
+    }
+    return hit;
+  });
+}
+// The same item on every card of that server and day: ticked off once, it is done on all of them.
+export function markTicked(display, { card, item, done, at }) {
+  return display.filter((m) => {
+    let hit = false;
+    for (const c of listOf(m.cards)) {
+      if (!c.tick || c.server !== card.server || c.asOf !== card.asOf) continue;
+      for (const i of itemsOf(c)) if (i.id === item.id && (i.tick || i.ticked)) {
+        if (done) { i.done = true; i.ticked = true; delete i.tick; } else { delete i.done; delete i.ticked; i.tick = true; }
+        c.tickedAt = at; hit = true;
+      }
+    }
+    return hit;
+  });
+}
+
+function ownCards(payload) {
+  if (!isObject(payload) || payload.version !== 1 || Buffer.byteLength(JSON.stringify(payload)) > MAX_BYTES) return [];
+  const app = line(payload.source, 60), url = linkOf(payload.url), asOf = isDate(payload.asOf) ? payload.asOf.slice(0, 10) : "", tick = tickOf(payload.tick);
+  return listOf(payload.cards).slice(0, MAX_CARDS).map(ownCard).filter(Boolean)
+    .map((card) => (tick && card.kind === "list" && itemsOf(card).some((i) => i.tick) ? { ...card, tick } : withoutTicks(card)))
+    .map((card) => ({ ...card, own: true, ...(app ? { app } : {}), ...(url ? { url } : {}), ...(asOf ? { asOf } : {}) }));
+}
+
+// ---------- 2. the tool's ordinary data ----------
+function dataOf(result) {
+  const out = [];
+  if (result.structuredContent && typeof result.structuredContent === "object") out.push(result.structuredContent);
+  const text = (result.content ?? []).filter((b) => b?.type === "text" && typeof b.text === "string");
+  // Some services put only page numbers in structuredContent and the answer in the text, so both are tried.
+  if (text.length === 1 && text[0].text.length <= MAX_JSON && /^\s*[[{]/.test(text[0].text)) try { out.push(JSON.parse(text[0].text)); } catch { /* ordinary words */ }
+  return out;
+}
+const isRecords = (v) => Array.isArray(v) && v.length > 0 && v.every(isObject);
+// One thing with a title and an address, state or id of its own. Lists inside it (labels, comments) are its details.
+const isThing = (v) => { const r = flat(v); return Boolean(pick(r, FIELDS.title) && (r.id != null || pick(r, FIELDS.ref) || pick(r, FIELDS.status) || pick(r, FIELDS.url, linkOf))); };
+// The lists of records an answer holds, at most three levels down.
+function listsIn(data, name = "", depth = 0) {
+  if (isRecords(data)) return [{ name, rows: data }];
+  if (!isObject(data) || depth > 2 || isThing(data)) return [];
+  return Object.entries(data).flatMap(([k, v]) => (Array.isArray(v) || isObject(v) ? listsIn(v, GENERIC.test(k) ? name : k, depth + 1) : []));
+}
+function tableOf(rows) {
+  const plain = (v) => v === null || ["string", "number", "boolean"].includes(typeof v);
+  const cols = Object.keys(rows[0]).filter((k) => rows.every((r) => k in r && plain(r[k])));
+  if (cols.length < 2 || rows.some((r) => Object.keys(r).length !== Object.keys(rows[0]).length) || cols.length !== Object.keys(rows[0]).length) return null;
+  const shown = cols.slice(0, MAX_COLS);
+  return { columns: shown.map((k) => ({ name: heading(k) || k, number: rows.every((r) => r[k] === null || typeof r[k] === "number") })),
+    rows: rows.slice(0, MAX_ITEMS).map((r) => shown.map((k) => (r[k] === null ? "" : typeof r[k] === "number" ? r[k] : cut(String(r[k]), 120)))), total: rows.length, ...(cols.length > shown.length ? { moreColumns: cols.length - shown.length } : {}) };
+}
+function recognised(data, tool, verb) {
+  if (verb) {
+    if (!isObject(data) || data.error || data.errors?.length || data.success === false || data.ok === false) return null;
+    // The thing that changed: the answer itself, or the one record inside it ({ issue: {...} }).
+    const inside = Object.values(data).filter(isObject);
+    const item = itemOf(data) ?? (inside.length === 1 ? itemOf(inside[0]) : null);
+    if (!item) return null;
+    delete item.note; delete item.at;
+    return { kind: "change", action: verb, items: [item] };
+  }
+  const found = listsIn(data);
+  const titleOf = (name) => heading(name) || heading(tokens(tool).filter((t) => !LOOKS.test(t)).join(" "));
+  // A list needs a title on every row it shows, and something worth a row beside it. The longest such list is the answer.
+  for (const { name, rows } of found.sort((a, b) => b.rows.length - a.rows.length)) {
+    const items = rows.slice(0, MAX_ITEMS).map((r) => itemOf(r));
+    if (items.every(Boolean) && items.some((i) => i.url || i.due || i.start || i.status || i.ref || i.meta)) return { kind: "list", title: titleOf(name), total: rows.length, groups: [{ items }] };
+  }
+  // Plain columns make a table, unless it is one of several lists: then it may be settings, not the answer.
+  const table = found.length === 1 && !Object.values(isObject(data) ? data : {}).some((v) => Array.isArray(v) && !v.length) ? tableOf(found[0].rows) : null;
+  return table && { kind: "table", title: titleOf(found[0].name), ...table };
+}
+
+// result: the MCP tool result. auto: false for Orbit's own tools (web search, memory), whose data is not for reading.
+// A tool that sends cards of its own gets those or none: a version Orbit doesn't know is not guessed at.
+export function cardsOf(result, { tool = "", source = "", annotations = null, auto = true } = {}) {
+  try {
+    if (!result || result.isError) return [];
+    if (isObject(result._meta) && CARDS_KEY in result._meta) return ownCards(result._meta[CARDS_KEY]).map((card) => ({ ...card, source }));
+    if (!auto) return [];
+    const verb = changeVerb(tool, annotations);
+    for (const data of dataOf(result)) { const card = recognised(data, tool, verb); if (card) return [{ ...card, source }]; }
+    return [];
+  } catch { return []; }
+}

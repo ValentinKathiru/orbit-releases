@@ -1,0 +1,23 @@
+// The key of a connected account, from what models.json keeps for it: the key itself, the name of an environment
+// variable, or "!<command>" that prints it (the macOS Keychain).
+import { execFileSync } from "node:child_process";
+
+const FAILED_MS = 15_000;
+const cache = new Map(); // raw -> { key, until }
+
+export function forgetKeys() { cache.clear(); }
+
+export function resolveKey(raw, { now = Date.now, run = (command) => execFileSync("/bin/sh", ["-c", command], { encoding: "utf8", timeout: 10000 }) } = {}) {
+  if (!raw) return "";
+  const known = cache.get(raw);
+  if (known && now() < known.until) return known.key;
+  let key = raw, until = Infinity;
+  if (raw.startsWith("!")) {
+    // A Keychain that is locked for a moment (just after waking up) must not leave the account signed out until Orbit
+    // restarts, so a failure is only remembered briefly. It is remembered, though: everything else waits while the
+    // command runs, and one page of Orbit can ask for the same key dozens of times.
+    try { key = run(raw.slice(1)).trim(); } catch { key = ""; until = now() + FAILED_MS; }
+  } else if (/^[A-Z][A-Z0-9_]+$/.test(raw) && process.env[raw]) key = process.env[raw];
+  cache.set(raw, { key, until });
+  return key;
+}

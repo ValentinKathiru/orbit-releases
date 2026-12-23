@@ -1,0 +1,100 @@
+// Settings > Software update: whether Orbit is up to date, checking and installing, and which Orbit this is. The desktop
+// app does the updating (desktop/electron/main.cjs, updateState); this page shows its state and asks it to act.
+import { $, IS_MAC, THIS_COMPUTER, ago, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { copyText } from "./menus.js";
+import { modal } from "./overlays.js";
+
+const SITE = "https://orbitharness.ai", SUPPORT = "support@orbitharness.ai";
+const bridge = () => window.orbitShell?.updates;
+
+const updatesPaneHtml = (card, head) => head("Software update", "Keep Orbit up to date, and see which version you have.")
+  + card("", "", '<div id="up-box"><p class="s-empty"><span>Checking…</span></p></div>')
+  + card("About this build", "", '<div id="up-about"></div>',
+    `<span class="s-hint grow">Include these details when you write to <a href="mailto:${SUPPORT}">${SUPPORT}</a>.</span><button class="btn sm" id="up-copy" disabled>Copy details</button>`)
+  + card("", "", `<div class="up-links"><a href="${SITE}" target="_blank" rel="noopener">Website</a><a href="${SITE}/terms" target="_blank" rel="noopener">Terms</a><a href="${SITE}/privacy" target="_blank" rel="noopener">Privacy Policy</a></div>`);
+
+const checkedText = (at) => {
+  const when = ago(at);
+  return !when ? "" : when === "now" ? "Last checked just now." : /^\d+[mhd]$/.test(when) ? `Last checked ${when} ago.` : `Last checked ${when}.`;
+};
+
+// The headline, the line under it, and the one button for where things stand.
+function updateView(u) {
+  const checked = checkedText(u.checkedAt), next = u.next ? `Orbit ${u.next}` : "The new Orbit";
+  switch (u.phase) {
+    case "ready": return { mark: "download", title: `${next} is ready to install`, note: `Orbit closes, updates and opens again.${u.onQuit ? " Or it installs the next time you quit." : ""}`, act: "apply", button: "Restart and update" };
+    case "reload": return { mark: "download", title: "An update is ready", note: "Orbit reloads in a few seconds. Your chats stay as they are.", act: "apply", button: "Reload and update" };
+    case "downloading": return { mark: "download", title: `Downloading ${next}`, note: "You can keep working.", percent: u.percent };
+    case "checking": return { mark: "refresh", title: "Checking for updates…", note: "", act: "check", button: "Check for updates", busy: true };
+    case "available": return { mark: "download", title: `${next} is available`, note: "You can keep working while it downloads.", act: "download", button: "Download" };
+    default: return u.checkedAt && !u.error
+      ? { mark: "check", title: "Orbit is up to date", note: checked, act: "check", button: "Check for updates" }
+      : { mark: "refresh", title: u.version ? `Orbit ${u.version}` : "Orbit", note: checked || (u.error ? "" : "Not checked yet since Orbit opened."), act: "check", button: "Check for updates" };
+  }
+}
+
+function statusHtml(v, error) {
+  return `<div class="up-status"><span class="up-mark ${v.mark === "check" ? "ok" : ""}">${icon(v.mark, 20)}</span>
+    <div class="set-text" role="status"><b>${esc(v.title)}</b>${v.note ? `<span>${esc(v.note)}</span>` : ""}${error ? `<span class="warn">${esc(error)}</span>` : ""}${v.percent === undefined ? "" : `<progress max="100" value="${Number(v.percent) || 0}" aria-label="Download progress"></progress>`}</div>
+    ${v.button ? `<button class="btn sm ${v.act === "check" ? "" : "primary"}" id="up-act" ${v.busy ? "disabled" : ""}>${esc(v.button)}</button>` : ""}</div>`;
+}
+
+// Switching to an update stops whatever is running, so that is asked about first.
+async function applyUpdate() {
+  const go = () => bridge().apply().catch(fail);
+  const busy = await api("/api/busy").then((r) => r.busy, () => true);
+  if (!busy) return go();
+  modal({ title: "Update now?", body: "<p>Orbit is still working on something. Updating now stops it.</p>", confirm: "Update now", onConfirm: go });
+}
+
+function paintStatus(box, u) {
+  const v = updateView(u);
+  const focused = document.activeElement?.id;
+  box.innerHTML = statusHtml(v, u.error)
+    + `<div class="set-row"><div class="set-text"><b>Update automatically</b><span>${u.auto ? "Orbit finds and downloads updates on its own." : "Orbit only looks for updates when you ask."}</span></div>
+      <div class="set-control"><input type="checkbox" class="switch" id="up-auto" aria-label="Update automatically" ${u.auto ? "checked" : ""}></div></div>`;
+  const act = $("#up-act", box);
+  if (act) act.onclick = () => {
+    if (v.act === "apply") { applyUpdate(); return; }
+    act.disabled = true;
+    bridge()[v.act]().then((next) => { if (box.isConnected) paintStatus(box, next); }).catch(fail);
+  };
+  const auto = $("#up-auto", box);
+  auto.onchange = () => bridge().setAuto(auto.checked).then((next) => { toast(next.auto ? "Orbit will update itself" : "Orbit will only update when you ask"); if (box.isConnected) paintStatus(box, next); }).catch(fail);
+  if (focused === "up-act" || focused === "up-auto") $(`#${focused}`, box)?.focus();
+}
+
+// An Orbit app from before this page can't be asked, and a browser tab has no app: say where updating happens instead.
+function paintWithoutBridge(box) {
+  const shell = window.orbitShell, menu = !IS_MAC && shell?.showMenu;
+  const note = !shell ? "The Orbit app updates itself. This page is open in a browser, so check from the app."
+    : IS_MAC ? "To check now, open the Orbit menu at the top of the screen and choose Check for Updates."
+      : "To check now, open the menu and choose Help, then Check for Updates.";
+  box.innerHTML = `<div class="up-status"><span class="up-mark">${icon("refresh", 20)}</span><div class="set-text"><b>Orbit updates itself</b><span>${note}</span></div>${menu ? '<button class="btn sm" id="up-menu">Open menu</button>' : ""}</div>`;
+  const btn = $("#up-menu", box);
+  if (btn) btn.onclick = () => { const r = btn.getBoundingClientRect(); shell.showMenu(r.left, r.bottom + 4); };
+}
+
+let listening = false;
+async function wireUpdatesPane(root) {
+  const box = $("#up-box", root), about = $("#up-about", root), copy = $("#up-copy", root);
+  api("/api/about").then((a) => {
+    if (!about.isConnected) return;
+    const rows = [["Version", a.version ?? "Development copy"], ["Build", a.build], ["Released", a.builtAt ? new Date(a.builtAt).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" }) : null], [IS_MAC ? "Mac" : "Computer", IS_MAC ? a.computer.replace(/^Mac \((.*)\)$/, "$1") : a.computer]].filter(([, value]) => value);
+    about.innerHTML = `<dl class="up-about">${rows.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`;
+    copy.disabled = false;
+    copy.onclick = () => copyText([`Orbit ${a.version ?? "(development copy)"}`, ...(a.build ? [`Build ${a.build}`] : []), a.computer].join("\n"), "Details").catch(fail);
+  }).catch(() => { if (about.isConnected) about.innerHTML = '<p class="s-empty"><span>Couldn’t load the details.</span></p>'; });
+  if (!bridge()) { paintWithoutBridge(box); return; }
+  // One listener for as long as the window is open; it finds the page if it is showing.
+  if (!listening) { listening = true; bridge().onChange((u) => { const shown = $("#up-box"); if (shown && u.supported) paintStatus(shown, u); }); }
+  try {
+    const u = await bridge().state();
+    if (!box.isConnected) return;
+    if (u.supported) paintStatus(box, u);
+    else box.innerHTML = `<p class="s-empty"><b>This is a development copy</b><span>Only the installed Orbit app updates itself on ${THIS_COMPUTER}.</span></p>`;
+  } catch (error) { fail(error); }
+}
+
+export { updatesPaneHtml, updateView, wireUpdatesPane };

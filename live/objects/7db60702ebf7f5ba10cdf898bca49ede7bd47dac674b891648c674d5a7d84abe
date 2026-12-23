@@ -1,0 +1,304 @@
+// Outcome log: one small record per turn of how it went, kept on this computer.
+//
+// This is the data Orbit learns from. Relay and Guided Relay decide today with fixed rules (a price ratio, a step
+// limit, one review); a learned router, Orbit's own verifier and per-project playbooks all need to know what
+// actually happened on real turns: which model did the work, what it cost, whether the check passed, whether the
+// lead had to take over, whether tests passed, and whether the person kept the answer or asked again.
+//
+// A record holds counts, model ids, prices and verdicts only. Never the message, the answer, code, commands, file
+// names or paths: the working folder becomes a salted hash, so turns in the same project can be grouped without
+// saying which project it is, and files become their extension. The log lives in the data folder (encrypted with
+// it when encryption at rest is on) and is never sent anywhere; sharing anything for learning across users will
+// be a separate, opt-in step. The setting `learn` (Settings > Privacy) turns it off; off means nothing is written.
+// It is the evidence of Orbit's learning layer (learning.mjs), which keeps it in <data>/learning/outcomes.
+//
+// Files: <dir>/outcomes-YYYY-MM.jsonl, one JSON object per line, `type` "turn" or "feedback".
+//   turn      one finished turn (see TurnOutcome.finish)
+//   feedback  something the person did to an earlier turn afterwards: "retried", "edited", "switched_version"
+// A turn with no later feedback was kept. Schema changes bump OUTCOME_VERSION.
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { extname, join } from "node:path";
+import { modelFacts, promptPrices } from "./model-catalog.mjs";
+
+export const OUTCOME_VERSION = 2; // 2: `learn` (which half of each learning test the thread was in)
+
+// Commands that run a project's tests. Their exit status is the strongest signal of whether code work succeeded.
+// The runner has to be what the command runs ("cd app && npx jest"), not a word in it ("npm install jest", "which pytest").
+const RUNNER = String.raw`(?:pytest|py\.test|jest|vitest|mocha|ava|tap|rspec|phpunit|ctest|tox|nox|go\s+test|cargo\s+(?:test|nextest)|dotnet\s+test|mvnw?\s+(?:-\S+\s+)*(?:test|verify)|gradlew?\s+(?:\S+\s+)*test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::\S+)?|node\s+(?:--\S+\s+)*--test|deno\s+test|python3?\s+-m\s+(?:pytest|unittest)|make\s+(?:test|check)|swift\s+test|mix\s+test|rake\s+test)`;
+// Where a command starts, and what may stand before the runner: settings (CI=1), and programs that run another one.
+const START = String.raw`(?:^|[;&|(\n]|\b(?:do|then|else)\s|\s-l?c\s+["'])\s*`;
+const BEFORE = String.raw`(?:(?:\w+=\S*|sudo|time|env|exec|nice|npx|bunx|uvx|timeout\s+\S+|xvfb-run|(?:uv|poetry|pipenv|pdm|hatch|rye|coverage)\s+run|(?:pnpm|yarn|npm|bundle)\s+exec|pnpm|yarn)(?:\s+-{1,2}\S+)*\s+)*`;
+const TEST_COMMAND = new RegExp(`${START}${BEFORE}(?:[\\w.~$/\\\\-]*[/\\\\])?${RUNNER}(?=$|[\\s;&|)"'])(?![^;&|\\n]*\\s--(?:version|help|collect-only|listTests)\\b)`, "i");
+export const isTestCommand = (command) => TEST_COMMAND.test(String(command ?? ""));
+
+// The exit status of a bash result, from the code tools' "[exit code N]" marker (absent means 0), or null when the
+// command did not run or was stopped.
+export function exitStatus(output, isError = false) {
+  const text = String(output ?? "");
+  const m = /\[exit code (\d+)\]/.exec(text);
+  if (m) return Number(m[1]);
+  if (/^Could not run the command|\[(?:timed out|stopped|killed)[^\]]*\]/i.test(text)) return null;
+  return isError ? 1 : 0;
+}
+
+// Usage in any of the shapes Orbit sees (normalized, OpenAI-style, Anthropic Messages) as
+// { input, output, cacheRead, cacheWrite }.
+export function usageOf(u) {
+  if (!u || typeof u !== "object") return null;
+  if ("input_tokens" in u || "output_tokens" in u) return { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 };
+  if ("prompt_tokens" in u || "completion_tokens" in u) {
+    const cached = u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0;
+    return { input: Math.max(0, (u.prompt_tokens ?? 0) - cached), output: u.completion_tokens ?? 0, cacheRead: cached, cacheWrite: u.cache_creation_input_tokens ?? 0 };
+  }
+  return { input: u.input ?? 0, output: u.output ?? 0, cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0 };
+}
+
+// "provider:model" ids name the provider first; the catalog knows models by their own id.
+const bareId = (id) => { const s = String(id ?? ""); const i = s.indexOf(":"); return i > 0 ? s.slice(i + 1) : s; };
+
+// Dollars for one call at the model's list price, or null when the price is unknown (local models cost nothing
+// per token and report 0). Cache prices are the model's listed ones; unlisted, a read counts as a tenth of input and a
+// write as 1.25x. `call`: the usage is one single call, so a model that charges more above a prompt length is priced at
+// the rate that call's prompt fell under (totals over many calls say nothing about any one prompt).
+// `model` is an id, or a models.json entry ({ id, cost }) whose own price wins over the catalog's.
+export function costOf(model, usage, { local = false, call = false } = {}) {
+  const u = usageOf(usage);
+  if (!u) return null;
+  if (local) return 0;
+  const entry = typeof model === "object" && model ? { ...model, id: bareId(model.id) } : bareId(model);
+  const f = modelFacts(entry);
+  if (!f) return null;
+  const listed = promptPrices(entry), prompt = u.input + u.cacheRead + u.cacheWrite;
+  const p = (call && listed?.over.findLast((o) => prompt > o.above)) || listed || f;
+  return (u.input * p.input + u.output * p.output + u.cacheRead * (p.cacheRead ?? p.input * 0.1) + u.cacheWrite * (p.cacheWrite ?? p.input * 1.25)) / 1e6;
+}
+
+const emptyUse = () => ({ calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, priced: true });
+const round = (n, d = 6) => Math.round(n * 10 ** d) / 10 ** d;
+
+// What one turn did, gathered while it runs. Every method is cheap and never throws into the turn.
+export class TurnOutcome {
+  // `task` holds only shape: { surface, origin, chars, images, namedFiles, priorTurns, contextTokens, project }.
+  constructor({ thread, turn, task = {}, lead, mode = null, now = () => Date.now() }) {
+    this.now = now;
+    this.startedAt = now();
+    this.thread = thread ?? null;
+    this.turn = turn ?? null;
+    this.task = task;
+    this.route = { mode, lead: lead ?? null, worker: null, decision: "none", reason: null };
+    this.usage = {}; // role -> totals; roles: worker, lead, triage, brief, review
+    this.models = {}; // role -> model id
+    this.steps = { tools: 0, errors: 0, byTool: {}, worker: 0 };
+    this.tests = { runs: 0, passed: 0, failed: 0, last: null };
+    this.files = { written: 0, exts: new Set() };
+    this.review = { runs: 0, passed: 0, failed: 0, unavailable: 0, skipped: 0 };
+    this.handoff = { stepLimit: false, timeLimit: false, refusal: false, takeover: false, fallback: false };
+    this.reader = { outputs: 0, chunks: 0, inChars: 0, outChars: 0 }; // local-reader.mjs
+    this.credit = null;
+    // The learning layer's tests (learning.mjs): which half this thread is in per part ("with"/"without"), and
+    // whether the part could have acted on this turn at all.
+    this.learn = { arms: {}, eligible: {} };
+  }
+
+  inArm(part, arm) { if (arm) this.learn.arms[part] = arm; }
+  eligibleFor(part, yes = true) { this.learn.eligible[part] = Boolean(yes) || Boolean(this.learn.eligible[part]); }
+
+  routeTo({ worker = null, decision, reason = null } = {}) {
+    if (worker !== undefined) this.route.worker = worker;
+    if (decision) this.route.decision = decision;
+    if (reason !== undefined) this.route.reason = reason;
+  }
+
+  // A model call. `model` is an id or a models.json entry ({ id, cost }). `role` is who made it: "worker" or "lead" for the turn's own work, "triage", "brief" or
+  // "review" for Relay's calls to the lead.
+  call(role, model, usage, { local = false } = {}) {
+    const u = usageOf(usage);
+    const t = (this.usage[role] ??= emptyUse());
+    t.calls += 1;
+    if (model) this.models[role] = String(typeof model === "object" ? model.id : model);
+    if (!u) return;
+    t.input += u.input; t.output += u.output; t.cacheRead += u.cacheRead; t.cacheWrite += u.cacheWrite;
+    const c = costOf(model, u, { local, call: true });
+    if (c == null) t.priced = false; else t.cost += c;
+  }
+
+  // A finished tool call. Only the tool's name, whether it failed, a test run's result and a written file's
+  // extension are kept.
+  tool({ name, input = {}, output = "", isError = false, byWorker = false, written = [] }) {
+    this.steps.tools += 1;
+    if (byWorker) this.steps.worker += 1;
+    if (isError) this.steps.errors += 1;
+    this.steps.byTool[name] = (this.steps.byTool[name] ?? 0) + 1;
+    if (name === "bash" && isTestCommand(input?.command)) {
+      const code = exitStatus(output, isError);
+      if (code !== null) {
+        this.tests.runs += 1;
+        if (code === 0) this.tests.passed += 1; else this.tests.failed += 1;
+        this.tests.last = code === 0;
+      }
+    }
+    for (const path of written) {
+      this.files.written += 1;
+      const ext = extname(String(path)).toLowerCase().slice(0, 12);
+      if (ext) this.files.exts.add(ext);
+    }
+  }
+
+  // A Relay review: true (pass), false (fail), null (could not run), "skipped" (a quiet turn not reviewed).
+  verdict(pass) {
+    if (pass === "skipped") { this.review.skipped += 1; return; }
+    if (pass === null || pass === undefined) { this.review.unavailable += 1; return; }
+    this.review.runs += 1;
+    if (pass) this.review.passed += 1; else this.review.failed += 1;
+  }
+
+  // A tool output the local model condensed before the cloud model saw it.
+  readLocally({ chunks = 0, inChars = 0, outChars = 0 } = {}) {
+    this.reader.outputs += 1; this.reader.chunks += chunks; this.reader.inChars += inChars; this.reader.outChars += outChars;
+  }
+
+  handedOff(kind) { if (kind in this.handoff) this.handoff[kind] = true; }
+
+  // The record written to the log. `status`: "done", "aborted", "error" or "refused".
+  finish({ status = "done", credit = this.credit, finish = null } = {}) {
+    const usage = {}; let cost = 0, priced = true, tokens = 0;
+    for (const [role, t] of Object.entries(this.usage)) {
+      usage[role] = { calls: t.calls, input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, cost: t.priced ? round(t.cost) : null };
+      if (t.priced) cost += t.cost; else priced = false;
+      tokens += t.input + t.output + t.cacheRead + t.cacheWrite;
+    }
+    return {
+      v: OUTCOME_VERSION, type: "turn", at: new Date(this.startedAt).toISOString(), ms: Math.max(0, this.now() - this.startedAt),
+      thread: this.thread, turn: this.turn, task: this.task,
+      route: { ...this.route, models: this.models },
+      usage, tokens, cost: priced ? round(cost) : null,
+      steps: this.steps, tests: this.tests, files: { written: this.files.written, exts: [...this.files.exts].sort() },
+      review: this.review, handoff: this.handoff, reader: this.reader, learn: this.learn,
+      result: { status, credit: credit ?? (this.route.worker ? null : "lead"), finish },
+    };
+  }
+}
+
+// Whether the person retried, edited or switched away from this turn's answer afterwards. A retry keeps the turn's
+// id, so only feedback given after the turn started counts against it.
+export const wasRedone = (turn, feedback) => feedback.some((f) => f.thread === turn.thread && f.turn === turn.turn && f.at > turn.at);
+
+// One record's identity, the same on every computer.
+export const recordKey = (r) => `${r.type}|${r.thread ?? ""}|${r.turn ?? ""}|${r.at}|${r.signal ?? ""}`;
+
+// The log on disk. `enabled` is read on every write, so turning the setting off stops writing at once.
+export class OutcomeLog {
+  constructor({ dir, enabled = () => true, clock = () => new Date() }) {
+    this.dir = dir;
+    this.enabled = enabled;
+    this.clock = clock;
+  }
+
+  #file(date = this.clock()) { return join(this.dir, `outcomes-${date.toISOString().slice(0, 7)}.jsonl`); }
+
+  // A random per-install salt, so a project's hash means nothing outside this computer.
+  #salt() {
+    if (this.salt) return this.salt;
+    const path = join(this.dir, "salt");
+    try { this.salt = readFileSync(path, "utf8").trim(); } catch {}
+    if (!this.salt) { mkdirSync(this.dir, { recursive: true }); this.salt = randomBytes(16).toString("hex"); writeFileSync(path, this.salt); }
+    return this.salt;
+  }
+
+  // An opaque id for a working folder (or null): same folder, same id, on this computer only.
+  project(cwd) {
+    if (!cwd) return null;
+    try { return createHash("sha256").update(`${this.#salt()}\0${String(cwd)}`).digest("hex").slice(0, 16); } catch { return null; }
+  }
+
+  append(record) {
+    if (!record || !this.enabled()) return false;
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      appendFileSync(this.#file(), `${JSON.stringify(record)}\n`);
+      try { this.onAppend?.(record); } catch { /* sharing never breaks the log */ }
+      return true;
+    } catch { return false; }
+  }
+
+  feedback({ thread, turn, signal }) {
+    return this.append({ v: OUTCOME_VERSION, type: "feedback", at: this.clock().toISOString(), thread, turn, signal });
+  }
+
+  #files() {
+    try { return readdirSync(this.dir).filter((n) => /^outcomes-\d{4}-\d{2}\.jsonl$/.test(n)).sort(); } catch { return []; }
+  }
+  // Records from the person's other computers (link/learning-sync.mjs), one file per computer.
+  #linkedFiles() {
+    try { return readdirSync(this.dir).filter((n) => /^from-[\w-]+\.jsonl$/.test(n)).sort(); } catch { return []; }
+  }
+  #readFile(name, out, since, tag = null) {
+    let text = "";
+    try { text = readFileSync(join(this.dir, name), "utf8"); } catch { return; }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try { const r = JSON.parse(line); if (!since || r.at >= since) out.push(tag ? { ...r, _from: tag } : r); } catch {}
+    }
+  }
+
+  // Every record, oldest first; `since` (ISO time) keeps the later ones. Damaged lines are skipped. With `linked`,
+  // the records of the person's other computers too (each marked `_from`: that computer's id), in time order.
+  read({ since = null, linked = false } = {}) {
+    const out = [];
+    for (const name of this.#files()) this.#readFile(name, out, since);
+    if (!linked) return out;
+    for (const name of this.#linkedFiles()) this.#readFile(name, out, since, name.slice(5, -6));
+    return out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  }
+
+  // Records another computer of the person's sent. Ones already here are skipped; damaged ones are dropped.
+  appendLinked(device, records) {
+    if (!this.enabled() || !/^[\w-]{1,64}$/.test(String(device)) || !Array.isArray(records)) return 0;
+    const name = `from-${device}.jsonl`;
+    const seen = (this.linkedSeen ??= new Map());
+    if (!seen.has(device)) { const have = []; this.#readFile(name, have, null); seen.set(device, new Set(have.map(recordKey))); }
+    const known = seen.get(device);
+    const fresh = records.filter((r) => r && typeof r === "object" && ["turn", "feedback", "verifier"].includes(r.type) && typeof r.at === "string" && !known.has(recordKey(r)));
+    if (!fresh.length) return 0;
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      appendFileSync(join(this.dir, name), fresh.map((r) => { const { _from, ...clean } = r; known.add(recordKey(clean)); return `${JSON.stringify(clean)}\n`; }).join(""));
+    } catch { return 0; }
+    return fresh.length;
+  }
+
+  // Deletes every record (and the salt, so new records can't be linked to old ones).
+  clear() {
+    for (const name of [...this.#files(), ...this.#linkedFiles()]) rmSync(join(this.dir, name), { force: true });
+    this.linkedSeen = null;
+    rmSync(join(this.dir, "salt"), { force: true });
+    this.salt = null;
+  }
+
+  // Counts for the settings page and for a quick look at how Relay is doing.
+  summary(records = this.read()) {
+    const turns = records.filter((r) => r.type === "turn");
+    const feedback = records.filter((r) => r.type === "feedback");
+    const worker = turns.filter((t) => t.route?.worker);
+    const redone = turns.filter((t) => wasRedone(t, feedback)).length;
+    const kept = turns.filter((t) => t.result?.status === "done" && !wasRedone(t, feedback)).length;
+    const priced = turns.filter((t) => typeof t.cost === "number");
+    return {
+      turns: turns.length, kept, redone,
+      workerTurns: worker.length,
+      takeovers: worker.filter((t) => t.handoff?.takeover || t.handoff?.stepLimit || t.handoff?.timeLimit || t.handoff?.refusal).length,
+      reviews: { passed: turns.reduce((n, t) => n + (t.review?.passed ?? 0), 0), failed: turns.reduce((n, t) => n + (t.review?.failed ?? 0), 0) },
+      tests: { passed: turns.reduce((n, t) => n + (t.tests?.passed ?? 0), 0), failed: turns.reduce((n, t) => n + (t.tests?.failed ?? 0), 0) },
+      cost: round(priced.reduce((n, t) => n + t.cost, 0), 4),
+      // Shadow local verifier (local-sessions.mjs): how often it agreed with the lead, and how often it would have
+      // passed work the lead failed (the costly mistake).
+      verifier: (() => {
+        const v = records.filter((r) => r.type === "verifier" && typeof r.local === "boolean" && typeof r.lead === "boolean");
+        return { cases: v.length, agree: v.filter((r) => r.local === r.lead).length, missed: v.filter((r) => r.local && !r.lead).length, extraFails: v.filter((r) => !r.local && r.lead).length };
+      })(),
+      since: turns[0]?.at ?? null,
+      files: this.#files().length, exists: existsSync(this.dir),
+    };
+  }
+}

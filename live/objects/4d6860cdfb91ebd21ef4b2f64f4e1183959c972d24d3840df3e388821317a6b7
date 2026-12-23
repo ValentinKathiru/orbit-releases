@@ -1,0 +1,180 @@
+// A turn's time budget: how long the agent may work, where that came from, and what follows from it.
+//
+// A limit is either said by the person ("you have 30 minutes", "done by 5pm") or set by whoever runs the turn (the
+// `timeLimit` of POST /api/live/prompt, or ORBIT_TURN_TIME_LIMIT, both in seconds: a CI job, a script). A said limit is
+// a wish, read from plain words that can be misread: the model is told the time and reminded as it passes, and nothing
+// is cut off. A set limit is hard: just before it, the step under way is ended and the model gives its answer.
+// Everything here is about time only, so it works the same with any model: slow models get their notes earlier.
+
+const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN;
+const SHORTEST = MIN, LONGEST = 12 * HOUR; // said limits outside this are about something else (a timeout, a project)
+
+// ---------- finding a limit in the person's words ----------
+
+const WORDS = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, fifteen: 15, twenty: 20, thirty: 30, forty: 40, "forty-five": 45, sixty: 60, ninety: 90 };
+const NUM = `(?:\\d+(?:\\.\\d+)?|${Object.keys(WORDS).sort((a, b) => b.length - a.length).join("|")})`;
+const UNIT = "(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|s)";
+const DUR = `(?:half an hour|half hour|(?:a |the )?couple (?:of )?(?:hours|minutes)|(?:the )?hour|${NUM}[ -]?(?:more )?${UNIT}(?: and a half)?(?:,? (?:and )?${NUM}[ -]?${UNIT})?)(?![\\w-])`;
+const CLOCK = "(?:noon|midnight|\\d{1,2}(?::\\d{2})? ?[ap]\\.?m\\b\\.?|\\d{1,2}:\\d{2}(?!\\d))";
+const ABOUT = "(?:(?:only|just|about|around|roughly|exactly|up to|at most|no more than|a maximum of|a max of|max|another|less than|under) )*";
+const START = "(?:^|[.!?;:,\\n(-] ?|\\b(?:please|and|but|so|then|must|should|to|can you|could you|you can|let's) )"; // where an instruction can begin
+const THIS = "(?:this|it|that|everything|all of (?:this|it)|the (?:task|work|whole thing))";
+const DONE = "(?:done|finished|ready|complete|completed|working|wrapped up|shipped|delivered)";
+// What the time words may hang on. Kept to phrases about this piece of work, so that "links expire within 30 minutes"
+// or "respond in under 5 minutes" in a specification is not taken for a limit on the turn.
+const WORK = [
+  `${START}(?:finish|complete|deliver|wrap)(?: ${THIS})?(?: up)?`,
+  `${START}(?:finish|complete|deliver|wrap up) (?:the|my|our|your) [^.!?;\\n]{1,60}?`,
+  `\\b(?:get|have|need|want|like) (?:${THIS}|(?:the|my|our|a) [^.!?;\\n]{1,50}?) (?:to be )?${DONE}`,
+  `\\b(?:need|want) (?:this|it)(?: back)?`,
+  `\\b${THIS} (?:needs to|must|should|has to) be ${DONE}`,
+  `${START}be ${DONE}`,
+];
+const re = (s) => new RegExp(s, "i");
+const NOT_EACH = "(?! (?:per|each|every|of (?!time|work)|for each|for every|on each|on every|apart|old|long|ago|later|after)\\b)";
+// "The page says you have 10 minutes left" is about the page, not about this work.
+const NOT_TOLD = "(?<!\\b(?:if|when|whenever|once|after|until|unless|where|says?|said|saying|shows?|showing|reads|tells? (?:me|them|users?|people)) )(?<!\\b(?:says?|said|saying|shows?|showing|tells? (?:me|them|users?|people)) that )";
+const FOR_DURATION = [
+  re(`${NOT_TOLD}\\byou(?: only| just)?(?:'ve| have|'ll have)(?: got)? ${ABOUT}(?<d>${DUR})${NOT_EACH}`),
+  re(`(?<!\\b(?:if|when|whenever|once|after|until|unless) )\\b(?:i|we)(?: only| just)?(?:'ve| have)(?: got)? ${ABOUT}(?<d>${DUR}) (?:left|for this|before|until|till)\\b`),
+  ...WORK.map((w) => re(`${w} (?:with)?in (?:the next |under |less than |at most )?${ABOUT}(?<d>${DUR})${NOT_EACH}`)),
+  re(`${START}(?:build|fix|write|implement|make|create|refactor|migrate|set up|solve|port|update|add|do|try) (?:(?!\\b(?:that|which|who|due)\\b)[^.!?;\\n]){1,80}?(?<!ing) in the next ${ABOUT}(?<d>${DUR})(?= *(?:[.!?;,\\n]|$))`),
+  re(`(?:^|[.!?\\n] ?)(?:(?:with)?in the next|over the next) ${ABOUT}(?<d>${DUR}),? (?:please |i (?:want|need) you to |you (?:should|must|need to) )?(?:build|fix|write|implement|make|create|refactor|migrate|set up|solve|port|update|add|do|try|get|finish|complete)\\b`),
+  re(`(?<!\\b(?:add|adds|set|sets|enforce|implement|support|supports|change|increase|reduce|raise|configure|with|has|have|show|display)\\b[^.!?;\\n]{0,40})\\b(?:time ?limit|time ?budget|timebox|deadline)(?: for (?:this|you|this task|the task))?(?: is|:| =| of)? ${ABOUT}(?<d>${DUR})(?! (?:per|each|every|to|for (?!this|you|the task)|on|when)\\b)`),
+  re(`\\btime-?box (?:this|it|yourself|the work)(?: to| at)? ${ABOUT}(?<d>${DUR})`),
+  re(`(?:\\b(?:don't|do not|don’t|never|shouldn't|should not|must not|mustn't)) (?:spend|take|work|use) (?:any )?(?:more|longer) than (?<d>${DUR})${NOT_EACH}`),
+  re(`${START}(?:spend|take|use|work for) (?:at most|no more than|up to|a maximum of|a max of|max|under|less than) (?<d>${DUR})${NOT_EACH}`),
+];
+const FOR_CLOCK = [
+  re(`\\b(?:you|we|i)(?:'ve| have)(?: got)? (?:only |just )?(?:until|till) (?<c>${CLOCK})`),
+  ...WORK.map((w) => re(`${w} (?:by|before|no later than) (?<c>${CLOCK})`)),
+  re(`(?:^|[.!?\\n] ?)(?:the )?deadline(?: for this)?(?: is|:) (?<c>${CLOCK})`),
+];
+
+function durationMs(text) {
+  const t = text.toLowerCase();
+  if (/half an hour|^half hour/.test(t)) return 30 * MIN;
+  if (/couple/.test(t)) return 2 * (/hours/.test(t) ? HOUR : MIN);
+  if (/^(the )?hour$/.test(t)) return HOUR;
+  let ms = 0, last = 0;
+  for (const [, n, unit] of t.matchAll(new RegExp(`(${NUM})[ -]?(?:more )?(${UNIT})(?![a-z])`, "gi"))) {
+    last = unit[0] === "h" ? HOUR : unit[0] === "m" ? MIN : SEC;
+    ms += (WORDS[n] ?? Number(n)) * last;
+  }
+  return / and a half/.test(t) ? ms + last / 2 : ms;
+}
+
+// The next time the clock shows this, on this computer.
+function clockAt(text, now) {
+  const t = text.toLowerCase().replace(/\./g, "");
+  let hour, minute = 0;
+  if (t === "noon") hour = 12;
+  else if (t === "midnight") hour = 24;
+  else {
+    const m = /^(\d{1,2})(?::(\d{2}))? ?([ap]m)?$/.exec(t.trim());
+    if (!m) return null;
+    hour = Number(m[1]); minute = Number(m[2] ?? 0);
+    if (hour > (m[3] ? 12 : 23) || minute > 59 || (m[3] && !hour)) return null;
+    if (m[3]) hour = (hour % 12) + (m[3] === "pm" ? 12 : 0);
+  }
+  const d = new Date(now);
+  d.setHours(hour, minute, 0, 0);
+  if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+// The time limit the person gave for this piece of work: { deadline, startedAt, said } or null. Quoted text and code are
+// left out: words in them are the material, not the request. With more than one, the earliest counts.
+export function findTimeLimit(text, now = Date.now()) {
+  const plain = String(text ?? "").slice(0, 20_000).replace(/```[\s\S]*?(?:```|$)/g, "\n").replace(/`[^`\n]*`/g, "\u0001").replace(/"[^"\n]*"|“[^”\n]*”/g, "\u0001").replace(/^ *>.*$/gm, "")
+    .replace(/’/g, "'").replace(/[ \t]+/g, " ");
+  let best = null;
+  const offer = (deadline, said) => {
+    const ms = deadline - now;
+    if (ms >= SHORTEST && ms <= LONGEST && (!best || deadline < best.deadline)) best = { startedAt: now, deadline, said: said.trim() };
+  };
+  for (const r of FOR_DURATION) { const m = r.exec(plain); if (m) offer(now + durationMs(m.groups.d), m.groups.d); }
+  for (const r of FOR_CLOCK) { const m = r.exec(plain); const at = m && clockAt(m.groups.c, now); if (at) offer(at, m.groups.c); }
+  return best;
+}
+
+// A limit set by the caller, in seconds. Null when there is none (or it isn't a number above 0). At most 24 days: a
+// timer can't wait longer than that, and one asked to goes off at once, which would end the turn before it began.
+const LONGEST_SET = 24 * 24 * HOUR;
+export function setTimeLimit(seconds, now = Date.now()) {
+  const ms = Number(seconds) * SEC;
+  return Number.isFinite(ms) && ms > 0 ? { startedAt: now, hardAt: now + Math.min(ms, LONGEST_SET) } : null;
+}
+
+// ---------- keeping to it ----------
+
+const span = (ms) => {
+  const s = Math.max(0, Math.round(ms / SEC));
+  if (s < 90) return `${s} seconds`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m} minutes`;
+  return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+};
+export const clockTime = (at) => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+export const TIME_UP_PROMPT = "[Orbit] The time limit for this turn is reached, so no more tools are available. Give your answer now: what is done and in place, what is not finished, and anything not checked.";
+
+export class TimeBudget {
+  // Limits as findTimeLimit and setTimeLimit give them, any of them null. The earliest deadline is the one worked to.
+  constructor(...limits) {
+    const given = limits.filter(Boolean);
+    this.startedAt = Math.min(...given.map((l) => l.startedAt));
+    const said = given.filter((l) => l.deadline).sort((a, b) => a.deadline - b.deadline)[0];
+    const hard = given.map((l) => l.hardAt).filter(Boolean);
+    this.hardAt = hard.length ? Math.min(...hard) : null;
+    this.deadline = Math.min(said?.deadline ?? Infinity, this.hardAt ?? Infinity);
+    this.said = said && said.deadline <= this.deadline ? said.said ?? null : null;
+    this.replies = []; // how long the last model replies took
+    this.stage = 0;
+  }
+  // The budget of a turn, or null when nothing limits it.
+  static of(...limits) { return limits.some(Boolean) ? new TimeBudget(...limits) : null; }
+
+  get total() { return this.deadline - this.startedAt; }
+  left(now = Date.now()) { return this.deadline - now; }
+  replied(ms) { this.replies.push(ms); if (this.replies.length > 3) this.replies.shift(); }
+  #slowest() { return this.replies.length ? Math.max(...this.replies) : 0; }
+
+  // Kept free at the end for putting the result in place and answering. A model that takes minutes per reply needs more.
+  get reserve() { return Math.min(this.total * 0.35, Math.max(this.total * 0.1, 30 * SEC, this.#slowest() * 2)); }
+  // When a hard limit ends the step under way, so that one last reply still fits.
+  get cutAt() { return this.hardAt === null ? null : this.hardAt - Math.min((this.hardAt - this.startedAt) * 0.2, Math.max(20 * SEC, this.#slowest() * 1.5)); }
+  mustAnswer(now = Date.now()) { return this.cutAt !== null && now >= this.cutAt; }
+
+  // The longest a single step may hold the turn up. Null when that isn't limited (a wished-for time that has passed).
+  maxWait(now = Date.now()) {
+    const left = this.left(now);
+    if (left <= 0) return this.hardAt === null ? null : 5 * SEC;
+    return Math.max(5 * SEC, left - this.reserve);
+  }
+  // Room for `ms` more of optional work (a review and what may come of it) before the time kept free at the end?
+  fits(ms, now = Date.now()) { return this.left(now) - this.reserve >= ms; }
+  // The share of the budget one part of the turn may use, when that is less than its usual limit.
+  share(part, usual) { return Math.min(usual, this.total * part); }
+
+  opening(now = Date.now()) {
+    const left = `${span(this.left(now))}, until ${clockTime(this.deadline)}`;
+    const how = "Plan the work to fit: get a simple complete result in place early, then improve it while time allows. Run anything slow in the background and keep working meanwhile.";
+    return this.said
+      ? `[Orbit] It is ${clockTime(now)}. The request gives a time limit ("${this.said}"): ${left}. ${how} You will be told as time passes. (If those words are not about how long you may work, ignore this.)`
+      : `[Orbit] It is ${clockTime(now)}. This turn has a fixed time limit: ${left}. It ends then, finished or not. ${how} You will be told as time passes.`;
+  }
+
+  // What the model should be told now, once per stage: half gone, three quarters gone, time to finish, time over.
+  due(now = Date.now()) {
+    const left = this.left(now);
+    const stage = left <= 0 ? 4 : left <= this.reserve ? 3 : left <= this.total * 0.25 ? 2 : left <= this.total * 0.5 ? 1 : 0;
+    if (stage <= this.stage) return null;
+    this.stage = stage;
+    const t = `[Orbit] ${span(now - this.startedAt)} used, ${span(left)} left.`;
+    if (stage === 1) return `${t} If the requested result is not yet complete and in place, put your best complete version in place now, then keep improving it.`;
+    if (stage === 2) return `${t} Start nothing new that is large or slow. Make sure a complete result is in place, then check it against the request.`;
+    if (stage === 3) return `${t} Finish now: make sure your best result is in place, stop what you no longer need, and give your final answer. Say what is unfinished or unchecked.`;
+    return "[Orbit] The time asked for has passed. Make sure your best result is in place and give your final answer now. Say what is unfinished or unchecked.";
+  }
+}
