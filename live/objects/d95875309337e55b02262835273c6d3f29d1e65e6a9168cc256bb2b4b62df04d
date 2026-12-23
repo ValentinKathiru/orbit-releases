@@ -1,0 +1,66 @@
+// What a picture of a page doesn't show clearly, measured in the page itself: text too faint for its background, text
+// cut off, what makes a page scroll sideways, controls and pictures without a name, roles that don't fit together. Said with a picture taken at a given width, when
+// someone is checking a page they are making. Runs inside the page, so it can't use anything from this file.
+export function findProblems() {
+  const LIMIT = 4, faint = new Map(), cut = [], wide = [], nameless = [], unnamed = [], loose = new Set();
+  const said = (e) => { const t = (e.innerText || e.value || e.placeholder || "").replace(/\s+/g, " ").trim(); return t ? `"${t.slice(0, 30)}${t.length > 30 ? "…" : ""}"` : `<${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : typeof e.className === "string" && e.className.trim() ? `.${e.className.trim().split(/\s+/)[0]}` : ""}>`; };
+  const canvas = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+  const known = new Map();
+  const rgba = (c) => { if (!known.has(c)) { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = "#000"; canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); const d = canvas.getImageData(0, 0, 1, 1).data; known.set(c, [d[0], d[1], d[2], d[3] / 255]); } return known.get(c); };
+  const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+  const light = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  // The colour behind an element, or null when a picture, a gradient or see-through layers make it unclear.
+  const behind = (e) => {
+    const layers = [];
+    for (let a = e; a; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.backgroundImage !== "none" || +s.opacity < 1) return null;
+      const c = rgba(s.backgroundColor);
+      if (c[3] > 0) layers.push(c);
+      if (c[3] === 1) break;
+      if (s.position === "absolute" || s.position === "fixed") return null;
+    }
+    return layers.reduceRight((under, c) => over(c, under), [255, 255, 255, 1]);
+  };
+  const root = document.documentElement, room = screen.width < 600 ? Math.min(root.clientWidth, screen.width) : root.clientWidth;
+  const inScroller = (e) => { for (let a = e.parentElement; a && a !== document.body && a !== root; a = a.parentElement) if (getComputedStyle(a).overflowX !== "visible") return true; return false; };
+  const sideways = Math.max(root.scrollWidth, document.body?.scrollWidth ?? 0) > room + 1;
+  for (const e of [...(document.body?.querySelectorAll("*") ?? [])].slice(0, 6000)) {
+    const box = e.getBoundingClientRect();
+    if (box.width < 3 || box.height < 3 || e.closest("[aria-hidden=true], svg, script, style, noscript, option")) continue;
+    const s = getComputedStyle(e);
+    if (s.visibility !== "visible" || s.display === "none") continue;
+    if (sideways && wide.length < LIMIT && box.right + scrollX > room + 1 && s.position !== "fixed" && !inScroller(e) && ![...e.children].some((c) => c.getBoundingClientRect().right >= box.right - 1 && c.getBoundingClientRect().width > 2)) wide.push(said(e));
+    const words = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (words) {
+      const size = parseFloat(s.fontSize), need = size >= 24 || (size >= 18.66 && +s.fontWeight >= 700) ? 3 : 4.5, back = behind(e);
+      if (back && !e.closest(":disabled, [aria-disabled=true]")) {
+        const [a, b] = [light(over(rgba(s.color), back).slice(0, 3)), light(back.slice(0, 3))], ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const key = `${s.color} on ${back.slice(0, 3).map(Math.round)}`;
+        if (ratio < need && !faint.has(key)) faint.set(key, `${said(e)} ${ratio.toFixed(1)}:1, needs ${need}:1`);
+      }
+      if (cut.length < LIMIT && /hidden|clip/.test(s.overflowX) && s.textOverflow !== "ellipsis" && e.scrollWidth > e.clientWidth + 2 && s.clipPath === "none") cut.push(said(e));
+    }
+    if (nameless.length < LIMIT && e.matches("button, a[href], input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]), select, textarea")
+      && !(e.labels?.length || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby") || e.title || e.placeholder || (e.matches("button, a") && (e.textContent.trim() || e.querySelector("img[alt]:not([alt='']), svg[aria-label], svg title"))))) nameless.push(said(e));
+  }
+  // Pictures and charts a screen reader is told about, but not what they show.
+  const named = (e) => e.getAttribute("aria-label")?.trim() || e.getAttribute("aria-labelledby") || e.getAttribute("title") || e.querySelector(":scope > title")?.textContent.trim();
+  for (const e of document.querySelectorAll("img, svg[role=img], canvas[role=img], [role=img]")) {
+    const box = e.getBoundingClientRect();
+    if (unnamed.length < LIMIT && box.width > 2 && box.height > 2 && !e.closest("[aria-hidden=true], [role=presentation], [role=none]") && !named(e) && !(e.localName === "img" && e.hasAttribute("alt"))) unnamed.push(said(e));
+  }
+  // Roles that only mean something inside another one.
+  const HOME = { gridcell: "row", columnheader: "row", rowheader: "row", cell: "row", row: "grid table treegrid rowgroup", option: "listbox group", tab: "tablist", menuitem: "menu menubar group", listitem: "list", treeitem: "tree group" };
+  const PLAIN = { tr: "row", table: "table", thead: "rowgroup", tbody: "rowgroup", tfoot: "rowgroup", ul: "list", ol: "list", select: "listbox" };
+  for (const e of document.querySelectorAll(Object.keys(HOME).map((r) => `[role=${r}]`).join())) {
+    const role = e.getAttribute("role");
+    let a = e.parentElement;
+    while (a && (/^(presentation|none|generic)$/.test(a.getAttribute("role") ?? "") || (!a.hasAttribute("role") && !PLAIN[a.localName]))) a = a.parentElement;
+    if (!a || !HOME[role].split(" ").includes(a.getAttribute("role") ?? PLAIN[a.localName])) loose.add(`role="${role}" outside ${HOME[role].split(" ").slice(0, 2).map((r) => `role="${r}"`).join(" or ")}`);
+  }
+  const some = (list) => list.slice(0, LIMIT).join(", ") + (list.length > LIMIT ? ` and ${list.length - LIMIT} more colours` : "");
+  return [faint.size && `Text too faint to read easily: ${some([...faint.values()])}.`, cut.length && `Text cut off: ${some(cut)}.`,
+    wide.length && `Sticks out past the right edge: ${some(wide)}.`, nameless.length && `Controls without a label (a <label for>, or aria-label): ${some(nameless)}.`,
+    unnamed.length && `Pictures or charts without a text alternative: ${some(unnamed)}.`, loose.size && `Roles that don't fit together (use the right parent, or plain elements without roles): ${some([...loose])}.`].filter(Boolean).join("\n");
+}

@@ -1,0 +1,47 @@
+// Work people look at (a page, a screen, a dashboard) can pass every check of its code and still look broken: a chart
+// whose labels miss their bars, a table cut off on a phone. Whoever built it has to look at it, and so does the review.
+// A page can also come from a template a script fills in (page.html.tpl, index.ejs).
+const VISUAL = /\.(?:(?:html?|css)(?:\.\w{1,8})?|scss|sass|less|jsx|tsx|vue|svelte|astro|ejs|hbs|njk|pug|twig|liquid|erb)$/i;
+const NOT_SHOWN = /(?:^|[\\/])(?:tests?|__tests__|fixtures|node_modules)[\\/]|\.(?:test|spec|stories)\./i;
+export const LOOK_WORTH = 1500; // characters of page or style written before a turn counts as building something to look at
+
+// How much of what people see a step changed, in characters.
+export function visualChange({ tool, input = {}, isError }) {
+  if (isError) return 0;
+  const shown = (path) => VISUAL.test(String(path ?? "")) && !NOT_SHOWN.test(String(path));
+  if (tool === "write" || tool === "write_file") return shown(input.path) ? String(input.content ?? "").length : 0;
+  if (tool === "edit" || tool === "edit_file") {
+    let edits = input.edits;
+    if (typeof edits === "string") try { edits = JSON.parse(edits); } catch { edits = null; }
+    if (!Array.isArray(edits)) edits = [input];
+    return edits.reduce((n, e) => n + (shown(e?.path ?? e?.file ?? input.path) ? String(e?.newText ?? e?.new_text ?? "").length : 0), 0);
+  }
+  // A file written from the shell: cat > page.html <<'EOF'
+  if (tool === "bash") return [...String(input.command ?? "").matchAll(/>>?\s*["']?([^\s"'<>|;&]+)["']?\s*<<-?\s*["']?(\w+)["']?\r?\n([\s\S]*?)\r?\n\s*\2(?![\w])/g)].reduce((n, m) => n + (shown(m[1]) ? m[3].length : 0), 0);
+  return 0;
+}
+
+// Where the turn's look stands: `built` (enough was made that people will see) and the looks taken since the last
+// change to it, each the pictures of one step. `steps` are { tool, input, isError, images }.
+export function looksOf(steps) {
+  let size = 0, last = -1;
+  steps.forEach((s, i) => { const n = visualChange(s); if (n) { size += n; last = i; } });
+  return { built: size >= LOOK_WORTH, looks: last < 0 ? [] : steps.slice(last + 1).filter((s) => !s.isError && s.images?.length).map((s) => s.images) };
+}
+
+// Looking and putting right what it shows takes steps of its own, on top of a worker's usual limit (relay.mjs).
+export const LOOK_STEPS = 15;
+
+// Asked once a turn, before the answer goes out, when the finished work wasn't looked at in both sizes.
+export const LOOK_PROMPT = `[Orbit] Before you finish, look at the result as the person will see it: browser_screenshot with its url (a file:// address, or the local server it needs) at width 1440, then at width 390, both with full_page. Compare the pictures with what a good designer would hand over:
+- Computer: the content has a sensible width and isn't stretched across the window or lost in empty space; the most important thing stands out; spacing is even; things that belong together line up (labels with their bars and fields, numbers in columns, buttons in rows).
+- Phone: one readable column, nothing cut off, overlapping or scrolling sideways, controls easy to tap, tables still understandable.
+- Both: text easy to read on its background, no text broken or clipped, charts complete, with labels, values that can be read and bars in a sensible order, every state reachable, clear feedback after an action, and no words that promise something the page doesn't do.
+Fix everything that falls short, not only what is broken, and every fault the screenshots name in words, and look again after fixing. Then give your complete final answer to the request, written fresh, without mentioning this check.`;
+
+// The pictures a review gets: the newest two looks at the finished work (a computer and a phone, when both were taken),
+// at most three parts of each.
+export function reviewPictures(steps) {
+  const { built, looks } = looksOf(steps);
+  return built ? looks.slice(-2).flatMap((images) => images.slice(0, 3)) : [];
+}
