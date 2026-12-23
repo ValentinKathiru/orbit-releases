@@ -1,0 +1,93 @@
+// Hermes threads: host bridge, notices, events and activity.
+import { $, api, esc } from "./util.js";
+import { icon } from "./icons.js";
+import { md } from "./markdown.js";
+import { S } from "./state.js";
+import { host } from "./tool-words.js";
+import { paintThreadChrome, renderThread } from "./timeline.js";
+
+let hermesHostPromise = null, hermesHostTerminal = null, hermesHostClientId = null;
+const hostClientId = () => hermesHostClientId ||= globalThis.crypto?.randomUUID?.() || `orbit-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+async function getHermesHost() {
+  hermesHostPromise = hermesHostPromise || import("/hermes-host.js").then(({ createHermesHost }) => createHermesHost({ getSessionId: () => S.thread?.hermesSessionId || S.thread?.state?.hermesSessionId || null, document }));
+  const host = await hermesHostPromise;
+  const terminal = $("#hermes-host-terminal");
+  if (terminal && terminal !== hermesHostTerminal) { hermesHostTerminal = terminal; host.mount({ terminal, preview: $("#hermes-host-preview") }); }
+  return host;
+}
+async function dispatchHermesHost(t, request) {
+  if (S.thread !== t || t.engine !== "hermes" || !request.nativeHost || !t.hermesSessionId) return;
+  t.nativeRequests = t.nativeRequests || new Set();
+  const id = String(request.id);
+  if (t.nativeRequests.has(id)) return;
+  try {
+    const host = await getHermesHost();
+    if (S.thread !== t || !t.approvals.has(id) || !host.supports(request)) return;
+    if (request.params?.session_id && request.params.session_id !== t.hermesSessionId) return;
+    t.nativeRequests.add(id);
+    const clientId = hostClientId();
+    const claim = await api("/api/live/host-claim", { id: t.liveId, requestId: id, clientId });
+    if (!claim.execute || S.thread !== t || !t.approvals.has(id)) return;
+    const result = await host.execute(request);
+    if (S.thread !== t || !t.approvals.has(id)) return;
+    await api("/api/live/ui-response", { id: t.liveId, requestId: id, answer: { result, clientId } });
+    t.approvals.delete(id); renderThread(); paintThreadChrome();
+  } catch (error) {
+    t.nativeRequests.delete(id);
+    const status = $("#hermes-host-status"); if (status) status.textContent = error.message || "Native host is unavailable.";
+  }
+}
+async function forwardHermesHostEvent(t, event) {
+  if (S.thread !== t || t.engine !== "hermes") return;
+  try {
+    const host = await getHermesHost();
+    if (S.thread !== t) return;
+    await host.handleEvent(event);
+  } catch { /* the next explicit host request reports connection details */ }
+}
+const hermesNotices = new Map();
+function hermesNotification(type, payload) {
+  const key = String(payload.key || payload.id || "hermes-status");
+  const previous = hermesNotices.get(key);
+  if (type === "notification.clear") { previous?.el.remove(); clearTimeout(previous?.timer); hermesNotices.delete(key); return; }
+  if (!payload.text || previous?.text === payload.text) return;
+  previous?.el.remove(); clearTimeout(previous?.timer);
+  const el = document.createElement("div"); el.className = `toast ${payload.level === "error" ? "error" : ""}`;
+  el.textContent = payload.text; $("#toasts").append(el);
+  const record = { el, text: payload.text, timer: null }; hermesNotices.set(key, record);
+  if (payload.kind !== "sticky") record.timer = setTimeout(() => { el.remove(); if (hermesNotices.get(key) === record) hermesNotices.delete(key); }, Math.min(30000, Math.max(1000, payload.ttl_ms || 6000)));
+  if (hermesNotices.size > 20) { const first = hermesNotices.keys().next().value; hermesNotification("notification.clear", { key: first }); }
+}
+function handleHermesEvent(t, raw) {
+  const event = raw?.event || raw, payload = event?.payload || event?.params || {}, type = event?.type || event?.method;
+  if (!type) return;
+  if (type === "notification.show" || type === "notification.clear") hermesNotification(type, payload);
+  if (event.session_id && event.session_id !== t?.hermesSessionId) return;
+  if (!t || t.engine !== "hermes") return;
+  t.hermesActivity = t.hermesActivity || { background: new Map() };
+  const activity = t.hermesActivity;
+  if (type === "todo.updated") activity.todos = payload.todos || [];
+  else if (type === "review.summary") activity.review = payload.text;
+  else if (["background.complete", "btw.complete", "preview.restart.complete"].includes(type)) {
+    activity.background.set(payload.task_id || type, { text: payload.text, question: payload.question });
+    if (activity.background.size > 10) activity.background.delete(activity.background.keys().next().value);
+  } else if (type === "voice.status") activity.voice = payload.state;
+  else if (type === "voice.transcript") {
+    activity.transcript = payload.text || (payload.no_speech_limit ? "No speech detected." : payload.stop_phrase ? "Voice capture stopped." : "");
+  }
+  forwardHermesHostEvent(t, raw);
+  renderHermesActivity(t);
+}
+function renderHermesActivity(t) {
+  const root = $("#hermes-thread-activity"); if (!root || S.thread !== t) return;
+  const activity = t.hermesActivity;
+  if (!activity) { root.innerHTML = ""; return; }
+  const todos = (activity.todos || []).map((item) => typeof item === "string" ? { text: item } : item || {});
+  const html = `${todos.length ? `<details class="hermes-activity-card" open><summary>${icon("check", 14)}Plan · ${todos.filter((item) => ["completed", "done"].includes(item.status)).length} of ${todos.length} done</summary><ul class="hermes-todos">${todos.map((item) => `<li><span class="pill">${esc(item.status || "pending")}</span><span>${esc(item.content || item.text || item.title || item.task || "Task")}</span></li>`).join("")}</ul></details>` : ""}
+    ${activity.review ? `<details class="hermes-activity-card"><summary>${icon("search", 14)}Review of the last turn</summary><div class="md">${md(activity.review)}</div></details>` : ""}
+    ${[...(activity.background?.values() || [])].map((item) => `<details class="hermes-activity-card" open><summary>${icon("tasks", 14)}${esc(item.question || "Background work finished")}</summary><div class="md">${md(item.text || "Completed.")}</div></details>`).join("")}
+    ${activity.voice || activity.transcript ? `<div class="hermes-activity-card"><span class="muted small">Voice · ${esc(activity.voice || "transcribed")}</span>${activity.transcript ? `<p>${esc(activity.transcript)}</p><button class="btn sm" data-hermes-transcript>Use transcript in composer</button>` : ""}</div>` : ""}`;
+  if (root._html !== html) { root._html = html; root.innerHTML = html; }
+}
+
+export { dispatchHermesHost, getHermesHost, handleHermesEvent, renderHermesActivity };
