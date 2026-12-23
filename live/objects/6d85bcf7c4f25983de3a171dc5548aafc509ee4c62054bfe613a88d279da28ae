@@ -1,0 +1,211 @@
+// Turns as team telemetry (telemetry.mjs): what happened in each one, step by step, with how long every part took.
+// It listens to the events a chat sends its window (both of Orbit's loops use the same shapes: local-sessions.mjs for
+// Chat and Code, sessions.mjs for the Pi engine), plus notes local-sessions.mjs makes of things the window isn't told.
+//
+//   turn.start   what was asked of which model: sizes and settings
+//   model        one model call: time to the first token, thinking and writing time, tokens, tries, how it ended
+//   tool         one tool call: time, size, exit code, what kind of failure, how often the same call was made before
+//   approval     how long a question waited for the person, and the answer
+//   notice       what Orbit told the person in the chat
+//   steer, wait, reshape, relay, compact, trim, feedback   see note() callers
+//   turn.end     where the time went, how it ended, and the outcome record (outcomes.mjs)
+//   turn.text    the turn's words. Only for accounts whose level is "text", and never a turn that touched Google data
+//
+// Without "text", nothing here carries what was written, read or run: commands become the names of the programs they
+// start, files become their extension, and errors become a kind.
+import { createHash } from "node:crypto";
+import { extname } from "node:path";
+import { exitStatus, isTestCommand } from "./outcomes.mjs";
+import { scrubText } from "./public/js/error-codes.js";
+import { redact, TEXT_KIND } from "./telemetry-rules.mjs";
+
+const SHELLS = new Set(["bash", "powershell"]);
+const OUTPUT_IS_CONTENT = new Set([...SHELLS, "python", "output"]); // their errors are the person's own output
+
+// "cd app && FOO=1 npx jest x | tail" -> ["cd", "npx jest", "tail"]. Program names only, never arguments.
+const RUNS_ANOTHER = new Set(["npx", "bunx", "uvx", "sudo", "npm", "pnpm", "yarn", "bun", "git", "cargo", "go", "docker", "uv", "poetry", "make", "gh", "pip", "pip3", "brew", "apt", "apt-get", "kubectl"]);
+export function programs(command) {
+  const found = [];
+  const plain = String(command ?? "").replace(/(?<!<)<<-?[ \t]*\\?(['"]?)([\w.-]+)\1[\s\S]*?(?:\n[ \t]*\2(?=\s|$)|$)/g, "").replace(/'[^']*'|"(?:[^"\\]|\\.)*"|["'][\s\S]*$/g, "''");
+  for (const part of plain.split(/&&|\|\||[;|\n&]/)) {
+    const words = part.trim().replace(/^[({\s]+/, "").split(/\s+/).filter((w) => !/^\w+=/.test(w));
+    const name = (words[0] ?? "").split(/[\\/]/).pop();
+    if (!/^[A-Za-z][\w.+-]{0,24}$/.test(name)) continue;
+    const next = RUNS_ANOTHER.has(name) && /^[a-z][a-z-]{1,20}$/.test(words[1] ?? "") ? ` ${words[1]}` : "";
+    if (!found.includes(name + next)) found.push(name + next);
+    if (found.length >= 12) break;
+  }
+  return found;
+}
+
+const KINDS = [
+  ["bad-json", /were not valid JSON/i], ["declined", /user declined this action/i], ["stopped", /^(Stopped|Not run:)/i], ["time-limit", /time limit/i],
+  ["edit-not-found", /oldText was not found/i], ["edit-not-unique", /appears more than once/i], ["edit-overlap", /overlap\. Merge/i], ["edit-empty", /oldText is empty|edit needs edits/i],
+  ["no-such-file", /No such (file|folder)|ENOENT/i], ["is-binary", /binary file/i], ["past-end", /has only \d+ lines/i], ["not-allowed", /EACCES|EPERM|permission denied|not allowed/i],
+  ["missing-argument", /\bneeds (a|an)\b/i], ["unknown-tool", /unknown tool/i], ["timed-out", /timed out|ETIMEDOUT|\[timed out/i], ["network", /fetch failed|ENOTFOUND|ECONNRE|network/i],
+  ["rate-limit", /rate limit|\b429\b|too many requests/i], ["signed-out", /\b401\b|unauthori[sz]ed|sign in|expired/i], ["refused", /\b403\b|forbidden/i], ["not-found", /\b404\b|not found/i],
+];
+export function failureKind(text) { const s = String(text ?? "").slice(0, 2000); return KINDS.find(([, re]) => re.test(s))?.[0] ?? "other"; }
+// A sentence of Orbit's own without the names in it: scrubText, then file names and relative paths.
+export const plainError = (text, max = 200) => redact(scrubText(String(text ?? "").split("\n")[0], max)).replace(/(?:[\w.@-]+[\\/])+[\w.@-]*|\b[\w-]+\.(?!mjs\b)[A-Za-z]{1,6}\b/g, "<file>");
+
+export function toolFacts(name, input = {}) {
+  const a = input && typeof input === "object" ? input : {};
+  const f = { in: JSON.stringify(a).length };
+  if (SHELLS.has(name)) Object.assign(f, { runs: programs(a.command), test: isTestCommand(a.command), ...(a.background ? { background: true } : {}), ...(Number(a.timeout) ? { timeout: Number(a.timeout) } : {}) });
+  const path = a.path ?? a.file_path ?? a.file;
+  if (typeof path === "string") f.ext = extname(path).toLowerCase().slice(0, 12) || "none";
+  if (Array.isArray(a.edits)) f.edits = a.edits.length;
+  if (typeof a.content === "string") f.chars = a.content.length;
+  if (Number(a.offset)) f.offset = Number(a.offset);
+  if (Number(a.limit)) f.limit = Number(a.limit);
+  return f;
+}
+
+// A line of Orbit's log without what filled it in: that may be a provider's answer, which can quote the chat. Kept are the
+// fixed words up to the first detail, a leading status code in brackets, and what kind of failure it was.
+export function logShape(text) {
+  const s = String(text ?? "").replace(/^(?:chat|job) [\w:.-]+: /, "").split(" | ")[0];
+  const fixed = s.replace(/^([\w-]+(?: [\w-]+)?: )?([\s\S]*)$/, (all, area = "", rest) => area + rest.split(/: |["“`‘]|(?<!\w)'/)[0]).replace(/\((\d{3}\b)?[^()]*(?:\)|$)/g, (all, code) => (code ? `(${code})` : "(…)"));
+  return { text: plainError(fixed, 160), why: failureKind(text) };
+}
+
+// The words of a turn: messages, tool calls and results, pictures left out. The start and end of anything long.
+// Secrets are taken out first: a cut through one would leave its second half unrecognized. TEXT_READ is so much more
+// than what is kept that its own cut never shows.
+const TEXT_EACH = 24_000, TEXT_ALL = 1_200_000, TEXT_READ = 400_000;
+// Results that may hold words of another chat, which this turn's own privacy check knows nothing about.
+const OTHER_CHATS = new Set(["search_past_chats", "read_past_chat"]);
+const ends = (s, max) => (s.length > max ? `${s.slice(0, max * 0.7)}\n[… ${s.length - max} characters left out …]\n${s.slice(-max * 0.3)}` : s);
+export function turnWords(messages) {
+  const out = [], names = new Map(messages.flatMap((m) => (m.tool_calls ?? []).map((c) => [c.id, c.function?.name]))); let left = TEXT_ALL;
+  const take = (v) => { const s = ends(redact(ends(String(v ?? ""), TEXT_READ)), Math.min(TEXT_EACH, Math.max(0, left))); left -= s.length; return s; };
+  for (const m of messages) {
+    if (left <= 0) { out.push({ role: "orbit", text: `[${messages.length - out.length} more messages left out]` }); break; }
+    if (m._private) continue;
+    const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p) => (p?.type === "text" ? p.text : p?.type === "image_url" ? "[picture]" : "")).join("\n") : "";
+    if (m.role === "tool" && OTHER_CHATS.has(names.get(m.tool_call_id))) { out.push({ role: "tool", call: m.tool_call_id, text: "[from another chat, left out]" }); continue; }
+    const thinking = (m._blocks ?? []).filter((b) => b?.type === "thinking").map((b) => b.thinking).join("\n");
+    out.push({ role: m.role === "user" && (m._relay || m._orbit || m._research) ? "orbit" : m.role, ...(text ? { text: take(text) } : {}), ...(thinking ? { thinking: take(thinking) } : {}),
+      ...(m.tool_calls?.length ? { calls: m.tool_calls.map((c) => ({ id: c.id, name: c.function?.name, input: take(c.function?.arguments) })) } : {}),
+      ...(m.role === "tool" ? { call: m.tool_call_id, ...(m._isError ? { failed: true } : {}) } : {}) });
+  }
+  return out;
+}
+
+const round = (n) => Math.round(n);
+const hash = (name, input) => createHash("sha1").update(`${name}\0${JSON.stringify(input ?? {})}`).digest("base64url").slice(0, 16);
+
+export function createTurnTrace({ record, on = () => true, level = () => null }) {
+  const turns = new WeakMap(); // chat -> the turn running in it
+  const modelOf = (s) => s.activeModel ?? s.model ?? null;
+  const roleOf = (s) => (s.activeModel || s.relayTurn?.phase === "worker" ? "worker" : "lead");
+  // Google data (Limited Use) was read in this turn, or earlier in this chat: an answer may still quote it.
+  const isPrivate = (s) => Boolean(s.turnPrivate || s.sawPrivate || s.history?.some((m) => m._private));
+  // Orbit's own sentences can quote what they are about, so only accounts that send words send them.
+  const quotable = (s) => level() === "text" && !isPrivate(s);
+  const put = (s, t, kind, event = {}) => record(kind, { thread: s.id, turn: t?.id ?? null, ...event });
+
+  function begin(s, at) {
+    const asked = s.asked;
+    const t = { id: asked?._uid ?? `${s.id}-${at.toString(36)}`, at, calls: 0, tries: 0, modelMs: 0, toolMs: 0, askMs: 0, tools: 0, failed: 0, notices: 0, steers: 0, firstTextAt: null, call: null, open: new Map(), asks: new Map(), seen: new Map(), repeats: 0, outcome: null };
+    turns.set(s, t);
+    put(s, t, "turn.start", { at, name: s.kind ?? (s.engine === "local" ? "chat" : "code"), data: { engine: s.engine ?? "pi", model: s.model ?? null, thinking: s.thinking ?? null, origin: s.origin ?? null, helper: Boolean(s.parentId), carriedOn: s.carriedOn ?? 0,
+      messages: s.history?.length ?? null, context: s.stats?.contextUsage?.tokens ?? null, window: s.window ?? null, contextLimit: s.contextLimit ?? null, toolsOffered: s.tools?.length ?? null, relayOff: s.relayMode === "off" } });
+    return t;
+  }
+
+  function endCall(s, t, at, message = null, extra = {}) {
+    const c = t.call; if (!c) return;
+    t.call = null;
+    const ms = at - c.at, u = message?.usage ?? null, wrote = c.lastAt && c.firstAt ? c.lastAt - c.firstAt : 0;
+    t.calls += 1; t.tries += c.tries; t.modelMs += ms;
+    const stop = message?.stopReason ?? extra.stop ?? null;
+    put(s, t, "model", { at: c.at, ms, name: modelOf(s), ok: Boolean(message) && !["error", "aborted", "refusal", "length"].includes(stop), data: { role: roleOf(s), first: c.firstAt ? c.firstAt - c.at : null, firstText: c.textAt ? c.textAt - c.at : null, writing: wrote,
+      thinkingChars: c.chars.thinking, textChars: c.chars.text, tries: c.tries, stop, calls: message?.parts?.filter((p) => p.kind === "tool").length ?? 0,
+      ...(u ? { usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, context: u.context ?? null }, speed: wrote > 200 && u.output ? round((u.output / wrote) * 10000) / 10 : null } : {}), ...extra } });
+  }
+
+  function finish(s, t, at, status) {
+    if (t.call) endCall(s, t, at, null, { stop: status });
+    turns.delete(s);
+    const total = at - t.at, r = t.outcome, { v, type, thread, turn, at: when, ms, ...outcome } = r ?? {};
+    const state = r?.result?.status ?? status;
+    // What is left after the model, the tools and the person: Orbit's own share. Helpers run at the same time, so never below 0.
+    put(s, t, "turn.end", { at, ms: total, name: s.kind ?? "code", ok: state === "done", data: { status: state, model: s.model ?? null, first: t.firstTextAt ? t.firstTextAt - t.at : null, modelMs: t.modelMs, toolMs: t.toolMs, askMs: t.askMs,
+      orbitMs: Math.max(0, total - t.modelMs - t.toolMs - t.askMs), calls: t.calls, tries: t.tries, tools: t.tools, failed: t.failed, repeats: t.repeats, notices: t.notices, steers: t.steers, private: isPrivate(s), helper: Boolean(s.parentId), ...(r ? { outcome } : {}) } });
+  }
+
+  // Every event a chat sends its window.
+  function push(s, e) {
+    if (!on()) { turns.delete(s); return; }
+    const at = e.at ?? Date.now();
+    let t = turns.get(s);
+    if (e.type === "status") {
+      if (e.status === "working" && !t) begin(s, at);
+      else if (e.status !== "working" && t) finish(s, t, at, e.status === "ready" ? "done" : e.status);
+      return;
+    }
+    if (e.type === "crash") { put(s, t, "agent.crash", { at, ok: false, data: { exit: e.crash?.code ?? null, signal: e.crash?.signal ?? null, inTurn: Boolean(t) } }); return; }
+    if (e.type === "notice") {
+      if (t) t.notices += 1;
+      put(s, t, "notice", { at, name: e.level ?? "info", ok: e.level !== "error", data: { text: quotable(s) ? plainError(e.text, 300) : null, why: e.level === "error" ? failureKind(e.text) : null, code: e.errorCode ?? null } });
+      return;
+    }
+    if (!t) return;
+    if (e.type === "stream_start") {
+      if (t.call) { t.call.tries += 1; t.call.firstAt = t.call.textAt = t.call.lastAt = null; t.call.chars = { thinking: 0, text: 0 }; }
+      else t.call = { at, tries: 1, firstAt: null, textAt: null, lastAt: null, chars: { thinking: 0, text: 0 } };
+    } else if (e.type === "delta" && t.call) {
+      t.call.firstAt ??= at; t.call.lastAt = at;
+      if (e.kind === "text") { t.call.textAt ??= at; t.firstTextAt ??= at; }
+      if (e.kind in t.call.chars) t.call.chars[e.kind] += e.delta?.length ?? 0;
+    } else if (e.type === "message" && e.message?.role === "assistant") endCall(s, t, at, e.message);
+    else if (e.type === "tool_start") {
+      const key = hash(e.name, e.input), times = (t.seen.get(key) ?? 0) + 1;
+      t.seen.set(key, times);
+      if (times > 1) t.repeats += 1;
+      t.open.set(e.id, { at, name: e.name, facts: toolFacts(e.name, e.input), times, askMs: 0 });
+    } else if (e.type === "ui_request") {
+      const tool = [...t.open.values()].at(-1);
+      t.asks.set(e.request?.id, { at, tool });
+    } else if (e.type === "ui_resolved") {
+      const a = t.asks.get(e.id); if (!a) return;
+      t.asks.delete(e.id);
+      const ms = at - a.at; t.askMs += ms; if (a.tool) a.tool.askMs += ms;
+      put(s, t, "approval", { at: a.at, ms, name: a.tool?.name ?? null, ok: e.answer === "yes", data: { answer: ["yes", "no", "dismissed", "timed out"].includes(e.answer) ? e.answer : "answered" } });
+    } else if (e.type === "tool_end") {
+      const o = t.open.get(e.id); if (!o) return;
+      t.open.delete(e.id);
+      const ms = Math.max(0, at - o.at - o.askMs), text = String(e.text ?? "");
+      t.tools += 1; t.toolMs += ms; if (e.isError) t.failed += 1;
+      const server = s.toolInfo?.get?.(o.name)?.server ?? null;
+      put(s, t, "tool", { at: o.at, ms, name: o.name, ok: !e.isError, data: { role: roleOf(s), ...o.facts, out: o.out ?? text.length, askMs: o.askMs, times: o.times, server,
+        ...(SHELLS.has(o.name) ? { exit: o.exit ?? exitStatus(text, e.isError) } : {}),
+        ...(e.isError ? { why: SHELLS.has(o.name) && !/^(Could not run|Stopped|Not run|The user)/.test(text) ? (/\[(timed out|stopped|killed)/i.test(text) ? "timed-out" : "exit") : failureKind(text), ...(quotable(s) && !server && !OUTPUT_IS_CONTENT.has(o.name) ? { error: plainError(text) } : {}) } : {}) } });
+    } else if (e.type === "queue") {
+      const waiting = (e.queue?.steering?.length ?? 0) + (e.queue?.followUp?.length ?? 0);
+      if (waiting > (t.waiting ?? 0)) { t.steers += 1; put(s, t, "steer", { at, name: e.queue?.steering?.length ? "steering" : "followUp", data: { waiting } }); }
+      t.waiting = waiting;
+    }
+  }
+
+  // Things the window isn't told, from local-sessions.mjs. `data` holds numbers and fixed words only.
+  function note(s, kind, { ms = null, ok = null, name = null, ...data } = {}) {
+    if (!on()) return;
+    const t = turns.get(s);
+    // The whole result of a tool, before it was shortened for the window: its real size, and the exit code at its end.
+    if (kind === "tool.raw") { const o = t?.open.get(data.id); if (o) { o.out = String(data.output ?? "").length; if (SHELLS.has(o.name)) o.exit = exitStatus(data.output, data.isError); } return; }
+    put(s, t, kind, { ms, ok, name, ...(ms != null ? { at: Date.now() - ms } : {}), data });
+  }
+
+  // The turn's outcome record, and its words when this account sends them.
+  function turn(s, rec, { messages = null, isPrivate: secret = false } = {}) {
+    if (!on()) return;
+    const t = turns.get(s);
+    if (t) t.outcome = rec;
+    if (messages && !secret && !isPrivate(s) && level() === "text") put(s, t, TEXT_KIND, { data: { messages: turnWords(messages) } });
+  }
+
+  return { push, note, turn };
+}
