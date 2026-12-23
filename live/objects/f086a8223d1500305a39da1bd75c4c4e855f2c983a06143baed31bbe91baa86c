@@ -1,0 +1,77 @@
+// What team telemetry may carry, shared by the app (telemetry.mjs) and the account service (cloud/telemetry.mjs), so
+// both sides apply the same rules. See docs/telemetry.md.
+//
+// Secrets never leave: redact() takes out keys, tokens, passwords and private keys wherever they stand in a text, and
+// cleanData() also drops any field whose name says it holds one.
+export const TELEMETRY_VERSION = 1;
+// "events": everything but words (timings, models, costs, tool results, clicks, crashes). "text": also the words of
+// each turn. Which accounts get which is decided by the account service alone (telemetryLevel in cloud/access.mjs).
+export const LEVELS = ["events", "text"];
+export const isLevel = (x) => LEVELS.includes(x);
+export const lowerLevel = (a, b) => (!isLevel(a) || !isLevel(b) ? null : LEVELS[Math.min(LEVELS.indexOf(a), LEVELS.indexOf(b))]);
+export const KIND = /^[a-z][a-z0-9_.]{1,39}$/;
+export const TEXT_KIND = "turn.text"; // the only kind that carries words; refused for accounts on "events"
+
+const HIDDEN = "[secret-removed]";
+const SECRET_NAME = String.raw`[\w.-]{0,40}(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|passphrase|passcode|private[_-]?key|credential|authorization|auth[_-]?key|cookie|connection[_-]?string|database_url|dsn)[\w.-]{0,40}`;
+const PATTERNS = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, HIDDEN],
+  // Well-known key shapes.
+  [/\b(?:sk|pk|rk|whsec|re|hf|glpat|npm|dop_v1|shpat|gsk|xai|pplx|r8|pdl_\w+)[-_][A-Za-z0-9_-]{12,}/g, HIDDEN],
+  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{12,}/g, HIDDEN],
+  [/\bxox[a-z]-[A-Za-z0-9-]{8,}/g, HIDDEN],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{12,}/g, HIDDEN],
+  [/\bAIza[A-Za-z0-9_-]{20,}/g, HIDDEN],
+  [/\bya29\.[A-Za-z0-9_.-]{10,}/g, HIDDEN],
+  [/\bGOCSPX-[A-Za-z0-9_-]{10,}/g, HIDDEN],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g, HIDDEN],
+  [/\b\d{8,10}:[A-Za-z0-9_-]{35}\b/g, HIDDEN], // Telegram bots
+  [/\b(Bearer|Basic)(\s+)[A-Za-z0-9+/._~-]{8,}=*/gi, `$1$2${HIDDEN}`],
+  // user:password@host in an address.
+  [/\b([a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/@"']*:)[^\s@/"']+(@)/gi, `$1${HIDDEN}$2`],
+  [/([?&][\w-]{0,40}(?:key|token|secret|sig|signature|password|code)[\w-]{0,40}=)[^&\s"'#]+/gi, `$1${HIDDEN}`],
+];
+// NAME_TOKEN=value, "password": "value", api_key: value. The value of code such as `token = getToken()` stays: a call, or
+// a plain lower-case word such as `password: string`, is not a secret.
+const ASSIGNED = new RegExp(String.raw`(["'\`]?\b${SECRET_NAME}["'\`]?\s*(?:=>|:=|[:=])\s*)(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([^\s"'\`,;)}\]]+))`, "gi");
+const harmless = (v) => v.length < 4 || /^(?:true|false|null|none|undefined|string|str|number|bytes|required|optional|self|this)\b/i.test(v) || /[($<{]/.test(v) || /^[a-z]+(?:[._][a-zA-Z]+)+$/.test(v);
+
+export function redact(value) {
+  let s = String(value ?? "");
+  if (s.length < 6) return s;
+  // JSON inside JSON (a tool call's arguments) has its quotes escaped: \"password\": \"x\".
+  s = s.replace(new RegExp(String.raw`(\\"${SECRET_NAME}\\"\s*:\s*\\")((?:(?!\\").)+)(\\")`, "gi"), `$1${HIDDEN}$3`);
+  for (const [re, to] of PATTERNS) s = s.replace(re, to);
+  return s.replace(ASSIGNED, (all, head, dq, sq, bare) => {
+    const v = dq ?? sq ?? bare ?? "", quote = dq != null ? '"' : sq != null ? "'" : "";
+    const count = /tokens/i.test(head) && /^[\d_.]{1,9}$/.test(v); // max_tokens: 4096
+    return v.includes("[secret-removed") || count || (quote ? v.length < 4 : harmless(v)) ? all : `${head}${quote}${HIDDEN}${quote}`;
+  });
+}
+
+const SECRET_FIELD = new RegExp(`^(?:${SECRET_NAME})$`, "i");
+// Counts such as tokens and maxTokens are not secrets: only a text under such a name is dropped.
+export function cleanData(value, { depth = 6, max = 400, items = 80 } = {}) {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : null;
+  if (typeof value === "string") { const s = redact(value.slice(0, max * 2)); return s.length > max ? `${s.slice(0, max)}…` : s; }
+  if (depth <= 0 || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) return value.slice(0, items).map((v) => cleanData(v, { depth: depth - 1, max, items }) ?? null);
+  const out = {};
+  for (const [k, v] of Object.entries(value).slice(0, items)) {
+    if (typeof v === "string" && SECRET_FIELD.test(k)) continue;
+    const c = cleanData(v, { depth: depth - 1, max, items });
+    if (c !== undefined) out[String(k).slice(0, 80)] = c;
+  }
+  return out;
+}
+
+// One event as it is stored, or null. `level` is what the account may send.
+export function cleanEvent(e, level) {
+  if (!e || typeof e !== "object" || !KIND.test(String(e.kind ?? "")) || !Number.isInteger(e.n) || e.n < 0 || !Number.isFinite(e.at)) return null;
+  if (e.kind === TEXT_KIND && level !== "text") return null;
+  const id = (x) => (typeof x === "string" && /^[\w:.-]{1,64}$/.test(x) ? x : null);
+  return { n: e.n, at: Math.round(e.at), kind: e.kind, name: e.name == null ? null : redact(String(e.name)).slice(0, 160), thread: id(e.thread), turn: id(e.turn),
+    ms: Number.isFinite(e.ms) ? Math.max(0, Math.round(e.ms)) : null, ok: typeof e.ok === "boolean" ? e.ok : null,
+    data: e.kind === TEXT_KIND ? cleanData(e.data ?? {}, { max: 40_000, items: 1000 }) : cleanData(e.data ?? {}) };
+}

@@ -1,0 +1,197 @@
+// Entry point: wires global listeners and boots the app.
+// Every module is imported here; side effects that used to run as app.js loaded run below in their original order.
+import "./watchdog.js";
+import "./window-frame.js"; // the Windows and Linux title bar
+import { startNotices } from "./notices.js"; // silent failures: hung requests, stuck spinners, dead buttons, freezes
+import { $, $$, IS_MAC, api, elapsedLive, fail, keys, store, syncAnimations } from "./util.js";
+import { workingWord } from "./working-words.js";
+import { icon } from "./icons.js";
+import { mdCache } from "./markdown.js";
+import { S, codeProjects, loadEngines, loadModels, refresh } from "./state.js";
+import { renderSidebar } from "./sidebar.js";
+import { route } from "./router.js";
+import { ensureLive, sendToThread } from "./thread.js";
+import { renderThread } from "./timeline.js";
+import { addProjectDialog, hiddenProjectsMenu } from "./overlays.js";
+import { applyTheme, currentTheme, newThread, palette, settingsDialog, shortcutsDialog } from "./settings.js";
+import { loadRouter, loadSavings, loadUsage } from "./meters.js";
+import { startUpdateNotice } from "./updates-settings.js";
+import { startTelemetry } from "./telemetry.js";
+import { maybeWelcome } from "./connect.js";
+import { requireAccount } from "./auth.js";
+import { chatProjectMenu, closeMenu, menuEl, projectMenu, renameProject, renameThread, threadMenu } from "./menus.js";
+// Double-click a chat or project name in the sidebar to rename it.
+document.addEventListener("dblclick", (e) => {
+  const row = e.target.closest("#side-projects [data-ctx-thread]");
+  if (row?.dataset.ctxThread) { const t = S.data.threads.find((x) => x.file === row.dataset.ctxThread); if (t) { e.preventDefault(); renameThread(t); } return; }
+  const head = e.target.closest("#side-projects [data-ctx-project]");
+  if (head) { const p = S.data.projects.find((x) => x.path === head.dataset.ctxProject); if (p) { e.preventDefault(); renameProject(p); } }
+});
+import "./hermes-controls.js";
+import "./pickers.js";
+import "./composer.js";
+import "./chat.js";
+import "./memory.js";
+import "./agents-view.js";
+import "./home.js";
+import "./project.js";
+import "./thread-blocks.js";
+import "./hermes-thread.js";
+import "./tool-steps.js";
+import "./preview.js";
+import "./inspector.js";
+import "./tasks.js";
+import "./lab.js";
+import "./tooltip.js";
+
+// The Mac app hides its title bar (hiddenInset), so the traffic lights sit over the page's top-left corner.
+if (IS_MAC && /Electron\//.test(navigator.userAgent)) document.documentElement.classList.add("mac-app");
+startUpdateNotice();
+startNotices(); // announcements from Orbit's team, before anything else can fail
+
+new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) syncAnimations(n); })
+  .observe(document.documentElement, { childList: true, subtree: true });
+document.addEventListener("click", (e) => {
+  const sw = e.target.closest("#section-switch [data-section]");
+  if (!sw) return;
+  const target = sw.dataset.section;
+  if (target === S.section && !location.hash.startsWith("#/t/") && !location.hash.startsWith("#/l/")) return;
+  if (target === "code" && S.draft.engine === "hermes") { S.draft.engine = "pi"; store.set("engine", "pi"); }
+  location.hash = target === "chat" ? "#/" : target === "agents" ? "#/agents" : "#/code";
+});
+document.addEventListener("click", (e) => {
+  const toggle = e.target.closest("[data-toggle]");
+  if (toggle) {
+    const path = toggle.dataset.toggle;
+    if (S.expanded.has(path) && !e.altKey) S.expanded.delete(path); else S.expanded.add(path);
+    store.set("expanded", [...S.expanded]);
+    renderSidebar();
+    return;
+  }
+  const href = e.target.closest("[data-href]");
+  if (href && !e.target.closest("button:not([data-href])")) { location.hash = href.dataset.href; return; }
+  const route = e.target.closest("[data-route]");
+  if (route) { location.hash = route.dataset.route; return; }
+  if (e.target.closest("#btn-add-project")) { addProjectDialog(); return; }
+  const group = e.target.closest("[data-group]");
+  if (group) {
+    const collapsed = new Set(store.get("collapsedGroups", []));
+    if (collapsed.has(group.dataset.group)) collapsed.delete(group.dataset.group); else collapsed.add(group.dataset.group);
+    store.set("collapsedGroups", [...collapsed]);
+    renderSidebar();
+    return;
+  }
+  const hiddenBtn = e.target.closest("#btn-hidden-projects");
+  if (hiddenBtn) { hiddenProjectsMenu(hiddenBtn); return; }
+  const copy = e.target.closest("[data-copy]");
+  if (copy) {
+    const text = copy.dataset.copy || copy.closest(".codewrap")?.querySelector("pre")?.textContent || "";
+    navigator.clipboard?.writeText(text).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = copy.dataset.label || "Copy"; }, 1200); });
+  }
+});
+window.addEventListener("hashchange", route);
+document.addEventListener("mousedown", (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+window.addEventListener("blur", closeMenu);
+// The ⋯ button on a sidebar row opens the same menu as a right-click.
+document.addEventListener("click", (e) => {
+  const more = e.target.closest("[data-row-more]"); if (!more) return;
+  e.preventDefault(); e.stopPropagation();
+  const r = more.getBoundingClientRect();
+  more.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left, clientY: r.bottom + 4 }));
+}, true);
+document.addEventListener("contextmenu", (e) => {
+  S.menuAlt = e.altKey; // hold ⌥ for the technical copy items
+  const threadEl = e.target.closest("[data-ctx-thread]");
+  if (threadEl && threadEl.dataset.ctxThread) {
+    const t = S.data.threads.find((x) => x.file === threadEl.dataset.ctxThread);
+    if (t) { e.preventDefault(); threadMenu(t, e.clientX, e.clientY); return; }
+  }
+  const chatProject = e.target.closest("[data-ctx-chat-project]");
+  if (chatProject) { e.preventDefault(); chatProjectMenu(chatProject.dataset.ctxChatProject, e.clientX, e.clientY); return; }
+  const projEl = e.target.closest("[data-ctx-project]");
+  if (projEl) {
+    const p = S.data.projects.find((x) => x.path === projEl.dataset.ctxProject);
+    if (p) { e.preventDefault(); projectMenu(p, e.clientX, e.clientY); }
+  }
+});
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-h-artifact-path]"); if (!button || S.thread?.engine !== "hermes") return;
+  button.disabled = true;
+  try { await ensureLive(); mdCache.clear(); renderThread(); }
+  catch (error) { fail(error); }
+  finally { button.disabled = false; }
+});
+// ================= boot =================
+$("#btn-new").onclick = newThread;
+$("#btn-search").onclick = palette;
+$("#btn-search").title = keys("Search (⌘K)");
+$("#btn-new-kbd").textContent = IS_MAC ? "⌘⇧O" : "Ctrl+Shift+O";
+$("#btn-settings").onclick = () => settingsDialog();
+// Narrow windows: the sidebar becomes a drawer behind a menu button instead of disappearing.
+const setSideOpen = (open) => { $("#app").classList.toggle("side-open", open); $("#btn-menu").setAttribute("aria-expanded", String(open)); };
+$("#btn-menu").onclick = () => setSideOpen(!$("#app").classList.contains("side-open"));
+$("#side-scrim").onclick = () => setSideOpen(false);
+window.addEventListener("hashchange", () => setSideOpen(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#app").classList.contains("side-open")) setSideOpen(false); });
+$$("[data-icon]").forEach((el) => { el.innerHTML = icon(el.dataset.icon, el.classList.contains("ico") ? 18 : 18); });
+document.addEventListener("keydown", (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
+  if (mod && e.shiftKey && e.key.toLowerCase() === "o") { e.preventDefault(); newThread(); }
+  if (mod && !e.shiftKey && ["1", "2", "3"].includes(e.key)) { e.preventDefault(); $(`#section-switch [data-section="${["chat", "code", "agents"][Number(e.key) - 1]}"]`)?.click(); }
+  if (mod && e.shiftKey && e.key.toLowerCase() === "s") { e.preventDefault(); location.hash = "#/tasks"; }
+  if (mod && e.key === ",") { e.preventDefault(); settingsDialog(); }
+  const typing = e.target.closest("input, textarea, select, [contenteditable='true']");
+  if (e.key === "?" && !typing && !mod) { e.preventDefault(); shortcutsDialog(); }
+  // A focused row opens with Enter, like a link.
+  if (e.key === "Enter" && !typing && !mod) { const row = e.target.closest("[data-href]"); if (row && !row.matches("a, button")) { e.preventDefault(); location.hash = row.dataset.href; } }
+  if (e.key === "/" && !e.target.closest("input, textarea, [contenteditable='true']")) { const c = S.view?.composer; if (c) { e.preventDefault(); c.focus(); } }
+});
+
+// A thread created from a home/project composer sends its first message once Pi is ready.
+async function flushFirstPrompt() {
+  const pending = S.pendingFirstPrompt;
+  if (!pending || !S.thread || S.thread.liveId !== pending.liveId) return;
+  S.pendingFirstPrompt = null;
+  try { await sendToThread({ text: pending.text, images: pending.images, mode: pending.mode }); } catch (error) { fail(error); }
+}
+const originalRoute = route;
+window.removeEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { originalRoute(); flushFirstPrompt(); });
+
+(async function boot() {
+  // The server remembers the theme, so the browser and the Mac app look the same.
+  api("/api/prefs").then((prefs) => {
+    if (new URLSearchParams(location.search).get("theme")) return;
+    if (prefs.theme && prefs.theme !== currentTheme()) applyTheme(prefs.theme, { save: false });
+  }).catch(() => {});
+  await requireAccount();
+  await refresh();
+  const first = codeProjects()[0];
+  if (!S.expanded.size && first) { S.expanded.add(first.path); store.set("expanded", [...S.expanded]); }
+  renderSidebar();
+  originalRoute();
+  flushFirstPrompt();
+  loadModels().then(() => S.view?.composer?.paint?.());
+  maybeWelcome().catch(() => {});
+  loadEngines();
+  loadUsage();
+  loadSavings();
+  setInterval(loadUsage, 60000);
+  loadRouter();
+  setInterval(loadRouter, 5 * 60000);
+  setInterval(refresh, 4000);
+  startTelemetry(); // team accounts only
+// Advance any live elapsed clocks once a second without re-rendering the whole view.
+setInterval(() => {
+  for (const el of document.querySelectorAll(".took.live[data-from]")) {
+    const from = Number(el.dataset.from);
+    if (from) el.textContent = elapsedLive(from);
+  }
+  for (const el of document.querySelectorAll(".working-word[data-seed]")) {
+    const word = workingWord(el.dataset.seed, Number(el.dataset.from));
+    if (el.textContent !== word) el.textContent = word;
+  }
+}, 1000);
+})();

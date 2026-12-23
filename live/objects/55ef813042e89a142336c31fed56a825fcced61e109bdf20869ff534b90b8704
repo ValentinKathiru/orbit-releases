@@ -1,0 +1,65 @@
+// What team telemetry (telemetry.mjs) records about Orbit's own server and window: how it started, how busy it is, how
+// long its requests take, what it logs, and the events the window sends (public/js/telemetry.js).
+import { totalmem, freemem, cpus, release } from "node:os";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { plainError } from "./turn-trace.mjs";
+
+const MINUTE = 60_000;
+const RESOLUTION = 20;
+export const UI_KINDS = new Set(["ui.view", "ui.click", "ui.dead", "ui.rage", "ui.slow", "ui.freeze", "ui.load", "ui.key", "ui.draft", "ui.paste", "ui.copy", "ui.window"]);
+
+// The window sends numbers, yes/no and names of parts of the page. Anything longer or shaped differently is dropped here,
+// so that no words from a chat can come this way.
+export function uiEvent(e, now = Date.now()) {
+  if (!e || !UI_KINDS.has(e.kind)) return null;
+  const short = (x) => (typeof x === "string" && x.length <= 160 && /^[\w#.:>+()/ -]*$/.test(x) ? x : null);
+  const data = Object.fromEntries(Object.entries(e.data && typeof e.data === "object" ? e.data : {}).slice(0, 12)
+    .map(([k, v]) => [k, typeof v === "string" ? short(v) : typeof v === "number" || typeof v === "boolean" ? v : null]).filter(([k, v]) => v !== null && /^\w{1,30}$/.test(k)));
+  const at = Number(e.at);
+  return { kind: e.kind, event: { name: short(e.name), thread: short(e.thread), ms: Number.isFinite(e.ms) ? e.ms : null, at: at > now - 10 * MINUTE && at <= now ? at : now, data } };
+}
+
+// facts() -> what to say about this start: versions, settings and counts. sessions() -> { open, running }.
+export function createServerTrace({ telemetry, facts = async () => ({}), sessions = () => ({}), now = () => Date.now() }) {
+  let routes = {}, delay = null, timer = null, last = null, ticks = 0, launched = false;
+
+  function request(route, ms, status) {
+    if (!telemetry.level()) return;
+    const r = (routes[route] ??= { n: 0, failed: 0, max: 0, total: 0 });
+    r.n += 1; r.total += ms; r.max = Math.max(r.max, ms);
+    if (status >= 400) r.failed += 1;
+  }
+
+  async function tick() {
+    const at = now(), cpu = process.cpuUsage(), before = last;
+    last = { at, cpu }; ticks += 1;
+    const mean = delay ? delay.mean / 1e6 : 0, max = delay ? delay.max / 1e6 : 0;
+    delay?.reset();
+    if (!telemetry.level()) { routes = {}; launched = false; return; }
+    if (!launched) {
+      launched = true;
+      telemetry.record("launch", { data: { node: process.versions.node, system: release(), memoryMb: Math.round(totalmem() / 2 ** 20), cores: cpus().length, processor: cpus()[0]?.model ?? null, ...(await facts().catch(() => ({}))) } });
+    }
+    const seen = Object.entries(routes); routes = {};
+    // cleanData keeps 80 fields of an object.
+    for (let i = 0; i < seen.length; i += 60) telemetry.record("api", { data: { routes: Object.fromEntries(seen.slice(i, i + 60)) } });
+    const span = before ? at - before.at : 0, s = sessions();
+    // After sleep the numbers of the last minute mean nothing. An idle Orbit is noted every five minutes.
+    if (!span || span > 1.5 * MINUTE || (!s.running && ticks % 5)) return;
+    const used = process.cpuUsage(before.cpu), m = process.memoryUsage();
+    telemetry.record("server.load", { data: { lag: Math.max(0, mean - RESOLUTION), lagMax: Math.max(0, max - RESOLUTION), cpu: (100 * (used.user + used.system)) / 1000 / span,
+      rssMb: Math.round(m.rss / 2 ** 20), heapMb: Math.round(m.heapUsed / 2 ** 20), freeMb: Math.round(freemem() / 2 ** 20), up: Math.round(process.uptime()), ...s } });
+  }
+
+  return {
+    request, tick,
+    log(level, text) { telemetry.record("log", { name: level, ok: level !== "error", data: { text: plainError(text, 300) } }); },
+    ui(events) { let n = 0; for (const raw of Array.isArray(events) ? events.slice(0, 500) : []) { const e = uiEvent(raw, now()); if (e && telemetry.record(e.kind, e.event)) n += 1; } return n; },
+    start() {
+      if (timer) return;
+      try { delay = monitorEventLoopDelay({ resolution: RESOLUTION }); delay.enable(); } catch { /* not on this Node */ }
+      timer = setInterval(() => { tick().catch(() => {}); }, MINUTE); timer.unref?.();
+    },
+    stop() { clearInterval(timer); timer = null; delay?.disable(); },
+  };
+}
