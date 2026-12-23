@@ -1,0 +1,322 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { HermesGateway, redactSecrets } from "./hermes-gateway.mjs";
+import { HermesHostBroker } from "./hermes-host.mjs";
+import { agentsText, readHermesAgentsNative } from "./hermes-agents.mjs";
+
+const entry = join(dirname(fileURLToPath(import.meta.url)), "orbit-workers-entry.py");
+const safeId = value => typeof value === "string" && /^[a-z0-9-]{8,64}$/.test(value);
+const fail = (message, status = 400, data) => Object.assign(new Error(message), { status, ...(data ? { data } : {}) });
+const text = (value, max, label) => { if (typeof value !== "string" || !value.trim() || value.length > max) throw fail(`${label} is required and must be at most ${max} characters`); return value.trim(); };
+const action = (name, label, available = true, reason = null, confirmation = null) => ({ action: name, label, available, reason, requiresConfirmation: Boolean(confirmation), confirmation });
+const at = value => { const n = Number(value); if (!value || !Number.isFinite(n)) return null; const date = new Date(n < 100_000_000_000 ? n * 1000 : n); return Number.isFinite(date.getTime()) ? date.toISOString() : null; };
+const inside = (path, root) => path === root || path.startsWith(root + sep);
+const active = new Set(["working", "running", "queued", "waiting_for_approval"]);
+const computerTool = name => /(?:computer|desktop|browser|screenshot|preview|window|tour)/i.test(name ?? "");
+const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+export function workerRuntime(base, home, mode = "config") {
+  if (!isAbsolute(home) || !["config", "hosted"].includes(mode)) throw fail("Invalid worker runtime scope");
+  return { ...base, home, args: ["-I", entry], env: { ...base.env, HERMES_HOME: home, HOME: join(home, "user-home"), USERPROFILE: join(home, "user-home"),
+    CODEX_HOME: join(home, "external-auth", "codex"), CLAUDE_CONFIG_DIR: join(home, "external-auth", "claude"), XDG_CONFIG_HOME: join(home, "user-home", ".config"), XDG_CACHE_HOME: join(home, "user-home", ".cache"), XDG_DATA_HOME: join(home, "user-home", ".local", "share"),
+    ORBIT_WORKER_SOURCE: base.cwd, ORBIT_WORKER_MODE: mode, PYTHONDONTWRITEBYTECODE: "1" } };
+}
+
+async function readWorkerJSON(runtime, flag, input) {
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(runtime.command, ["-I", entry, flag], { cwd: runtime.cwd, env: runtime.env, stdio: ["pipe", "pipe", "pipe"] });
+    let output = "", done = false;
+    const finish = (error, value) => { if (done) return; done = true; clearTimeout(timer); error ? reject(error) : resolveResult(value); };
+    const timer = setTimeout(() => { child.kill("SIGTERM"); finish(fail("Native channel read timed out", 504)); }, 5000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => { output += chunk; if (Buffer.byteLength(output) > 2_000_000) { child.kill("SIGTERM"); finish(fail("Native channel read exceeded its limit", 502)); } });
+    child.stderr.on("data", () => {}); child.on("error", () => finish(fail("Native channel reader could not start", 502)));
+    child.on("close", code => { try { finish(code ? fail("Native channel could not be read", 502) : null, JSON.parse(output)); } catch { finish(fail("Native channel could not be read", 502)); } });
+    child.stdin.on("error", () => {}); child.stdin.end(JSON.stringify(input ?? {}));
+  });
+}
+export const readWorkerChannel = (runtime, roomId, since = 0) => readWorkerJSON(runtime, "--read-channel", { roomId, since });
+export const readWorkerProviders = runtime => readWorkerJSON(runtime, "--read-providers");
+
+export class OrbitWorkersWorkspace {
+  constructor({ runtimeRoot, sessions, agentsWorkspace, projects = () => [], models = () => [],
+    gatewayFactory = options => new HermesGateway(options), nativeReader = readHermesAgentsNative, channelReader = readWorkerChannel, providerReader = readWorkerProviders,
+    hostId = process.env.ORBIT_WORKER_HOST_ID || "local", persistent = process.env.ORBIT_WORKER_HOST_PERSISTENT === "1", tracer = () => null,
+    projectRoots = [homedir()], uid = process.getuid?.() } = {}) {
+    Object.assign(this, { runtimeRoot: existsSync(runtimeRoot) ? realpathSync(runtimeRoot) : resolve(runtimeRoot), sessions, agentsWorkspace, projects, models, gatewayFactory, nativeReader, channelReader, providerReader, hostId, persistent, uid, tracer });
+    this.source = { hostId, epoch: randomUUID() }; this.contexts = new Map(); this.locks = new Map();
+    this.root = join(this.runtimeRoot, "workers"); this.manifestPath = join(this.root, "teams.json");
+    this.projectRoots = projectRoots.map(path => resolve(path));
+    this.manifest = this.load();
+  }
+  checkStore() { if (existsSync(this.root) && realpathSync(this.root) !== this.root) throw fail("Worker configuration must stay in its private runtime directory", 409); if (existsSync(this.manifestPath) && (!lstatSync(this.manifestPath).isFile() || lstatSync(this.manifestPath).isSymbolicLink())) throw fail("Worker configuration must be a regular private file", 409); }
+  load() { this.checkStore(); if (!existsSync(this.manifestPath)) return { schemaVersion: 1, teams: [], projects: [] }; try { const value = JSON.parse(readFileSync(this.manifestPath, "utf8")); if (value.schemaVersion !== 1 || !Array.isArray(value.teams) || !Array.isArray(value.projects) || value.teams.some(team => !safeId(team.id) || !Array.isArray(team.workers))) throw new Error(); return value; } catch { throw fail("Worker configuration is malformed; preserve the file before repairing it", 503); } }
+  save() { this.checkStore(); mkdirSync(this.root, { recursive: true, mode: 0o700 }); const path = this.manifestPath + `.${randomUUID()}.tmp`; writeFileSync(path, JSON.stringify(this.manifest, null, 2) + "\n", { mode: 0o600 }); renameSync(path, this.manifestPath); }
+  assertSource(input) { if (input.selectedHostId !== this.hostId) throw fail("The selected worker host changed. Review this action on the current host", 409); if (input.expectedSourceEpoch !== this.source.epoch) throw fail("The worker host restarted or its source was not captured. Refresh before applying this action", 409); }
+  team(id) { const team = this.manifest.teams.find(row => row.id === id); if (!team || !safeId(id)) throw fail("Worker team not found", 404); return team; }
+  worker(id) { for (const team of this.manifest.teams) { const worker = team.workers.find(row => row.id === id); if (worker) return { team, worker }; } throw fail("Worker not found", 404); }
+  home(team) { const path = join(this.root, team.id, "home"); if (existsSync(path) && realpathSync(path) !== path) throw fail("Worker home must remain inside its private team directory", 409); return path; }
+  base() { const runtime = this.sessions.hermes.gateway.runtime(); if (!runtime.available) throw fail(agentsText(runtime.reason) || "Hermes is unavailable", 503); return runtime; }
+  scoped(team, mode) { return workerRuntime(this.base(), this.home(team), mode); }
+  async serial(id, callback) { const prior = this.locks.get(id) ?? Promise.resolve(); const running = prior.catch(() => {}).then(callback); this.locks.set(id, running); try { return await running; } finally { if (this.locks.get(id) === running) this.locks.delete(id); } }
+  context(team, mode = "hosted") {
+    let context = this.contexts.get(team.id);
+    if (context && context.mode !== mode) { context.gateway.close(); context.host.close(); this.contexts.delete(team.id); context = null; }
+    if (context) return context;
+    const gateway = this.gatewayFactory({ runtimeRoot: this.runtimeRoot, runtimeResolver: () => this.scoped(team, mode) });
+    const host = new HermesHostBroker(), tracer = this.tracer();
+    // Remote native browser/computer tools must execute on that host, never borrow
+    // the local laptop's preview/window surfaces through an SSH-connected UI.
+    if (this.hostId === "local") gateway.hostHandlers = host.handlers;
+    gateway.on?.("host_cancel", ({ id, reason }) => host.cancel(id, reason));
+    context = { mode, gateway, host, events: [], sessions: new Map(), status: "stopped", error: null };
+    gateway.on?.("event", event => {
+      const row = { ...event, at: Date.now() }; context.events.push(row); if (context.events.length > 1000) context.events.shift();
+      if (event.type === "session.info") context.sessions.set(event.session_id, { ...(context.sessions.get(event.session_id) ?? {}), ...event.payload });
+      if (event.type === "message.start" || event.type === "tool.start") { const s = context.sessions.get(event.session_id) ?? {}; s.status = "working"; context.sessions.set(event.session_id, s); }
+      if (event.type === "message.complete") { const s = context.sessions.get(event.session_id) ?? {}; s.status = "ready"; context.sessions.set(event.session_id, s); }
+    });
+    tracer?.watch(gateway, { origin: "team", sessionOf: id => { const s = context.sessions.get(id); return { id: `${team.id.slice(0, 8)}-${id}`, model: s?.model ?? team.workers.find(w => w.profile === s?.profile_name)?.model ?? null, thinking: s?.reasoning_effort ?? null }; } });
+    gateway.on?.("disconnected", () => { context.status = "stopped"; }); this.contexts.set(team.id, context); return context;
+  }
+  publicTeam(team, context = this.contexts.get(team.id)) {
+    const running = Boolean(context?.gateway.child && context.status === "running");
+    const readinessReason = this.teamReadinessReason(team);
+    return { id: team.id, name: agentsText(team.name, 160), project: team.project, workerIds: team.workers.map(worker => worker.id), coordinatorId: team.workers.find(worker => worker.role === "coordinator")?.id ?? null,
+      status: team.setupStatus === "error" || team.runtimeError ? "error" : running ? "running" : team.desiredState === "paused" ? "paused" : "configured", desiredState: team.desiredState, runMode: team.runMode, error: team.runtimeError ?? null,
+      kind: team.roomId ? "team" : "individual", channel: { id: team.roomId, available: Boolean(team.roomId && team.setupStatus === "ready"), status: !team.roomId ? "unavailable" : running ? "running" : "recorded", reason: !team.roomId ? "A native shared Discussion channel requires two to six workers. This individual worker uses its own native conversation." : running ? null : "Start this team to execute new shared-channel work" },
+      actions: [action("start", "Start service", team.setupStatus === "ready" && !readinessReason, team.setupStatus === "ready" ? readinessReason : "Finish team setup first", "Start the native worker service. Queued team work may execute using each worker's configured model and tools. To submit new work, start a worker or send a channel message."), action("pause", "Pause team", running, running ? null : "Team service is stopped")],
+      provenance: { kind: "orbit-team-configuration", profiles: "native Hermes profiles", channel: "native hosted Discussion room", board: team.boardId } };
+  }
+  async options() {
+    const configured = (await this.agentsWorkspace.overview()).roster ?? [];
+    const pairs = [...configured, ...this.manifest.teams.flatMap(team => team.workers)].filter(row => row.provider && row.model);
+    let toolsets = [], sources = [], providerOptions = [];
+    try { providerOptions = (await this.providerReader(workerRuntime(this.base(), join(this.root, "metadata", "home"), "config"))).providers ?? []; }
+    catch { sources.push({ id: "providers", status: "error", message: "Declared native provider choices could not be read" }); }
+    try { const native = await this.sessions.hermes.gateway.rpc("tools.list", {}, 10000); toolsets = (native.toolsets ?? []).map(row => ({ id: row.name, name: row.name, description: agentsText(row.description, 240), toolCount: row.tool_count, enabled: row.enabled })); }
+    catch { sources.push({ id: "toolsets", status: "error", message: "Native tool choices could not be read" }); }
+    const modelMap = new Map(pairs.map(row => [`${row.provider}:${row.model}`, { id: `${row.provider}:${row.model}`, provider: row.provider, model: row.model, source: "configured native profile" }]));
+    return { schemaVersion: 1, source: this.source, projects: this.projectList(), models: [...modelMap.values()], providers: [...new Set([...providerOptions.map(row => row.id), ...pairs.map(row => row.provider)])], providerOptions, toolsets,
+      runModes: [{ id: "on_demand", name: "On demand", available: true }, { id: "always_on", name: "Always on", available: this.persistent, reason: this.persistent ? null : "Connect a persistent worker host" }],
+      capabilities: this.capabilities(), sources, manualModelEntry: true };
+  }
+  capabilities() { return { configuration: true, projectRegistration: true, jobControl: true, scheduleExecution: false, teamChannel: true, teamExecution: true, autonomy: true, alwaysOn: this.persistent, persistenceConfigured: this.persistent, reasons: { alwaysOn: this.persistent ? "Persistence must be verified by this host's service health" : "Local workers stop when this backend stops", scheduleExecution: "This team service does not run the native cron scheduler. Job controls change schedule configuration only." } }; }
+  projectList() { const rows = [...this.projects(), ...this.manifest.projects]; return [...new Map(rows.map(row => { const path = typeof row === "string" ? row : row.path; return [path, { id: path, path, name: typeof row === "string" ? path.split(sep).pop() : row.name || path.split(sep).pop() }]; })).values()]; }
+  registerProject(input) {
+    this.assertSource(input); const path = text(input.path, 4096, "Project path"); if (!isAbsolute(path)) throw fail("Project path must be absolute on the selected host");
+    let ancestor = resolve(path); while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+    const realAncestor = realpathSync(ancestor);
+    if (!this.projectRoots.some(root => inside(realAncestor, existsSync(root) ? realpathSync(root) : root))) throw fail("Project must be under this host user's home or configured projects root", 403);
+    if (!existsSync(path)) { if (input.create !== true) throw fail("Project folder does not exist. Choose Create folder explicitly", 404); mkdirSync(path, { recursive: true, mode: 0o700 }); }
+    const actual = realpathSync(path), stat = statSync(actual);
+    if (!stat.isDirectory() || !this.projectRoots.some(root => inside(actual, existsSync(root) ? realpathSync(root) : root)) || (this.uid != null && stat.uid !== this.uid)) throw fail("Project must be a folder owned by this worker-host user", 403);
+    const project = { id: actual, path: actual, name: agentsText(input.name || actual.split(sep).pop(), 160) };
+    this.manifest.projects = [...this.manifest.projects.filter(row => row.path !== actual), project]; this.save(); return { source: this.source, project };
+  }
+  validateWorker(input, index) {
+    const name = text(input.name, 120, "Worker name"), instructions = text(input.instructions, 16000, "Worker instructions");
+    if (!["coordinator", "worker"].includes(input.role)) throw fail("Worker role must be coordinator or worker");
+    const provider = input.provider ? text(input.provider, 120, "Provider") : null, model = input.model ? text(input.model, 240, "Model") : null;
+    if (Boolean(provider) !== Boolean(model)) throw fail("Choose both provider and model, or leave both unset");
+    if (model && /\s/.test(model)) throw fail("Native model names cannot contain spaces");
+    const toolsets = input.toolsets == null ? null : input.toolsets;
+    if (toolsets && (!Array.isArray(toolsets) || toolsets.length > 50 || toolsets.some(name => typeof name !== "string" || !/^[a-z0-9_-]+$/.test(name)))) throw fail("Toolsets must be native toolset names");
+    const approvalPolicy = input.approvalPolicy || "normal";
+    if (!["normal", "autonomous"].includes(approvalPolicy)) throw fail("Worker approval policy must be normal or autonomous");
+    if (approvalPolicy === "autonomous" && input.confirmAutonomy !== true) throw fail("Review autonomous tool execution before enabling it", 409);
+    return { id: randomUUID(), profile: input.role === "coordinator" ? "coordinator" : `worker-${index + 1}`, name, role: input.role, instructions, provider, model, toolsets, approvalPolicy };
+  }
+  async createTeam(input) {
+    this.assertSource(input); const name = text(input.name, 160, "Team name"), projectPath = typeof input.project === "string" ? input.project : input.project?.path;
+    const project = this.projectList().find(row => row.path === projectPath); if (!project) throw fail("Register a project on this host before creating a team");
+    if (!Array.isArray(input.workers) || input.workers.length < 1 || input.workers.length > 6) throw fail("Configure one individual worker or a native team of two to six workers");
+    const workers = input.workers.map((row, index) => this.validateWorker(row, index)); if (workers.filter(worker => worker.role === "coordinator").length > 1) throw fail("A team can have one coordinator");
+    if (input.runMode && !["on_demand", "always_on"].includes(input.runMode)) throw fail("Unsupported worker run mode");
+    if (input.runMode === "always_on" && !this.persistent) throw fail("Always-on teams require a persistent worker host", 409);
+    const team = { id: randomUUID(), name, project, workers, boardId: "project-work", roomId: workers.length > 1 ? "team-channel" : null, runMode: input.runMode || "on_demand", desiredState: "paused", setupStatus: "configuring", createdAt: new Date().toISOString() };
+    this.manifest.teams.push(team); this.save(); const home = this.home(team); mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, "user-home"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, "config.yaml"), JSON.stringify({ model: { provider: "custom", default: "unconfigured-worker", base_url: "http://127.0.0.1:9/v1" }, auth: { adopt_external_logins: false }, security: { allow_lazy_installs: false }, updates: { check: false }, agent: { max_turns: 24 }, kanban: { dispatch_in_gateway: false } }), { mode: 0o600 });
+    const context = this.context(team, "config");
+    try {
+      for (const worker of workers) {
+        const created = await context.gateway.rpc("profiles.create", { name: worker.profile, description: `${worker.role}: ${worker.name}`, soul: this.soul(team, worker), ...(worker.model ? { model: worker.model, provider: worker.provider } : {}), mirror_credentials: false, share_auth: false, clone_channels: false, no_alias: true }, 60000);
+        if (!created.ok) throw fail("Native worker profile creation was not accepted", 502);
+        const configured = await context.gateway.rpc("profiles.configure", { name: worker.profile, ui_meta: { "hermes-bots": { title: worker.name, groups: [team.name] } }, ...(worker.toolsets ? { enabled_toolsets: worker.toolsets } : {}) }, 30000);
+        if (configured.ok !== true) throw fail("Native worker profile configuration was not fully accepted", 502);
+        await this.configurePolicy(team, worker, context);
+        worker.configured = true;
+      }
+      await context.gateway.rpc("orbit.workers.initialize", { board: team.boardId, room_id: team.roomId, name: team.name, project: team.project.path, profiles: workers.map(worker => worker.profile), members: workers.map(worker => ({ member_id: worker.profile, profile: worker.profile, handle: worker.profile, display_name: worker.name, target: { kind: "local", profile: worker.profile } })) }, 30000);
+      for (const worker of workers) await this.checkAuth(team, worker, context);
+      team.setupStatus = "ready"; this.save(); return { source: this.source, configurationOnly: true, team: this.publicTeam(team), workers: workers.map(worker => this.publicWorker(team, worker)) };
+    } catch { team.setupStatus = "error"; this.save(); throw fail("Team setup did not complete. Existing profiles remain in its private home for review; no work was started", 502, { teamId: team.id, configuredWorkerIds: workers.filter(worker => worker.configured).map(worker => worker.id), recovery: "Review the partial team before retrying" }); }
+    finally { context.gateway.close(); context.host.close(); this.contexts.delete(team.id); }
+  }
+  soul(team, worker) { return `${worker.instructions}\n\nProject: ${team.project.path}\nRole: ${worker.role}. Work only in this project unless the user explicitly directs otherwise.\nCoordinate through this team's native shared Discussion channel; address teammates by their native handles. Track delegated work on the native ${team.boardId} Kanban board.\n`; }
+  configurePolicy(team, worker, context) { return context.gateway.rpc("orbit.workers.configure", { profile: worker.profile, project: team.project.path, toolsets: worker.toolsets, approval_mode: worker.approvalPolicy === "autonomous" ? "off" : "manual" }, 30000); }
+  async checkAuth(_team, worker, context) {
+    const result = worker.provider && worker.model ? await context.gateway.rpc("setup.runtime_check", { profile: worker.profile, provider: worker.provider }, 10000) : { ok: false };
+    const info = await context.gateway.rpc("orbit.workers.auth_info", { provider: worker.provider, model: worker.model, profile: worker.profile, runtime_provider: result.provider, runtime_model: result.model }, 10000);
+    worker.configuredProvider = info.provider || null; worker.configuredModel = info.model || null;
+    worker.modelConfigured = Boolean(worker.provider && worker.model && info.selection_matches === true);
+    worker.authReady = result.ok === true && worker.modelConfigured && info.runtime_matches === true;
+    worker.authType = info.auth_type; worker.apiKeySetup = info.api_key_setup === true; worker.authCheckedAt = new Date().toISOString();
+    return { ready: worker.authReady, providerDeclared: info.provider_declared === true, providerReady: result.ok === true };
+  }
+  teamReadinessReason(team) {
+    const missing = team.workers.filter(worker => !worker.configured || !worker.provider || !worker.model || !worker.modelConfigured || !worker.authReady);
+    return missing.length ? `Connect the selected provider and model for ${missing.map(worker => agentsText(worker.name, 120)).join(", ")} first. Every team member must be ready before shared work can run.` : null;
+  }
+  setupCommand(team, worker) { const base = this.base(), home = this.home(team), privateHome = join(home, "user-home"); const env = { PATH: `${dirname(base.command)}:/usr/bin:/bin:/usr/sbin:/sbin`, HERMES_HOME: join(home, "profiles", worker.profile), HOME: privateHome, CODEX_HOME: join(home, "external-auth", "codex"), CLAUDE_CONFIG_DIR: join(home, "external-auth", "claude"), XDG_CONFIG_HOME: join(privateHome, ".config"), PYTHONDONTWRITEBYTECODE: "1" }; return `env -i ${Object.entries(env).map(([key, value]) => `${key}=${shellQuote(value)}`).join(" ")} ${shellQuote(base.command)} -I -m hermes_cli.main model`; }
+  publicWorker(team, worker, native = {}, context = this.contexts.get(team.id)) {
+    const rows = (native.sessions ?? []).filter(row => row.profile === worker.profile), live = [...(context?.sessions.values() ?? [])].filter(row => row.profile_name === worker.profile);
+    const current = live.find(row => active.has(row.status)), events = (context?.events ?? []).filter(event => context.sessions.get(event.session_id)?.profile_name === worker.profile);
+    const tools = events.filter(event => event.type === "tool.start" || event.type === "tool.complete").slice(-30).map(event => ({ name: agentsText(event.payload?.name, 100), at: at(event.at), status: event.type === "tool.start" ? "started" : "completed" }));
+    const running = Boolean(context?.gateway.child && context.status === "running");
+    return { id: worker.id, teamId: team.id, profile: worker.profile, name: agentsText(worker.name, 120), role: worker.role, instructions: agentsText(worker.instructions, 16000), model: worker.model, provider: worker.provider, configuredProvider: worker.configuredProvider || null, configuredModel: worker.configuredModel || null, modelConfigured: worker.modelConfigured === true, modelSelectionStatus: !worker.model ? "unset" : worker.modelConfigured === true ? "configured" : "pending_provider_setup", toolsets: worker.toolsets, approvalPolicy: worker.approvalPolicy || "normal", nativeApprovalMode: worker.approvalPolicy === "autonomous" ? "off" : "manual",
+      status: team.setupStatus !== "ready" ? "setup_needed" : current ? current.status : running ? "idle" : "configured", currentWork: current ? { title: agentsText(current.title || "Native shared-channel turn", 200), status: current.status, runId: current.stored_session_id ?? null } : null,
+      currentTools: current ? tools.filter(tool => tool.status === "started" && !tools.some(other => other.name === tool.name && other.status === "completed" && other.at >= tool.at)).slice(-5) : [],
+      computer: { status: tools.some(tool => computerTool(tool.name)) ? "observed" : "no_activity", available: false, activity: tools.filter(tool => computerTool(tool.name)), reason: "Computer activity appears only after an actual native computer/browser tool call; desktop availability depends on this host" },
+      runs: rows.map(row => ({ id: row.id, nativeId: row.id, parentNativeId: row.parent_session_id ?? null, title: agentsText(row.title || "Native worker run", 200), status: row.ended_at ? "ended" : "saved", startedAt: at(row.started_at), updatedAt: at(row.last_activity_at), messageCount: row.message_count, toolCount: row.tool_call_count, provenance: { kind: "native-worker-session", method: "private profile state.db" } })),
+      auth: { status: worker.authReady === true ? "configured" : "setup_needed", ready: worker.authReady === true, scope: "this worker's private profile", inferenceVerified: false,
+        checkedAt: worker.authCheckedAt ?? null, setupCommand: this.setupCommand(team, worker),
+        apiKeySetup: worker.apiKeySetup === true, deviceLogin: false, authType: worker.authType || "unconfigured", reason: "Readiness checks local provider configuration; it does not verify model access. Native CLI handles provider-specific device login or custom endpoints." },
+      actions: [action("start", "Start work", Boolean(worker.model && worker.provider && worker.configured && worker.authReady && (!team.roomId || !this.teamReadinessReason(team))), !worker.authReady ? "Connect this worker's own provider first" : team.roomId ? this.teamReadinessReason(team) : null, "Run this worker's instructions with its configured model and tools. Model usage may incur cost."), action("pause", "Pause team", running, running ? null : "Team service is stopped", "Stop all active and queued work in this worker's team.")],
+      provenance: { kind: "native-profile", profile: worker.profile, homeScope: "private team" } };
+  }
+  async overview() {
+    const teams = [], workers = [], jobs = [], sources = [];
+    for (const team of this.manifest.teams) {
+      teams.push(this.publicTeam(team)); let native = {};
+      try { native = await this.nativeReader(this.scoped(team, "config"), { profiles: team.workers.filter(worker => worker.configured).map(worker => ({ name: worker.profile, path: join(this.home(team), "profiles", worker.profile) })), limit: 50, includeHidden: true }); sources.push(...(native.sources ?? []).map(row => ({ ...row, id: `${team.id}:${row.id}` }))); }
+      catch { sources.push({ id: `team:${team.id}`, status: "error", message: "Native worker records could not be read" }); }
+      workers.push(...team.workers.map(worker => this.publicWorker(team, worker, native)));
+      jobs.push(...(native.jobs ?? []).map(job => ({ id: `${team.id}:${job.profile}:${job.job_id || job.id}`, nativeId: job.job_id || job.id, teamId: team.id, workerId: team.workers.find(worker => worker.profile === job.profile)?.id ?? null, profile: job.profile, name: agentsText(job.name, 200), status: job.state || (job.enabled === false ? "paused" : "configured"), enabled: job.enabled, running: false, executionAvailable: false, executionReason: this.capabilities().reasons.scheduleExecution, actions: [action("pause", "Disable schedule", job.enabled !== false), action("resume", "Enable schedule", job.enabled === false, "A separate native scheduler is required to execute this job", "Enable this native schedule. It runs only if a native scheduler is separately configured for this private profile.")] })));
+    }
+    return { schemaVersion: 1, source: this.source, generatedAt: new Date().toISOString(), teams, workers, jobs, runs: workers.flatMap(worker => worker.runs.map(run => ({ ...run, workerId: worker.id, teamId: worker.teamId }))), sources, capabilities: this.capabilities(), limits: { sessionsPerWorker: 50, channelEvents: 100 } };
+  }
+  async editWorker(input) {
+    this.assertSource(input); const { team, worker } = this.worker(input.workerId);
+    return this.serial(team.id, async () => { if (this.contexts.get(team.id)?.gateway.child) throw fail("Pause this team before changing worker configuration", 409);
+      const unchangedAutonomy = worker.approvalPolicy === "autonomous" && (input.approvalPolicy == null || input.approvalPolicy === "autonomous") && (input.toolsets === undefined || JSON.stringify(input.toolsets) === JSON.stringify(worker.toolsets));
+      const updated = this.validateWorker({ ...worker, ...input, role: worker.role, confirmAutonomy: input.confirmAutonomy === true || unchangedAutonomy }, team.workers.indexOf(worker)); updated.id = worker.id; updated.profile = worker.profile;
+      const modelChanged = updated.model !== worker.model || updated.provider !== worker.provider;
+      if (modelChanged && !updated.model) throw fail("Use the private native setup command to clear a model selection", 409);
+      const context = this.context(team, "config");
+      try {
+        const readiness = modelChanged ? await this.checkAuth(team, updated, context) : null;
+        // A declared provider with no private credentials cannot be pinned by the
+        // native model selector yet. Store the explicit desired pair separately;
+        // setupAuth owns the eventual native pin. Never turn a native rejection
+        // from a connected/unknown provider into a successful model change.
+        const pending = modelChanged && readiness.providerDeclared && !readiness.providerReady;
+        const result = await context.gateway.rpc("profiles.configure", { name: worker.profile, soul: this.soul(team, updated), ...(modelChanged && !pending ? { model: updated.model, provider: updated.provider, ...(input.confirmExpensiveModel === true ? { confirm_expensive_model: true } : {}) } : {}), ui_meta: { "hermes-bots": { title: updated.name, groups: [team.name] } }, ...(updated.toolsets ? { enabled_toolsets: updated.toolsets } : {}) }, 30000);
+        if (result.confirm_required) throw fail("Native model selection requires review before it can be saved", 409);
+        if (result.ok !== true || modelChanged && !pending && result.applied?.model !== true) throw fail("Native worker configuration was only partly applied. The model choice was not saved; review the private profile before retrying", 409);
+        await this.configurePolicy(team, updated, context); await this.checkAuth(team, updated, context);
+        if (modelChanged && !pending && !updated.modelConfigured) throw fail("Native provider or model differs from this requested selection", 409);
+        Object.assign(worker, updated); worker.configured = true; this.save(); return { source: this.source, worker: this.publicWorker(team, worker) };
+      }
+      finally { context.gateway.close(); context.host.close(); this.contexts.delete(team.id); }
+    });
+  }
+  async setupAuth(input) {
+    this.assertSource(input); const { team, worker } = this.worker(input.workerId);
+    return this.serial(team.id, async () => {
+      if (this.contexts.get(team.id)?.gateway.child) throw fail("Pause this team before changing its private provider setup", 409);
+      if (!worker.provider || !worker.model) throw fail("Choose this worker's provider and model first", 409);
+      if (input.provider && input.provider !== worker.provider) throw fail("Provider setup must match this worker's selected provider", 409);
+      if (input.apiKey == null && input.refresh !== true) throw fail("An API key or an explicit readiness refresh is required");
+      const apiKey = input.apiKey == null ? null : text(input.apiKey, 8192, "API key"), context = this.context(team, "config"); let sessionId;
+      try {
+        const info = await context.gateway.rpc("orbit.workers.auth_info", { provider: worker.provider }, 10000);
+        if (apiKey && info.api_key_setup !== true) throw fail("This provider needs the private profile's native setup command", 409);
+        if (apiKey) {
+          const session = await context.gateway.rpc("session.create", { profile: worker.profile, title: "Private provider setup", source: "orbit-provider-setup", cwd: team.project.path, hidden: true, close_on_disconnect: true }, 30000); sessionId = session.session_id;
+          await context.gateway.rpc("model.save_key", { slug: worker.provider, api_key: apiKey, session_id: sessionId }, 30000);
+        }
+        const readiness = await this.checkAuth(team, worker, context);
+        if (apiKey || !worker.modelConfigured && readiness.providerReady) {
+          const selected = await context.gateway.rpc("profiles.configure", { name: worker.profile, model: worker.model, provider: worker.provider, ...(input.confirmExpensiveModel === true ? { confirm_expensive_model: true } : {}) }, 30000);
+          if (selected.confirm_required || selected.ok !== true || selected.applied?.model !== true) throw fail("Provider credential saved, but the native model choice needs review", 409);
+        }
+        await this.checkAuth(team, worker, context); this.save(); return { source: this.source, saved: Boolean(apiKey), inferenceVerified: false, worker: this.publicWorker(team, worker) };
+      } catch { throw fail("Native provider setup could not complete. Use this private profile's setup command for providers requiring device login; no work was started", 502); }
+      finally { if (sessionId) await context.gateway.rpc("session.close", { session_id: sessionId }, 10000).catch(() => {}); context.gateway.close(); context.host.close(); this.contexts.delete(team.id); }
+    });
+  }
+  async startTeam(team) {
+    if (team.setupStatus !== "ready") throw fail("Finish this team's configuration first", 409);
+    try {
+      const recordedReason = this.teamReadinessReason(team); if (recordedReason) throw fail(recordedReason, 409);
+      // Validate every selected pin before a hosted process can recover queued
+      // room work. A config process cannot execute inference or start a service.
+      const check = this.context(team, this.contexts.get(team.id)?.gateway.child ? "hosted" : "config");
+      try { for (const worker of team.workers) await this.checkAuth(team, worker, check); this.save(); const reason = this.teamReadinessReason(team); if (reason) throw fail(reason, 409); }
+      finally { if (check.mode === "config") { check.gateway.close(); check.host.close(); this.contexts.delete(team.id); } }
+      const context = this.context(team, "hosted");
+      await context.gateway.start(); if (team.roomId) { const native = await context.gateway.rpc("groups.state", { room_id: team.roomId }, 30000); if (!native.driver_status?.running) throw fail("The native worker service did not report running", 502); } context.status = "running"; team.desiredState = "running"; delete team.runtimeError; this.save(); return context;
+    } catch (error) {
+      const context = this.contexts.get(team.id); context?.gateway.close(); context?.host.close(); this.contexts.delete(team.id);
+      const message = error.status === 409 ? error.message : "The native worker service could not start or restore. Review this host before retrying.";
+      if (team.desiredState === "running" || error.status !== 409) { team.runtimeError = { message, at: new Date().toISOString() }; this.save(); }
+      throw fail(message, error.status === 409 ? 409 : 502);
+    }
+  }
+  async control(input) {
+    this.assertSource(input); const target = input.workerId ? this.worker(input.workerId) : { team: this.team(input.teamId), worker: null }, { team, worker } = target;
+    return this.serial(team.id, async () => {
+      if (input.jobId) {
+        if (!["pause", "resume", "start"].includes(input.action)) throw fail("Unsupported scheduled job control");
+        if (input.action !== "pause" && input.confirmExecution !== true) throw fail("Confirm that this job may execute before resuming it", 409);
+        const overview = await this.overview(), job = overview.jobs.find(row => row.id === input.jobId && row.teamId === team.id && (!worker || row.workerId === worker.id)); if (!job) throw fail("Scheduled job not found in this team", 404);
+        const context = this.context(team, this.contexts.get(team.id)?.status === "running" ? "hosted" : "config");
+        try { const result = await context.gateway.rpc("cron.manage", { action: input.action === "pause" ? "pause" : "resume", name: job.nativeId, profile: job.profile }, 30000); if (result.success === false) throw fail("Native scheduled-job control was not accepted", 409); return { source: this.source, result: redactSecrets(result), scheduledOnly: true }; }
+        finally { if (context.mode === "config") { context.gateway.close(); context.host.close(); this.contexts.delete(team.id); } }
+      }
+      if (input.action === "pause") { const context = this.contexts.get(team.id); if (context?.gateway.child && team.roomId) await context.gateway.rpc("groups.stop", { room_id: team.roomId, cancel_id: `orbit-pause-${randomUUID()}` }, 30000); else if (context?.soloSessionId) await context.gateway.rpc("session.interrupt", { session_id: context.soloSessionId }, 30000); context?.gateway.close(); context?.host.close(); this.contexts.delete(team.id); team.desiredState = "paused"; delete team.runtimeError; this.save(); return { source: this.source, team: this.publicTeam(team) }; }
+      if (!["start", "resume"].includes(input.action)) throw fail("Unsupported worker control");
+      if (input.confirmExecution !== true) throw fail("Confirm native worker execution before starting this team", 409);
+      if (worker && (!worker.provider || !worker.model || !worker.authReady)) throw fail("Connect this worker's provider and choose its model before starting work", 409);
+      const context = await this.startTeam(team);
+      if (worker && team.roomId) { await context.gateway.rpc("groups.send", { room_id: team.roomId, event_id: `orbit-${randomUUID()}`, payload: { thread_id: `orbit-work-${randomUUID()}`, text: `@${worker.profile} ${input.message || worker.instructions}` } }, 30000); }
+      else if (worker) {
+        if (!context.soloSessionId) {
+          let session;
+          if (team.soloStoredSessionId) try { session = await context.gateway.rpc("session.resume", { session_id: team.soloStoredSessionId, profile: worker.profile, source: "orbit-worker", lazy: true }, 30000); } catch (error) { if (![4008, 404, 4040].includes(error.code)) throw error; }
+          session ??= await context.gateway.rpc("session.create", { profile: worker.profile, source: "orbit-worker", cwd: team.project.path, title: worker.name, close_on_disconnect: false }, 30000);
+          context.soloSessionId = session.session_id; team.soloStoredSessionId = session.stored_session_id || team.soloStoredSessionId;
+          context.sessions.set(session.session_id, { ...(session.info ?? {}), profile_name: worker.profile, stored_session_id: team.soloStoredSessionId }); this.save();
+        }
+        await context.gateway.rpc("prompt.submit", { session_id: context.soloSessionId, text: text(input.message || worker.instructions, 16000, "Worker mission"), queued: true }, 30000);
+      }
+      return { source: this.source, team: this.publicTeam(team), serviceStarted: true, workSubmitted: Boolean(worker) };
+    });
+  }
+  async channel(teamId, since = 0) {
+    const team = this.team(teamId);
+    if (!team.roomId) return { schemaVersion: 1, source: this.source, teamId, available: false, reason: this.publicTeam(team).channel.reason, events: [], capabilities: { send: false }, sources: [], truncated: false };
+    try { const native = await this.channelReader(this.scoped(team, "config"), team.roomId, since); return { schemaVersion: 1, source: this.source, teamId, available: native.available, reason: native.available ? null : "Native channel has not been configured", events: native.events.map(event => ({ id: event.id, seq: event.seq, at: at(event.at), kind: event.kind, sender: { id: event.sender.id, name: agentsText(event.sender.display_name || event.sender.profile || event.sender.id, 120), role: event.sender.kind }, text: agentsText(event.text, 4000), status: event.status })), truncated: native.truncated, capabilities: { send: this.publicTeam(team).status === "running" && !this.teamReadinessReason(team), sendReason: this.teamReadinessReason(team) }, sources: [] }; }
+    catch { return { source: this.source, teamId, available: false, reason: "Native channel could not be read", events: [], sources: [{ id: "channel", status: "error" }] }; }
+  }
+  async send(input) { this.assertSource(input); const team = this.team(input.teamId); if (!team.roomId) throw fail(this.publicTeam(team).channel.reason, 409); const message = text(input.message, 16000, "Channel message"); if (input.confirmExecution !== true) throw fail("Confirm that this message may run native workers", 409); return this.serial(team.id, async () => { const context = await this.startTeam(team); const result = await context.gateway.rpc("groups.send", { room_id: team.roomId, event_id: `orbit-${randomUUID()}`, payload: { text: message, thread_id: input.threadId || `orbit-thread-${randomUUID()}` } }, 30000); return { source: this.source, accepted: true, nativeEventId: result.event?.event_id ?? null }; }); }
+  async detail(workerId) {
+    const { team, worker } = this.worker(workerId), overview = await this.overview(), publicWorker = overview.workers.find(row => row.id === worker.id), activity = [];
+    const context = this.contexts.get(team.id);
+    for (const event of (context?.events ?? []).filter(event => context.sessions.get(event.session_id)?.profile_name === worker.profile).slice(-200)) if (["tool.start", "tool.complete", "message.complete", "error"].includes(event.type)) activity.push({ id: `native-event:${event.seq ?? activity.length}`, at: at(event.at), kind: event.type.startsWith("tool") ? "tool" : "message", name: agentsText(event.payload?.name, 100), text: agentsText(event.payload?.text ?? event.payload?.summary ?? event.payload?.result_text, 2000), status: event.payload?.status ?? null, computer: computerTool(event.payload?.name) });
+    if (!activity.length && publicWorker.runs.length) { const saved = await this.nativeReader(this.scoped(team, "config"), { profiles: [{ name: worker.profile, path: join(this.home(team), "profiles", worker.profile) }], action: "session", nativeId: publicWorker.runs[0].nativeId, limit: 100 }); for (const message of saved.messages ?? []) { if (!["user", "assistant", "tool"].includes(message.role)) continue; activity.push({ id: `row:${message.id}`, at: at(message.timestamp), kind: message.role === "tool" ? "tool" : "message", name: agentsText(message.tool_name || message.role, 100), text: agentsText(message.content, 2000), computer: computerTool(message.tool_name) }); } }
+    const recordedComputer = activity.filter(row => row.computer); if (recordedComputer.length) publicWorker.computer = { ...publicWorker.computer, status: "observed", activity: recordedComputer };
+    return { schemaVersion: 1, source: this.source, worker: publicWorker, team: this.publicTeam(team), runs: publicWorker.runs, activity, nodes: [], edges: [], sources: overview.sources.filter(row => row.id.startsWith(team.id)) };
+  }
+  async restore() { if (!this.persistent) return; for (const team of this.manifest.teams.filter(team => team.desiredState === "running" && team.runMode === "always_on" && team.setupStatus === "ready")) try { await this.startTeam(team); } catch { this.contexts.get(team.id)?.gateway.close(); } }
+  requests(teamId) { const teams = teamId ? [this.team(teamId)] : this.manifest.teams; return { source: this.source, requests: teams.flatMap(team => { const context = this.contexts.get(team.id); return context ? [...(context.gateway.requests?.values() ?? []), ...context.host.snapshot()].map(request => ({ ...request, teamId: team.id, workerId: team.workers.find(worker => worker.profile === context.sessions.get(request.params?.session_id)?.profile_name)?.id ?? null })) : []; }) }; }
+  respond(input) { this.assertSource(input); const team = this.team(input.teamId), context = this.contexts.get(team.id); if (!context) throw fail("Worker service is stopped", 409); return context.host.pending.has(input.requestId) ? context.host.answer(input.requestId, input.answer ?? {}) : context.gateway.answer(input.requestId, input.answer ?? {}); }
+  claim(input) { this.assertSource(input); const context = this.contexts.get(this.team(input.teamId).id); if (!context) throw fail("Worker service is stopped", 409); return context.host.claim(input.requestId, input.clientId); }
+  close() { for (const context of this.contexts.values()) { context.gateway.close(); context.host.close(); } this.contexts.clear(); }
+}

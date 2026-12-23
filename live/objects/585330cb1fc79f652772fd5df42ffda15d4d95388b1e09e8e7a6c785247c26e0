@@ -1,0 +1,156 @@
+// The window's part of team telemetry (telemetry.mjs), for Tester, Developer and Internal accounts and admins only:
+// which screens are used and for how long, what is clicked, clicks that do nothing, slow moments and load times. The
+// server says whether it is on; until then, and for everyone else, nothing is kept.
+//
+// Never any words: parts of the page are named by their ids and classes, keys only as shortcuts with a modifier, and
+// drafts and pastes only as lengths. server-trace.mjs drops anything else.
+import { $, api, toast } from "./util.js";
+import { modal } from "./overlays.js";
+import { S } from "./state.js";
+import { describe, onDeadClick } from "./watchdog.js";
+
+const SEND_MS = 10_000, CHECK_MS = 5 * 60_000, KEEP = 400;
+let on = false, level = null, checked = false, queue = [], loadMs = null, view = null, draft = null, lastClick = null;
+
+const place = () => { const r = S.route ?? {}; return [r.name ?? "start", /^[a-z]{2,20}$/.test(r.tab ?? "") ? r.tab : null].filter(Boolean).join("/"); };
+const thread = () => { const id = S.route?.name === "thread" ? S.thread?.liveId : null; return typeof id === "string" ? id.replace(/^local:/, "") : null; };
+function note(kind, { name = null, ms = null, data = {} } = {}) {
+  if (checked && !on) return; // before the first answer events wait: the server drops them when it is off
+  if (queue.length >= KEEP) queue.shift();
+  queue.push({ kind, name, ms, at: Date.now(), thread: thread(), data: { screen: place(), ...data } });
+}
+function send({ leaving = false } = {}) {
+  if (!on || !queue.length) return;
+  const events = queue; queue = [];
+  fetch("/api/telemetry/ui", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ events: leaving ? events.slice(-150) : events }), keepalive: leaving }).catch(() => {});
+}
+
+// ---------- telling the person ----------
+const WORDS = {
+  text: ["Your account is part of the Orbit team, so Orbit now sends the team everything it does here, to find out where it goes wrong: your chats, answers, code and commands in full, plus timings, costs, clicks and errors.", "Passwords and keys it recognizes are removed first, and chats that have read Google data are sent without their words."],
+  events: ["You help test Orbit, so Orbit now sends the team detailed data on how it works for you, to find out where it goes wrong: timings, models, costs, tools, clicks, errors and the answers you mark good or bad.", "Never your messages, answers, code or files."],
+};
+let telling = null;
+// Nothing is recorded until this has been closed: only then does the server hear that the person knows.
+function tell(level) {
+  if (telling || document.hidden || !WORDS[level] || document.querySelector(".overlay, .ob-overlay, #ag-ok")) return; // not now: asked again shortly
+  const told = async () => { telling = null; try { await api("/api/telemetry/told", { level }); } catch { return; } check(); };
+  telling = modal({ title: "This Orbit sends data to the team", onClose: told,
+    body: `${WORDS[level].map((p) => `<p>${p}</p>`).join("")}<p class="muted">It goes only to Orbit’s own server and is kept 180 days. You can turn it off, or see what was sent, in Settings, under Privacy and data.</p>
+      <div class="modal-f" style="padding:14px 0 0"><button class="btn" data-see>Open Settings</button><button class="btn primary" data-fine>OK</button></div>` });
+  $("[data-fine]", telling.el).onclick = telling.close;
+  const close = telling.close;
+  $("[data-see]", telling.el).onclick = () => { close(); location.hash = "#/settings/privacy"; };
+}
+let again = null;
+async function check() {
+  clearTimeout(again);
+  try {
+    const st = await api("/api/telemetry/settings");
+    if (st.tell) { tell(st.level); again = setTimeout(check, 5000); }
+    level = st.recording ?? null; on = Boolean(level); checked = true;
+    if (!on) queue = [];
+    else if (loadMs != null) { note("ui.load", { ms: loadMs, data: { page: Math.round(performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd ?? 0) } }); loadMs = null; }
+  } catch { /* the server is away: asked again later */ }
+}
+
+// ---------- screens ----------
+function left() { if (view && !document.hidden) view.ms += performance.now() - view.from; if (view) note("ui.view", { name: view.name, ms: view.ms }); view = null; }
+function seen() { const name = place(); if (view?.name === name) return; left(); view = { name, ms: 0, from: performance.now() }; }
+
+function startTelemetry() {
+  // A start that waited for the person (signing in, the first screens) says nothing about speed.
+  if (!performance.eventCounts?.get("click") && !performance.eventCounts?.get("keydown")) loadMs = Math.round(performance.now());
+  check(); setInterval(check, CHECK_MS); setInterval(() => { seen(); send(); }, SEND_MS);
+  seen();
+  addEventListener("hashchange", () => setTimeout(seen, 0)); // after the router
+  document.addEventListener("visibilitychange", () => {
+    if (view) { if (document.hidden) view.ms += performance.now() - view.from; else view.from = performance.now(); }
+    note("ui.window", { name: document.hidden ? "hidden" : "shown", data: { width: innerWidth, height: innerHeight } });
+    if (!document.hidden && !on) check();
+  });
+  addEventListener("pagehide", () => { left(); send({ leaving: true }); });
+
+  // ---------- clicks ----------
+  document.addEventListener("click", (ev) => {
+    const el = ev.target?.closest?.("button, [role=button], a[href], [role=tab], [role=menuitem], summary, input, select, label") ?? ev.target;
+    if (!el || el.nodeType !== 1) return;
+    const name = describe(el), now = performance.now();
+    note("ui.click", { name, data: { keyboard: ev.detail === 0 } });
+    lastClick = lastClick?.name === name && now - lastClick.at < 1000 ? { name, at: now, n: lastClick.n + 1 } : { name, at: now, n: 1 };
+    if (lastClick.n === 4) note("ui.rage", { name });
+  }, true);
+  onDeadClick((name) => note("ui.dead", { name }));
+
+  // ---------- typing: shortcuts and lengths only ----------
+  document.addEventListener("keydown", (ev) => {
+    if (ev.repeat || !(ev.metaKey || ev.ctrlKey) && ev.key !== "Escape") return;
+    if (/^(Meta|Control|Shift|Alt)$/.test(ev.key) || !/^[\w.,/+-]{1,12}$/.test(ev.key)) return;
+    note("ui.key", { name: [ev.metaKey && "Cmd", ev.ctrlKey && "Ctrl", ev.altKey && "Alt", ev.shiftKey && "Shift", ev.key].filter(Boolean).join("+") });
+  }, true);
+  document.addEventListener("input", (ev) => {
+    if (ev.target?.tagName !== "TEXTAREA") return;
+    const chars = ev.target.value.length, now = Date.now();
+    if (!draft || draft.el !== ev.target) draft = { el: ev.target, from: now, most: 0 };
+    draft.most = Math.max(draft.most, chars); draft.last = now;
+  }, true);
+  // A message box that is empty again: sent, or written and thrown away.
+  setInterval(() => {
+    if (!draft) return;
+    const gone = !draft.el.isConnected;
+    if (!gone && draft.el.value) return;
+    if (draft.most > 2) note("ui.draft", { name: gone ? "left" : "cleared", ms: draft.last - draft.from, data: { chars: draft.most } });
+    draft = null;
+  }, 1000);
+  document.addEventListener("paste", (ev) => note("ui.paste", { name: ev.clipboardData?.files?.length ? "files" : "text", data: { chars: ev.clipboardData?.getData("text").length ?? 0, files: ev.clipboardData?.files?.length ?? 0 } }), true);
+  document.addEventListener("copy", (ev) => note("ui.copy", { name: ev.target?.nodeType === 1 ? describe(ev.target) : null, data: { chars: String(getSelection() ?? "").length } }), true);
+
+  // ---------- slow moments ----------
+  const watch = (type, options, fn) => { try { new PerformanceObserver((list) => { for (const e of list.getEntries()) fn(e); }).observe({ type, buffered: true, ...options }); return true; } catch { return false; } };
+  const types = PerformanceObserver.supportedEntryTypes ?? [];
+  // Which script held the window up, where the browser can say (long animation frames), else only that it was held up.
+  if (types.includes("long-animation-frame")) watch("long-animation-frame", {}, (e) => {
+    if (e.duration < 200) return;
+    const s = [...(e.scripts ?? [])].sort((a, b) => b.duration - a.duration)[0];
+    const file = s?.sourceURL?.split(/[?#]/)[0].split("/").pop() ?? "";
+    note(e.duration >= 3000 ? "ui.freeze" : "ui.slow", { name: s ? `${file} ${s.sourceFunctionName || s.invokerType || ""}`.trim() : "drawing", ms: e.duration });
+  });
+  else if (types.includes("longtask")) watch("longtask", {}, (e) => { if (e.duration >= 200) note(e.duration >= 3000 ? "ui.freeze" : "ui.slow", { name: "script", ms: e.duration }); });
+  // How long the window took to answer a click or a key.
+  if (types.includes("event")) watch("event", { durationThreshold: 200 }, (e) => { if (["click", "keydown", "pointerup"].includes(e.name) && e.target) note("ui.slow", { name: `${e.name} on ${describe(e.target)}`.slice(0, 160), ms: e.duration }); });
+}
+
+// Settings > Privacy and data > Team telemetry, for the accounts it is on for.
+const telemetryCardHtml = '<div id="team-telemetry"></div>';
+async function paintTelemetry(root, card) {
+  const box = $("#team-telemetry", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/telemetry/settings"); } catch { return; }
+  if (!box.isConnected || !st.available) return;
+  const what = st.level === "text"
+    ? "Your account is part of the Orbit team, so Orbit sends the team everything it does here: your chats, code, commands and their results in full, with timings, models, costs, tools, clicks, errors and your computer’s type. Passwords and keys are removed first. Turns that touch Google data are sent without their words."
+    : "You help test Orbit, so Orbit sends the team detailed data on how it works for you: timings, models, costs, tools, clicks, errors and your computer’s type. Never your messages, answers, code or files.";
+  box.innerHTML = card("Team telemetry", "", `<div class="set-row"><div class="set-text"><b>Send detailed data to the Orbit team</b><span>${what} It goes only to Orbit’s own server, with your account, and is kept 180 days. Other accounts never send this.</span>${st.forcedOff ? '<span class="warn">Turned off by ORBIT_TELEMETRY=off.</span>' : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-telemetry" aria-label="Send detailed data to the Orbit team" ${st.enabled ? "checked" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>See what’s sent</b><span>The latest data this computer sent, exactly as sent.</span></div>
+    <div class="set-control"><button class="btn sm" id="telemetry-export">Download</button></div></div>`);
+  $("#set-telemetry", box).onchange = async (e) => {
+    try { await api("/api/telemetry/settings", { on: e.target.checked }); toast(e.target.checked ? "Team telemetry is on" : "Team telemetry is off. Anything not sent yet was deleted."); } catch (error) { toast(error.message, "error"); }
+    await check(); paintTelemetry(root, card);
+  };
+  $("#telemetry-export", box).onclick = async () => {
+    try {
+      const { batches } = await api("/api/telemetry/sent");
+      if (!batches.length) { toast("Nothing has been sent yet"); return; }
+      const url = URL.createObjectURL(new Blob([batches.map((b) => JSON.stringify(b)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-team-telemetry.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { toast(error.message, "error"); }
+  };
+}
+
+// What is being sent from here: "text", "events" or null.
+const recordingLevel = () => level;
+
+export { paintTelemetry, recordingLevel, startTelemetry, telemetryCardHtml };

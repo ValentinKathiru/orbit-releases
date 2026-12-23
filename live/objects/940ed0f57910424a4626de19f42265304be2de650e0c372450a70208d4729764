@@ -1,0 +1,144 @@
+// What the agent engine (Hermes) does, as team telemetry (telemetry.mjs, docs/telemetry.md): the same steps
+// turn-trace.mjs records for Orbit's own loops, plus what only this engine has: helpers it starts, its own start-up and
+// crashes, and requests that fail.
+//
+// watch() listens to one engine process (HermesGateway): the one behind agent chats (hermes-sessions.mjs), and one for
+// each team (orbit-workers.mjs). Nothing here answers the engine or changes what it does.
+//
+//   agent.engine   the engine started, ended or crashed, and how long starting took
+//   agent.helper   a helper started or finished: its model, depth, time, tokens and tools, never its task
+//   agent.events   how often each other kind of event came during a turn, by name
+//   agent.request  a request to the engine that failed or took longer than SLOW_MS
+import { failureKind } from "./turn-trace.mjs";
+
+const SLOW_MS = 5000;
+// Part of the turn itself, or far too many to note one by one.
+const TOLD = new Set(["message.start", "message.delta", "message.interim", "message.complete", "reasoning.delta", "thinking.delta", "tool.start", "tool.complete", "session.info", "session.usage", "session.title", "error"]);
+const HELPER_FACTS = ["model", "status", "depth", "task_index", "task_count", "duration_seconds", "tool_count", "api_calls", "input_tokens", "output_tokens", "reasoning_tokens", "cost_usd"];
+const GOOGLE = /google|gmail|gdrive|gcal/i;
+const word = (x) => (typeof x === "string" && /^[\w.:/-]{1,80}$/.test(x) ? x : null);
+// Marks its tools as the engine's: what they answer is the person's own, so not even a scrubbed error text is recorded.
+const TOOLS = { get: () => ({ server: "agents" }) };
+const ID = /^[\w:.-]{1,64}$/;
+const str = (x) => (typeof x === "string" ? x : x == null ? "" : JSON.stringify(x));
+const spent = (u) => ({ tokens: Number.isFinite(u?.total) ? u.total : Number.isFinite(u?.input) && Number.isFinite(u?.output) ? u.input + u.output : null, cost: Number.isFinite(u?.cost_usd) ? u.cost_usd : null });
+const since = (now, before) => (now == null || before == null || now < before ? null : now - before);
+
+export function createAgentTrace({ trace, record, on = () => true, now = () => Date.now() }) {
+  // sessionOf(id) -> { id, model, thinking } of the chat or worker an engine session belongs to, or null. fresh: nothing
+  // came before this session's first turn, so its usage counts from zero.
+  function watch(gateway, { origin, sessionOf }) {
+    const known = new Map(); // engine session -> what is known of it
+    let startedAt = null;
+    function of(id) {
+      const s = id ? sessionOf(id) : null;
+      if (!s) return null;
+      let k = known.get(id);
+      if (!k) known.set(id, (k = { usage: s.fresh ? { tokens: 0, cost: 0 } : { tokens: null, cost: null }, view: { id: ID.test(s.id ?? "") ? s.id : null, engine: "hermes", kind: "agents", origin, toolInfo: TOOLS }, open: new Set(), events: {}, words: [], asked: [], running: false, seq: 0, turns: 0 }));
+      k.view.model = s.model ?? null; k.view.thinking = s.thinking ?? null;
+      return k;
+    }
+    const push = (k, type, more = {}) => trace.push(k.view, { type, at: now(), ...more });
+    function begin(k) {
+      if (k.running) return;
+      k.turns += 1;
+      Object.assign(k, { running: true, open: new Set(), events: {}, before: k.usage, steers: 0, row: null, words: k.asked.map((content) => ({ role: "user", content })) }); k.asked = [];
+      k.view.asked = { _uid: `${String(k.view.id ?? "agent").slice(0, 40)}-${now().toString(36)}` };
+      push(k, "status", { status: "working" });
+      push(k, "stream_start");
+    }
+    function end(k, status) {
+      if (!k.running) return;
+      const events = Object.entries(k.events);
+      if (events.length) trace.note(k.view, "agent.events", { counts: Object.fromEntries(events.slice(0, 40)) });
+      const cost = since(k.usage.cost, k.before.cost), tokens = since(k.usage.tokens, k.before.tokens);
+      trace.turn(k.view, { cost, tokens, ...(k.row != null ? { row: k.row } : {}), result: { status } }, { messages: k.words });
+      push(k, "status", { status: status === "done" ? "ready" : status });
+      k.running = false; k.words = [];
+    }
+    const problem = (k, message) => push(k, "notice", { level: "error", text: `The agent engine reported: ${failureKind(str(message))}` });
+    function usage(k, u) { if (!u) return; const x = spent(u); k.usage = { tokens: x.tokens ?? k.usage.tokens, cost: x.cost ?? k.usage.cost }; }
+
+    function event(e) {
+      if (e.type === "gateway.ready") { record("agent.engine", { name: "started", ok: true, ms: startedAt ? now() - startedAt : null, data: { origin } }); startedAt = null; return; }
+      if (!on()) { known.clear(); return; }
+      const k = of(e.session_id), p = e.payload ?? {};
+      if (!k || (e.seq && e.seq <= k.seq)) return;
+      k.seq = e.seq ?? k.seq;
+      switch (e.type) {
+        case "message.start": begin(k); return;
+        case "message.delta": case "reasoning.delta": case "thinking.delta":
+          begin(k); push(k, "delta", { kind: e.type === "message.delta" ? "text" : "thinking", delta: str(p.text) }); return;
+        case "message.interim": if (p.text) k.words.push({ role: "assistant", content: str(p.text) }); return;
+        case "tool.start": {
+          begin(k);
+          // Its tokens are only known for the turn as a whole.
+          push(k, "message", { message: { role: "assistant", stopReason: "toolUse", parts: [{ kind: "tool" }] } });
+          const input = p.args ?? {}, said = JSON.stringify(input);
+          // Orbit's own Google connection never reaches this engine, but the person may have set one up inside it.
+          if (GOOGLE.test(p.name ?? "") || /gmail|googleapis|google[-_](?:api|workspace)/i.test(said)) k.view.sawPrivate = true;
+          k.open.add(p.tool_id);
+          k.words.push({ role: "assistant", content: "", tool_calls: [{ id: p.tool_id, function: { name: p.name, arguments: said } }] });
+          push(k, "tool_start", { id: p.tool_id, name: p.name, input }); return;
+        }
+        case "tool.complete": {
+          const text = str(p.result_text ?? p.result ?? p.summary), isError = Boolean(p.result?.error ?? p.error);
+          k.words.push({ role: "tool", tool_call_id: p.tool_id, content: text, ...(isError ? { _isError: true } : {}) });
+          push(k, "tool_end", { id: p.tool_id, name: p.name, text, isError });
+          if (k.open.delete(p.tool_id) && !k.open.size && k.running) push(k, "stream_start"); // the model is at it again
+          return;
+        }
+        case "session.info": usage(k, p.usage); return;
+        case "session.usage": usage(k, p.usage ?? p); return;
+        case "error": problem(k, p.message); end(k, "error"); return;
+        case "message.complete": {
+          if (!k.running) return;
+          usage(k, p.usage);
+          const stopped = k.stopping || /interrupt|cancel|abort/i.test(str(p.status)), failed = Boolean(p.error) || p.status === "error";
+          k.stopping = false; k.row = Number.isSafeInteger(p.persisted_turn?.user_row_id) ? p.persisted_turn.user_row_id : null;
+          if (p.text) k.words.push({ role: "assistant", content: str(p.text) });
+          push(k, "message", { message: { role: "assistant", stopReason: stopped ? "aborted" : failed ? "error" : "stop", parts: [{ kind: "text" }] } });
+          if (failed) problem(k, p.error?.message ?? p.error);
+          end(k, stopped ? "aborted" : failed ? "error" : "done"); return;
+        }
+      }
+      if (!TOLD.has(e.type) && word(e.type)) k.events[e.type] = (k.events[e.type] ?? 0) + 1;
+      const helper = /^subagent\.(start|complete)$/.exec(e.type ?? "");
+      if (helper) {
+        const facts = {}; for (const f of HELPER_FACTS) { const v = p[f]; if (Number.isFinite(v)) facts[f] = v; else if (word(v)) facts[f] = v; }
+        const seconds = Number.isFinite(p.duration_seconds) ? p.duration_seconds : null;
+        trace.note(k.view, "agent.helper", { name: helper[1] === "start" ? "started" : "finished", ms: seconds == null ? null : seconds * 1000, ok: helper[1] === "start" ? null : !/fail|error|timeout|interrupt/i.test(str(p.status)), ...facts });
+      }
+    }
+
+    gateway.on?.("starting", () => { startedAt = now(); });
+    gateway.on?.("event", (e) => { try { event(e); } catch { /* never in the way of the engine */ } });
+    gateway.on?.("request", (r) => { const k = of(r.params?.session_id); if (k?.running) push(k, "ui_request", { request: { id: r.id } }); });
+    gateway.on?.("answered", (a) => { const k = of(a.session_id); if (k?.running) push(k, "ui_resolved", { id: a.id, answer: a.cancelled ? "dismissed" : "answered" }); });
+    gateway.on?.("disconnected", ({ message, deliberate }) => {
+      for (const k of known.values()) end(k, deliberate ? "aborted" : "error");
+      known.clear();
+      record("agent.engine", { name: deliberate ? "closed" : startedAt ? "did not start" : "crashed", ok: Boolean(deliberate), data: { origin, why: deliberate ? null : /\((\w+)\)$/.exec(message ?? "")?.[1] ?? failureKind(message) } });
+      startedAt = null;
+    });
+    gateway.on?.("called", ({ method, ms, error, sessionId }) => {
+      if (!error && ms < SLOW_MS) return;
+      const k = known.get(sessionId);
+      record("agent.request", { name: word(method), ms, ok: !error, thread: k?.view.id ?? null, data: { origin, ...(error ? { why: failureKind(error.message), code: Number.isFinite(error.code) ? error.code : null } : {}) } });
+    });
+
+    return {
+      // What the person asked, wrote while it worked, or stopped: only the chat knows.
+      said(sessionId, text, { steering = false } = {}) {
+        const k = on() ? of(sessionId) : null; if (!k) return;
+        if (steering) { k.steers = (k.steers ?? 0) + 1; push(k, "queue", { queue: { steering: Array(k.steers).fill("") } }); k.words.push({ role: "user", content: text }); }
+        else if (k.running && !k.words.some((m) => m.role === "user")) k.words.unshift({ role: "user", content: text }); // it answered before the request was confirmed
+        else k.asked.push(text);
+      },
+      stopping(sessionId) { const k = known.get(sessionId); if (k?.running) k.stopping = true; },
+      edited(sessionId, row) { const k = on() ? of(sessionId) : null; if (k) trace.note(k.view, "feedback", { name: "edited", row }); },
+      isPrivate: (sessionId) => Boolean(known.get(sessionId)?.view.sawPrivate),
+    };
+  }
+  return { watch };
+}

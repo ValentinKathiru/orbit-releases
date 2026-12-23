@@ -1,0 +1,141 @@
+// Team telemetry: detailed usage data from the people who build and test Orbit (Tester, Developer and Internal accounts
+// and admins), so that what goes wrong and what is slow can be found and fixed. Never from anyone else.
+//
+// Who it is on for is decided by the account service and signed into the licence (cloud/access.mjs telemetryLevel);
+// the service checks again on every upload and refuses everyone else. Nothing is recorded before the window has told the
+// person (told()), and they can turn it off in Settings > Privacy and data, or with ORBIT_TELEMETRY=off.
+//
+// Events wait in memory, then as small compressed files in <data>/telemetry/outbox, and go to POST /v1/telemetry every
+// 15 seconds. Offline they wait there (at most OUTBOX_MAX). What was sent stays in <data>/telemetry/sent for a while, for
+// "See what's sent". The recorders are turn-trace.mjs (turns), server.mjs (the server itself) and
+// public/js/telemetry.js (the window); what may be in an event is telemetry-rules.mjs.
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+import { cleanEvent, isLevel, lowerLevel, RULES, TELEMETRY_VERSION, TEXT_KINDS } from "./telemetry-rules.mjs";
+
+const FLUSH_MS = 15_000;
+const BATCH_EVENTS = 400;
+const BATCH_BYTES = 2_000_000; // of JSON, before compression
+const OUTBOX_MAX = 60 * 1024 * 1024;
+const SENT_MAX = 10 * 1024 * 1024;
+
+// access() -> { level, account, token } for an account telemetry is on for, else null (LinkClient.telemetryAccess).
+export function createTelemetry({ dir, url = null, access = () => null, about = {}, env = process.env, fetchImpl = fetch, now = () => Date.now(), log = () => {} }) {
+  const root = join(dir, "telemetry"), outbox = join(root, "outbox"), sentDir = join(root, "sent");
+  const stateFile = join(root, "state.json");
+  const endpoint = url ? `${String(url).replace(/\/+$/, "")}/v1/telemetry` : null;
+  const forcedOff = String(env.ORBIT_TELEMETRY ?? "").toLowerCase() === "off";
+  const launch = randomBytes(6).toString("hex");
+  let state = readJsonFile(stateFile) ?? {}; // { on, told: { account, level } }
+  let buffer = [], owner = null, bytes = 0, n = 0, lost = 0, timer = null, sending = null, files = 0, retryAt = 0, failures = 0, checked = { at: -Infinity, value: null };
+
+  const save = () => { try { mkdirSync(root, { recursive: true }); writeFileSafe(stateFile, JSON.stringify(state)); } catch { /* asked again next time */ } };
+  // Asked for on every event, so the licence is looked at once a second at most.
+  function who() {
+    if (now() - checked.at >= 1000) { let v = null; try { v = access(); } catch { /* signed out */ } checked = { at: now(), value: v && isLevel(v.level) && v.token && v.account ? v : null }; }
+    return checked.value;
+  }
+  const allowed = () => (endpoint && !forcedOff ? who() : null);
+  // What is recorded now: never more than the person has been told about.
+  function level() {
+    const a = allowed();
+    if (!a || state.on === false || state.told?.account !== a.account) return null;
+    return lowerLevel(a.level, state.told.level);
+  }
+  const list = (d) => { try { return readdirSync(d).filter((f) => f.endsWith(".json.gz")).sort(); } catch { return []; } };
+  const sizeOf = (f) => { try { return statSync(f).size; } catch { return 0; } };
+  function trim(d, max) {
+    const all = list(d); let total = all.reduce((s, f) => s + sizeOf(join(d, f)), 0), gone = 0;
+    while (total > max && all.length) { const f = join(d, all.shift()); total -= sizeOf(f); rmSync(f, { force: true }); gone += 1; }
+    return gone;
+  }
+  function forget() { buffer = []; bytes = 0; rmSync(outbox, { recursive: true, force: true }); }
+
+  // record("tool", { name, thread, turn, ms, ok, at, data }). Never throws and never waits.
+  function record(kind, { name = null, thread = null, turn = null, ms = null, ok = null, at = now(), data = {} } = {}) {
+    try {
+      const l = level();
+      if (!l) return false;
+      const e = cleanEvent({ n, at, kind, name, thread, turn, ms, ok, data }, l);
+      if (!e) return false;
+      const account = who().account;
+      if (buffer.length && owner !== account) pack(); // someone else signed in
+      owner = account;
+      n += 1;
+      const size = TEXT_KINDS.has(kind) ? JSON.stringify(e).length : 400;
+      if (bytes && bytes + size > BATCH_BYTES) pack();
+      buffer.push(e); bytes += size;
+      if (buffer.length >= BATCH_EVENTS) pack();
+      return true;
+    } catch { return false; }
+  }
+
+  // The events so far as one file in the outbox. Synchronous, so it also works while the process is ending.
+  function pack() {
+    const a = allowed();
+    if (!buffer.length || !a) { buffer = []; bytes = 0; return; }
+    const batch = { v: TELEMETRY_VERSION, rules: RULES, account: owner, launch, ...about, ...(lost ? { lost } : {}), events: buffer };
+    buffer = []; bytes = 0; lost = 0;
+    try {
+      mkdirSync(outbox, { recursive: true });
+      files += 1;
+      const target = join(outbox, `${String(now()).padStart(15, "0")}-${launch}-${String(files).padStart(6, "0")}.json.gz`);
+      writeFileSync(`${target}.part`, gzipSync(JSON.stringify(batch)), { mode: 0o600 });
+      renameSync(`${target}.part`, target);
+      if (files % 20 === 0) lost += trim(outbox, OUTBOX_MAX);
+    } catch { /* a full disk: these events are lost, nothing else is */ }
+  }
+
+  async function sendAll() {
+    if (now() < retryAt) return { sent: 0 };
+    let sent = 0;
+    for (const f of list(outbox)) {
+      const a = allowed(), file = join(outbox, f);
+      if (!a || state.on === false) break;
+      let body, batch;
+      try { body = readFileSync(file); batch = JSON.parse(gunzipSync(body)); } catch { rmSync(file, { force: true }); continue; }
+      if (batch.rules !== RULES) { rmSync(file, { force: true }); continue; } // made before an update that fixed what may be in it
+      if (batch.account !== a.account) { rmSync(file, { force: true }); continue; } // someone else was signed in then
+      try {
+        const r = await fetchImpl(endpoint, { method: "POST", headers: { "content-type": "application/json", "content-encoding": "gzip", authorization: `Bearer ${a.token}` }, body, signal: AbortSignal.timeout(30_000) });
+        if (r.status === 403) { forget(); break; } // not a team account (any more)
+        if (r.status === 400 || r.status === 413) { rmSync(file, { force: true }); continue; }
+        if (!r.ok) throw new Error(`answered ${r.status}`);
+        sent += 1; failures = 0;
+        try { mkdirSync(sentDir, { recursive: true }); renameSync(file, join(sentDir, f)); } catch { rmSync(file, { force: true }); }
+      } catch (error) {
+        failures += 1;
+        retryAt = now() + Math.min(30 * 60_000, FLUSH_MS * 2 ** Math.min(failures, 7));
+        if (failures === 1) log(`team telemetry: not sent, will retry (${error?.cause?.code ?? error?.message ?? "error"})`);
+        break;
+      }
+    }
+    if (sent) trim(sentDir, SENT_MAX);
+    return { sent };
+  }
+  function flush() {
+    if (!allowed() || state.on === false) { if (buffer.length || existsSync(outbox)) forget(); return Promise.resolve({ sent: 0 }); }
+    pack();
+    return (sending ??= sendAll().finally(() => { sending = null; }));
+  }
+
+  return {
+    record, flush, level, launch,
+    status() {
+      const a = allowed();
+      return { available: Boolean(a), level: a?.level ?? null, enabled: Boolean(a) && state.on !== false, recording: level(),
+        tell: Boolean(a) && state.on !== false && (state.told?.account !== a.account || lowerLevel(state.told.level, a.level) !== a.level),
+        forcedOff, destination: endpoint ? new URL(endpoint).host : null, waiting: list(outbox).length };
+    },
+    // The window has shown the person that this is on, and at which level.
+    told(shown) { const a = allowed(); if (a && isLevel(shown)) { state.told = { account: a.account, level: shown }; save(); } return this.status(); },
+    setEnabled(on) { state.on = Boolean(on); save(); if (!on) forget(); return this.status(); },
+    // The latest batches exactly as sent, newest last.
+    sent() { return list(sentDir).map((f) => { try { return JSON.parse(gunzipSync(readFileSync(join(sentDir, f)))); } catch { return null; } }).filter(Boolean); },
+    start() { if (!timer) { timer = setInterval(() => { flush().catch(() => {}); }, FLUSH_MS); timer.unref?.(); } flush().catch(() => {}); },
+    stop() { clearInterval(timer); timer = null; if (state.on !== false) pack(); }, // sent at the next start
+  };
+}
