@@ -1,0 +1,68 @@
+// Good and Bad under an answer, for team accounts whose telemetry is on (telemetry.js, ratings.mjs). One click is enough;
+// Bad then asks what was wrong. The choice is kept in this window's storage, so it still shows when the chat is reopened.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { recordingLevel } from "./telemetry.js";
+
+const REASONS = [["wrong", "Wrong or made up"], ["ignored", "Not what I asked"], ["unfinished", "Unfinished"], ["broke", "Broke something"], ["slow", "Too slow"], ["costly", "Cost too much"], ["wordy", "Too long"], ["other", "Something else"]];
+const KEY = "orbit-ratings", KEEP = 300;
+const read = () => { try { return JSON.parse(localStorage.getItem(KEY)) ?? {}; } catch { return {}; } };
+function keep(key, value) {
+  const all = read(); delete all[key]; if (value) all[key] = value;
+  try { localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(Object.entries(all).slice(-KEEP)))); } catch { /* only for show */ }
+}
+// Which answer: the message it answers, and its version when it was asked for again.
+function answerOf(turn) {
+  const m = turn.user?.m, id = S.thread?.engine === "hermes" ? (Number.isSafeInteger(m?.rowId) ? `row:${m.rowId}` : null) : S.thread?.engine === "local" ? m?.uid : null;
+  return id ? `${id}|${m.versions?.index ?? 0}` : null;
+}
+const threadKey = () => S.thread?.file ?? S.thread?.sessionFile ?? S.thread?.liveId ?? "";
+
+function ratingHtml(turn) {
+  const answer = recordingLevel() ? answerOf(turn) : null;
+  if (!answer) return "";
+  const now = read()[`${threadKey()}|${answer}`];
+  const button = (value, name, title) => `<button class="copy rate ${now === value ? "on" : ""}" data-rate="${value}" data-answer="${esc(answer)}" title="${title}" aria-label="${title}" aria-pressed="${now === value}">${icon(name, 13)}</button>`;
+  return `<span class="rates">${button("good", "thumbUp", "Good answer")}${button("bad", "thumbDown", "Bad answer")}</span>`;
+}
+
+let box = null;
+function closeRating() { box?.remove(); box = null; document.removeEventListener("pointerdown", outside, true); document.removeEventListener("keydown", escape, true); }
+const outside = (e) => { if (!box?.contains(e.target)) closeRating(); };
+const escape = (e) => { if (e.key === "Escape") { e.stopPropagation(); closeRating(); } };
+
+async function rateAnswer(button, ensureLive) {
+  const t = S.thread, { rate, answer } = button.dataset, [id] = answer.split("|"), key = `${threadKey()}|${answer}`, off = button.classList.contains("on");
+  const about = id.startsWith("row:") ? { row: Number(id.slice(4)) } : { turn: id }, value = off ? "none" : rate;
+  const send = async (more = {}) => { await ensureLive(); return api("/api/telemetry/rate", { id: t.liveId, ...about, rating: value, ...more }); };
+  for (const b of button.parentElement.querySelectorAll("[data-rate]")) { const on = b === button && !off; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+  keep(key, off ? null : rate); t.dirtySettled = true;
+  closeRating();
+  if (value === "bad") askWhy(button, send);
+  try { await send(); } catch (error) { keep(key, null); fail(error); }
+}
+
+function askWhy(button, send) {
+  const words = recordingLevel() === "text" && S.thread?.engine !== "hermes"; // agent runs never send words
+  box = document.createElement("div");
+  box.className = "popover rate-why"; box.setAttribute("role", "dialog"); box.setAttribute("aria-label", "What was wrong?");
+  box.innerHTML = `<b>What was wrong?</b><div class="rate-reasons">${REASONS.map(([k, name]) => `<button type="button" data-reason="${k}" aria-pressed="false">${name}</button>`).join("")}</div>
+    ${words ? '<textarea rows="2" maxlength="2000" placeholder="Anything to add? (optional)" aria-label="Anything to add?"></textarea>' : ""}
+    <div class="rate-foot"><span class="muted">${words ? "Goes to the Orbit team" : "Goes to the Orbit team, never your chat"}</span><button type="button" class="btn sm primary" data-rate-send>Send</button></div>`;
+  document.body.append(box);
+  const r = button.getBoundingClientRect(), h = box.offsetHeight;
+  box.style.left = `${Math.max(8, Math.min(r.left - 8, innerWidth - box.offsetWidth - 8))}px`;
+  box.style.top = `${r.bottom + 6 + h > innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6}px`;
+  for (const b of box.querySelectorAll("[data-reason]")) b.onclick = () => b.setAttribute("aria-pressed", String(b.getAttribute("aria-pressed") !== "true"));
+  $("[data-reason]", box).focus({ preventScroll: true });
+  $("[data-rate-send]", box).onclick = async () => {
+    const reasons = [...box.querySelectorAll('[data-reason][aria-pressed="true"]')].map((b) => b.dataset.reason), note = $("textarea", box)?.value.trim() ?? "";
+    closeRating();
+    if (!reasons.length && !note) return;
+    try { const sent = await send({ reasons, note }); toast(note && !sent.words ? "Sent, without what you wrote: this chat has read Google data" : "Thanks, sent to the team"); } catch (error) { fail(error); }
+  };
+  document.addEventListener("pointerdown", outside, true); document.addEventListener("keydown", escape, true);
+}
+
+export { rateAnswer, ratingHtml };
