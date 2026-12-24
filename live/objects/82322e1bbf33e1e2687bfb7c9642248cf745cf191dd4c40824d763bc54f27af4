@@ -1,0 +1,309 @@
+// Orbit Link hand-off (remote control step 3): one computer works in a chat at a time, and the work follows the person.
+//
+// A turn holds the chat's writer lease (relay-client.mjs) from its first step to its last; an idle chat holds none, so
+// any computer can simply continue it (chat sync has already brought it over). Typing in a chat whose turn is running
+// on another computer asks that computer to hand over: it stops at the next step (never in the middle of a tool),
+// sends its last changes, lets the lease go and says so; this computer then takes the lease and carries on with the
+// person's message. If that computer is offline, this one takes over at once and says so. If it doesn't answer in
+// time (a long command is running there), the message goes to it instead and lands at its next step, so nothing
+// typed is lost and nothing waits silently.
+//
+// Takeover: a computer that shuts down or goes to sleep stops its running turns at the next step (or at once, if that
+// doesn't come within a few seconds), sends their last changes and code (workspaces.mjs), lets them go and asks its
+// other computers to carry on (chat.adopt). One that vanishes without a word (power cut, crash, lid shut on an older
+// app) is noticed when its lease runs out or it has been offline for a while; then another computer carries on from
+// the last step it heard about. The lease decides which computer carries on, so a chat never runs in two places.
+const WAIT_MS = 45_000;
+const ADOPT_WAIT_MS = 20_000;   // how long to wait for a chat's last changes before carrying it on
+const OFFLINE_GRACE_MS = 20_000; // offline this long while holding a chat (and no word from it): take over
+const SWEEP_MS = 15_000;
+const CUT_OFF_MS = 12_000;      // cut off from the relay this long, mid-turn, while another computer could carry on: pause
+const SLEEP_SETTLE_MS = 30_000;
+const ADOPT_MAX_AGE_MS = 30 * 60_000; // a computer that was off longer than this doesn't start old turns when it wakes
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref?.());
+
+export class Handoff {
+  constructor({ relay, chatSync, local, workspaces = null, log = () => {}, waitMs = WAIT_MS, adoptWaitMs = ADOPT_WAIT_MS, offlineGraceMs = OFFLINE_GRACE_MS, sweepMs = SWEEP_MS, cutOffMs = CUT_OFF_MS, now = () => Date.now() }) {
+    Object.assign(this, { relay, chatSync, local, workspaces, log, waitMs, adoptWaitMs, offlineGraceMs, cutOffMs, now });
+    this.paused = new Map();     // chat id -> lease epoch to find on return, for chats paused here (cut off, or asleep)
+    this.asleep = 0;             // when this computer said it was going to sleep; 0 = awake
+    relay.on("status", (st) => this.#connection(Boolean(st?.connected)));
+    this.adopting = new Set();   // chats this computer is taking over right now
+    this.offlineSince = new Map(); // device id -> when it was first seen offline
+    this.leavingNow = false;
+    if (workspaces && !workspaces.chatSync) workspaces.chatSync = chatSync;
+    this.waiting = new Map(); // chat id -> resolve(), while this computer waits for another to hand over
+    this.askers = new Map();  // chat id -> device ids waiting for this computer to hand over
+    local.turnGate = (s, input) => this.gate(s, input);
+    local.onTurnEnd = (s, status) => { this.ended(s, status).catch((error) => this.log(`link: hand-off: ${error.message}`)); };
+    // After every step of a turn running here, its code goes out too (when it changed), not only when the turn ends:
+    // a computer that loses its power mid-turn leaves the others the code of its last whole step, not of the turn before.
+    const synced = local.onSaved;
+    local.onSaved = (data) => { synced?.(data); this.#stepSaved(data); };
+    relay.on("message", (m) => this.#receive(m).catch((error) => this.log(`link: hand-off: ${error.message}`)));
+    relay.on("presence", () => { this.sweep().catch((error) => this.log(`link: sweep: ${error.message}`)); });
+    if (sweepMs) { this.sweepTimer = setInterval(() => this.sweep().catch((error) => this.log(`link: sweep: ${error.message}`)), sweepMs); this.sweepTimer.unref?.(); }
+    relay.on("lease-lost", ({ workspace, lease }) => {
+      const id = /^chat:(.+)$/.exec(workspace ?? "")?.[1];
+      if (id && this.local.requestMove(id)) {
+        const s = this.local.get(id);
+        if (s) this.local.notice(s, `${lease?.name ?? "Another of your computers"} took over this chat. It stops here and carries on there.`, "warning");
+      }
+    });
+  }
+  static workspace(id) { return `chat:${id}`; }
+
+  // ---------- this computer was cut off ----------
+  // The other computers can't tell a dropped connection from a computer that died: after a short grace they carry on
+  // its running chats. So a computer cut off in the middle of a turn, while another computer was there to carry it on,
+  // pauses that turn at its last whole step before the grace runs out, instead of both computers running it. Back
+  // online: if nobody carried it on meanwhile, it carries on here as if nothing happened. With no other computer
+  // online when the connection dropped, nobody can take over, so the turn keeps going.
+  #connection(connected) {
+    clearTimeout(this.cutTimer); this.cutTimer = null;
+    if (!connected) {
+      if (this.leavingNow || !this.relay.running || !this.local.runningIds?.().length) return;
+      if (!this.relay.presence().some((p) => p.online)) return;
+      this.cutTimer = setTimeout(() => this.#cutOff().catch((error) => this.log(`link: pausing: ${error.message}`)), this.cutOffMs);
+      this.cutTimer.unref?.();
+    } else if (this.paused.size && !this.#sleeping()) this.#resumePaused().catch((error) => this.log(`link: resuming: ${error.message}`));
+  }
+  // ---------- this computer slept ----------
+  // Its running chats were offered to the other computers. Awake again, it carries on the ones nobody took.
+  // A reconnect just after the goodbye is not a wake-up; one a while later is, even if the app never said so.
+  #sleeping() { return Boolean(this.asleep) && this.now() - this.asleep < SLEEP_SETTLE_MS; }
+  woke() {
+    this.asleep = 0;
+    if (this.paused.size && !this.leavingNow && this.relay.connected) this.#resumePaused().catch((error) => this.log(`link: resuming: ${error.message}`));
+  }
+  async #cutOff() {
+    if (this.relay.connected) return;
+    for (const id of this.local.runningIds()) {
+      const ws = Handoff.workspace(id);
+      if (!this.relay.holds(ws)) continue;
+      this.paused.set(id, { epoch: this.relay.leaseOf(ws)?.epoch ?? null, how: "cut" });
+      const s = this.local.get(id);
+      if (s) this.local.notice(s, "This computer lost its connection, so this chat paused at its last step. It carries on when the connection is back, here or on your other computer.", "warning");
+      await this.local.leave(id, { graceMs: 2000 });
+    }
+  }
+  async #resumePaused() {
+    const paused = [...this.paused]; this.paused.clear(); this.asleep = 0;
+    for (const [id, { epoch, how }] of paused) {
+      const ws = Handoff.workspace(id), s = this.local.get(id);
+      // Still this computer's (same epoch): nobody carried it on. A new epoch means another computer took it meanwhile,
+      // even if it has finished and let go since.
+      const r = await this.relay.acquire(ws).catch(() => null);
+      if (!r) { this.paused.set(id, { epoch, how }); continue; } // the relay didn't answer: try at the next reconnect
+      if (!r.held || (epoch !== null && r.lease?.epoch !== epoch)) {
+        if (r.held) await this.relay.release(ws).catch(() => {});
+        if (s) this.local.notice(s, `${r.lease?.name && !r.lease?.mine ? r.lease.name : "Your other computer"} carried this chat on while this computer was ${how === "sleep" ? "asleep" : "offline"}.`);
+        continue;
+      }
+      if (!this.local.hasUnfinishedTurn(id)) { await this.relay.release(ws).catch(() => {}); continue; }
+      const go = await this.local.continueTurn(id);
+      if (go.ok && s && how !== "sleep") this.local.notice(s, "Connection is back. Carrying on.");
+    }
+  }
+  // The chat's code goes to the other computers when it changed; one capture per chat at a time.
+  capture(id, { step = false } = {}) {
+    if (!this.workspaces) return Promise.resolve();
+    this.captures ??= new Map();
+    const next = (this.captures.get(id) ?? Promise.resolve()).then(() => this.workspaces.capture(id, { step }))
+      .catch((error) => this.log(`link: code of ${id} not sent: ${error.message}`));
+    this.captures.set(id, next);
+    next.finally(() => { if (this.captures.get(id) === next) this.captures.delete(id); });
+    return next;
+  }
+
+  // One capture at a time per chat; steps saved meanwhile make one more when it is done (only the latest code matters).
+  #stepSaved(data) {
+    const id = data?.id;
+    if (!this.workspaces || !id || !this.relay.running || !this.relay.connected || this.leavingNow || !this.local.isRunning?.(id)) return;
+    this.stepCaptures ??= new Map();
+    const busy = this.stepCaptures.get(id);
+    if (busy) { busy.again = true; return; }
+    const job = { again: false };
+    this.stepCaptures.set(id, job);
+    (async () => {
+      try { do { job.again = false; await this.capture(id, { step: true }); } while (job.again && this.local.isRunning?.(id)); }
+      finally { this.stepCaptures.delete(id); }
+    })();
+  }
+
+  // ---------- this computer is going away ----------
+  // Shutting down, quitting or going to sleep: every running turn stops at its next step (or now, after graceMs), its
+  // last changes and code go out, its lease is let go, and the other computers are asked to carry it on.
+  async leaveAll({ graceMs = 3000, why = "shut down" } = {}) {
+    if (!this.relay.running) return [];
+    this.leavingNow = true;
+    if (why === "sleep") this.asleep = this.now();
+    try {
+      const ids = this.local.runningIds();
+      if (!ids.length) return [];
+      // Letting a chat go and taking it again raises its epoch by one; more than that means another computer had it.
+      if (why === "sleep") for (const id of ids) { const e = this.relay.leaseOf(Handoff.workspace(id))?.epoch; this.paused.set(id, { epoch: Number.isInteger(e) ? e + 1 : null, how: "sleep" }); }
+      const stopped = await Promise.all(ids.map(async (id) => ({ id, how: await this.local.leave(id, { graceMs }) })));
+      const chats = [];
+      for (const { id } of stopped) {
+        const data = this.local.readSaved(id);
+        if (!data) continue;
+        await this.capture(id);
+        chats.push({ id, len: data.history?.length ?? 0 });
+      }
+      await this.chatSync.flush().catch(() => {});
+      await Promise.all(chats.map((c) => this.relay.release(Handoff.workspace(c.id)).catch(() => {})));
+      if (chats.length) await this.relay.send("chat.adopt", { chats, why }, { to: "all" });
+      this.log(`link: left ${chats.length} running chat(s) for the other computers (${why})`);
+      return chats.map((c) => c.id);
+    } finally {
+      this.leavingNow = false;
+      if (why === "sleep" && !this.asleep) this.woke(); // the computer slept through part of this and is awake again
+    }
+  }
+
+  // ---------- another computer went away ----------
+  // Carry on a chat another computer stopped in the middle of: wait for its last changes, take the lease (the first
+  // computer to take it carries on; the others leave it), bring its code over, and run the rest of the turn here.
+  async adopt(id, { len = null, from = null, fromName = null, why = null } = {}) {
+    if (this.adopting.has(id) || this.leavingNow || this.local.isRunning(id)) return false;
+    this.adopting.add(id);
+    try {
+      // The last changes come just before the request, but may still be on their way.
+      const until = this.now() + this.adoptWaitMs;
+      let asked = false;
+      for (;;) {
+        const n = this.local.readSaved(id)?.history?.length ?? -1;
+        if (len === null ? n >= 0 : n >= len) break;
+        if (this.now() > until) { this.log(`link: chat ${id} not carried on: its last changes didn't arrive`); return false; }
+        if (!asked && from && this.now() > until - this.adoptWaitMs + 3000) { asked = true; await this.relay.send("chat.need", { id }, { to: [from] }).catch(() => {}); }
+        await sleep(250);
+      }
+      const ws = Handoff.workspace(id);
+      // Who it was, asked before the lease is ours (after that, the lease names this computer).
+      const before = this.relay.leaseOf?.(ws);
+      const was = fromName ?? (before && !before.mine ? before.name : null);
+      let r = await this.relay.acquire(ws);
+      if (!r.held && r.lease?.device && !r.online) r = await this.relay.acquire(ws, { force: true });
+      if (!r.held) return false; // another computer is carrying it on
+      const name = was ?? "Your other computer";
+      const s0 = this.local.get(id);
+      const result = await this.local.continueTurn(id);
+      if (!result.ok) { await this.relay.release(ws).catch(() => {}); return false; }
+      const s = this.local.get(id) ?? s0;
+      if (s) {
+        this.local.notice(s, `${name} ${why === "sleep" ? "went to sleep" : why === "vanished" ? "stopped answering" : "shut down"} in the middle of this chat. Carrying on here from its last step.`, "warning");
+      }
+      this.log(`link: carrying on chat ${id} from ${name}`);
+      return true;
+    } finally { this.adopting.delete(id); }
+  }
+
+  // A computer holding a chat went quiet without saying goodbye: once its lease has run out (or it has been offline
+  // for a while), the chat is carried on here.
+  async sweep() {
+    if (!this.relay.running || !this.relay.connected || this.leavingNow) return;
+    const t = this.now();
+    for (const p of this.relay.presence()) {
+      if (p.online) this.offlineSince.delete(p.id);
+      else if (!this.offlineSince.has(p.id)) this.offlineSince.set(p.id, t);
+    }
+    const leases = this.relay.leases?.() ?? [];
+    if (!leases.length) return;
+    const byWorkspace = new Map(this.local.savedIds().map((id) => [this.relay.idOf(Handoff.workspace(id)), id]));
+    for (const l of leases) {
+      const id = byWorkspace.get(l.workspace);
+      if (!id || !l.device || l.mine) continue;
+      const gone = l.expires + 5000 < t || (!l.online && t - (this.offlineSince.get(l.device) ?? t) >= this.offlineGraceMs);
+      if (!gone) continue;
+      if (!this.local.hasUnfinishedTurn(id)) continue;
+      await this.adopt(id, { fromName: l.name, why: "vanished" }).catch((error) => this.log(`link: carrying on ${id}: ${error.message}`));
+    }
+  }
+
+  async gate(s, input = {}) {
+    const r = await this.#gate(s, input);
+    // Working here: the code this chat had on the other computer goes in place first (workspaces.mjs).
+    if (r.ok && this.workspaces && this.relay.running) {
+      const p = await this.workspaces.prepare(s.id).catch((error) => ({ ok: false, note: error.message }));
+      if (p?.note) this.local.notice(s, p.note, p.ok === false ? "warning" : "info", p.choose ? [{ id: "versions", label: "Choose versions" }] : null);
+    }
+    return r;
+  }
+  async #gate(s, { text = null } = {}) {
+    if (!this.relay.running || !this.relay.connected) return { ok: true }; // not linked, or offline: work here
+    const ws = Handoff.workspace(s.id);
+    let r = await this.relay.acquire(ws);
+    if (r.held) return { ok: true };
+    const holder = r.lease?.device, name = r.lease?.name ?? "your other computer";
+    if (!r.online) {
+      r = await this.relay.acquire(ws, { force: true });
+      if (r.held) { this.local.notice(s, `${name} went offline in the middle of this chat. Carrying on here from its last step.`, "warning"); return { ok: true }; }
+    }
+    // Working there right now: ask it to hand over at its next step.
+    this.local.notice(s, `Moving this chat here from ${name}…`);
+    const handed = new Promise((resolve) => { this.waiting.set(s.id, resolve); setTimeout(() => resolve(false), this.waitMs).unref?.(); });
+    await this.relay.send("chat.handoff", { id: s.id }, { to: [holder] });
+    const ok = await handed;
+    this.waiting.delete(s.id);
+    if (ok) {
+      r = await this.relay.acquire(ws);
+      if (!r.held && !r.online) r = await this.relay.acquire(ws, { force: true });
+      if (r.held) { this.local.notice(s, `Moved here from ${name}.`); return { ok: true }; }
+    }
+    // It didn't let go in time (a long command is running there): the message goes to it instead.
+    if (text) {
+      await this.relay.send("chat.steer", { id: s.id, text }, { to: [holder] });
+      this.local.notice(s, `${name} is in the middle of a long step, so your message went to it. It reads it at its next step.`);
+      return { ok: false, steered: true };
+    }
+    this.local.notice(s, `${name} is still working in this chat. Try again in a moment.`, "warning");
+    return { ok: false };
+  }
+
+  // A turn ended here: send its last changes, let the chat go, and tell whoever asked for it.
+  async ended(s, status) {
+    if (!this.relay.running) return;
+    // The code first, then the chat: a computer that sees the turn's end already has the code that goes with it.
+    await this.capture(s.id);
+    await this.chatSync.flush().catch(() => {});
+    await this.relay.release(Handoff.workspace(s.id)).catch(() => {});
+    const askers = this.askers.get(s.id) ?? [];
+    this.askers.delete(s.id);
+    if (askers.length) await this.relay.send("chat.handed", { id: s.id, status }, { to: askers });
+  }
+
+  async #receive(m) {
+    if (m.kind === "chat.adopt") {
+      // A request that waited in the mailbox while this computer was off is old news: the person has moved on.
+      if (m.at && this.now() - m.at > ADOPT_MAX_AGE_MS) { this.log(`link: request to carry on chats from ${m.fromName ?? m.from} is too old; left alone`); return; }
+      for (const c of m.data?.chats ?? []) {
+        const cid = String(c?.id ?? "");
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(cid)) continue;
+        this.adopt(cid, { len: Number.isInteger(c.len) ? c.len : null, from: m.from, fromName: m.fromName, why: m.data?.why ?? null })
+          .catch((error) => this.log(`link: carrying on ${cid}: ${error.message}`));
+      }
+      return;
+    }
+    const id = String(m.data?.id ?? "");
+    if (!id) return;
+    if (m.kind === "chat.handoff") {
+      if (this.local.requestMove(id)) {
+        (this.askers.get(id) ?? this.askers.set(id, []).get(id)).push(m.from);
+        const s = this.local.get(id);
+        if (s) this.local.notice(s, `Moving to ${m.fromName ?? "your other computer"}. It carries on there after this step.`);
+      } else {
+        // Not working in it (any more): everything is already sent, so it can go at once.
+        await this.chatSync.flush().catch(() => {});
+        await this.relay.release(Handoff.workspace(id)).catch(() => {});
+        await this.relay.send("chat.handed", { id, status: "idle" }, { to: [m.from] });
+      }
+    } else if (m.kind === "chat.handed") this.waiting.get(id)?.(true);
+    else if (m.kind === "chat.steer") {
+      if (this.local.steerFromRemote(id, m.data.text)) return;
+      // The turn ended before the message arrived: it starts the next turn here instead, so it is never lost.
+      const s = this.local.get(id) ?? this.local.start({ resumeFile: `local:${id}` });
+      await this.local.prompt(s.id, { message: m.data.text });
+    }
+  }
+}

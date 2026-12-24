@@ -1,0 +1,285 @@
+// Rich text: Markdown, LaTeX, Mermaid, code highlighting, callouts, diffs, artifact links.
+import { debounce, esc } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { renderThread } from "./timeline.js";
+import { isRelativeRef, joinRef } from "./viewer-core.js";
+
+const mdCache = new Map();
+// ================= rich text =================
+// Markdown plus: LaTeX ($…$, $$…$$, \(…\), \[…\]), GitHub callouts, ==highlight==, {color}…{/color},
+// syntax-highlighted code, and mermaid diagrams. KaTeX, highlight.js, and mermaid load from Orbit itself (public/vendor) only
+// the first time a reply needs them; until then the raw text shows, then the thread re-renders.
+const LIBS = {
+  katex: { js: "/vendor/katex/katex.min.js", css: "/vendor/katex/katex.min.css", ready: () => window.katex },
+  hljs: { js: "/vendor/highlight/highlight.min.js", ready: () => window.hljs },
+  mermaid: { js: "/vendor/mermaid/mermaid.min.js", ready: () => window.mermaid },
+};
+const libState = {};
+function needLib(name) {
+  const lib = LIBS[name];
+  if (lib.ready()) return true;
+  if (libState[name]) return false;
+  libState[name] = "loading";
+  if (lib.css) { const link = document.createElement("link"); link.rel = "stylesheet"; link.href = lib.css; document.head.append(link); }
+  const script = document.createElement("script");
+  script.src = lib.js; script.async = true;
+  script.onload = () => { libState[name] = "ready"; if (name === "mermaid") initMermaid(); mdCache.clear(); rerenderRich(); };
+  script.onerror = () => { libState[name] = "failed"; };
+  document.head.append(script);
+  return false;
+}
+// The Preview's viewers listen for "orbit:rich" too, so a Markdown file or notebook redraws once math or code colors load.
+const rerenderRich = debounce(() => { if (S.thread) renderThread(true); else S.view?.update?.(); dispatchEvent(new Event("orbit:rich")); }, 60);
+
+const mathCache = new Map();
+function tex(src, display) {
+  const key = (display ? "D" : "I") + src;
+  if (mathCache.has(key)) return mathCache.get(key);
+  if (!needLib("katex")) return `<span class="math-raw">${esc(display ? `$$${src}$$` : `$${src}$`)}</span>`;
+  let html;
+  try { html = window.katex.renderToString(src, { displayMode: display, throwOnError: false, output: "html" }); }
+  catch { html = `<span class="math-raw">${esc(src)}</span>`; }
+  html = display ? `<div class="math-block">${html}</div>` : html;
+  mathCache.set(key, html);
+  return html;
+}
+
+const COLORS = "red|green|blue|amber|yellow|orange|purple|pink|teal|gray|grey";
+function hermesArtifactUrl(path, t = S.thread, download = false) {
+  if (t?.engine !== "hermes" || !t.liveId || !path || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(path)) return null;
+  return `/api/hermes/artifact?id=${encodeURIComponent(t.liveId)}&path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`;
+}
+function artifactHtml(path, label = "", kind = "") {
+  const url = hermesArtifactUrl(path), name = label || String(path).split("/").pop() || "Artifact";
+  if (!url) return S.thread?.engine === "hermes" ? `<button class="btn sm" data-h-artifact-path="${esc(path)}">Open ${esc(name)}</button>` : esc(name);
+  const ext = String(path).split(".").pop().toLowerCase();
+  const media = kind === "image" || /^(png|jpe?g|webp|gif|bmp)$/.test(ext) ? `<img src="${esc(url)}" alt="${esc(name)}" loading="lazy">`
+    : kind === "audio" || /^(mp3|m4a|wav|ogg|flac|aac)$/.test(ext) ? `<audio src="${esc(url)}" controls preload="metadata"></audio>`
+      : kind === "video" || /^(mp4|webm|mov|m4v)$/.test(ext) ? `<video src="${esc(url)}" controls preload="metadata"></video>` : "";
+  return `<span class="hermes-artifact">${media}<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(name)}${icon("external", 12)}</a><a href="${esc(hermesArtifactUrl(path, S.thread, true))}" download>Download</a></span>`;
+}
+function hermesToolArtifacts(text) {
+  if (S.thread?.engine !== "hermes" || !text) return "";
+  const paths = new Set();
+  const accept = (value) => { if (typeof value === "string" && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(value) && /\.(?:png|jpe?g|webp|gif|mp3|m4a|wav|ogg|flac|aac|mp4|webm|mov|m4v|pdf|zip|csv|docx|pptx|xlsx)$/i.test(value.trim())) paths.add(value.trim()); };
+  const visit = (value, key = "", depth = 0) => {
+    if (depth > 8 || paths.size >= 12) return;
+    if (typeof value === "string") { if (/path|file|image|audio|video|artifact|media|output/i.test(key)) accept(value); }
+    else if (Array.isArray(value)) value.forEach((item) => visit(item, key, depth + 1));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([name, item]) => visit(item, name, depth + 1));
+  };
+  try { visit(typeof text === "string" ? JSON.parse(text) : text); } catch { /* text-only tool output */ }
+  for (const match of String(text).matchAll(/(?:MEDIA:|\[([^\]]*)\]\()([^\n)]+?\.(?:png|jpe?g|webp|gif|mp3|m4a|wav|ogg|flac|aac|mp4|webm|mov|m4v|pdf|zip|csv|docx|pptx|xlsx))(?:\)|$)/gim)) accept(match[2]);
+  return paths.size ? `<div class="hermes-artifacts">${[...paths].map((path) => artifactHtml(path)).join("")}</div>` : "";
+}
+// Code spans, math, and links become placeholders first, so emphasis can never split them into unbalanced tags.
+function inline(text) {
+  const slots = [];
+  const hold = (html) => { slots.push(html); return `\u0000${slots.length - 1}\u0000`; };
+  const link = (label, url) => hold(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(label)}</a>`);
+  let t = String(text).replace(/`([^`\n]+)`/g, (_, c) => hold(`<code>${esc(c)}</code>`));
+  t = t.replace(/\\\((.+?)\\\)/g, (_, m) => hold(tex(m, false)));
+  // $…$ needs a non-space just inside each dollar and no digit right after, so prices like $5 and $10 stay text.
+  t = t.replace(/(^|[^\\$\w])\$(?!\s)([^$\n]*?[^\s\\$])\$(?![\d$])/g, (_, pre, m) => pre + hold(tex(m, false)));
+  t = t.replace(/!\[([^\]\n]*)\]\(([^\n)]+)\)/g, (original, label, path) => {
+    path = path.trim().replace(/^<(.+)>$/, "$1").replace(/\s+"[^"]*"$/, "");
+    // Loading a picture tells its website what the address holds: not from a chat that stays here, and not offline.
+    if (/^https?:\/\//i.test(path) && noOutside()) return link(label || path, path);
+    if (/^https?:\/\//i.test(path)) return hold(`<img class="md-image" src="${esc(path)}" alt="${esc(label)}" loading="lazy">`);
+    // A Markdown file shown in Preview: pictures next to it load from its folder.
+    if (refBase && isRelativeRef(path)) return hold(`<img class="md-image" src="${esc(joinRef(refBase, path))}" alt="${esc(label)}" loading="lazy">`);
+    return S.thread?.engine === "hermes" && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(path) ? hold(artifactHtml(path, label, "image")) : original;
+  });
+  t = t.replace(/\[([^\]\n]+)\]\(([^\n)]+)\)/g, (original, label, path) => {
+    path = path.trim().replace(/^<(.+)>$/, "$1").replace(/\s+"[^"]*"$/, "");
+    if (/^https?:\/\//i.test(path) || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(path)) return /^https?:\/\//i.test(path) ? link(label, path) : original;
+    if (refBase && path.startsWith("#")) return hold(`<a href="#" data-pv-anchor="${esc(path.slice(1))}">${esc(label)}</a>`);
+    if (refBase && isRelativeRef(path)) return hold(`<a href="#" data-pv-link="${esc(path)}" title="${esc(path)}">${esc(label)}</a>`);
+    return S.thread?.engine === "hermes" ? hold(artifactHtml(path, label)) : original;
+  });
+  t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => link(label, url));
+  t = t.replace(/https?:\/\/[^\s<>()*"'`]+/g, (url) => { const trail = url.match(/[.,;:!?]+$/)?.[0] ?? ""; const clean = url.slice(0, url.length - trail.length); return link(clean, clean) + trail; });
+  t = esc(t);
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, "$1<em>$2</em>");
+  t = t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>").replace(/==([^=\n]+)==/g, "<mark>$1</mark>");
+  t = t.replace(new RegExp(`\\{(${COLORS})\\}(.+?)\\{\\/\\1\\}`, "g"), (_, c, body) => `<span class="c-${c === "grey" ? "gray" : c === "yellow" ? "amber" : c}">${body}</span>`);
+  return t.replace(/\u0000(\d+)\u0000/g, (_, n) => slots[n]);
+}
+
+const codeCache = new Map();
+const mermaidCache = new Map();
+function initMermaid() {
+  const dark = getComputedStyle(document.documentElement).colorScheme.includes("dark");
+  window.mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "neutral", securityLevel: "strict", fontFamily: "inherit" });
+}
+let mermaidSeq = 0;
+function mermaidBlock(src) {
+  if (mermaidCache.has(src)) return `<div class="mermaid-box">${mermaidCache.get(src)}</div>`;
+  if (needLib("mermaid")) {
+    mermaidCache.set(src, '<div class="muted" style="font-size:12px">Drawing diagram…</div>');
+    // The message is kept rendered in mdCache, still with the diagram's source: forget it, or the drawing never shows.
+    const drawn = (html) => { mermaidCache.set(src, html); mdCache.clear(); rerenderRich(); };
+    window.mermaid.render(`mmd-${(mermaidSeq += 1)}`, src).then(({ svg }) => drawn(svg)).catch(() => drawn(`<pre>${esc(src)}</pre>`));
+  }
+  return `<div class="mermaid-box"><pre>${esc(src)}</pre></div>`;
+}
+function highlight(code, lang) {
+  const key = lang + "\u0000" + code;
+  if (codeCache.has(key)) return codeCache.get(key);
+  if (!needLib("hljs")) return esc(code);
+  let html;
+  try { html = lang && window.hljs.getLanguage(lang) ? window.hljs.highlight(code, { language: lang, ignoreIllegals: true }).value : window.hljs.highlightAuto(code).value; }
+  catch { html = esc(code); }
+  if (codeCache.size > 400) codeCache.clear();
+  codeCache.set(key, html);
+  return html;
+}
+function codeBlock(code, lang, { live = false } = {}) {
+  const l = (lang || "").toLowerCase();
+  if (l === "mermaid" && !live) return mermaidBlock(code);
+  if (l === "math" || l === "latex" || l === "tex") return tex(code, true);
+  const body = code.length > 20000 || live ? esc(code) : highlight(code, l);
+  // A block that is a file in itself (a page, an image, data, a document, code) can be saved to the chat's folder,
+  // and the ones a browser can show open in Preview. In every mode, for any model, old chats included.
+  const doc = /^\s*<(!doctype html|html|svg)\b/i.test(code);
+  const viewable = doc || /^(html?|svg|markdown|md|csv)$/.test(l);
+  const savable = !live && (viewable || (code.split("\n").length >= 8 && /^(json|ya?ml|xml|tsv|python|py|javascript|js|typescript|ts|css|latex|tex|sql|bash|sh|mermaid|text|txt)$/.test(l)));
+  const acts = savable ? `${viewable ? `<button class="copy" data-block-open="${esc(l)}" title="Save it in the chat's folder and show it in Preview">Preview</button>` : ""}<button class="copy" data-block-save="${esc(l)}" title="Save it as a file in the chat's folder">Save</button>` : "";
+  return `<div class="codewrap"><div class="codehead"><span>${esc(l || "text")}</span>${acts}<button class="copy" data-copy>Copy</button></div><pre><code class="hljs">${body}</code></pre></div>`;
+}
+function renderList(items) {
+  let html = ""; const stack = [];
+  for (const it of items) {
+    while (stack.length && it.indent < stack[stack.length - 1].indent) html += `</li></${stack.pop().tag}>`;
+    const top = stack[stack.length - 1];
+    if (!top || it.indent > top.indent) {
+      const tag = it.ordered ? "ol" : "ul";
+      stack.push({ indent: it.indent, tag });
+      html += `<${tag}${it.ordered && it.start !== 1 ? ` start="${it.start}"` : ""}><li>`;
+    } else html += "</li><li>";
+    const task = it.text.match(/^\[([ xX])\]\s+/);
+    html += task ? `<span class="task ${task[1] === " " ? "" : "done"}"></span>${inline(it.text.slice(task[0].length))}` : inline(it.text);
+  }
+  while (stack.length) html += `</li></${stack.pop().tag}>`;
+  return html;
+}
+const CALLOUTS = { NOTE: ["note", "Note"], TIP: ["tip", "Tip"], IMPORTANT: ["important", "Important"], WARNING: ["warning", "Warning"], CAUTION: ["caution", "Caution"] };
+// `base` (Preview only): the /pv/ folder address of the Markdown file being shown, so its relative pictures and links work.
+let refBase = null;
+const noOutside = () => Boolean(S.data.offline || (S.thread?.state?.noOutside ?? S.thread?.noOutside));
+function md(src, { live = false, base = null } = {}) {
+  if (base) { refBase = base; try { return md(src, { live }); } finally { refBase = null; } }
+  const key = `${S.thread?.engine === "hermes" ? S.thread.liveId || S.thread.file || "hermes" : "pi"}\u0000${live ? "L" : ""}${noOutside() ? "N" : ""}${refBase ?? ""}\u0000${String(src ?? "")}`;
+  if (!live && mdCache.has(key)) return mdCache.get(key);
+  const lines = String(src ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let para = [];
+  const flush = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; } };
+  const isList = (l) => /^(\s*)([-*+]|\d+[.)])\s+/.test(l);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/);
+    if (fence) {
+      flush();
+      const body = [];
+      let closed = false;
+      for (i += 1; i < lines.length; i += 1) { if (lines[i].trim().startsWith(fence[1])) { closed = true; break; } body.push(lines[i]); }
+      out.push(codeBlock(body.join("\n"), fence[2], { live: live && !closed }));
+      continue;
+    }
+    const mathOpen = line.trim().match(/^(\$\$|\\\[)(.*)$/);
+    if (mathOpen) {
+      flush();
+      const close = mathOpen[1] === "$$" ? "$$" : "\\]";
+      let rest = mathOpen[2];
+      const body = [];
+      if (rest.trim().endsWith(close) && rest.trim().length > close.length - 1) { body.push(rest.trim().slice(0, -close.length)); }
+      else {
+        if (rest.trim()) body.push(rest);
+        for (i += 1; i < lines.length; i += 1) {
+          const l = lines[i];
+          if (l.trim().endsWith(close)) { body.push(l.trim().slice(0, -close.length)); break; }
+          body.push(l);
+        }
+      }
+      out.push(tex(body.join("\n").trim(), true));
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) { flush(); const n = Math.min(4, heading[1].length); out.push(`<h${n}${refBase ? ` data-anchor="${esc(heading[2].trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-"))}"` : ""}>${inline(heading[2])}</h${n}>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push("<hr>"); continue; }
+    if (/^\s*>/.test(line)) {
+      flush();
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i += 1) body.push(lines[i].replace(/^\s*>\s?/, ""));
+      i -= 1;
+      const callout = body[0]?.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      if (callout) {
+        const [cls, label] = CALLOUTS[callout[1].toUpperCase()];
+        const rest = [callout[2], ...body.slice(1)].join("\n").trim();
+        out.push(`<div class="callout ${cls}"><div class="callout-t">${icon(cls === "tip" ? "spark" : cls === "note" ? "info" : "alert", 15)}${label}</div>${rest ? `<div class="callout-b">${md(rest)}</div>` : ""}</div>`);
+      } else out.push(`<blockquote>${md(body.join("\n"))}</blockquote>`);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+      flush();
+      const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const head = cells(line);
+      const align = cells(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
+      const rows = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i += 1) rows.push(cells(lines[i]));
+      i -= 1;
+      const cell = (tag, c, j) => `<${tag}${c.length <= 14 ? ' class="nw"' : ""}${align[j] ? ` style="text-align:${align[j]}"` : ""}>${inline(c)}</${tag}>`;
+      out.push(`<div class="table-wrap"><table><thead><tr>${head.map((c, j) => cell("th", c, j)).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, j) => cell("td", c, j)).join("")}</tr>`).join("")}</tbody></table></div>`);
+      continue;
+    }
+    if (isList(line)) {
+      flush();
+      const items = [];
+      for (; i < lines.length; i += 1) {
+        const m = lines[i].match(/^(\s*)([-*+]|(\d+)[.)])\s+(.*)$/);
+        if (m) items.push({ indent: m[1].replace(/\t/g, "  ").length, ordered: Boolean(m[3]), start: Number(m[3] || 1), text: m[4] });
+        else if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) items[items.length - 1].text += " " + lines[i].trim();
+        else break;
+      }
+      i -= 1;
+      out.push(renderList(items));
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  const html = out.join("");
+  if (!live) {
+    if (mdCache.size > 800) mdCache.clear();
+    mdCache.set(key, html);
+  }
+  return html;
+}
+function diffHtml(text, { maxLines = 4000 } = {}) {
+  const lines = String(text || "").split("\n").slice(0, maxLines);
+  return `<div class="diff">${lines.map((l) => {
+    let c = "";
+    if (l.startsWith("diff --git")) return `<div class="dl file">${esc(l.replace(/^diff --git a\/(.+?) b\/.+$/, "$1"))}</div>`;
+    if (/^(index |--- |\+\+\+ |new file mode|deleted file mode|similarity|rename )/.test(l)) return "";
+    if (l.startsWith("@@")) c = "hunk"; else if (l.startsWith("+")) c = "add"; else if (l.startsWith("-")) c = "del";
+    return `<div class="dl ${c}">${esc(l) || " "}</div>`;
+  }).join("")}</div>`;
+}
+function splitPatch(patch) {
+  const files = [];
+  let current = null;
+  for (const line of String(patch || "").split("\n")) {
+    const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    if (m) { current = { path: m[2], lines: [line], add: 0, del: 0 }; files.push(current); continue; }
+    if (!current) continue;
+    current.lines.push(line);
+    if (line.startsWith("+") && !line.startsWith("+++")) current.add += 1;
+    if (line.startsWith("-") && !line.startsWith("---")) current.del += 1;
+  }
+  return files.map((f) => ({ ...f, text: f.lines.join("\n") }));
+}
+
+export { diffHtml, hermesToolArtifacts, initMermaid, md, mdCache, mermaidCache, rerenderRich, splitPatch };

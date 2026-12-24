@@ -1,0 +1,267 @@
+// Where a person's tokens and money went: the numbers behind Lab > Usage.
+//
+// One small line per finished turn, kept on this computer: when, in which chat, the model the chat was set to, token
+// counts, the list price and what Orbit saved. No words, titles, folders or file names: those are looked up from the
+// chats that still exist when the page is opened, so a deleted chat leaves only its numbers. Unlike the outcome log this
+// is not used for learning, so it doesn't stop with the learning setting; the page has its own button to clear it.
+//
+// A turn always counts under the model the person picked for the chat, whichever way Orbit got the work done, and a
+// helper's work counts under the chat that asked for it.
+//
+// Files: <dir>/YYYY-MM.jsonl. The first time, the past is filled in from the outcome log (outcomes.mjs).
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { costOf, wasRedone } from "./outcomes.mjs";
+import { modelFacts } from "./model-catalog.mjs";
+import { savingsOf } from "./savings.mjs";
+import { writeFileSafe } from "./safe-files.mjs";
+
+const KEEP_MONTHS = 13;
+const round = (n) => Math.round(n * 1e6) / 1e6;
+const bare = (id) => { const s = String(id ?? ""), i = s.indexOf(":"); return i > 0 ? s.slice(i + 1) : s; };
+// The same model under its different names: "anthropic/claude-opus-5.5", "team/claude-opus-5-5".
+export const sameModel = (id) => bare(id).split("/").pop().toLowerCase().replace(/\./g, "-");
+
+// { at, t: thread, k: kind, m: model, i, o, r, w: tokens in, out, cache read, cache written, n: model calls,
+//   c: list price or null, s: saved, l: 1 when it ran on the person's own computers }
+export function rowOf(record, { model = null, thread = record?.thread ?? null } = {}) {
+  if (!record || record.type !== "turn") return null;
+  const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
+  for (const u of Object.values(record.usage ?? {})) for (const k of Object.keys(sum)) sum[k] += u?.[k] ?? 0;
+  if (!(sum.input + sum.output + sum.cacheRead + sum.cacheWrite)) return null;
+  const saved = savingsOf(record)?.saved;
+  const local = record.task?.local || String(model).startsWith("remote:"); // here, or on another computer of theirs
+  return { at: record.at, t: thread, k: record.task?.surface ?? "chat", m: model, i: sum.input, o: sum.output, r: sum.cacheRead, w: sum.cacheWrite, n: sum.calls,
+    c: local ? 0 : record.cost ?? null, ...(saved > 0 ? { s: saved } : {}), ...(local ? { l: 1 } : {}) };
+}
+
+// What the outcome log knows about turns from before this history existed. It has no provider, so the chat's own saved
+// model names it when that is the same model, else the only connected provider that has it.
+export function rowsFromOutcomes(records, { threads = new Map(), providers = [] } = {}) {
+  const out = [];
+  for (const r of records) {
+    if (r.type !== "turn") continue;
+    const own = threads.get(r.thread), helper = r.task?.origin === "helper";
+    const chat = helper ? threads.get(own?.parentId) : own;
+    const lead = r.route?.lead;
+    let model = helper ? chat?.model ?? null : lead ?? null;
+    if (!helper && lead && !r.task?.local) {
+      const having = providers.filter((p) => p.modelIds?.includes(lead));
+      if (chat?.model && bare(chat.model) === lead) model = chat.model;
+      else if (having.length === 1) model = `${having[0].slug}:${lead}`;
+    }
+    const row = rowOf(r, { model, thread: helper ? own?.parentId ?? null : r.thread });
+    if (row) out.push(row);
+  }
+  return out;
+}
+
+export class UsageHistory {
+  constructor({ dir, clock = () => new Date(), past = () => [] }) { Object.assign(this, { dir, clock, past, rows: null }); }
+
+  #files() { try { return readdirSync(this.dir).filter((n) => /^\d{4}-\d{2}\.jsonl$/.test(n)).sort(); } catch { return []; } }
+
+  read(finishing = null) {
+    if (this.rows) return this.rows;
+    if (!existsSync(join(this.dir, "started"))) this.#fillIn(finishing);
+    const rows = [];
+    for (const name of this.#files().slice(-KEEP_MONTHS)) {
+      let text = ""; try { text = readFileSync(join(this.dir, name), "utf8"); } catch { continue; }
+      for (const line of text.split("\n")) if (line) try { const r = JSON.parse(line); if (typeof r.at === "string") rows.push(r); } catch { /* a damaged line */ }
+    }
+    return (this.rows = rows.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)));
+  }
+
+  // `finishing`: the turn about to be added, which the outcome log already has.
+  #fillIn(finishing) {
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      const months = new Map();
+      for (const r of this.past()) {
+        if (finishing && r.at === finishing.at && r.t === finishing.t) continue;
+        const m = r.at.slice(0, 7); months.set(m, `${months.get(m) ?? ""}${JSON.stringify(r)}\n`); }
+      for (const [m, text] of months) writeFileSync(join(this.dir, `${m}.jsonl`), text);
+      writeFileSync(join(this.dir, "started"), this.clock().toISOString());
+    } catch { /* tried again next time */ }
+  }
+
+  add(row) {
+    if (!row) return;
+    this.read(row); // fills in the past before the first new line
+    this.rows.push(row);
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      appendFileSync(join(this.dir, `${row.at.slice(0, 7)}.jsonl`), `${JSON.stringify(row)}\n`);
+      for (const old of this.#files().slice(0, -KEEP_MONTHS)) rmSync(join(this.dir, old), { force: true });
+    } catch { /* counting never breaks a turn */ }
+  }
+
+  // Starts over from now. The past is not filled in again.
+  clear() {
+    for (const name of this.#files()) rmSync(join(this.dir, name), { force: true });
+    try { mkdirSync(this.dir, { recursive: true }); writeFileSync(join(this.dir, "started"), this.clock().toISOString()); } catch { /* nothing kept */ }
+    this.rows = [];
+  }
+}
+
+// ---------- what the page shows ----------
+
+const DAY = 86400000;
+const pad = (n) => String(n).padStart(2, "0");
+const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; // the person's own day, not UTC
+const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d; };
+const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const weekOf = (d) => addDays(startOfDay(d), -((new Date(d).getDay() + 6) % 7));
+const tokensOf = (r) => r.i + r.o + r.r + r.w;
+const empty = () => ({ turns: 0, tokens: 0, cost: 0, paid: 0, plan: 0, unknown: 0, unpriced: 0, local: 0, saved: 0, fresh: 0, reread: 0, written: 0 });
+const tidy = (x) => { for (const k of ["cost", "paid", "plan", "unknown", "saved"]) x[k] = round(x[k]); return x; };
+
+export const PERIODS = [7, 30, 90, 365];
+
+// `threads`: id -> { title, file, project, projectName, model }. `providers`: slug -> { label, kind, billing: "paid" |
+// "plan" }. `filter`: { by: "model" | "provider" | "chat" | "project" | "kind", key }.
+export function analyze(rows, { days = 30, now = Date.now(), filter = null, threads = new Map(), providers = new Map(), relayOn = true } = {}) {
+  const providerOf = (r) => { if (r.l) return "local"; const m = /^([\w-]+):/.exec(r.m ?? ""); return m ? m[1] : "unknown"; };
+  const keyOf = { model: (r) => r.m ?? "unknown", provider: providerOf, chat: (r) => (threads.has(r.t) ? r.t : "deleted"), kind: (r) => r.k,
+    project: (r) => (threads.has(r.t) ? threads.get(r.t).project ?? "none" : "deleted") };
+  const billing = (r) => (r.l ? "local" : providers.get(providerOf(r))?.billing ?? "unknown");
+  const into = (x, r) => {
+    const b = billing(r), t = tokensOf(r);
+    x.turns += 1; x.tokens += t; x.cost += r.c ?? 0; x.saved += r.s ?? 0; x.fresh += r.i + r.w; x.reread += r.r; x.written += r.o;
+    if (b === "local") x.local += t; else if (r.c == null) x.unpriced += t; else x[b] += r.c;
+    return x;
+  };
+  const step = days > 120 ? 7 : 1;
+  const today = startOfDay(now), first = step === 7 ? weekOf(addDays(today, 1 - days)) : addDays(today, 1 - days);
+  const span = Math.round((today - first) / DAY) + 1;
+  const from = first.getTime(), before = addDays(first, -span).getTime();
+  const chosen = filter && keyOf[filter.by] ? rows.filter((r) => keyOf[filter.by](r) === filter.key) : rows;
+  const at = (r) => Date.parse(r.at);
+  const inside = chosen.filter((r) => at(r) >= from && at(r) <= now), earlier = chosen.filter((r) => at(r) >= before && at(r) < from);
+
+  const total = tidy(inside.reduce(into, empty()));
+  // Only compared when the history covers the whole earlier period.
+  const previous = rows.length && at(rows[0]) <= before + DAY ? tidy(earlier.reduce(into, empty())) : null;
+
+  // A model keeps its colour whatever the period or filter: its place comes from the whole history.
+  const everTokens = new Map(), everCost = new Map();
+  for (const r of rows) { const k = keyOf.model(r); everTokens.set(k, (everTokens.get(k) ?? 0) + tokensOf(r)); everCost.set(k, (everCost.get(k) ?? 0) + (r.c ?? 0)); }
+  const models = [...everTokens.keys()].sort((a, b) => everCost.get(b) - everCost.get(a) || everTokens.get(b) - everTokens.get(a));
+
+  const buckets = new Map();
+  for (let d = first; d <= today; d = addDays(d, step)) buckets.set(dayKey(d), { day: dayKey(d), ...empty(), models: {} });
+  for (const r of inside) {
+    const b = buckets.get(dayKey(step === 7 ? weekOf(at(r)) : new Date(at(r)))); if (!b) continue;
+    into(b, r);
+    const m = (b.models[keyOf.model(r)] ??= { tokens: 0, cost: 0 }); m.tokens += tokensOf(r); m.cost = round(m.cost + (r.c ?? 0));
+  }
+
+  const by = (name, info = () => ({})) => {
+    const groups = new Map();
+    for (const r of inside) { const k = keyOf[name](r); if (!groups.has(k)) groups.set(k, { key: k, ...empty(), last: r.at }); const g = groups.get(k); into(g, r); g.last = r.at; }
+    return [...groups.values()].map((g) => ({ ...tidy(g), ...info(g.key) })).sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
+  };
+  const chats = by("chat", (k) => (threads.has(k) ? { title: threads.get(k).title, file: threads.get(k).file, model: threads.get(k).model } : {}));
+  return {
+    days, step, since: rows[0]?.at ?? null, turnsEver: rows.length, total, previous, order: models,
+    buckets: [...buckets.values()].map(tidy),
+    models: by("model"), providers: by("provider", (k) => ({ label: providers.get(k)?.label ?? null, kind: providers.get(k)?.kind ?? null, billing: k === "local" ? "local" : providers.get(k)?.billing ?? "unknown" })),
+    chats: chats.slice(0, 50), chatCount: chats.length,
+    projects: by("project", (k) => ({ name: [...threads.values()].find((t) => t.project === k)?.projectName ?? null })), kinds: by("kind"),
+    tips: filter ? [] : tipsFor(inside, { threads, providers, providerOf, total, chats, step, buckets: [...buckets.values()], relayOn }),
+  };
+}
+
+// ---------- what a person could do about it ----------
+// Each tip is found in the person's own numbers and carries them; the page words it (public/js/lab-usage.js). A tip only
+// shows when acting on it is worth something, so an empty list is a normal answer.
+const LONG_CONTEXT = 60_000, SHORT_ANSWER = 700, MIN_SHORT = 10;
+
+function tipsFor(rows, { threads, providers, providerOf, total, chats, step, buckets, relayOn }) {
+  const tips = [];
+  if (total.cost < 0.5) return tips;
+
+  // Paid for by the token although a connected plan has the same model.
+  const plans = [...providers].filter(([, p]) => p.billing === "plan");
+  const doubled = new Map();
+  for (const r of rows) {
+    if (!(r.c > 0) || providers.get(providerOf(r))?.billing !== "paid") continue;
+    const plan = plans.find(([, p]) => p.modelIds?.some((id) => sameModel(id) === sameModel(r.m)));
+    if (plan) { const x = doubled.get(r.m) ?? { model: r.m, plan: plan[1].label, cost: 0 }; x.cost = round(x.cost + r.c); doubled.set(r.m, x); }
+  }
+  const worst = [...doubled.values()].sort((a, b) => b.cost - a.cost)[0];
+  if (worst?.cost >= 0.5) tips.push({ id: "plan-has-it", ...worst });
+
+  if (!relayOn && total.paid + total.plan + total.unknown > 0) tips.push({ id: "relay-off" });
+
+  // Long chats: every step sends the whole conversation again.
+  const reads = new Map();
+  for (const r of rows) if (threads.has(r.t) && r.n > 0 && !r.l) { const x = reads.get(r.t) ?? { read: 0, calls: 0 }; x.read += r.i + r.r + r.w; x.calls += r.n; reads.set(r.t, x); }
+  const long = chats.filter((c) => c.file && reads.has(c.key)).map((c) => ({ c, each: reads.get(c.key).read / reads.get(c.key).calls }))
+    .filter((x) => x.each >= LONG_CONTEXT && x.c.cost >= total.cost * 0.08 && x.c.turns >= 4)[0];
+  if (long) tips.push({ id: "long-chat", title: long.c.title, file: long.c.file, each: Math.round(long.each / 1000) * 1000, cost: long.c.cost, share: long.c.cost / total.cost });
+
+  // Short questions to a dear model, priced again on the best cheaper one from the same provider.
+  const quick = new Map();
+  for (const r of rows) if (r.k === "chat" && r.o < SHORT_ANSWER && r.n <= 2 && r.c > 0 && r.m) (quick.get(r.m) ?? quick.set(r.m, []).get(r.m)).push(r);
+  let best = null;
+  for (const [model, list] of quick) {
+    if (list.length < MIN_SHORT) continue;
+    const price = (id) => { const f = modelFacts(id); return f?.output > 0 ? f.input + f.output : null; };
+    const now = price(bare(model)), p = providers.get(providerOf(list[0]));
+    if (!now || !p) continue;
+    const other = (p.modelIds ?? []).map((id) => ({ id, price: price(id), created: modelFacts(id)?.created ?? 0 })).filter((x) => x.price && x.price <= now * 0.7)
+      .sort((a, b) => b.price - a.price || b.created - a.created)[0];
+    if (!other) continue;
+    const cost = list.reduce((n, r) => n + r.c, 0);
+    const would = list.reduce((n, r) => n + costOf(other.id, { input: r.i, output: r.o, cacheRead: r.r, cacheWrite: r.w }), 0);
+    if (cost - would >= 1 && would <= cost * 0.7 && !(best && best.cost - best.would >= cost - would))
+      best = { id: "short-questions", count: list.length, model, other: `${providerOf(list[0])}:${other.id}`, cost: round(cost), would: round(would) };
+  }
+  if (best) tips.push(best);
+
+  // One day well above the usual.
+  const active = buckets.filter((b) => b.cost > 0).map((b) => b.cost).sort((a, b) => a - b), usual = active[Math.floor(active.length / 2)];
+  const top = [...buckets].sort((a, b) => b.cost - a.cost)[0];
+  if (step === 1 && active.length >= 5 && top.cost >= usual * 3 && top.cost >= 1) {
+    const costs = new Map();
+    for (const r of rows) if (dayKey(new Date(r.at)) === top.day) costs.set(r.t, (costs.get(r.t) ?? 0) + (r.c ?? 0));
+    const [t, cost] = [...costs].sort((a, b) => b[1] - a[1])[0] ?? [];
+    tips.push({ id: "big-day", day: top.day, cost: round(top.cost), times: top.cost / usual, ...(threads.has(t) && cost >= top.cost * 0.4 ? { title: threads.get(t).title, file: threads.get(t).file, share: cost / top.cost } : {}) });
+  }
+  return tips.slice(0, 3);
+}
+
+// ---------- Lab > Your models ----------
+
+const median = (list) => { const s = [...list].sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
+
+// How each model has done on this person's own turns, from the outcome log. `picks`: what won in Lab > Compare.
+export function modelReport(records, { picks = [], days = 90, now = Date.now() } = {}) {
+  const since = new Date(now - days * DAY).toISOString();
+  const feedback = records.filter((r) => r.type === "feedback"), models = new Map();
+  const of = (id) => { const k = sameModel(id); if (!models.has(k)) models.set(k, { key: k, model: bare(id), turns: 0, done: 0, kept: 0, tests: 0, passed: 0, ms: [], costs: [], local: false, compared: 0, won: 0 }); return models.get(k); };
+  for (const r of records) {
+    if (r.type !== "turn" || r.at < since || !r.route?.lead || r.task?.origin === "helper") continue;
+    const x = of(r.route.lead);
+    x.turns += 1; x.local ||= Boolean(r.task?.local);
+    if (r.tests?.runs > 0 && r.tests.last != null) { x.tests += 1; if (r.tests.last) x.passed += 1; }
+    if (r.result?.status !== "done") continue;
+    x.done += 1; if (!wasRedone(r, feedback)) x.kept += 1;
+    x.ms.push(r.ms); if (typeof r.cost === "number") x.costs.push(r.cost);
+  }
+  for (const p of picks) if (p.at >= since) for (const m of p.models ?? []) { const x = of(m); x.compared += 1; if (p.pick === m) x.won += 1; }
+  return [...models.values()].map(({ ms, costs, ...x }) => ({ ...x, ms: median(ms), cost: median(costs) })).sort((a, b) => b.turns - a.turns || b.compared - a.compared);
+}
+
+// Which model a person liked best in each comparison: model ids and the choice, never the question or the answers.
+export class ComparePicks {
+  constructor({ file, clock = () => new Date() }) { this.file = file; this.clock = clock; }
+  read() { try { const d = JSON.parse(readFileSync(this.file, "utf8")); return Array.isArray(d) ? d : []; } catch { return []; } }
+  add({ models, pick }) {
+    const ids = [...new Set((Array.isArray(models) ? models : []).filter((m) => typeof m === "string" && m && m.length <= 200))].slice(0, 3);
+    if (ids.length < 2 || !ids.includes(pick)) throw Object.assign(new Error("Pick one of the models that answered."), { status: 400 });
+    writeFileSafe(this.file, JSON.stringify([...this.read(), { at: this.clock().toISOString(), models: ids, pick }].slice(-500)));
+  }
+  clear() { rmSync(this.file, { force: true }); }
+}

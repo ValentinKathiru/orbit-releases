@@ -1,0 +1,71 @@
+// Version history for files a chat creates, so "make the chart blue" keeps the old chart one click away.
+//
+// Whenever a tool call writes a previewable file, Orbit copies the file's new contents into
+// <runtime>/artifact-versions/<hash of path>/ (skipped when unchanged). The Preview panel lists versions and can
+// show any of them. Snapshots are capped per file and by size.
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { extname, isAbsolute, join, resolve } from "node:path";
+
+import { isPreviewable, kindOf, pathPattern } from "./public/js/file-kinds.js";
+
+// Every kind the Preview can show, except video, audio and archives (often huge; they are listed, not copied).
+const PREVIEWABLE = { test: (p) => isPreviewable(p) && !["video", "audio", "archive"].includes(kindOf(p).kind) };
+const PATH_RE = pathPattern();
+const READ_ONLY = /^(read|read_file|read_skill|list_skills|ls|grep|find|glob|read_document|document_info|find_files|search_documents|open_file|tool_search|search|fetch|fetch_content|web_search|read_graph|search_nodes|open_nodes|search_past_chats|read_past_chat|search_project_files)$/i;
+const MAX_VERSIONS = 30, MAX_BYTES = 40 * 1024 * 1024;
+
+// Files a tool call most likely wrote (same rules as the Preview panel's detector).
+export function writtenPaths(name, input = {}, text = "", cwd = "") {
+  if (READ_ONLY.test(String(name ?? "").split("__").pop())) return [];
+  const out = new Set();
+  const add = (p) => {
+    if (typeof p !== "string") return;
+    const clean = p.trim().replace(/[.,;:)]+$/, "");
+    if (!clean || clean.length > 400 || /\n/.test(clean) || !PREVIEWABLE.test(clean)) return;
+    const full = isAbsolute(clean) ? clean : cwd ? resolve(cwd, clean) : null;
+    if (full) out.add(full);
+  };
+  for (const [k, v] of Object.entries(input ?? {})) if (/path|file|output|dest|target|save/i.test(k)) add(v);
+  const body = String(text ?? "").slice(0, 20000);
+  for (const hit of body.match(PATH_RE) ?? []) add(hit);
+  for (const line of body.match(/files? (?:created|changed|written|saved)[^:\n]*:[^\n]+/gi) ?? []) for (const n of line.split(":").slice(1).join(":").split(/,\s*/)) add(n);
+  return [...out];
+}
+
+export class ArtifactVersions {
+  constructor(root, { skip = () => false } = {}) { this.root = root; this.skip = skip; } // skip(path): keep no versions of it
+  #dir(path) { return join(this.root, createHash("sha1").update(resolve(path).toLowerCase()).digest("hex").slice(0, 20)); }
+  #manifest(path) { try { return JSON.parse(readFileSync(join(this.#dir(path), "manifest.json"), "utf8")); } catch { return { path: resolve(path), versions: [] }; } }
+
+  // Record the file's current contents if they differ from the last snapshot. Returns the version list.
+  snapshot(path, note = null) {
+    if (this.skip(path) || !existsSync(path) || !statSync(path).isFile() || statSync(path).size > MAX_BYTES) return this.list(path);
+    const dir = this.#dir(path); mkdirSync(dir, { recursive: true });
+    const m = this.#manifest(path);
+    const hash = createHash("sha1").update(readFileSync(path)).digest("hex");
+    if (m.versions.at(-1)?.hash === hash) return m.versions;
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    copyFileSync(path, join(dir, id + extname(path)));
+    m.versions.push({ id, at: Date.now(), hash, size: statSync(path).size, note });
+    if (m.versions.length > MAX_VERSIONS) m.versions = m.versions.slice(-MAX_VERSIONS);
+    const tmp = join(dir, "manifest.json.tmp"); writeFileSync(tmp, JSON.stringify(m)); renameSync(tmp, join(dir, "manifest.json"));
+    return m.versions;
+  }
+
+  list(path) { return this.#manifest(path).versions; }
+
+  fileFor(path, id) {
+    const v = this.list(path).find((x) => x.id === id);
+    if (!v) throw Object.assign(new Error("version not found"), { status: 404 });
+    return join(this.#dir(path), id + extname(path));
+  }
+
+  // Put an old version back as the current file (the replaced contents are snapshotted first).
+  restore(path, id) {
+    const source = this.fileFor(path, id);
+    this.snapshot(path);
+    copyFileSync(source, path);
+    return this.snapshot(path, `restored ${id}`);
+  }
+}

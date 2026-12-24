@@ -1,0 +1,154 @@
+// Admin (#/admin/<page>), for admin accounts only: the team's own pages from the account service, inside Orbit.
+// Server side: admin-view.mjs. A page runs in a frame with no access to Orbit (sandboxed, no network of its own); all
+// it can do is ask this module for something from the admin API.
+import { $, $$, api, emptyState, esc, fail, pageStays } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { topbar } from "./router.js";
+
+const PAGES = [["accounts", "Accounts"], ["usage", "Usage"], ["team", "Team activity"], ["errors", "Errors"]];
+// The 12-hour admin session. Kept for this window only: closing Orbit ends it.
+const KEY = "orbit.admin";
+const session = {
+  get: () => { try { return sessionStorage.getItem(KEY); } catch { return null; } },
+  set: (v) => { try { if (v) sessionStorage.setItem(KEY, v); else sessionStorage.removeItem(KEY); } catch { /* asked again next time */ } },
+};
+
+// The Admin button in the sidebar and the entry in Settings follow the account (main.js calls this whenever the account was looked at).
+function showAdmin(status) {
+  const admin = Boolean(status?.signedIn && status.admin);
+  if (!admin) session.set(null);
+  if (S.admin === admin) return;
+  S.admin = admin;
+  $$("[data-admin-only]").forEach((x) => x.classList.toggle("hidden", !admin));
+  if (S.route?.name === "admin") AdminView(S.route);
+}
+
+// Runs in the frame before the page's own script: its requests go to Orbit, and storage it can't have is made up.
+function frameSetup() {
+  const waiting = new Map(); let next = 0;
+  const kept = {};
+  Object.defineProperty(window, "localStorage", { value: { getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: (k) => { delete kept[k]; } } });
+  window.fetch = (path, o = {}) => new Promise((ok, no) => {
+    const id = ++next; waiting.set(id, { ok, no });
+    parent.postMessage({ orbitAdmin: "call", id, path: String(path), method: o.method || "GET", body: o.body ? JSON.parse(o.body) : undefined }, "*");
+  });
+  addEventListener("message", (e) => {
+    const w = e.source === parent && waiting.get(e.data?.id);
+    if (!w) return;
+    waiting.delete(e.data.id);
+    if (e.data.error) w.no(new Error(e.data.error)); else w.ok(new Response(e.data.body, { status: e.data.status }));
+  });
+  // Links between the pages open the matching tab. "#..." links are followed here: in a frame like this one the browser
+  // would take them as addresses of Orbit's own page.
+  addEventListener("click", (e) => {
+    const to = e.target.closest?.("a[href]")?.getAttribute("href");
+    if (to == null || e.defaultPrevented) return;
+    e.preventDefault();
+    if (to.startsWith("#")) { if (to.length > 1) location.hash = to; } else parent.postMessage({ orbitAdmin: "open", to }, "*");
+  });
+}
+const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+// The page in Orbit's own colors, with what Orbit already shows around it left out.
+function framed(html) {
+  const css = getComputedStyle(document.documentElement), v = (n) => css.getPropertyValue(n).trim();
+  const dark = css.colorScheme.includes("dark");
+  const look = `:root{color-scheme:${dark ? "dark" : "light"}!important;--bg:${v("--bg")}!important;--panel:${v("--panel")}!important;--line:${v("--line")}!important;--fg:${v("--fg")}!important;--fg2:${v("--fg-3")}!important}
+    body{font-family:${v("--sans")}!important}header a[href^="/"],#logout,#login{display:none!important}`;
+  return html.replace(/\(prefers-color-scheme:\s*(light|dark)\)/g, (_, want) => ((want === "dark") === dark ? "all" : "not all"))
+    .replace("<head>", () => `<head><meta http-equiv="Content-Security-Policy" content="${CSP}"><script>(${frameSetup})()</script>`)
+    .replace("</head>", () => `<style>${look}</style></head>`);
+}
+
+let listener = null;
+function AdminView(r) {
+  const tab = PAGES.some(([id]) => id === r.tab) ? r.tab : "accounts", view = $("#view");
+  const stop = () => { if (listener) removeEventListener("message", listener); listener = null; };
+  stop();
+  const signedIn = S.admin && session.get();
+  topbar(`<div class="crumbs"><span class="title">Admin</span></div><span class="spacer"></span>${signedIn ? `<span class="seg">${PAGES.map(([id, label]) => `<button data-href="#/admin/${id}" class="${id === tab ? "on" : ""}" ${id === tab ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</span>
+    <button class="icon-btn" id="admin-lock" title="Lock the admin pages" aria-label="Lock the admin pages">${icon("lock", 16)}</button>` : ""}`);
+  if (!S.admin) view.innerHTML = `<div class="page">${emptyState("lock", "Only for Orbit's admins", "This account isn't one of them.")}</div>`;
+  else if (!signedIn) signIn(r);
+  else {
+    $("#admin-lock").onclick = () => { const was = session.get(); session.set(null); AdminView(r); api("/api/admin/call", { session: was, method: "POST", path: "/v1/admin/signout" }).catch(() => {}); };
+    open(r, tab);
+  }
+  return { unmount: stop };
+}
+
+async function open(r, tab) {
+  const view = $("#view");
+  view.innerHTML = '<div class="admin-page"><div class="acct-skel"><span class="spin"></span>Loading…</div></div>';
+  const here = pageStays(), box = view.firstElementChild;
+  let html;
+  try {
+    const me = await api("/api/admin/call", { session: session.get(), path: "/v1/admin/me" });
+    if (!here()) return;
+    if (me.status === 403) { session.set(null); AdminView(r); return; }
+    ({ html } = await api("/api/admin/page", { name: tab }));
+  } catch (error) {
+    if (!here()) return;
+    box.innerHTML = emptyState("cloud", "This page didn't load", error.message, '<button class="btn" id="admin-again">Try again</button>');
+    $("#admin-again", box).onclick = () => AdminView(r);
+    return;
+  }
+  if (!here()) return;
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.title = PAGES.find(([id]) => id === tab)[1];
+  listener = async (e) => {
+    if (e.source !== frame.contentWindow || !e.data) return;
+    const { orbitAdmin: kind, id, path, method, body, to } = e.data;
+    if (kind === "open") { const page = { "/admin": "accounts", "/stats": "usage", "/telemetry": "team", "/errors": "errors" }[String(to).split("#")[0]]; if (page) location.hash = `#/admin/${page}`; return; }
+    if (kind !== "call") return;
+    let answer;
+    try { answer = await api("/api/admin/call", { session: session.get(), path, method, body }); }
+    catch (error) { answer = { error: error.message }; }
+    if (!frame.isConnected) return;
+    // The session ended. (A 403 with a code is a "no" to one action, not that.)
+    if (answer.status === 403 && !/"code"/.test(answer.body)) { session.set(null); AdminView(r); return; }
+    frame.contentWindow.postMessage({ id, status: answer.status, body: answer.body, error: answer.error }, "*");
+  };
+  addEventListener("message", listener);
+  frame.srcdoc = framed(html);
+  box.replaceChildren(frame);
+}
+
+function signIn(r) {
+  const view = $("#view");
+  let ticket = null;
+  const paint = (title, text, form) => {
+    view.innerHTML = `<div class="page"><form class="admin-in"><span class="es-ico">${icon("lock", 22)}</span><h2>${title}</h2><p>${text}</p>${form}<p class="admin-err" role="alert"></p></form></div>`;
+    $("input", view)?.focus();
+  };
+  // Runs one step when the form is sent; a refusal is said under it.
+  const onSend = (work) => {
+    const form = $("form", view);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const buttons = $$("button", form); buttons.forEach((b) => (b.disabled = true)); $(".admin-err", form).textContent = "";
+      try { await work($("input", form)?.value ?? ""); }
+      catch (error) { if (form.isConnected) { if (error.status >= 500 && error.code !== "offline") fail(error); else $(".admin-err", form).textContent = error.message; } }
+      finally { buttons.forEach((b) => (b.disabled = false)); }
+    };
+  };
+  const finish = (form, a) => { if (!form.isConnected) return; if (a.session) { session.set(a.session); AdminView(r); } else if (a.mfa) { ticket = a.ticket; second(); } };
+  const input = (label, hint) => `<input class="acct-input" inputmode="numeric" autocomplete="one-time-code" aria-label="${label}" placeholder="${hint}" spellcheck="false" required><button class="btn primary" type="submit">Continue</button>`;
+  const first = () => {
+    paint("Confirm it's you", "These pages show other people's accounts, so Orbit emails you a code first. It lasts 12 hours, or until you close Orbit.", '<button class="btn primary" type="submit">Email me a code</button>');
+    onSend(async () => { const form = $("form", view), { email } = await api("/api/admin/signin", {}); if (form.isConnected) code(email); });
+  };
+  const code = (email) => {
+    paint("Check your email", `Type the code sent to ${esc(email)}.`, input("Code from the email", "123456") + '<button class="btn ghost" type="button" id="admin-resend">Start over</button>');
+    $("#admin-resend", view).onclick = first;
+    onSend(async (value) => { const form = $("form", view); finish(form, await api("/api/admin/signin/code", { code: value })); });
+  };
+  const second = () => {
+    paint("Two-step code", "Type the code from your authenticator app, or a backup code.", input("Two-step code", "123456"));
+    onSend(async (value) => { const form = $("form", view); finish(form, await api("/api/admin/signin/mfa", { ticket, code: value })); });
+  };
+  first();
+}
+
+export { AdminView, showAdmin };

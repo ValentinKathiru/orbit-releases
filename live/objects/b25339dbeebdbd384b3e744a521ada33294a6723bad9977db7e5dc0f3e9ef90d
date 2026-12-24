@@ -1,0 +1,170 @@
+// .env and other local secret files across the person's computers (docs/link.md, ".env files").
+//
+// Code follows a chat between computers through Git (link/workspaces.mjs), and Git ignores .env files on purpose, which
+// is where "works there, not here" usually comes from. By default they stay on their computer: Orbit only tells the
+// other computers which of them exist (names, never contents), so a computer can say "this project's .env is on
+// Quant_Rig, not here". The person can switch syncing on for one file; from then on that file's contents go to every
+// linked computer, sealed with the account's sync key (the relay sees ciphertext only), and wait in the mailbox for a
+// computer that's off. Each computer keeps its copy inside Orbit's data folder (encrypted at rest when the vault is on)
+// and puts it in its own clone of the repository.
+//
+// Never overwritten: a file changed on this computer since the last synced version stays as it is; the other
+// computer's version is written next to it as "<name>.from-<computer>" and the person picks.
+//
+// A client team can keep these files off sync for the people it gives a seat (docs/teams.md): then no contents leave or
+// arrive here, whatever was switched on before. Names still show, and files already here stay.
+//
+// Messages (stored, to every computer): env.list { key, paths } names only; env.put { key, path, b64, hash, at };
+// env.off { key, path }.
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { readJsonFile } from "../safe-files.mjs";
+import { runGit } from "./workspaces.mjs";
+
+// What counts as a local secrets file: .env and its variants, Wrangler's .dev.vars, and a few common credential files.
+export const ENV_FILE = /(^|\/)(\.env(\.[\w.-]+)?|[\w.-]+\.env|\.dev\.vars|\.secrets?(\.[\w.-]+)?|secrets?\.(json|ya?ml|toml)|credentials\.json|\.npmrc|local\.settings\.json)$/i;
+const SKIP = /(^|\/)(node_modules|\.git|\.venv|venv|dist|build|target|\.next|vendor)\//;
+const MAX_SIZE = 256 * 1024;
+const WATCH_MS = 20_000;
+const sha = (buf) => createHash("sha256").update(buf).digest("base64url").slice(0, 22);
+const safeRel = (p) => { const s = String(p ?? "").replace(/\\/g, "/"); return s && !s.startsWith("/") && !s.split("/").some((x) => x === ".." || x === "") && !/^[a-z]:/i.test(s) ? s : null; };
+
+export class EnvFiles {
+  // barred(): the name of the team that keeps these files off sync, or null. relay: RelayClient; workspaces: Workspaces (describe, findClone); dir: link folder (in Orbit's data folder).
+  constructor({ relay, workspaces, dir, log = () => {}, git = (args, opts) => runGit(args, opts), watchMs = WATCH_MS, name = () => "this computer", barred = () => null }) {
+    Object.assign(this, { relay, workspaces, log, git, name, barred });
+    this.dir = join(dir, "env");
+    this.file = join(this.dir, "state.json");
+    this.state = { repos: {}, ...readJsonFile(this.file) };
+    // repos[key] = { sync: { path: { hash (last synced), from } }, elsewhere: { device: { name, paths, at } }, top }
+    relay.on("message", (m) => { if (m.kind.startsWith("env.")) this.#receive(m).catch((error) => this.log(`link env: ${error.message}`)); });
+    if (watchMs) { this.timer = setInterval(() => this.check().catch(() => {}), watchMs); this.timer.unref?.(); }
+  }
+
+  #save() { mkdirSync(this.dir, { recursive: true }); const tmp = `${this.file}.${process.pid}.tmp`; writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 }); renameSync(tmp, this.file); }
+  #repo(key) { return (this.state.repos[key] ??= { sync: {}, elsewhere: {} }); }
+  #copy(key, path) { return join(this.dir, sha(Buffer.from(key)), ...path.split("/")); }
+  #nameOf(id) { return this.relay.presence?.().find((p) => p.id === id)?.name ?? this.relay.accessOf?.()?.names?.[id] ?? "your other computer"; }
+
+  // The secrets files in a repository, ignored by Git, a few folders deep at most.
+  async scan(top) {
+    const out = (await this.git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"], { cwd: top }).catch(() => Buffer.from(""))).toString().split("\0").filter(Boolean);
+    return out.map((p) => p.replace(/\\/g, "/")).filter((p) => ENV_FILE.test(p) && !SKIP.test(`${p}`) && p.split("/").length <= 4).sort();
+  }
+
+  // What the person sees for a chat's folder: each secrets file here or on another computer, whether it syncs.
+  async status(cwd) {
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind !== "repo") return { repo: false, files: [] };
+    const repo = this.#repo(place.key);
+    if (repo.top !== place.top) { repo.top = place.top; this.#save(); }
+    const here = await this.scan(place.top);
+    const all = new Set([...here, ...Object.keys(repo.sync), ...Object.values(repo.elsewhere).flatMap((e) => e.paths ?? [])]);
+    this.#tell(place.key, here);
+    return { repo: true, barred: this.barred(), files: [...all].sort().map((path) => ({ path, here: here.includes(path), synced: Boolean(repo.sync[path]),
+      elsewhere: Object.entries(repo.elsewhere).filter(([, e]) => e.paths?.includes(path)).map(([id, e]) => e.name ?? this.#nameOf(id)) })) };
+  }
+
+  // Names only, and only when they changed: the other computers learn what exists where.
+  #tell(key, paths) {
+    const repo = this.#repo(key), sig = paths.join("\n");
+    if (repo.told === sig) return;
+    repo.told = sig; this.#save();
+    try { this.relay.send("env.list", { key, paths }).catch(() => {}); } catch { /* not linked: nothing to tell */ }
+  }
+
+  // Switch syncing for one file of the repository a chat's folder is in.
+  async set(cwd, path, on) {
+    path = safeRel(path);
+    if (!path || !ENV_FILE.test(path)) throw Object.assign(new Error("Only .env and similar secrets files sync this way."), { status: 400 });
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind !== "repo") throw Object.assign(new Error("This folder isn't in a Git repository."), { status: 400 });
+    if (on && this.barred()) throw Object.assign(new Error(`${this.barred()} keeps secrets files from syncing between computers.`), { status: 403, code: "team_no_env" });
+    const repo = this.#repo(place.key);
+    repo.top = place.top;
+    if (!on) { delete repo.sync[path]; this.#save(); await this.relay.send("env.off", { key: place.key, path }); return this.status(cwd); }
+    repo.sync[path] = repo.sync[path] ?? { hash: null };
+    this.#save();
+    const full = join(place.top, ...path.split("/"));
+    if (existsSync(full)) await this.#push(place.key, path, readFileSync(full));
+    else await this.#apply(place.key, path, place.top); // not here: take the copy that arrived, if any
+    return this.status(cwd);
+  }
+
+  async #push(key, path, data) {
+    if (this.barred()) return;
+    if (data.length > MAX_SIZE) { this.log(`link env: ${path} is over ${MAX_SIZE / 1024} KB; not synced`); return; }
+    const repo = this.#repo(key), hash = sha(data);
+    repo.sync[path] = { hash, from: "here" };
+    this.#store(key, path, data);
+    this.#save();
+    await this.relay.send("env.put", { key, path, b64: data.toString("base64"), hash, at: Date.now() });
+  }
+
+  #store(key, path, data) { const f = this.#copy(key, path); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, data, { mode: 0o600 }); }
+
+  // Synced files that changed on this computer go out (checked every watchMs and after each turn).
+  async check() {
+    for (const [key, repo] of Object.entries(this.state.repos)) {
+      if (!repo.top || !existsSync(repo.top)) continue;
+      for (const path of Object.keys(repo.sync)) {
+        // Both sides changed it: nothing goes out until the person has picked (and removed the other version).
+        const c = repo.sync[path].conflict;
+        if (c && existsSync(c)) continue;
+        if (c) { delete repo.sync[path].conflict; this.#save(); }
+        const full = join(repo.top, ...path.split("/"));
+        let data; try { if (statSync(full).size > MAX_SIZE) continue; data = readFileSync(full); } catch { continue; }
+        if (sha(data) !== repo.sync[path].hash) await this.#push(key, path, data);
+      }
+      // Copies that arrived before this computer had the repository.
+      for (const path of Object.keys(repo.sync)) if (!existsSync(join(repo.top, ...path.split("/")))) await this.#apply(key, path, repo.top);
+    }
+  }
+
+  async #receive(m) {
+    const d = m.data ?? {}, key = String(d.key ?? "");
+    if (!key) return;
+    const repo = this.#repo(key);
+    if (m.kind === "env.list") { repo.elsewhere[m.from] = { name: m.fromName ?? this.#nameOf(m.from), paths: (d.paths ?? []).map(safeRel).filter(Boolean), at: Date.now() }; this.#save(); return; }
+    const path = safeRel(d.path);
+    if (!path || !ENV_FILE.test(path)) return;
+    if (m.kind === "env.off") { delete repo.sync[path]; this.#save(); return; }
+    if (m.kind !== "env.put" || this.barred()) return;
+    const data = Buffer.from(String(d.b64 ?? ""), "base64");
+    if (sha(data) !== d.hash) return;
+    const before = repo.sync[path]?.hash ?? null;
+    this.#store(key, path, data);
+    repo.sync[path] = { hash: before, incoming: d.hash, from: m.fromName ?? this.#nameOf(m.from) };
+    this.#save();
+    let top = repo.top && existsSync(repo.top) ? repo.top : null;
+    if (!top) top = await this.workspaces.findClone({ key, url: null }).catch(() => null);
+    if (top) { repo.top = top; await this.#apply(key, path, top); }
+  }
+
+  // Puts the last copy that arrived into the clone: written when the file is missing or unchanged since the last synced
+  // version; otherwise kept beside it, so nothing the person changed here is lost.
+  async #apply(key, path, top) {
+    if (this.barred()) return;
+    const repo = this.#repo(key), rec = repo.sync[path];
+    const copy = this.#copy(key, path);
+    if (!rec || !existsSync(copy)) return;
+    const data = readFileSync(copy), hash = sha(data);
+    const full = resolve(top, ...path.split("/"));
+    const rel = relative(resolve(top), full);
+    if (rel.startsWith("..") || isAbsolute(rel)) return;
+    let mine = null; try { mine = readFileSync(full); } catch { /* not here */ }
+    if (mine && sha(mine) === hash) { repo.sync[path] = { hash, from: rec.from }; this.#save(); return; }
+    if (!mine || sha(mine) === rec.hash) {
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, data, { mode: 0o600 });
+      repo.sync[path] = { hash, from: rec.from };
+    } else {
+      const beside = `${full}.from-${String(rec.from ?? "other").replace(/[^\w.-]+/g, "-")}`;
+      writeFileSync(beside, data, { mode: 0o600 });
+      this.log(`link env: ${path} changed here and on ${rec.from}; theirs is in ${beside}`);
+      repo.sync[path] = { ...rec, hash: rec.hash, conflict: beside };
+    }
+    this.#save();
+  }
+}

@@ -1,0 +1,208 @@
+// A chat's files on the person's other computers (link/folders.mjs, link/repo-versions.mjs): what syncs, and choosing a
+// version when two computers changed the same thing. Three places: a section of "About this chat", a line above the message
+// box when something waits for the person, and the dialog with the versions.
+import { $, $$, ago, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { diffHtml } from "./markdown.js";
+import { modal } from "./overlays.js";
+import { fileSize } from "./attachments.js";
+
+const enc = encodeURIComponent;
+const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
+const list = (names, max = 3) => names.length > max ? `${names.slice(0, max).join(", ")} and ${names.length - max} more` : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] ?? "";
+const when = (at) => { const t = ago(at); return !t ? "" : t === "now" ? "just now" : /^\d+[mhd]$/.test(t) ? `${t} ago` : t; };
+const chatId = (t) => (t?.engine !== "local" ? null : t.file?.startsWith("local:") ? t.file.slice(6) : t.liveId);
+
+// The two kinds of folder answer alike: `get`, `file`, `choose`, and the names of the versions.
+const plain = (cwd) => ({
+  get: () => api(`/api/link/folder?cwd=${enc(cwd)}`),
+  file: (path) => api(`/api/link/folder/versions?cwd=${enc(cwd)}&path=${enc(path)}`),
+  choose: (choice) => api("/api/link/folder/choose", { cwd, ...choice }),
+  mine: "This computer's version", theirs: (o) => `${o.name}'s version`, keepMine: "Keep this computer's", keepTheirs: (o) => `Keep ${o.name}'s`,
+  why: (c) => `Changed here and on ${list(c.others.map((o) => o.name))}. Orbit uses this computer's until you choose.`,
+  after: "The version you don't keep stays under Earlier versions in the details panel for 30 days.",
+});
+const repo = (id) => ({
+  get: () => api(`/api/link/repo?id=${enc(id)}`),
+  file: (path) => api(`/api/link/repo/versions?id=${enc(id)}&path=${enc(path)}`),
+  choose: (choice) => api("/api/link/repo/choose", { id, ...choice }),
+  mine: "This chat's version", theirs: () => "Changed on this computer", keepMine: "Keep this chat's", keepTheirs: () => "Use this computer's",
+  why: () => "Changed in this chat on the other computer, and in your folder here meanwhile.",
+  id,
+});
+
+// What waits for the person in this chat, or null. { source, state, text }
+async function waitingFor(t) {
+  if (!t?.cwd) return null;
+  const id = chatId(t);
+  const folder = await api(`/api/link/folder?cwd=${enc(t.cwd)}`).catch(() => null);
+  if (folder?.why === "repo") {
+    const r = id && await api(`/api/link/repo?id=${enc(id)}`).catch(() => null);
+    const n = r ? r.clashes.length + r.ready.length : 0;
+    return n ? { source: repo(id), state: r, text: `${many(n, "file")} changed on this computer while the chat was on ${r.from ?? "another computer"}.` } : null;
+  }
+  if (!folder?.available || !folder.synced) return null;
+  if (folder.held) return { source: plain(t.cwd), state: folder, held: folder.held, text: `${many(folder.held, "file")} disappeared from this folder. They are still on your other computers.` };
+  const n = folder.clashes.length;
+  return n ? { source: plain(t.cwd), state: folder, text: n === 1 ? `${folder.clashes[0].path} was changed on two computers.` : `${n} files were changed on two computers.` } : null;
+}
+
+// ---------- the line above the message box ----------
+let timer = null;
+async function checkVersions(t = S.thread) {
+  clearTimeout(timer);
+  const box = $("#sync-bar");
+  if (!box || !t || t !== S.thread) return;
+  const w = document.hidden ? undefined : await waitingFor(t);
+  if (t !== S.thread || !box.isConnected) return;
+  timer = setTimeout(() => checkVersions(), 30_000);
+  if (w === undefined) return;
+  const html = w ? `<div class="sync-bar">${icon("copy", 16)}<span>${esc(w.text)}</span><button class="btn sm" type="button">${w.held ? "Decide" : "Choose versions"}</button></div>` : "";
+  if (box.innerHTML !== html) box.innerHTML = html;
+  if (w) $("button", box).onclick = () => openVersions(t);
+}
+const checkSoon = () => { clearTimeout(timer); timer = setTimeout(() => checkVersions(), 800); };
+
+// ---------- the dialog ----------
+async function openVersions(t = S.thread) {
+  const w = await waitingFor(t);
+  if (!w) { toast("Nothing to choose here any more."); return checkVersions(t); }
+  const m = modal({ title: w.held ? "Files that disappeared" : "Choose versions", body: '<div class="versions"></div>', wide: true, onClose: () => { checkVersions(); repaintAbout(t); } });
+  const box = $(".versions", m.el);
+  if (w.held) return askMissing(t, w.held, box, m);
+  step(w.source, w.state, box, m, 0);
+}
+
+function askMissing(t, n, box, m) {
+  box.innerHTML = `<p>${many(n, "file")} disappeared from this folder on this computer. They are still on your other computers, and nothing is deleted there until you decide.</p>
+    <div class="versions-acts"><button class="btn" data-act="delete" type="button">Delete there too</button><button class="btn primary" data-act="restore" type="button">Bring them back</button></div>`;
+  $$("[data-act]", box).forEach((b) => (b.onclick = () => busy(box, async () => {
+    await api("/api/link/folder/missing", { cwd: t.cwd, act: b.dataset.act });
+    toast(b.dataset.act === "delete" ? "They will be deleted there too, and kept for 30 days." : "Bringing them back.");
+    m.close();
+  })));
+}
+
+const busy = async (box, work) => {
+  const all = $$("button", box).filter((b) => !b.disabled);
+  all.forEach((b) => (b.disabled = true));
+  try { await work(); } catch (error) { fail(error); all.forEach((b) => (b.disabled = false)); return false; }
+  return true;
+};
+
+// One file at a time. `skipped`: files the person passed over in this dialog.
+async function step(source, state, box, m, skipped) {
+  if (state?.ready?.length) return bringIn(source, state, box, m);
+  const c = state?.clashes?.[skipped];
+  if (!c) { if (!skipped) toast("All versions are chosen."); return m.close(); }
+  box.innerHTML = '<p class="muted">Getting both versions…</p>';
+  let v;
+  try { v = await source.file(c.path); }
+  catch (error) {
+    if (error.status !== 404) fail(error);
+    const next = await source.get().catch(() => null);
+    return next && !next.clashes?.some((x) => x.path === c.path) ? step(source, next, box, m, skipped) : m.close();
+  }
+  if (!box.isConnected) return;
+  const left = state.clashes.length - skipped, away = v.others.filter((o) => !o.here);
+  const facts = (x) => x.gone ? "Deleted" : [fileSize(x.size), x.at && `changed ${when(x.at)}`].filter(Boolean).join(", ");
+  const compare = (o) => {
+    if (!o.here) return `<p class="muted small">This version is still on ${esc(o.name)}. Turn that computer on to see it and choose.</p>`;
+    if (o.gone || v.mine.gone) return `<p class="muted small">${o.gone ? esc(source.theirs(o)) : source.mine}: the file was deleted. The other one still has it.</p>`;
+    if (o.diff == null) return '<p class="muted small">This kind of file can\'t be compared here. Keep both to open them side by side.</p>';
+    return `<div class="versions-key"><span class="del">Only in ${esc(source.mine.replace(/^This/, "this"))}</span><span class="add">Only in ${esc(source.id ? "this computer's version" : source.theirs(o))}</span></div>${diffHtml(o.diff).replace(/@@ (Line \d+) @@/g, "$1")}`;
+  };
+  box.innerHTML = `<div class="versions-file">${icon("file", 16)}<b>${esc(c.path)}</b>${left > 1 ? `<span class="muted small">${left} files left</span>` : ""}</div>
+    <p class="muted small">${esc(source.why(c))}</p>
+    <div class="versions-two"><div><b>${esc(source.mine)}</b><span>${esc(facts(v.mine))}</span></div>${v.others.map((o) => `<div><b>${esc(source.theirs(o))}</b><span>${esc(facts(o))}</span></div>`).join("")}</div>
+    ${v.others.map(compare).join("")}
+    ${source.after ? `<p class="muted small">${source.after}</p>` : state.branch ? `<p class="muted small">Your changes also stay on the branch ${esc(state.branch)}.</p>` : ""}
+    <div class="versions-acts"><button class="linkish" data-later type="button">${left > 1 ? "Skip this one" : "Decide later"}</button><span class="grow"></span>
+      <button class="btn" data-keep="mine" type="button" ${away.length ? "disabled" : ""}>${esc(source.keepMine)}</button>
+      ${v.others.map((o, i) => `<button class="btn" data-keep="theirs" data-i="${i}" type="button" ${away.length ? "disabled" : ""}>${esc(source.keepTheirs(o))}</button>`).join("")}
+      ${v.mine.gone || v.others.some((o) => o.gone) ? "" : `<button class="btn" data-keep="both" type="button" ${away.length ? "disabled" : ""}>Keep both</button>`}</div>`;
+  $("[data-later]", box).onclick = () => (left > 1 ? step(source, state, box, m, skipped + 1) : m.close());
+  $$("[data-keep]", box).forEach((b) => (b.onclick = async () => {
+    let next;
+    const ok = await busy(box, async () => { next = await source.choose({ path: c.path, keep: b.dataset.keep, mine: v.mine.h, other: v.others[b.dataset.i ?? 0]?.h ?? null, others: v.others.map((o) => o.h) }); });
+    if (ok) step(source, next, box, m, skipped);
+    else if (box.isConnected) source.get().then((s) => step(source, s, box, m, skipped)).catch(() => {});
+  }));
+}
+
+// A repository: what only this computer changed, or changed somewhere else in the file, needs no choice.
+function bringIn(source, state, box, m) {
+  const n = state.ready.length, k = state.clashes.length;
+  box.innerHTML = `<p>While this chat was on ${esc(state.from ?? "another computer")}, you changed files in your folder here. ${n === 1 ? "This one fits" : "These fit"} together with the chat's work, so nothing is lost by adding ${n === 1 ? "it" : "them"}:</p>
+    <ul class="versions-list">${state.ready.slice(0, 12).map((p) => `<li>${icon("file", 14)}<span class="ellipsis">${esc(p)}</span></li>`).join("")}${n > 12 ? `<li class="muted">and ${n - 12} more</li>` : ""}</ul>
+    ${k ? `<p class="muted small">Then you choose a version of ${many(k, "file")} changed in the same place.</p>` : ""}
+    ${state.left?.length ? `<p class="muted small">Not included, only on the branch: ${esc(list(state.left))}.</p>` : ""}
+    <p class="muted small">Your changes also stay on the branch ${esc(state.branch)}.</p>
+    <div class="versions-acts"><button class="linkish" data-dismiss type="button">Leave them on the branch</button><span class="grow"></span><button class="btn primary" data-in type="button">Add ${many(n, "file")}</button></div>`;
+  $("[data-dismiss]", box).onclick = () => busy(box, async () => { await api("/api/link/repo/dismiss", { id: source.id }); m.close(); });
+  $("[data-in]", box).onclick = async () => {
+    let next;
+    if (await busy(box, async () => { next = await api("/api/link/repo/combine", { id: source.id }); })) { toast(`Added ${many(n, "file")}.`); step(source, next, box, m, 0); }
+  };
+}
+
+// ---------- "About this chat" ----------
+const LEFT = { big: "larger than 100 MB", secret: "keys and passwords never sync", link: "a link to another place", repo: "a Git repository of its own", name: "a name other computers can't use" };
+const WAITS = { windows: "Windows can't save that name", taken: "something else here has that name", room: "this disk is almost full", locked: "open in another program", place: "it would be saved through a link" };
+const OFF = { many: "Too many files to sync (more than 10,000).", missing: "This folder isn't there right now, so nothing syncs.", repo: "This folder is a Git repository now." };
+const KEPT = { chosen: "not chosen", merged: "before combining", removed: "deleted on another computer", updated: "older version", restored: "before restoring" };
+const repaintAbout = (t) => { const box = $("#about-sync"); if (box && t === S.thread) paintFolderSync(t, box); };
+
+async function paintFolderSync(t, box) {
+  const cwd = t.cwd, r = await api(`/api/link/folder?cwd=${enc(cwd)}`).catch(() => null);
+  if (box.isConnected && r?.why === "repo" && chatId(t)) return paintRepoKept(t, box);
+  if (box.isConnected && r?.why === "stays") {
+    box.classList.remove("hidden");
+    box.innerHTML = `<h3>On your other computers</h3><div class="about-row">${icon("lock", 16)}<div class="grow"><b>Files stay on this computer</b><span>This project is set to stay here. Copies made before that stay where they are.</span></div></div>`;
+    return;
+  }
+  if (!box.isConnected || !r?.available || (!r.computers?.length && !r.files)) return;
+  const names = list(r.computers) || "your other computers", waits = r.waiting ?? [];
+  const note = (ic, title, sub, button = "") => `<div class="about-row">${icon(ic, 16)}<div class="grow"><b>${esc(title)}</b>${sub ? `<span>${esc(sub)}</span>` : ""}</div>${button}</div>`;
+  box.classList.remove("hidden");
+  box.innerHTML = `<h3>On your other computers</h3>
+    <div class="about-row">${icon("folder", 16)}<div class="grow"><b>${r.synced ? "Files sync" : "Files stay on this computer"}</b><span>${r.synced ? esc(OFF[r.why] ?? `${r.files ? `${many(r.files, "file")}, kept` : "Kept"} the same here and on ${names}. End-to-end encrypted.`) : `Switch on to have this folder's files on ${esc(names)} too.`}</span></div>
+      <input type="checkbox" class="switch" id="folder-on" ${r.synced ? "checked" : ""} aria-label="Sync this folder's files with my other computers"></div>
+    ${r.synced && r.held ? note("copy", `${many(r.held, "file")} disappeared here`, "Still on your other computers.", '<button class="btn sm" data-versions type="button">Decide</button>') : ""}
+    ${r.synced && r.clashes.length ? note("copy", `${many(r.clashes.length, "file")} changed on two computers`, list(r.clashes.map((c) => c.path)), '<button class="btn sm" data-versions type="button">Choose</button>') : ""}
+    ${r.synced && waits.length ? note("clock", `${many(waits.length, "file")} on the way`, waits.slice(0, 3).map((x) => `${x.path} from ${x.name}${WAITS[x.why] ? ` (${WAITS[x.why]})` : ""}`).join(", ")) : ""}
+    ${r.synced && r.leftCount ? `<details class="about-more"><summary>${many(r.leftCount, "file")} not synced</summary><ul>${r.left.map((l) => `<li>${esc(l.path)} <span class="muted">${esc(LEFT[l.why] ?? "")}</span></li>`).join("")}</ul></details>` : ""}
+    ${r.kept ? keptHtml(r.kept) : ""}`;
+  $("#folder-on", box).onchange = async (e) => {
+    e.target.disabled = true;
+    try { await api("/api/link/folder", { cwd, on: e.target.checked }); } catch (error) { fail(error); }
+    paintFolderSync(t, box); checkSoon();
+  };
+  $$("[data-versions]", box).forEach((b) => (b.onclick = () => openVersions(t).catch(fail)));
+  wireKept(box, () => api(`/api/link/folder/kept?cwd=${enc(cwd)}`), (id) => api("/api/link/folder/restore", { cwd, id }), () => paintFolderSync(t, box));
+}
+// Files replaced while bringing this computer's changes into a repository chat.
+async function paintRepoKept(t, box) {
+  const id = chatId(t), get = () => api(`/api/link/repo/kept?id=${enc(id)}`), { files } = await get().catch(() => ({ files: [] }));
+  if (!box.isConnected) return;
+  box.classList.toggle("hidden", !files.length);
+  if (!files.length) return;
+  box.innerHTML = `<h3>Versions you replaced</h3>${keptHtml(files.length)}`;
+  wireKept(box, get, (kept) => api("/api/link/repo/restore", { id, kept }), () => paintRepoKept(t, box));
+}
+const keptHtml = (n) => `<details class="about-more" id="folder-kept"><summary>Earlier versions (${n})</summary><ul></ul></details>`;
+function wireKept(box, get, restore, repaint) {
+  const kept = $("#folder-kept", box);
+  if (kept) kept.ontoggle = async () => {
+    if (!kept.open) return;
+    const { files } = await get().catch((error) => { fail(error); return { files: [] }; });
+    $("ul", kept).innerHTML = files.slice(0, 100).map((k) => `<li><span class="grow">${esc(k.path)} <span class="muted">${esc([KEPT[k.why], when(k.at)].filter(Boolean).join(", "))}</span></span><button class="linkish" data-restore="${esc(k.id)}" type="button">Restore</button></li>`).join("");
+    $$("[data-restore]", kept).forEach((b) => (b.onclick = async () => {
+      b.disabled = true;
+      try { await restore(b.dataset.restore); toast("Restored. The version it replaced is kept too."); repaint(); } catch (error) { b.disabled = false; fail(error); }
+    }));
+  };
+}
+
+export { checkSoon, checkVersions, openVersions, paintFolderSync };

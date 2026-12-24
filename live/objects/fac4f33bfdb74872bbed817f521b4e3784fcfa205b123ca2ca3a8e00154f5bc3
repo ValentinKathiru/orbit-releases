@@ -1,0 +1,109 @@
+// What a picture of a page doesn't show clearly, measured in the page itself: text too faint for its background or too
+// small, text cut off, what makes a page scroll sideways, controls and pictures without a name, roles that don't fit
+// together, phone and mail links that don't match their text. Said with a picture taken at a given width, when
+// someone is checking a page they are making. Runs inside the page, so it can't use anything from this file.
+export function findProblems() {
+  const LIMIT = 4, faint = new Map(), small = new Map(), cut = [], wide = [], nameless = [], unnamed = [], loose = new Set();
+  const said = (e) => { const t = (e.innerText || e.value || e.placeholder || "").replace(/\s+/g, " ").trim(); return t ? `"${t.slice(0, 30)}${t.length > 30 ? "…" : ""}"` : `<${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : typeof e.className === "string" && e.className.trim() ? `.${e.className.trim().split(/\s+/)[0]}` : ""}>`; };
+  const canvas = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+  const known = new Map();
+  const rgba = (c) => { if (!known.has(c)) { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = "#000"; canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); const d = canvas.getImageData(0, 0, 1, 1).data; known.set(c, [d[0], d[1], d[2], d[3] / 255]); } return known.get(c); };
+  const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+  const light = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  // Whether something else lies under a placed element (a bar under its label, a picture), so what is behind it can't be read from its parents.
+  const covered = (e) => {
+    const box = e.getBoundingClientRect(), x = box.left + box.width / 2, y = box.top + box.height / 2;
+    return [...(e.offsetParent ?? document.body).querySelectorAll("*")].slice(0, 500).some((o) => {
+      if (o.contains(e) || e.contains(o)) return false;
+      const b = o.getBoundingClientRect(), s = getComputedStyle(o);
+      return b.left <= x && b.right >= x && b.top <= y && b.bottom >= y && (/^(img|svg|canvas|video|iframe)$/i.test(o.localName) || s.backgroundImage !== "none" || rgba(s.backgroundColor)[3] > 0);
+    });
+  };
+  // The colours an element's words and their ground end up with on the screen, see-through parents counted (a whole card
+  // faded because it is sold out), or null when a picture, a gradient or something placed below makes them unclear.
+  const seen = (e) => {
+    const chain = [];
+    let solid = false, shown = 1;
+    for (let a = e; a; a = a.parentElement) {
+      const s = getComputedStyle(a), ground = rgba(s.backgroundColor), opacity = +s.opacity;
+      if (!solid && s.backgroundImage !== "none") return null;
+      if (ground[3] === 1) solid = true;
+      if (opacity < 1) solid = false;
+      if (!solid && /^(absolute|fixed)$/.test(s.position) && covered(a)) return null;
+      shown *= opacity;
+      chain.unshift({ ground, opacity });
+    }
+    if (shown < 0.1) return null; // not shown yet
+    const mix = (c, under, part) => c.map((v, i) => v * part + under[i] * (1 - part));
+    const paint = (i, under) => {
+      const { ground, opacity } = chain[i], here = over(ground, under);
+      const [back, words] = i === chain.length - 1 ? [here, over(rgba(getComputedStyle(e).color), here)] : paint(i + 1, here);
+      return [mix(back, under, opacity), mix(words, under, opacity)];
+    };
+    return paint(0, [255, 255, 255, 1]);
+  };
+  const root = document.documentElement, room = screen.width < 600 ? Math.min(root.clientWidth, screen.width) : root.clientWidth;
+  const inScroller = (e) => { for (let a = e.parentElement; a && a !== document.body && a !== root; a = a.parentElement) if (getComputedStyle(a).overflowX !== "visible") return true; return false; };
+  const sideways = Math.max(root.scrollWidth, document.body?.scrollWidth ?? 0) > room + 1;
+  for (const e of [...(document.body?.querySelectorAll("*") ?? [])].slice(0, 6000)) {
+    const box = e.getBoundingClientRect();
+    if (box.width < 3 || box.height < 3 || e.closest("[aria-hidden=true], svg, script, style, noscript, option")) continue;
+    const s = getComputedStyle(e);
+    if (s.visibility !== "visible" || s.display === "none") continue;
+    if (sideways && wide.length < LIMIT && box.right + scrollX > room + 1 && s.position !== "fixed" && !inScroller(e) && ![...e.children].some((c) => c.getBoundingClientRect().right >= box.right - 1 && c.getBoundingClientRect().width > 2)) wide.push(said(e));
+    const words = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (words) {
+      const size = parseFloat(s.fontSize), need = size >= 24 || (size >= 18.66 && +s.fontWeight >= 700) ? 3 : 4.5, ink = seen(e);
+      if (ink && !e.closest(":disabled, [aria-disabled=true]")) {
+        const [back, words] = ink, [a, b] = [light(words.slice(0, 3)), light(back.slice(0, 3))], ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const key = `${words.slice(0, 3).map(Math.round)} on ${back.slice(0, 3).map(Math.round)}`;
+        if (ratio < need && !faint.has(key)) faint.set(key, `${said(e)} ${(Math.floor(ratio * 10) / 10).toFixed(1)}:1, needs ${need}:1`);
+      }
+      if (size < 12 && !small.has(size)) small.set(size, `${said(e)} ${+size.toFixed(1)} px`);
+      if (cut.length < LIMIT && /hidden|clip/.test(s.overflowX) && s.textOverflow !== "ellipsis" && e.scrollWidth > e.clientWidth + 2 && s.clipPath === "none") cut.push(said(e));
+    }
+    if (nameless.length < LIMIT && e.matches("button, a[href], input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]), select, textarea")
+      && !(e.labels?.length || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby") || e.title || e.placeholder || (e.matches("button, a") && (e.textContent.trim() || e.querySelector("img[alt]:not([alt='']), svg[aria-label], svg title"))))) nameless.push(said(e));
+  }
+  // Pictures and charts a screen reader is told about, but not what they show.
+  const named = (e) => e.getAttribute("aria-label")?.trim() || e.getAttribute("aria-labelledby") || e.getAttribute("title") || e.querySelector(":scope > title")?.textContent.trim();
+  for (const e of document.querySelectorAll("img, svg[role=img], canvas[role=img], [role=img]")) {
+    const box = e.getBoundingClientRect();
+    if (unnamed.length < LIMIT && box.width > 2 && box.height > 2 && !e.closest("[aria-hidden=true], [role=presentation], [role=none]") && !named(e) && !(e.localName === "img" && e.hasAttribute("alt"))) unnamed.push(said(e));
+  }
+  // Roles that only mean something inside another one.
+  const HOME = { gridcell: "row", columnheader: "row", rowheader: "row", cell: "row", row: "grid table treegrid rowgroup", option: "listbox group", tab: "tablist", menuitem: "menu menubar group", listitem: "list", treeitem: "tree group" };
+  const PLAIN = { tr: "row", table: "table", thead: "rowgroup", tbody: "rowgroup", tfoot: "rowgroup", ul: "list", ol: "list", select: "listbox" };
+  for (const e of document.querySelectorAll(Object.keys(HOME).map((r) => `[role=${r}]`).join())) {
+    const role = e.getAttribute("role");
+    let a = e.parentElement;
+    while (a && (/^(presentation|none|generic)$/.test(a.getAttribute("role") ?? "") || (!a.hasAttribute("role") && !PLAIN[a.localName]))) a = a.parentElement;
+    if (!a || !HOME[role].split(" ").includes(a.getAttribute("role") ?? PLAIN[a.localName])) loose.add(`role="${role}" outside ${HOME[role].split(" ").slice(0, 2).map((r) => `role="${r}"`).join(" or ")}`);
+  }
+  for (const e of document.querySelectorAll("[aria-sort]")) if (!e.matches("th:not([role]), [role=columnheader], [role=rowheader]")) loose.add(`aria-sort on <${e.localName}> (it belongs on the column header)`);
+  for (const e of document.querySelectorAll("tr[aria-expanded]")) if (!/^(row)?$/.test(e.getAttribute("role") ?? "") || !e.closest("[role=treegrid]")) loose.add("aria-expanded on <tr> (put it on a <button> in the row)");
+  for (const e of document.querySelectorAll("ul:not([role]) > [role], ol:not([role]) > [role]")) if (!/^(listitem|none|presentation)$/.test(e.getAttribute("role"))) loose.add(`role="${e.getAttribute("role")}" straight inside <${e.parentElement.localName}> (put it inside the <li>)`);
+  // A phone or mail link that goes somewhere else than the number or address people read on it.
+  const wrong = [], digits = (t) => t.replace(/\D/g, "");
+  for (const e of document.querySelectorAll("a[href^='tel:'], a[href^='mailto:']")) {
+    const text = e.innerText ?? "", href = decodeURIComponent(e.getAttribute("href").replace(/^\w+:/, "").split("?")[0]);
+    if (e.protocol === "tel:") { const shown = (text.match(/\+?\d[\d\s().\/-]{5,}\d/g) ?? []).map((t) => digits(t.replace(/\(0\)/, "")).replace(/^0+/, "")); if (shown.length && !shown.some((n) => digits(href).endsWith(n) || n.endsWith(digits(href).replace(/^0+/, "")) && digits(href).length > 5)) wrong.push(`${said(e)} calls ${href}`); }
+    else { const shown = text.match(/[^\s@<>()]+@[^\s@<>()]+\.\w+/); if (shown && shown[0].toLowerCase() !== href.toLowerCase()) wrong.push(`${said(e)} writes to ${href}`); }
+  }
+  // Section titles that only look like headings: three or more short lines in the same large type, at least as large as the real headings below the main one.
+  const titles = new Map(), real = [...document.querySelectorAll("h2, h3, h4, [role=heading]:not([aria-level='1'])")].map((e) => parseFloat(getComputedStyle(e).fontSize)), body = parseFloat(getComputedStyle(document.body ?? root).fontSize);
+  for (const e of [...(document.body?.querySelectorAll("div, span, p, td, th, strong, b, dt, legend, figcaption") ?? [])].slice(0, 6000)) {
+    const text = e.innerText?.trim() ?? "", size = parseFloat(getComputedStyle(e).fontSize), box = e.getBoundingClientRect();
+    if (size < Math.max(20, body * 1.3, ...real) || !/^\p{L}[\p{L} ,&'’-]{2,39}$/u.test(text) || !e.childNodes.length || [...e.children].some((c) => c.innerText?.trim() === text) || box.width < 3 || box.height < 3 || e.closest("h1, h2, h3, h4, h5, h6, [role=heading], a, button, label, nav, svg, [aria-hidden=true], [aria-live], [role=status]")) continue;
+    titles.set(size, [...(titles.get(size) ?? []), said(e)]);
+  }
+  const fake = [...titles.values()].find((t) => new Set(t).size > 2);
+  const whole = [!document.querySelector("h1, [role=heading][aria-level='1']") && (document.body?.innerText ?? "").length > 200 && "no main heading (<h1>)",
+    /user-scalable\s*=\s*(no|0)|maximum-scale\s*=\s*1(\.0*)?\s*(,|$)/i.test(document.querySelector("meta[name=viewport]")?.content ?? "") && "the viewport tag stops people zooming in",
+    fake && `section titles that are not headings (use <h2>): ${fake.slice(0, LIMIT).join(", ")}`].filter(Boolean);
+  const some = (list) => list.slice(0, LIMIT).join(", ") + (list.length > LIMIT ? ` and ${list.length - LIMIT} more` : "");
+  return [faint.size && `Text too faint to read easily: ${some([...faint.values()])}.`, small.size && `Text too small to read easily (12 px or more): ${some([...small.values()])}.`, cut.length && `Text cut off: ${some(cut)}.`,
+    wide.length && `Sticks out past the right edge: ${some(wide)}.`, nameless.length && `Controls without a label (a <label for>, or aria-label): ${some(nameless)}.`,
+    unnamed.length && `Pictures or charts without a text alternative: ${some(unnamed)}.`, loose.size && `Roles that don't fit together (use the right parent, or plain elements without roles): ${some([...loose])}.`,
+    wrong.length && `Links that go somewhere else than they say: ${some(wrong)}.`, whole.length && `On the page as a whole: ${whole.join(", ")}.`].filter(Boolean).join("\n");
+}

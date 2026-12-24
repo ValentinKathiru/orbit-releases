@@ -1,0 +1,149 @@
+// Long-term memory and past-chat search for Chat (local) threads.
+//
+// Memory is the knowledge graph the `memory` MCP server keeps in memory.jsonl (see config.mjs; one JSON object
+// per line: entities with observations, and relations). The server re-reads the file on every call, so Orbit can
+// read it to brief the model at the start of each turn and edit it from the Memory page without going through
+// the model. Everything stays on this computer.
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { MEMORY_FILE as MEMORY_PATH } from "./config.mjs";
+
+export const MEMORY_FILE = MEMORY_PATH;
+
+export function readMemory(file = MEMORY_FILE) {
+  const entities = [], relations = [];
+  if (!existsSync(file)) return { entities, relations };
+  for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const item = JSON.parse(line);
+      if (item.type === "entity" || (item.name && item.entityType)) entities.push({ name: item.name, entityType: item.entityType ?? "thing", observations: item.observations ?? [] });
+      else if (item.type === "relation" || (item.from && item.to)) relations.push({ from: item.from, to: item.to, relationType: item.relationType ?? "related to" });
+    } catch { /* skip a corrupt line rather than lose the rest */ }
+  }
+  return { entities, relations };
+}
+
+export function writeMemory({ entities, relations }, file = MEMORY_FILE) {
+  mkdirSync(dirname(file), { recursive: true });
+  const lines = [
+    ...entities.map((e) => JSON.stringify({ type: "entity", name: e.name, entityType: e.entityType, observations: e.observations })),
+    ...relations.map((r) => JSON.stringify({ type: "relation", from: r.from, to: r.to, relationType: r.relationType })),
+  ];
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, lines.join("\n") + (lines.length ? "\n" : ""));
+  renameSync(tmp, file);
+}
+
+// Edits from the Memory page. ops: add | update | remove-observation | remove-entity
+export function changeMemory(op, file = MEMORY_FILE) {
+  const graph = readMemory(file);
+  const find = (name) => graph.entities.find((e) => e.name.toLowerCase() === String(name ?? "").trim().toLowerCase());
+  if (op.action === "add") {
+    const name = String(op.name ?? "").trim() || "User";
+    const text = String(op.observation ?? "").trim();
+    if (!text) throw new Error("Write what Orbit should remember.");
+    const e = find(name) ?? (graph.entities.push({ name, entityType: op.entityType || (name === "User" ? "person" : "note"), observations: [] }), graph.entities.at(-1));
+    if (!e.observations.includes(text)) e.observations.push(text);
+  } else if (op.action === "update") {
+    const e = find(op.name); if (!e) throw new Error("not found");
+    const i = Number(op.index); const text = String(op.observation ?? "").trim();
+    if (!(i >= 0 && i < e.observations.length)) throw new Error("not found");
+    if (text) e.observations[i] = text; else e.observations.splice(i, 1);
+  } else if (op.action === "remove-observation") {
+    const e = find(op.name); if (!e) throw new Error("not found");
+    e.observations.splice(Number(op.index), 1);
+    // An entity with nothing left to remember (and no relations) is just clutter.
+    if (!e.observations.length && !graph.relations.some((r) => r.from === e.name || r.to === e.name)) graph.entities = graph.entities.filter((x) => x !== e);
+  } else if (op.action === "remove-entity") {
+    graph.entities = graph.entities.filter((e) => e.name.toLowerCase() !== String(op.name).toLowerCase());
+    graph.relations = graph.relations.filter((r) => r.from !== op.name && r.to !== op.name);
+  } else throw new Error("unknown memory action");
+  writeMemory(graph, file);
+  return readMemory(file);
+}
+
+// The briefing added to every chat's system prompt: the user's own entity first, then the rest, capped.
+export function memoryBlock(limit = 3500, file = MEMORY_FILE) {
+  const { entities, relations } = readMemory(file);
+  if (!entities.length) return "";
+  const isUser = (e) => /^(user|me|the user)$/i.test(e.name) || e.entityType === "person" && /user/i.test(e.name);
+  const ordered = [...entities.filter(isUser), ...entities.filter((e) => !isUser(e))];
+  const lines = [];
+  for (const e of ordered) {
+    if (!e.observations.length) continue;
+    lines.push(`- ${e.name} (${e.entityType}): ${e.observations.join("; ")}`);
+  }
+  for (const r of relations.slice(0, 40)) lines.push(`- ${r.from} ${r.relationType} ${r.to}`);
+  let text = lines.join("\n");
+  if (text.length > limit) text = `${text.slice(0, limit)}\n- … (more in memory: use search_nodes to look up specifics)`;
+  return `\n\n## What you remember from earlier chats\nThese are facts the user told you before (from your long-term memory). Use them when relevant; never mention this list unless asked. If something here is outdated, update it with the memory tools.\n${text}`;
+}
+
+// ---------- past-chat search ----------
+
+const STOP = new Set("a an the and or but of to in on for with at by from is are was were be been it this that these those i you he she we they me my your our their what which who how when where why do does did can could would should will just not no yes".split(" "));
+const words = (text) => String(text).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'_-]*/gu)?.filter((w) => w.length > 1 && !STOP.has(w)) ?? [];
+
+function chatTexts(display) {
+  const out = [];
+  for (const m of display ?? []) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const text = (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+    if (text) out.push({ role: m.role, text, at: m.timestamp ?? null });
+  }
+  return out;
+}
+
+// Keyword (BM25-style) search over saved chats. Returns the best matching snippets with chat ids.
+export function searchPastChats(root, query, { excludeId = null, limit = 6, skip = null } = {}) { // skip(chat): leave it out
+  const terms = [...new Set(words(query))];
+  if (!terms.length || !existsSync(root)) return [];
+  const docs = [];
+  for (const name of readdirSync(root)) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -5);
+    if (id === excludeId) continue;
+    try {
+      const d = JSON.parse(readFileSync(join(root, name), "utf8"));
+      if (skip?.(d)) continue;
+      for (const [i, m] of chatTexts(d.display).entries()) docs.push({ id, title: d.name || d.title || "Chat", when: d.updatedAt ?? statSync(join(root, name)).mtime.toISOString(), turn: i, ...m, tokens: words(m.text) });
+    } catch { /* skip */ }
+  }
+  if (!docs.length) return [];
+  const avg = docs.reduce((n, d) => n + d.tokens.length, 0) / docs.length || 1;
+  const df = new Map(terms.map((t) => [t, docs.filter((d) => d.tokens.includes(t)).length]));
+  const scored = docs.map((d) => {
+    let score = 0;
+    for (const t of terms) {
+      const f = d.tokens.filter((w) => w === t).length; if (!f) continue;
+      const idf = Math.log(1 + (docs.length - df.get(t) + 0.5) / (df.get(t) + 0.5));
+      score += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * d.tokens.length / avg));
+    }
+    return { ...d, score };
+  }).filter((d) => d.score > 0).sort((a, b) => b.score - a.score);
+  const seen = new Map(); const results = [];
+  for (const d of scored) {
+    const n = seen.get(d.id) ?? 0; if (n >= 2) continue; seen.set(d.id, n + 1);
+    const lower = d.text.toLowerCase(); const at = Math.max(0, Math.min(...terms.map((t) => { const i = lower.indexOf(t); return i < 0 ? Infinity : i; })) - 160);
+    results.push({ chat: `local:${d.id}`, title: d.title, date: String(d.when).slice(0, 10), role: d.role, snippet: (at > 0 ? "…" : "") + d.text.slice(Number.isFinite(at) ? at : 0, (Number.isFinite(at) ? at : 0) + 600).replace(/\s+/g, " ") + "…" });
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+
+// Whether a saved chat has read Google data (local-sessions.mjs marks those messages), so what is read from it is too.
+export function isPrivateChat(root, chat) {
+  const id = String(chat).replace(/^local:/, "").replace(/[^\w-]/g, "");
+  try { return /"_private":\s*true/.test(readFileSync(join(root, `${id}.json`), "utf8")); } catch { return false; }
+}
+
+export function readPastChat(root, chat, maxChars = 12000) {
+  const id = String(chat).replace(/^local:/, "").replace(/[^\w-]/g, "");
+  const file = join(root, `${id}.json`);
+  if (!existsSync(file)) throw new Error("No saved chat with that id.");
+  const d = JSON.parse(readFileSync(file, "utf8"));
+  let text = chatTexts(d.display).map((m) => `${m.role === "user" ? "USER" : "ASSISTANT"}: ${m.text}`).join("\n\n");
+  if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n… (chat continues; ${text.length - maxChars} more characters)`;
+  return `Chat "${d.name || d.title}" (${String(d.updatedAt ?? "").slice(0, 10)}):\n\n${text}`;
+}

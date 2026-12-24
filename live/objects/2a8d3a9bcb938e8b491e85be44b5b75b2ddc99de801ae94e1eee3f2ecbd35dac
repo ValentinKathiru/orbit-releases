@@ -1,0 +1,87 @@
+// What each provider connected with its own API key has cost, and what is left on it where the provider says.
+//
+// An API key has no plan limit to fill a ring with. Two things are knowable: what Orbit itself spent through the key,
+// priced at the model's list price as each call finishes (outcomes.mjs costOf), and, for the few providers that let a
+// plain key ask, the prepaid balance. Only dollars and token counts per provider and day are kept, on this computer.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { PRESETS } from "./providers.mjs";
+
+const MAX_DAYS = 62; // this month and the one before
+const DAY = 86400000;
+const round = (n) => Math.round(n * 1e6) / 1e6;
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+export class SpendLedger {
+  constructor({ file, clock = Date.now }) { this.file = file; this.clock = clock; this.data = null; }
+
+  #load() {
+    if (this.data) return this.data;
+    try { this.data = JSON.parse(readFileSync(this.file, "utf8")); } catch { /* first use */ }
+    if (this.data?.v !== 1) this.data = { v: 1, since: this.clock(), days: {} };
+    return this.data;
+  }
+
+  // One finished model call. `cost` is null when the model's price is unknown: its tokens still count.
+  add(slug, { cost, tokens }) {
+    if (!slug) return;
+    const d = this.#load();
+    const x = ((d.days[dayOf(this.clock())] ??= {})[slug] ??= { usd: 0, tokens: 0, unpriced: 0 });
+    x.usd = round(x.usd + (cost ?? 0)); x.tokens += tokens ?? 0; if (cost == null) x.unpriced += tokens ?? 0;
+    for (const k of Object.keys(d.days).sort().slice(0, -MAX_DAYS)) delete d.days[k];
+    try {
+      mkdirSync(dirname(this.file), { recursive: true });
+      writeFileSync(`${this.file}.tmp`, JSON.stringify(d));
+      renameSync(`${this.file}.tmp`, this.file);
+    } catch { /* a failed write never breaks a turn */ }
+  }
+
+  // Days are UTC, as providers bill. `perDay`: the pace of the last seven days, or of the days counted so far.
+  read(slug) {
+    const d = this.#load(), now = this.clock(), today = dayOf(now), week = dayOf(now - 6 * DAY);
+    const sum = (keep) => Object.entries(d.days).filter(([k]) => keep(k)).reduce((s, [, v]) => { const x = v[slug]; if (x) { s.usd = round(s.usd + x.usd); s.tokens += x.tokens; s.unpriced += x.unpriced; } return s; }, { usd: 0, tokens: 0, unpriced: 0 });
+    const last7 = sum((k) => k >= week);
+    const counted = Math.min(7, Math.max(1, (now - d.since) / DAY));
+    return { since: d.since, today: sum((k) => k === today), week: last7, month: sum((k) => k.slice(0, 7) === today.slice(0, 7)), perDay: last7.usd / counted };
+  }
+}
+
+// The providers whose balance a plain API key may read, and how to read the reply: { left, currency, total? }.
+const number = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+export const BALANCES = {
+  deepseek: { url: "https://api.deepseek.com/user/balance", read: (d) => { const b = d?.balance_infos?.find((x) => x.currency === "USD" && number(x.total_balance) > 0) ?? d?.balance_infos?.find((x) => number(x.total_balance) > 0) ?? d?.balance_infos?.[0]; return { left: number(b?.total_balance), currency: b?.currency ?? "USD" }; } },
+  moonshot: { url: "https://api.moonshot.ai/v1/users/me/balance", read: (d) => ({ left: number(d?.data?.available_balance), currency: "USD" }) },
+  vercel: { url: "https://ai-gateway.vercel.sh/v1/credits", read: (d) => ({ left: number(d?.balance), currency: "USD" }) },
+  openrouter: { url: "https://openrouter.ai/api/v1/credits", read: (d) => { const total = number(d?.data?.total_credits), used = number(d?.data?.total_usage); return { left: total == null || used == null ? null : round(total - used), currency: "USD", total }; } },
+};
+const EVERY = 5 * 60000, BACKOFF = 15 * 60000;
+
+export class KeyUsage {
+  constructor({ providers, ledger, fetchImpl = fetch, clock = Date.now }) { Object.assign(this, { providers, ledger, clock }); this.fetch = fetchImpl; this.balances = new Map(); }
+
+  // The last good balance stays while a check fails; how old it is goes with it.
+  async #balance(p) {
+    const how = BALANCES[p.kind]; if (!how) return null;
+    const now = this.clock(), known = this.balances.get(p.slug);
+    // Connecting a new key changes `at`, so the old key's balance is not shown for it.
+    if (known?.added === p.at && now - known.checkedAt < (known.failed ? BACKOFF : EVERY)) return known.value;
+    const old = known?.added === p.at ? known.value : null;
+    let value = null;
+    try {
+      const key = this.providers.apiKey(p.slug);
+      const r = key && await this.fetch(how.url, { headers: { authorization: `Bearer ${key}`, accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+      if (r?.ok) { const b = how.read(await r.json()); if (b.left != null) value = { ...b, at: now }; }
+    } catch { /* offline or refused: keep the last answer */ }
+    this.balances.set(p.slug, { added: p.at, checkedAt: now, failed: !value, value: value ?? old });
+    return value ?? old;
+  }
+
+  // One entry per connected key. Endpoints people added by address show once Orbit has used them, because Orbit can't
+  // tell a paid one from a server at home. `skip`: an address already shown some other way (the local proxy).
+  async read({ skip = null } = {}) {
+    const same = (url) => { try { const a = new URL(url), b = new URL(skip), h = (n) => (n === "localhost" ? "127.0.0.1" : n); return h(a.hostname) === h(b.hostname) && a.port === b.port; } catch { return false; } };
+    const list = this.providers.list().map((p) => ({ ...p, spend: this.ledger.read(p.slug) })).filter((p) => (p.kind === "custom"
+      ? p.spend.month.tokens > 0 && !(skip && same(p.baseUrl)) : PRESETS[p.kind] && !PRESETS[p.kind].local));
+    return Promise.all(list.map(async (p) => ({ slug: p.slug, kind: p.kind, label: p.label, provider: PRESETS[p.kind]?.short ?? PRESETS[p.kind]?.label ?? p.label, ...p.spend, balance: await this.#balance(p) })));
+  }
+}

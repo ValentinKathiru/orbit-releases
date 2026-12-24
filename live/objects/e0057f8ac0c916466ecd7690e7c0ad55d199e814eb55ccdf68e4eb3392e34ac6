@@ -1,0 +1,179 @@
+// Sign in to online tool servers (remote MCP) with OAuth, the way the MCP spec describes it, so adding Linear, Sentry,
+// Stripe, Vercel, Supabase or a mailbox is one click and a browser sign-in instead of making and pasting a token.
+//
+//   1. Discovery: the server answers 401 and names its protected-resource metadata (RFC 9728), which names the
+//      authorization server, whose metadata (RFC 8414) gives the endpoints. Older servers: the server's own origin.
+//   2. Client: registered on the fly (Dynamic Client Registration, RFC 7591) as a public client with no secret, once
+//      per authorization server; or a client id and secret the person made (Google Workspace needs that).
+//   3. Sign-in: authorization code with PKCE (S256) and the resource indicator (RFC 8707), redirected back to Orbit on
+//      this computer (http://127.0.0.1:<port>/auth/mcp/callback).
+//   4. Tokens live in the system keychain (via the store passed in), never in mcp.json. Orbit refreshes them before
+//      they run out, and once more when a server answers 401.
+import { createHash, randomBytes } from "node:crypto";
+
+const json = async (res) => { try { return await res.json(); } catch { return null; } };
+
+export class McpOAuth {
+  // store: { get(key) -> string|null, set(key, value), remove(key) } (the keychain)
+  constructor({ port, store, fetchImpl = fetch, onConnected = async () => {} }) {
+    Object.assign(this, { port, store, fetch: fetchImpl, onConnected });
+    this.pending = new Map();
+  }
+
+  redirect() { return `http://127.0.0.1:${this.port}/auth/mcp/callback`; }
+
+  // Kept in memory too: the keychain is asked once per key, not on every tool call.
+  #cache = new Map();
+  #get(key) {
+    if (!this.#cache.has(key)) { let v = null; try { v = JSON.parse(this.store.get(key) ?? "null"); } catch { v = null; } this.#cache.set(key, v); }
+    return this.#cache.get(key);
+  }
+  #set(key, value) { this.#cache.set(key, value); this.store.set(key, JSON.stringify(value)); }
+
+  async #tryJson(url) {
+    try {
+      const r = await this.fetch(url, { headers: { accept: "application/json", "mcp-protocol-version": "2025-06-18" }, signal: AbortSignal.timeout(15000) });
+      return r.ok ? await json(r) : null;
+    } catch { return null; }
+  }
+
+  // Endpoints for a server URL: { issuer, authorize, token, register, scopes, resource }.
+  async discover(serverUrl) {
+    const u = new URL(serverUrl);
+    let prmUrl = null;
+    try {
+      const r = await this.fetch(serverUrl, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "orbit", version: "1.0" } } }), signal: AbortSignal.timeout(15000) });
+      const www = r.headers.get("www-authenticate") ?? "";
+      prmUrl = www.match(/resource_metadata="([^"]+)"/)?.[1] ?? null;
+    } catch { /* try the well-known places */ }
+    const path = u.pathname.replace(/\/+$/, "");
+    const prm = (prmUrl && await this.#tryJson(prmUrl))
+      ?? (path && await this.#tryJson(`${u.origin}/.well-known/oauth-protected-resource${path}`))
+      ?? await this.#tryJson(`${u.origin}/.well-known/oauth-protected-resource`);
+    const issuer = prm?.authorization_servers?.[0] ?? u.origin;
+    const iu = new URL(issuer);
+    const ipath = iu.pathname.replace(/\/+$/, "");
+    const meta = (ipath && await this.#tryJson(`${iu.origin}/.well-known/oauth-authorization-server${ipath}`))
+      ?? await this.#tryJson(`${iu.origin}/.well-known/oauth-authorization-server`)
+      ?? (ipath && await this.#tryJson(`${iu.origin}/.well-known/openid-configuration${ipath}`))
+      ?? await this.#tryJson(`${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`);
+    return {
+      issuer,
+      authorize: meta?.authorization_endpoint ?? `${iu.origin}/authorize`,
+      token: meta?.token_endpoint ?? `${iu.origin}/token`,
+      register: meta?.registration_endpoint ?? (meta ? null : `${iu.origin}/register`),
+      revoke: meta?.revocation_endpoint ?? null,
+      scopes: prm?.scopes_supported ?? null,
+      resource: prm?.resource ?? serverUrl,
+    };
+  }
+
+  async #client(ep, given) {
+    if (given?.clientId) return { client_id: given.clientId, client_secret: given.clientSecret || undefined };
+    const key = `mcp-oauth-client:${ep.issuer}`;
+    const saved = this.#get(key);
+    if (saved?.client_id && saved.redirect === this.redirect()) return saved;
+    if (!ep.register) throw Object.assign(new Error("This service doesn't let apps register themselves for sign-in. Use a token instead, or ask the service for a client id."), { status: 400 });
+    const r = await this.fetch(ep.register, { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ client_name: "Orbit", redirect_uris: [this.redirect()], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", application_type: "native" }) });
+    const body = await json(r);
+    if (!r.ok || !body?.client_id) throw Object.assign(new Error(`The service did not register Orbit for sign-in (HTTP ${r.status}).`), { status: 502 });
+    const client = { client_id: body.client_id, client_secret: body.client_secret, redirect: this.redirect() };
+    this.#set(key, client);
+    return client;
+  }
+
+  // Starts a sign-in for one tool server. name: the mcp.json name it will get. Returns { url, state }.
+  // endpoints: fixed { authorize, token, scopes, resource: false, extra } for services without discovery (Google).
+  async start({ name, url, preset = null, clientId = null, clientSecret = null, scopes = null, extraParams = {}, endpoints = null }) {
+    const ep = endpoints
+      ? { issuer: new URL(endpoints.authorize).origin, authorize: endpoints.authorize, token: endpoints.token, revoke: endpoints.revoke ?? null, register: null, scopes: endpoints.scopes ?? null, resource: endpoints.resource === false ? null : url }
+      : await this.discover(url);
+    extraParams = { ...(endpoints?.extra ?? {}), ...extraParams };
+    const client = await this.#client(ep, { clientId, clientSecret });
+    const verifier = randomBytes(32).toString("base64url");
+    const state = randomBytes(16).toString("base64url");
+    for (const [k, v] of this.pending) if (Date.now() - v.at > 30 * 60 * 1000) this.pending.delete(k);
+    this.pending.set(state, { name, url, preset, ep, client, verifier, at: Date.now(), result: null });
+    const scope = (scopes ?? ep.scopes ?? []).join(" ");
+    const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: this.redirect(), state,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", ...(ep.resource ? { resource: ep.resource } : {}), ...(scope ? { scope } : {}), ...extraParams });
+    return { url: `${ep.authorize}${ep.authorize.includes("?") ? "&" : "?"}${q}`, state };
+  }
+
+  poll(state) {
+    const p = this.pending.get(state);
+    if (!p) return { done: true, ok: false, error: "That sign-in expired. Try again." };
+    if (!p.result) return { done: false };
+    this.pending.delete(state);
+    return { done: true, ...p.result };
+  }
+
+  async #token(ep, client, form) {
+    if (!form.resource) delete form.resource;
+    const body = new URLSearchParams({ ...form, client_id: client.client_id, ...(client.client_secret ? { client_secret: client.client_secret } : {}) });
+    const r = await this.fetch(ep.token, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" }, body, signal: AbortSignal.timeout(20000) });
+    const t = await json(r);
+    if (!r.ok || !t?.access_token) throw new Error(t?.error_description ?? t?.error ?? `the service answered HTTP ${r.status}`);
+    return t;
+  }
+
+  #keep(name, saved, t) {
+    this.#set(`mcp-oauth:${name}`, { ...saved, access: t.access_token, refresh: t.refresh_token ?? saved.refresh ?? null, exp: t.expires_in ? Date.now() + Number(t.expires_in) * 1000 : null });
+  }
+
+  // The browser comes back here. Returns { ok, error, name, preset } for the page shown in the tab.
+  async callback(query) {
+    const p = this.pending.get(query.get("state") ?? "");
+    if (!p) return { ok: false, error: "That sign-in expired. Go back to Orbit and try again." };
+    try {
+      if (query.get("error")) throw new Error(query.get("error") === "access_denied" ? "You cancelled the sign-in." : (query.get("error_description") ?? "The service did not finish the sign-in."));
+      const t = await this.#token(p.ep, p.client, { grant_type: "authorization_code", code: query.get("code") ?? "", redirect_uri: this.redirect(), code_verifier: p.verifier, resource: p.ep.resource });
+      this.#keep(p.name, { url: p.url, token: p.ep.token, revoke: p.ep.revoke ?? null, resource: p.ep.resource, client: p.client }, t);
+      await this.onConnected({ name: p.name, url: p.url, preset: p.preset });
+      p.result = { ok: true, name: p.name };
+    } catch (error) { p.result = { ok: false, error: `Sign-in didn't finish: ${error.message}` }; }
+    return { ...p.result, name: p.name, preset: p.preset?.id ?? null };
+  }
+
+  // The person's own client, for signing in again without asking for it a second time.
+  client(name) { return this.#get(`mcp-oauth:${name}`)?.client ?? null; }
+
+  has(name) { return Boolean(this.#get(`mcp-oauth:${name}`)?.access); }
+
+  // Authorization header for a signed-in server, refreshed when it is about to run out (or `force`).
+  // Calls that arrive together share one refresh: services that hand out a new refresh token each time treat a second
+  // use of the old one as theft and end the sign-in.
+  #refreshing = new Map();
+  async headers(name, { force = false } = {}) {
+    const saved = this.#get(`mcp-oauth:${name}`);
+    if (!saved?.access) return {};
+    if ((force || (saved.exp && saved.exp - 60_000 < Date.now())) && saved.refresh) {
+      try {
+        if (!this.#refreshing.has(name)) {
+          const refresh = this.#token({ token: saved.token }, saved.client, { grant_type: "refresh_token", refresh_token: saved.refresh, resource: saved.resource })
+            // Not when the person signed out, or in again, meanwhile.
+            .then((t) => { if (this.#get(`mcp-oauth:${name}`) === saved) this.#keep(name, saved, t); return t.access_token; })
+            .finally(() => this.#refreshing.delete(name));
+          this.#refreshing.set(name, refresh);
+        }
+        return { Authorization: `Bearer ${await this.#refreshing.get(name)}` };
+      } catch { /* the old token may still work; the server says otherwise */ }
+    }
+    return { Authorization: `Bearer ${saved.access}` };
+  }
+
+  // Removes the sign-in from this computer and, where the service offers it (RFC 7009; Google), revokes it there too,
+  // so the service stops honouring it at once.
+  forget(name) {
+    const saved = this.#get(`mcp-oauth:${name}`);
+    this.#cache.delete(`mcp-oauth:${name}`);
+    try { this.store.remove(`mcp-oauth:${name}`); } catch { /* none */ }
+    if (saved?.revoke && (saved.refresh || saved.access)) {
+      const body = new URLSearchParams({ token: saved.refresh ?? saved.access, client_id: saved.client?.client_id ?? "", ...(saved.client?.client_secret ? { client_secret: saved.client.client_secret } : {}) });
+      return this.fetch(saved.revoke, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body, signal: AbortSignal.timeout(15000) }).then(() => true, () => false);
+    }
+    return Promise.resolve(false);
+  }
+}

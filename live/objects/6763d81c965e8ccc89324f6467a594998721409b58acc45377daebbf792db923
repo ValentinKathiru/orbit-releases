@@ -1,0 +1,536 @@
+// Hermes engine pickers and the native Hermes controls panel.
+import { $, $$, api, esc, fail, fmt, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, engineAvailability, engineName, modelLabel, refresh } from "./state.js";
+import { popover, providerHeading } from "./pickers.js";
+import { starredFirst } from "./model-names.js";
+import { hermesModelChoices, hermesRuntimeCheck } from "./agents-view.js";
+import { handleHermesEvent } from "./hermes-thread.js";
+import { answerHermesRequest, ensureLive, wipeApprovalFields } from "./thread.js";
+import { syncApprovalCards } from "./timeline.js";
+import { modal } from "./overlays.js";
+
+// Which helper works on the message. The section already picks one (Code: the coding agent); this menu, under
+// More options, is for the rare case of wanting another one in a folder.
+const ENGINE_BLURBS = { pi: "Reads, changes and runs code in the folder you choose.", local: "Answers questions, searches the web, reads and makes documents.", hermes: "Works on its own, remembers, and can repeat jobs on a schedule." };
+function pickEngine(anchor, onPick) {
+  popover(anchor, { width: 340,
+    render: () => `${(S.draft.engine || "pi") === "pi" ? `<div class="og">Where it works</div>
+      <div class="op model-op" data-value="mode:chat"><span class="check">${S.draft.mode !== "task" ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">In the folder</span><span class="mo-note">Changes your files directly, while you watch</span></span></div>
+      <div class="op model-op" data-value="mode:task"><span class="check">${S.draft.mode === "task" ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">On a copy</span><span class="mo-note">Works on a copy. You check the changes, then keep them or throw them away</span></span></div>` : ""}
+      <div class="og">Who works on this</div>${["pi", "local", "hermes"].map((id) => {
+      const e = engineAvailability(id);
+      const noProvider = id === "hermes" && e.available && S.hermesModels && !S.hermesModels.providers.length;
+      const status = !e.available ? '<span class="d attention-text">Set up first</span>' : noProvider ? '<span class="d attention-text">Needs a model</span>' : "";
+      return `<div class="op model-op" data-value="${id}"><span class="check">${(S.draft.engine || "pi") === id ? "✓" : ""}</span><span class="mo-body"><span class="mo-name">${esc(engineName(id))}</span><span class="mo-note">${esc(ENGINE_BLURBS[id])}</span></span>${status}</div>`;
+    }).join("")}`,
+    onPick: (id) => {
+      if (id.startsWith("mode:")) { S.draft.mode = id.slice(5); onPick(); return; }
+      if (id === "hermes" && !engineAvailability("hermes").available) { location.hash = "#/agents"; return; }
+      S.draft.engine = id; S.draft.mode = "chat"; store.set("engine", id); onPick();
+    },
+  });
+}
+
+function hermesModelDialog(current, onPick) {
+  const value = typeof current === "object" && current ? current : { provider: "", model: "" };
+  let dialog;
+  dialog = modal({ title: "Agent model", body: `<p class="muted">Choose a provider and its exact model ID. Empty fields use the agent profile's defaults.</p>
+    <label class="field" for="hermes-model-provider">Provider</label><input id="hermes-model-provider" value="${esc(value.provider || "")}" placeholder="Provider name" autocomplete="off">
+    <label class="field" for="hermes-model-id">Model ID</label><input id="hermes-model-id" value="${esc(value.model || "")}" placeholder="Exact model ID" autocomplete="off">
+    <p class="muted small">Provider authentication and available models are in Agent controls → Providers.</p>`, confirm: "Use model",
+    onConfirm: async () => onPick({ provider: $("#hermes-model-provider", dialog.el).value.trim(), model: $("#hermes-model-id", dialog.el).value.trim() }),
+  });
+  $("#hermes-model-provider", dialog.el).focus();
+}
+
+// Models from connected providers, plus an exact-ID escape hatch. Opens at once; fills when loaded.
+function pickHermesModel(anchor, current, onPick, { inThread = false } = {}) {
+  const value = (provider, model) => `${provider}\t${model}`;
+  const open = (state) => popover(anchor, { search: Boolean(state.providers?.some((p) => (p.models || []).length > 8)), placeholder: "Search models…", width: 380,
+    render: (q) => {
+      if (state.loading) return '<div class="empty"><span class="spin"></span>Reading connected providers…</div>';
+      const match = (p, m) => !q || `${p.name || p.slug} ${m}`.toLowerCase().includes(q);
+      const providers = state.providers || [], order = starredFirst(providers.map((p) => p.slug), S.starred);
+      const groups = order.map((slug) => providers.find((p) => p.slug === slug)).map((p) => {
+        const rows = (p.models || []).filter((m) => match(p, m)).slice(0, q ? 80 : 25);
+        return rows.length ? `${providerHeading(p.slug, p.name || p.slug, { star: providers.length > 1 })}${rows.map((m) => `<div class="op" data-value="${esc(value(p.slug, m))}"><span class="check">${current?.model === m && (current?.provider || "") === p.slug ? "✓" : ""}</span><span class="ellipsis">${esc(modelLabel(m))}</span></div>`).join("")}` : "";
+      }).join("");
+      const none = !state.error && !(state.providers || []).length ? '<div class="engine-reason">No model provider is connected yet, so the agent can’t run.</div>' : "";
+      return `${!inThread && !q ? `<div class="op" data-value="__default"><span class="check">${!current?.model ? "✓" : ""}</span><span>Profile default</span><span class="d">${esc(state.model ? modelLabel(state.model) : "set by the profile")}</span></div>` : ""}${groups}${none}
+        ${state.error ? `<div class="engine-reason">${esc(state.error)}</div>` : ""}
+        <div class="og">More</div><div class="op" data-value="__custom"><span class="check"></span>Enter an exact model ID…</div><div class="op" data-value="__providers"><span class="check"></span>${(state.providers || []).length ? "Manage providers…" : "Connect a provider…"}</div>`;
+    },
+    onPick: (picked) => {
+      if (picked === "__custom") return hermesModelDialog(current, onPick);
+      if (picked === "__providers") { location.hash = "#/agents/manage/providers"; return; }
+      if (picked === "__default") return onPick({ provider: "", model: "" });
+      const [provider, model] = picked.split("\t");
+      onPick({ provider, model });
+    } });
+  open({ loading: true });
+  const shown = S.popover;
+  hermesModelChoices().then((data) => { if (S.popover === shown) open(data); }).catch((error) => { if (S.popover === shown) open({ error: error.message }); });
+}
+
+function pickHermesProfile(anchor, current, onPick) {
+  const open = (state) => popover(anchor, { width: 320,
+    render: () => state.loading ? '<div class="empty"><span class="spin"></span>Reading profiles…</div>'
+      : `<div class="og">Agent profile</div>${(state.profiles || []).map((p) => `<div class="op" data-value="${esc(p.is_default ? "" : p.name)}"><span class="check">${(current || "") === (p.is_default ? "" : p.name) ? "✓" : ""}</span><span class="ellipsis">${esc(p.display_name || p.name)}</span><span class="d">${esc(p.description || (p.model ? modelLabel(p.model) : p.is_default ? "default" : ""))}</span></div>`).join("")}
+        ${state.error ? `<div class="engine-reason">${esc(state.error)}</div>` : ""}<div class="og">More</div><div class="op" data-value="__manage"><span class="check"></span>Create or edit profiles…</div>`,
+    onPick: (picked) => { if (picked === "__manage") { location.hash = "#/agents/manage/profiles"; return; } onPick(picked); } });
+  open({ loading: true });
+  const shown = S.popover;
+  api("/api/hermes/rpc", { method: "profiles.list", params: {} }).then((data) => { if (S.popover === shown) open({ profiles: data.profiles || [] }); })
+    .catch((error) => { if (S.popover === shown) open({ error: error.message }); });
+}
+
+// the agent is loaded only when these controls are opened. The catalog, schemas, and commands
+// stay in this panel; they are never added to the agent's context or saved as draft messages.
+// Order here is match precedence (first match wins). HERMES_NAV below is the display order.
+const HERMES_GROUPS = [
+  { id: "sessions", name: "Conversations", icon: "branch", match: /^(session\.(?!control)|checkpoint|rollback|spawn_tree)|branch|resume/, info: "Resume or branch saved agent conversations and restore checkpoints." },
+  { id: "tools", name: "Tools & MCP", icon: "tool", match: /^(tools?|mcp|plugins|lsp|sandbox|shell|cli)\b/, info: "Choose which toolsets agents may use, and connect MCP servers and plugins." },
+  { id: "skills", name: "Skills", icon: "bulb", match: /^skills?\b/, info: "Reusable know-how that agents load when a task needs it." },
+  { id: "memory", name: "Memory & learning", icon: "stack", match: /^(memory|learning|curator)|journey/, info: "What the agent has learned: memories and skills it wrote for itself. Review, edit, or archive them." },
+  { id: "delegation", name: "Helpers", icon: "tasks", match: /^(delegation|subagent|moa)|delegate/, info: "Subagents working inside a conversation: progress, guidance, and stop." },
+  { id: "goals", name: "Goals & loops", icon: "check", match: /^(session\.control|goals?|loop|heartbeat)/, info: "Long-running goals, loops, and heartbeat check-ins for ongoing work." },
+  { id: "jobs", name: "Scheduled jobs", icon: "clock", match: /^(cron|jobs?|schedule)/, info: "Recurring work on a schedule. They run only while the agent scheduler is on." },
+  { id: "profiles", name: "Agent profiles", icon: "cpu", match: /^(profiles?|bots?)\b/, info: "Agent identities. Each profile has its own model, personality, skills, and memory." },
+  { id: "channels", name: "Messaging apps", icon: "message", match: /^(groups?|peer|gateway|connection|connectors|relay)\b/, info: "Group conversations, connected services, and messaging channels." },
+  { id: "workspaces", name: "Projects & tasks", icon: "folder", match: /^(projects?|worktree|kanban|tasks?|worker)\b/, info: "Folders the agent knows, worktrees, and the agent task board." },
+  { id: "browser", name: "Browser & computer", icon: "globe", match: /^(browser|preview|display|terminal|window|tour|controller)\b/, info: "Browser sessions, computer use, previews, and terminals. Some need Orbit’s Mac app." },
+  { id: "media", name: "Media & voice", icon: "spark", match: /^(voice|wake|image|media|pet)\b/, info: "Voice, wake word, image, and media tools." },
+  { id: "providers", name: "Models and accounts", icon: "cpu", match: /^(model|billing|subscription|free_tier|setup|auth|login|vault)\b/, info: "Connect a model provider and choose the model the agent uses by default." },
+  { id: "system", name: "Diagnostics", icon: "settings", match: /^(config|diagnostics|system|process|handoff|verification)\b/, info: "Runtime settings and diagnostics." },
+  { id: "other", name: "Everything else", icon: "code", match: /./, info: "Every other agent capability, so nothing is out of reach." },
+];
+const HERMES_NAV = [
+  ["Set up", ["providers", "profiles", "tools", "skills", "channels"]],
+  ["Automate", ["jobs", "goals", "delegation", "workspaces"]],
+  ["Review", ["sessions", "memory"]],
+  ["Computer & media", ["browser", "media"]],
+  ["Advanced", ["system", "other"]],
+];
+const hermesGroup = (name) => HERMES_GROUPS.find((g) => g.match.test(name))?.id || "other";
+const HERMES_WORKFLOWS = {
+  "session.list": ["Saved conversations", { limit: 30 }], "session.branch_stored": ["Branch a conversation"],
+  "rollback.list": ["Saved checkpoints"], "rollback.diff": ["Preview checkpoint changes"], "rollback.restore": ["Restore a checkpoint"],
+  "tools.list": ["Available tools"], "tools.configure": ["Enable or disable toolsets"], "mcp.servers.list": ["MCP connections"], "mcp.servers.add": ["Add an MCP server"], "plugins.manage": ["Installed plugins", { action: "list" }],
+  "skills.manage": ["Skills library", { action: "list" }], "skills.reload": ["Reload skills"],
+  "learning.frames": ["Learning journey", { frames: 1, cols: 80, rows: 25 }], "learning.detail": ["Read a memory or skill"], "learning.edit": ["Edit a memory or skill"], "learning.delete": ["Archive a learned item"],
+  "subagent.list": ["Agent team"], "delegation.status": ["Delegation progress"], "subagent.steer": ["Guide an agent"], "subagent.interrupt": ["Stop an agent"],
+  "session.control.read": ["Goals and heartbeat"], "session.control": ["Manage ongoing work"],
+  "cron.manage": ["Scheduled jobs", { action: "list" }], "profiles.list": ["Profiles and bots"], "profiles.create": ["Create a profile"], "profiles.configure": ["Profile settings"],
+  "groups.list": ["Group conversations"], "groups.create": ["Create a group"], "groups.send": ["Send to a group"], "groups.state": ["Group status"], "connectors.list": ["Connected services"],
+  "projects.list": ["Workspaces"], "projects.create": ["Add a workspace"], "projects.tree": ["Workspace files"],
+  "browser.manage": ["Browser sessions", { action: "list" }], "display.status": ["Computer backend status"],
+  "wake.status": ["Voice status"], "model.options": ["Providers and models", { explicit_only: true, include_unconfigured: true }], "setup.status": ["Account setup status"],
+  "model.save_key": ["Save a provider API key"], "model.disconnect": ["Disconnect a provider"], "setup.runtime_check": ["Check that the agent can run"],
+  "config.show": ["Runtime settings"], "config.get": ["Read one setting"], "config.set": ["Change a setting"], "diagnostics.status": ["Runtime diagnostics"],
+};
+const HERMES_GROUP_READS = { sessions: "session.list", tools: "tools.list", skills: "skills.manage", memory: "learning.frames", delegation: "subagent.list", goals: "session.control.read", jobs: "cron.manage", profiles: "profiles.list", channels: "groups.list", workspaces: "projects.list", browser: "display.status", media: "wake.status", providers: "model.options", system: "config.show" };
+const HERMES_WORKFLOW_DESCRIPTIONS = { "session.list": "Continue or branch a previous conversation.", "tools.list": "Choose the tools your agent can use.", "skills.manage": "Browse installed skills or find a new skill.", "learning.frames": "Explore skills and memories the agent has learned.", "subagent.list": "See the agents working on this conversation.", "session.control.read": "Review ongoing goals, loops, and heartbeat work.", "cron.manage": "Review scheduled jobs or set up new work.", "profiles.list": "Choose an agent profile for your next thread.", "groups.list": "Review shared conversations and their connected members.", "projects.list": "Find the folders and projects the agent knows.", "model.options": "Choose a provider and a model for your work.", "setup.status": "Check which accounts and services still need setup.",
+  "model.save_key": "Paste the provider’s API key. It is saved only in Orbit’s private agent folder and is never shown again.", "model.disconnect": "Remove every saved credential for this provider from Orbit’s private agent folder.", "setup.runtime_check": "Resolve the default provider and model exactly as a new conversation would." };
+function normalizeHermesCatalog(payload) {
+  const raw = payload.methods || payload.capabilities?.methods || payload.contracts?.methods || [];
+  const methods = (Array.isArray(raw) ? raw : Object.entries(raw).map(([name, value]) => ({ name, ...(typeof value === "object" ? value : { description: value }) })))
+    .map((m) => typeof m === "string" ? { name: m } : { ...m, name: m.name || m.method })
+    .filter((m) => m.name).map((m) => ({ ...m, kind: "method", group: hermesGroup(m.name), friendlyName: HERMES_WORKFLOWS[m.name]?.[0] }));
+  const catalog = payload.commands || {};
+  const pairs = Array.isArray(catalog) ? catalog : catalog.pairs || [];
+  const categories = new Map((catalog.categories || []).flatMap((c) => (c.pairs || []).map(([name]) => [String(name).replace(/^\/+/, ""), c.name])));
+  const commands = pairs.map((c) => Array.isArray(c) ? { name: c[0], description: c[1] || "" } : typeof c === "string" ? { name: c } : c)
+    .filter((c) => c.name).map((c) => {
+      const name = String(c.name).replace(/^\/+/, "");
+      return { ...c, name, kind: "command", group: hermesGroup(`${name} ${categories.get(name) || ""}`), friendlyName: /^(kanban|task|worker)/.test(name) ? "Tasks and worker lanes" : null };
+    });
+  const seen = new Set();
+  return [...methods, ...commands].filter((m) => !seen.has(`${m.kind}:${m.name}`) && seen.add(`${m.kind}:${m.name}`));
+}
+function hermesSchema(entry) {
+  const raw = entry?.params_schema || entry?.paramsSchema || entry?.schema || (Array.isArray(entry?.params) ? entry.params[0]?.schema : entry?.params);
+  const resolved = resolveHermesSchema(raw);
+  return resolved?.properties ? resolved : null;
+}
+function resolveHermesSchema(schema) {
+  if (!schema || typeof schema !== "object") return null;
+  if (schema.$ref) {
+    const name = schema.$ref.split("/").pop();
+    return S.hermes?.schemas?.[name] || S.hermes?.schemas?.[schema.$ref] || schema;
+  }
+  return schema;
+}
+const hermesSensitiveKey = (key) => /password|passphrase|secret|credential|token|api[_-]?key|private[_-]?key|authorization/i.test(key);
+const HERMES_KANBAN_SCHEMA = { properties: {
+  action: { type: "string", enum: ["list", "show", "create", "assign", "comment", "block", "unblock", "complete", "archive", "dispatch", "stats", "assignees", "diagnostics"], default: "list", description: "Worker dispatch runs only when you press Run." },
+  board: { type: "string", description: "Leave empty for the current board." }, task: { type: "string" },
+  title: { type: "string" }, body: { type: "string" }, assignee: { type: "string", description: "Agent profile that owns the task." },
+  workspace: { type: "string", description: "scratch, worktree, or dir:/absolute/folder" }, model: { type: "string" }, provider: { type: "string" },
+  initial_status: { type: "string", enum: ["blocked", "running"], default: "blocked", description: "Blocked keeps a new task parked until you explicitly unblock it." },
+  text: { type: "string" }, status: { type: "string" }, max: { type: "integer", default: 1, minimum: 1 },
+  dry_run: { type: "boolean", default: true, description: "Preview dispatch without starting workers." }
+}, required: ["action"] };
+function hermesKanbanCommand(params) {
+  const action = params.action || "list", allowed = HERMES_KANBAN_SCHEMA.properties.action.enum;
+  if (!allowed.includes(action)) throw new Error("Choose a supported task action.");
+  const quote = (value) => `'${String(value).replace(/'/g, `'"'"'`)}'`;
+  const tokens = [];
+  if (params.board) tokens.push("--board", quote(params.board));
+  tokens.push(action);
+  const flag = (key, value) => { if (value != null && String(value).trim()) tokens.push(`--${key}=${quote(value)}`); };
+  if (["list", "show", "create", "dispatch", "stats", "assignees", "diagnostics"].includes(action)) tokens.push("--json");
+  const taskActions = ["show", "assign", "comment", "block", "unblock", "complete", "archive"];
+  if (taskActions.includes(action) && !params.task?.trim()) throw new Error("Choose a task ID.");
+  if (action === "list") { flag("assignee", params.assignee); flag("status", params.status); }
+  if (action === "create") {
+    if (!params.title?.trim()) throw new Error("Enter a task title.");
+    for (const key of ["body", "assignee", "workspace", "model", "provider"]) flag(key, params[key]);
+    flag("initial-status", params.initial_status || "blocked"); tokens.push("--", quote(params.title));
+  } else if (action === "dispatch") {
+    if (params.dry_run !== false) tokens.push("--dry-run");
+    const max = Number(params.max || 1); if (!Number.isInteger(max) || max < 1 || max > 100) throw new Error("Worker limit must be between 1 and 100."); flag("max", max);
+  } else if (taskActions.includes(action)) {
+    if (action === "complete") flag("result", params.text);
+    tokens.push("--", quote(params.task));
+    if (action === "assign") { if (!params.assignee?.trim()) throw new Error("Enter an assignee profile."); tokens.push(quote(params.assignee)); }
+    if (["comment", "block"].includes(action) && params.text) tokens.push(quote(params.text));
+    if (action === "comment" && !params.text?.trim()) throw new Error("Enter a comment.");
+  }
+  return { name: "kanban", arg: tokens.join(" ") };
+}
+function hermesKanbanResultHtml(result) {
+  let data = result?.result || result;
+  if (data?.output) { try { data = JSON.parse(data.output); } catch { return `<p>${esc(data.output)}</p>`; } }
+  const tasks = Array.isArray(data) ? data : data?.tasks || (data?.task ? [data.task] : null);
+  if (!Array.isArray(tasks)) return hermesResultHtml(data);
+  const groups = new Map();
+  for (const task of tasks) { const status = task.status || "pending"; if (!groups.has(status)) groups.set(status, []); groups.get(status).push(task); }
+  return `<div class="row spread"><b>Task board · ${tasks.length} tasks</b><button type="button" class="btn sm" data-h-task-action="create">${icon("plus", 14)}New task</button><button type="button" class="btn sm" data-h-task-action="dispatch">Worker lanes</button></div><div class="hermes-task-board">${[...groups].map(([status, rows]) => `<section><h5>${esc(status)} · ${rows.length}</h5>${rows.map((task) => `<article class="hermes-task-card"><b>${esc(task.title || task.id || "Task")}</b><p class="muted small">${esc(task.id || task.task_id || "")} · ${esc(task.assignee || "Unassigned")}</p>${task.body ? `<p>${esc(String(task.body).slice(0, 240))}</p>` : ""}<div class="row">${["show", "assign", "comment", "block", "unblock", "complete", "archive"].map((action) => `<button type="button" class="btn sm ghost" data-h-task-action="${action}" data-h-task="${esc(task.id || task.task_id)}">${esc(action === "show" ? "Open" : action[0].toUpperCase() + action.slice(1))}</button>`).join("")}</div></article>`).join("")}</section>`).join("") || '<p class="muted">No tasks on this board yet.</p>'}</div>`;
+}
+const hermesSensitiveMethod = (method) => /^(vault\.(?!status|list)|model\.save_key)|auth|login|oauth|token/.test(method);
+function redactHermesResult(value, key = "") {
+  if (hermesSensitiveKey(key)) return "[hidden]";
+  if (Array.isArray(value)) return value.map((v) => redactHermesResult(v));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactHermesResult(v, k)]));
+  return value;
+}
+function hasHermesSecret(value) {
+  return value && typeof value === "object" && Object.entries(value).some(([key, item]) => hermesSensitiveKey(key) || hasHermesSecret(item));
+}
+function hermesCommandLine(params) {
+  const name = String(params.name || "").replace(/^\/+/, "").toLowerCase();
+  if (!name || /[\s/]/.test(name)) throw new Error("Choose one agent command name.");
+  const arg = typeof params.arg === "string" ? params.arg : "";
+  return `/${name}${arg ? ` ${arg}` : ""}`;
+}
+async function executeHermesControl(method, params, { thread = null, command = false, kanban = false } = {}) {
+  if (thread?.engine === "hermes" && thread.liveId && command && !kanban && method === "command.dispatch") {
+    // The native dispatcher resolves aliases, submits skill/goal directives once, and
+    // restores undo drafts. Raw RPC returns those directives without completing them.
+    const result = await api("/api/live/prompt", { id: thread.liveId, message: hermesCommandLine(params) });
+    if (result.type === "prefill" && S.thread === thread && typeof result.message === "string") S.threadComposer?.setText(result.message);
+    return result;
+  }
+  return api("/api/hermes/rpc", { method, params, ...(thread?.liveId ? { sessionId: thread.liveId } : {}) });
+}
+function hermesControlDisplayResult(method, result) {
+  const safe = redactHermesResult(result);
+  if (!["command.dispatch", "slash.exec"].includes(method) || !safe || typeof safe !== "object") return safe;
+  // Expanded skill/bundle prompts belong only in the model transport. Undo's user
+  // draft belongs in the composer. Neither is an ordinary or advanced result row.
+  const project = (value) => {
+    if (!value || typeof value !== "object") return value;
+    const projected = { ...value };
+    if (["send", "skill", "prefill"].includes(projected.type)) delete projected.message;
+    return projected;
+  };
+  return safe.result ? { ...safe, result: project(safe.result) } : project(safe);
+}
+function hermesCommandResultHtml(result, { executed = false } = {}) {
+  const data = result?.result || result || {};
+  const status = data.type === "prefill" ? executed ? "Draft restored in the composer. Review it before sending." : "Undo returned a draft for this session. Open its agent chat to continue."
+    : ["send", "skill"].includes(data.type) && !executed ? "Open an agent chat to run this command."
+      : data.status === "queued" ? "Queued for the agent."
+        : (executed && ["send", "skill"].includes(data.type) || ["streaming", "accepted", "submitted", "running"].includes(data.status)) ? "Sent to the agent."
+          : data.type === "alias" ? "Open an agent chat to use this command."
+            : data.output ? "Command completed." : "Completed.";
+  return `<p class="hermes-command-status">${esc(status)}</p>${data.notice ? `<p class="muted">${esc(data.notice)}</p>` : ""}${data.display ? `<p>${esc(data.display)}</p>` : ""}${data.output ? `<pre class="wrap">${esc(data.output)}</pre>` : ""}`;
+}
+function hermesResultHtml(value, depth = 0) {
+  if (value == null) return '<span class="muted">Not reported</span>';
+  if (typeof value !== "object") return `<span>${esc(String(value))}</span>`;
+  if (depth > 3) return `<pre class="wrap">${esc(JSON.stringify(value, null, 2))}</pre>`;
+  if (Array.isArray(value)) return value.length ? `<div class="hermes-result-list">${value.slice(0, 100).map((v) => `<div class="hermes-result-item">${hermesResultHtml(v, depth + 1)}</div>`).join("")}${value.length > 100 ? `<span class="muted">${value.length - 100} more items in the JSON view below.</span>` : ""}</div>` : '<span class="muted">No items</span>';
+  return `<div class="hermes-kv">${Object.entries(value).map(([key, item]) => `<div class="hermes-kv-row"><span class="muted">${esc(key.replace(/_/g, " "))}</span><div>${hermesResultHtml(item, depth + 1)}</div></div>`).join("") || '<span class="muted">Completed</span>'}</div>`;
+}
+function hermesNativeResultHtml(method, value, profile = "") {
+  const data = value?.result || value;
+  if (method === "learning.frames") return `<div class="hermes-learning"><div class="hermes-learning-summary">${(data.summary || []).map((line) => `<p>${esc(line)}</p>`).join("") || '<p class="muted">The agent has no learning summary yet.</p>'}</div>${(data.buckets || []).map((bucket) => `<section class="hermes-learning-bucket"><div class="hermes-section-heading"><b>${esc(bucket.label || bucket.category || bucket.date)}</b><span class="muted">${fmt(bucket.skills)} skills · ${fmt(bucket.memories)} memories</span></div>${(bucket.nodes || []).map((node) => `<article class="hermes-result-item"><b>${esc(node.fullLabel || node.label)}</b>${node.meta ? `<p class="muted small">${esc(node.meta)}</p>` : ""}<div class="row"><button type="button" class="btn sm" data-h-learning="${esc(node.id)}" data-h-learning-action="detail">Read</button><button type="button" class="btn sm ghost" data-h-learning="${esc(node.id)}" data-h-learning-action="edit">Edit</button><button type="button" class="btn sm ghost" data-h-learning="${esc(node.id)}" data-h-learning-action="delete">Archive or remove</button></div></article>`).join("") || '<p class="muted small">No learned items in this category.</p>'}</section>`).join("")}</div>`;
+  if (method === "learning.detail") return `<article class="hermes-result-item"><b>${esc(data.label || data.id || "Learned item")}</b><p class="muted small">${esc(data.kind || "")}</p>${data.content != null ? `<pre class="wrap hermes-learning-content">${esc(data.content)}</pre><button type="button" class="btn sm" data-h-learning="${esc(data.id || "")}" data-h-learning-action="edit">Edit this item</button>` : `<p class="muted">${esc(data.message || "Content is unavailable.")}</p>`}</article>`;
+  if (method === "cron.manage" && Array.isArray(data.jobs)) return `<button type="button" class="btn sm primary" data-h-job-action="add">New scheduled job</button><div class="hermes-result-list">${data.jobs.map((job) => `<article class="hermes-result-item"><div class="hermes-section-heading"><b>${esc(job.name || job.job_id)}</b><span class="pill ${job.enabled ? "ok" : ""}">${job.enabled ? "enabled" : "paused"}</span></div><p class="muted small">${esc(job.schedule)}${job.next_run_at ? ` · next ${esc(job.next_run_at)}` : ""}</p><p>${esc(job.prompt_preview || "")}</p>${job.last_error ? `<p class="ap-error">${esc(job.last_error)}</p>` : ""}<div class="row"><button type="button" class="btn sm" data-h-job="${esc(job.name || job.job_id)}" data-h-job-action="${job.enabled ? "pause" : "resume"}">${job.enabled ? "Pause" : "Resume"}</button><button type="button" class="btn sm ghost" data-h-job="${esc(job.name || job.job_id)}" data-h-job-action="remove">Remove</button></div></article>`).join("") || '<p class="muted">No scheduled jobs in this profile.</p>'}</div>`;
+  if (method === "rollback.list") return !data.enabled ? '<p class="muted">Checkpointing is not enabled for this workspace.</p>' : `<div class="hermes-result-list">${(data.checkpoints || []).map((checkpoint) => `<article class="hermes-result-item"><b>${esc(checkpoint.message || checkpoint.hash.slice(0, 12))}</b><p class="muted small">${esc(checkpoint.timestamp)}</p><div class="row"><button type="button" class="btn sm" data-h-checkpoint="${esc(checkpoint.hash)}" data-h-checkpoint-action="diff">Preview changes</button><button type="button" class="btn sm ghost" data-h-checkpoint="${esc(checkpoint.hash)}" data-h-checkpoint-action="restore">Restore…</button></div></article>`).join("") || '<p class="muted">No checkpoints yet.</p>'}</div>`;
+  if (method === "groups.list" && Array.isArray(data.rooms)) return `<button type="button" class="btn sm primary" data-h-group-create>Create a group</button><div class="hermes-result-list">${data.rooms.map((room) => `<article class="hermes-result-item"><div class="hermes-section-heading"><b>${esc(room.name || room.room_id)}</b><span class="pill">${esc(room.status || "group")}</span></div><div class="row"><button type="button" class="btn sm" data-h-room="${esc(room.room_id)}" data-h-room-action="state">Open</button><button type="button" class="btn sm ghost" data-h-room="${esc(room.room_id)}" data-h-room-action="send">Write a message…</button><button type="button" class="btn sm ghost" data-h-room="${esc(room.room_id)}" data-h-room-action="log">History</button></div></article>`).join("") || '<p class="muted">No groups are configured. External channels stay disabled until you set them up.</p>'}</div>`;
+  if (method === "model.options" && Array.isArray(data.providers)) return hermesProvidersHtml(data);
+  if (method === "config.show" && Array.isArray(data.sections)) return data.sections.map((section) => `<section class="hermes-result-item"><b>${esc(section.title)}</b><div class="hermes-kv">${(section.rows || []).map(([key, value]) => `<div class="hermes-kv-row"><span class="muted">${esc(key)}</span><div>${esc(hermesSensitiveKey(key) && !/^\(.*\)$/.test(String(value)) ? "[hidden]" : value)}</div></div>`).join("")}</div></section>`).join("") + '<p class="muted small">Change a value with “Change a setting”, or edit config.yaml in Orbit’s private agent folder.</p>';
+  if (method === "skills.manage" && data.skills && typeof data.skills === "object" && !Array.isArray(data.skills)) {
+    const groups = Object.entries(data.skills).filter(([, names]) => Array.isArray(names));
+    const total = groups.reduce((n, [, names]) => n + names.length, 0);
+    return `<p class="muted small">${fmt(total)} skills in ${fmt(groups.length)} categories. Agents load a skill only when a task needs it.</p><div class="hermes-skill-groups">${groups.map(([category, names]) => `<section><h5>${esc(category.replace(/[-_]/g, " "))} <span class="faint">${names.length}</span></h5><div class="hermes-skill-names">${names.map((name) => `<span class="pill">${esc(name)}</span>`).join("")}</div></section>`).join("")}</div>`;
+  }
+  if (method === "profiles.list" && Array.isArray(data.profiles)) return `<div class="hermes-result-list">${data.profiles.map((p) => `<article class="hermes-result-item"><div class="hermes-section-heading"><b>${esc(p.display_name || p.name)}</b>${p.is_default ? '<span class="pill">default</span>' : ""}</div><p class="muted">${esc(p.description || "")}</p><p class="muted small">${esc(p.provider || "profile provider")} · ${esc(modelLabel(p.model))} · ${fmt(p.skill_count)} skills</p><div class="row"><button type="button" class="btn sm" data-h-profile="${esc(p.name)}">Use for new threads</button><button type="button" class="btn sm ghost" data-h-profile-settings="${esc(p.name)}">Settings</button></div></article>`).join("") || '<p class="muted">No profiles reported.</p>'}</div>`;
+  if (method === "session.list" && Array.isArray(data.sessions)) return `<div class="hermes-result-list">${data.sessions.map((session) => `<article class="hermes-result-item"><b>${esc(session.title || "Untitled conversation")}</b><p class="muted">${esc(session.preview || "")}</p><div class="row"><span class="muted small grow">${fmt(session.message_count)} messages</span><button type="button" class="btn sm primary" data-h-resume="${esc(session.resolved_id || session.id)}" data-h-session-profile="${esc(profile)}">Resume in Orbit</button><button type="button" class="btn sm" data-h-branch="${esc(session.resolved_id || session.id)}" data-h-session-profile="${esc(profile)}">Branch</button></div></article>`).join("") || '<p class="muted">No saved conversations in this profile yet.</p>'}</div>`;
+  if (method === "tools.list" && Array.isArray(data.toolsets)) return `<div class="hermes-result-list">${data.toolsets.map((toolset) => `<article class="hermes-result-item"><div class="hermes-section-heading"><b>${esc(toolset.name)}</b><span class="pill ${toolset.enabled ? "ok" : ""}">${toolset.enabled ? "enabled" : "disabled"}</span></div><p class="muted small">${esc(toolset.description)} · ${fmt(toolset.tool_count)} tools</p><button type="button" class="btn sm" data-h-toolset="${esc(toolset.name)}" data-h-tool-action="${toolset.enabled ? "disable" : "enable"}">${toolset.enabled ? "Disable" : "Enable"}</button>${toolset.tools?.length ? `<details><summary>Tool names</summary><p class="muted small">${toolset.tools.map(esc).join(", ")}</p></details>` : ""}</article>`).join("")}</div>`;
+  return `${value?.orbitSession?.id ? `<button type="button" class="btn sm primary" data-h-orbit="${esc(value.orbitSession.id)}">Open conversation in Orbit</button>` : ""}${hermesResultHtml(value)}`;
+}
+// Connected providers first; the long tail of unconfigured providers stays one click away.
+// Key providers save through model.save_key (a write-only field). Browser sign-in and
+// self-hosted endpoints need the interactive `hermes model` flow in a terminal.
+const HERMES_PROVIDER_PICKS = ["openai-codex", "openrouter", "anthropic", "deepseek", "nous", "custom", "lmstudio", "gemini"];
+const hermesProviderSetup = (p) => p.slug === "openrouter" || /^paste [A-Z0-9_]+ to activate/.test(p.warning || "") ? "key" : "terminal";
+function hermesProvidersHtml(data) {
+  const providers = data.providers || [];
+  const connected = providers.filter((p) => p.authenticated), rest = providers.filter((p) => !p.authenticated);
+  const rank = (p) => { const i = HERMES_PROVIDER_PICKS.indexOf(p.slug); return i < 0 ? 99 : i; };
+  rest.sort((a, b) => rank(a) - rank(b));
+  const modelRow = (p, model) => `<button type="button" class="hermes-model-option" data-h-model="${esc(model)}" data-h-provider="${esc(p.slug)}"><span>${esc(modelLabel(model))}</span><span class="muted small">${p.pricing?.[model]?.free ? "free" : p.pricing?.[model]?.input ? `${esc(p.pricing[model].input)} input / ${esc(p.pricing[model].output)} output` : "price not reported"}</span>${icon("chevron", 14)}</button>`;
+  const connectedHtml = connected.map((p) => `<section class="hermes-provider"><div class="hermes-section-heading"><b>${esc(p.name || p.slug)}</b><span class="row"><span class="pill ok">connected</span><button type="button" class="btn sm ghost" data-h-disconnect="${esc(p.slug)}">Disconnect…</button></span></div>${p.warning ? `<p class="muted small">${esc(p.warning)}</p>` : ""}${(p.models || []).map((model) => modelRow(p, model)).join("") || '<p class="muted">No model IDs reported. Enter an exact model ID from the composer’s model menu.</p>'}</section>`).join("");
+  const hint = (p) => hermesProviderSetup(p) === "key" ? "API key" : /oauth/.test(p.warning || "") ? "Browser sign-in" : p.slug === "custom" ? "OpenAI-compatible URL" : "Terminal setup";
+  const name = (p) => p.slug === "custom" ? "Custom endpoint" : p.name || p.slug;
+  const tile = (p) => `<button type="button" class="hermes-provider-pick ${rank(p) < 99 ? "pick" : ""}" data-h-connect="${esc(p.slug)}" data-h-connect-kind="${hermesProviderSetup(p)}" data-h-connect-name="${esc(name(p))}"><b>${esc(name(p))}</b><small>${esc(hint(p))}</small></button>`;
+  const picks = rest.filter((p) => rank(p) < 99), others = rest.filter((p) => rank(p) === 99);
+  const addHtml = rest.length ? `<details class="hermes-add-provider" ${connected.length ? "" : "open"}><summary>${connected.length ? "Add another provider" : "Connect a provider"}</summary>
+    <p class="muted small">Start with your ChatGPT subscription, one OpenRouter key for many models, or your own OpenAI-compatible endpoint (for example a GPU server on your network).</p>
+    <div class="hermes-provider-grid">${picks.map(tile).join("")}</div>
+    ${others.length ? `<details class="hermes-more-providers" ${picks.length ? "" : "open"}><summary>All other providers · ${others.length}</summary><div class="hermes-provider-grid">${others.map(tile).join("")}</div></details>` : ""}
+    <div class="hermes-connect-help" id="hermes-connect-help"></div></details>` : "";
+  return `<div class="hermes-provider-list">${connected.length ? connectedHtml : '<p class="hermes-callout warn">No model provider is connected, so the agent cannot run yet.</p>'}${addHtml}<p class="muted small">Connected means authentication is available. Inference access is confirmed only by a successful model request.</p></div>`;
+}
+function hermesTerminalHelpHtml(name) {
+  const command = "npm run hermes -- model";
+  return `<div class="hermes-callout"><b>${esc(name)} is set up in a terminal.</b><p>Browser sign-ins and custom endpoints use the agent’s own setup flow. In the lab folder, run this and choose ${esc(name)}:</p><div class="codewrap"><pre class="mono">${esc(command)}</pre><button type="button" class="btn sm" data-copy="${esc(command)}" data-label="Copy">Copy</button></div><p class="muted small">It writes only to Orbit’s private agent folder. Press Refresh here when it finishes.</p></div>`;
+}
+const HERMES_FIELD_LABELS = { slug: "Provider", api_key: "API key", session_id: "Session ID", room_id: "Group", job_id: "Job" };
+function hermesFieldHtml(key, spec, required) {
+  const node = resolveHermesSchema(spec.anyOf?.find((n) => n.type !== "null") || spec);
+  const type = node.type || "string";
+  const sensitive = spec.writeOnly || spec.format === "password" || hermesSensitiveKey(key);
+  const initial = sensitive ? "" : spec.default == null ? "" : typeof spec.default === "object" ? JSON.stringify(spec.default) : String(spec.default);
+  const label = HERMES_FIELD_LABELS[key] || key.replace(/_/g, " ").replace(/^./, (s) => s.toUpperCase());
+  const attrs = `data-rpc-field="${esc(key)}" data-field-type="${esc(type)}" ${required ? "required" : ""} autocomplete="off"`;
+  const options = node.enum || (key === "action" && spec.hermesControl ? ["goal.pause", "goal.resume", "goal.clear", "goal.unwait", "loop.pause", "loop.resume", "loop.stop", "subgoal.add", "subgoal.remove", "subgoal.clear", "heartbeat.pause", "heartbeat.resume", "heartbeat.clear"] : null);
+  const input = options ? `<select ${attrs}><option value="">Choose…</option>${options.map((v) => `<option value="${esc(v)}" ${initial === String(v) ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`
+    : type === "boolean" ? `<select ${attrs}><option value="">Default</option><option value="true" ${initial === "true" ? "selected" : ""}>Yes</option><option value="false" ${initial === "false" ? "selected" : ""}>No</option></select>`
+    : type === "object" || type === "array" ? `<textarea rows="3" ${attrs} placeholder="${type === "array" ? "[]" : "{}"}">${esc(initial)}</textarea>`
+    : !sensitive && type === "string" && /^(content|prompt|message|body|description|soul|text|command|arg)$/.test(key) ? `<textarea rows="4" ${attrs}>${esc(initial)}</textarea>`
+    : `<input type="${sensitive ? "password" : type === "integer" || type === "number" ? "number" : "text"}" ${attrs} ${type === "integer" ? 'step="1"' : ""} value="${esc(initial)}">`;
+  return `<label class="hermes-field"><span>${esc(label)}${required ? '<span class="faint"> · required</span>' : ""}</span>${input}${spec.description ? `<small class="muted">${esc(spec.description)}</small>` : ""}</label>`;
+}
+
+// Opens as a modal (from a thread or the composer) or renders into a page (Agents → Manage).
+async function hermesControls(initialGroup = "", initialMethod = "", { mount = null } = {}) {
+  // A thread opens on its conversation (checkpoints, branches); the Manage page opens on setup.
+  let group = HERMES_GROUPS.some((g) => g.id === initialGroup) ? initialGroup : !mount && S.thread?.engine === "hermes" ? "sessions" : "providers", selected = null, catalog = [], loading = true;
+  let requestPoll = null;
+  const requests = new Map();
+  // A page is never scoped to a thread; the modal follows the open agent chat.
+  const t = !mount && S.thread?.engine === "hermes" ? S.thread : null;
+  const groupById = (id) => HERMES_GROUPS.find((g) => g.id === id);
+  const nav = HERMES_NAV.map(([label, ids]) => `<div class="hermes-nav-section">${esc(label)}</div>${ids.map(groupById).filter(Boolean).map((g) => `<button class="hermes-nav-item" data-h-group="${g.id}">${icon(g.icon, 15)}<span>${g.name}</span></button>`).join("")}`).join("");
+  const native = Boolean(globalThis.window?.webkit?.messageHandlers?.orbitHost);
+  const body = `<div class="hermes-panel ${mount ? "page" : ""}">
+    <div class="hermes-panel-status" role="status"></div>${native ? "" : '<p class="hermes-native-limit muted small">Some computer and preview controls work only in Orbit’s Mac app.</p>'}<div class="hermes-panel-requests" aria-live="polite"></div><div class="hermes-panel-layout">
+      <nav class="hermes-nav" aria-label="Agent settings">${nav}</nav>
+      <div class="hermes-main"><label class="sr-only" for="hermes-search">Search agent settings</label><input id="hermes-search" type="search" placeholder="Search agent settings…">
+        <div class="hermes-catalog" id="hermes-catalog"></div><div class="hermes-action" id="hermes-action"></div></div>
+    </div></div>`;
+  const cleanup = () => { clearInterval(requestPoll); wipeApprovalFields(panel.el); requests.clear(); };
+  let panel;
+  if (mount) { mount.innerHTML = body; panel = { el: mount, close: cleanup }; }
+  else panel = modal({ title: t ? "Agent controls · this chat" : "Agent controls", wide: true, body, onClose: cleanup });
+  const root = panel.el;
+  const requestBox = $(".hermes-panel-requests", root);
+  const respondGlobal = async (id, answer, button) => {
+    const request = requests.get(id);
+    if (!request) return;
+    const card = $(`[data-ap-card="${CSS.escape(id)}"]`, requestBox);
+    await answerHermesRequest(request, answer, button, card, (payload) => api("/api/hermes/respond", { requestId: id, answer: payload }));
+  };
+  requestBox.addEventListener("click", (event) => { const button = event.target.closest("[data-ap]"); if (button && button.type !== "submit") respondGlobal(button.dataset.ap, button.dataset.answer, button); });
+  requestBox.addEventListener("submit", (event) => { const form = event.target.closest("[data-ap-form]"); if (!form) return; event.preventDefault(); respondGlobal(form.dataset.apForm, "submit", $('[data-answer="submit"]', form)); });
+  let requestPollBusy = false;
+  const pollRequests = async () => {
+    // A page unmounts without a close callback, so the poll stops itself.
+    if (!root.isConnected) { clearInterval(requestPoll); return; }
+    if (requestPollBusy) return;
+    requestPollBusy = true;
+    try {
+      const [data, events] = await Promise.all([api("/api/hermes/requests"), api(`/api/hermes/events?since=${S.hermesEventSeq}`).catch(() => null)]);
+      if (!root.isConnected) return;
+      requests.clear();
+      for (const request of data.requests || []) requests.set(String(request.id), { ...request, id: String(request.id) });
+      syncApprovalCards(requests, requestBox, true);
+      if (events) {
+        S.hermesEventSeq = events.nextSeq ?? S.hermesEventSeq;
+        for (const row of events.events || []) {
+          handleHermesEvent(S.thread?.engine === "hermes" ? S.thread : null, row.event);
+          const type = row.event?.type || row.event?.method;
+          if (["cron.changed", "platforms.changed", "sessions.changed"].includes(type)) {
+            refresh();
+            const method = { "cron.changed": "cron.manage", "platforms.changed": "gateway.status", "sessions.changed": "session.list" }[type];
+            if (selected?.name === method && $("#hermes-rpc-method", root)?.value === method && !$("#hermes-rpc-params", root)?.value.trim() && ["", "list"].includes($('[data-rpc-field="action"]', root)?.value || "")) $("#hermes-rpc-form", root)?.requestSubmit();
+          }
+        }
+      }
+    } catch { /* the gateway may still be starting; the capability read reports any setup error */ }
+    finally { requestPollBusy = false; }
+  };
+  requestPoll = setInterval(pollRequests, 1500);
+  pollRequests();
+  const setStatus = (text, kind = "") => { const status = $(".hermes-panel-status", root); status.className = `hermes-panel-status ${kind}`; status.textContent = text; };
+  const paintCatalog = () => {
+    $$("[data-h-group]", root).forEach((b) => { b.classList.toggle("on", b.dataset.hGroup === group); b.setAttribute("aria-current", b.dataset.hGroup === group ? "page" : "false"); });
+    const q = $("#hermes-search", root).value.trim().toLowerCase();
+    const entries = catalog.filter((e) => (q || e.group === group) && (!q || `${e.name} ${e.description || e.doc || ""}`.toLowerCase().includes(q)));
+    const renderEntry = (e) => `<button class="hermes-capability ${selected === e ? "on" : ""}" data-h-entry="${catalog.indexOf(e)}"><span><b>${esc(e.friendlyName || (e.kind === "command" ? `/${e.name}` : e.name))}</b>${!e.friendlyName ? `<small>${esc(e.description || e.doc || "Agent capability")}</small>` : ""}</span>${icon("chevron", 14)}</button>`;
+    const common = entries.filter((e) => e.friendlyName), advanced = entries.filter((e) => !e.friendlyName);
+    $("#hermes-catalog", root).innerHTML = loading ? '<div class="empty"><span class="spin"></span>Loading…</div>' : `<div class="hermes-section-heading"><b>${q ? "Search results" : HERMES_GROUPS.find((g) => g.id === group)?.name}</b></div>${q ? "" : `<p class="hermes-group-info">${esc(groupById(group)?.info || "")}</p>`}
+      <div class="hermes-workflows">${common.map(renderEntry).join("") || '<p class="muted">Browse the runtime controls below for this capability group.</p>'}</div>
+      <details class="hermes-advanced" ${q ? "open" : ""}><summary>Advanced controls and commands (${advanced.length})</summary>${advanced.map(renderEntry).join("")}<button class="btn sm hermes-custom" data-h-custom>${icon("code", 14)}Custom RPC</button></details>`;
+  };
+  const choose = (entry, preset = {}, autoRead = false) => {
+    selected = entry;
+    const method = entry?.kind === "command" ? "command.dispatch" : entry?.name || "";
+    const nativeKanban = entry?.kind === "command" && entry.name === "kanban";
+    let schema = nativeKanban ? HERMES_KANBAN_SCHEMA : entry?.kind === "command" ? { properties: { name: { type: "string", default: entry.name }, arg: { type: "string", description: "Arguments for this command" } }, required: ["name"] } : hermesSchema(entry);
+    const nativeGroupSend = entry?.name === "groups.send";
+    if (nativeGroupSend && schema?.properties?.payload) { schema = { ...schema, properties: { ...schema.properties, message: { type: "string", description: "Sent to the selected group only when you press Send message." } }, required: [...(schema.required || []).filter((key) => key !== "payload"), "message"] }; delete schema.properties.payload; }
+    const properties = schema?.properties;
+    const selectedProfile = t?.state?.profile || t?.profile || S.draft.hermes.profile;
+    const defaults = { ...(HERMES_WORKFLOWS[method]?.[1] || {}), ...(selectedProfile ? { profile: selectedProfile } : {}), ...preset };
+    const fields = properties ? Object.entries(properties).filter(([key]) => key !== "session_id" || (!t && !method.startsWith("model.")) || method === "session.resume").map(([key, spec]) => hermesFieldHtml(key, { ...spec, ...(key in defaults ? { default: defaults[key] } : {}), ...(hermesSensitiveMethod(method) && /^(key|value|password|code|secret|token)$/.test(key) ? { writeOnly: true } : {}), hermesControl: method === "session.control" }, schema.required?.includes(key))).join("") : "";
+    const custom = !entry;
+    // Read views (opened by choosing a group) refresh from the heading; their options stay folded.
+    // Every other control shows its fields and runs only when you press its button.
+    const runLabel = nativeGroupSend ? "Send message" : autoRead ? "Refresh" : { "model.save_key": "Save key", "model.disconnect": "Disconnect" }[method] || "Run";
+    const runButton = `<button type="submit" class="btn ${autoRead ? "sm" : "primary"}" id="hermes-rpc-run" ${nativeKanban && !t ? "disabled" : ""}>${runLabel}</button>`;
+    const rawParams = `<details ${custom || !properties ? "open" : ""} class="hermes-json-params"><summary>Advanced RPC parameters</summary><label class="hermes-field"><span>Control method</span><input id="hermes-rpc-method" value="${esc(method)}" placeholder="session.list" required autocomplete="off"></label><label class="sr-only" for="hermes-rpc-params">JSON parameters</label><textarea id="hermes-rpc-params" rows="5" spellcheck="false" placeholder="{}">${properties ? "" : JSON.stringify(defaults, null, 2)}</textarea></details>`;
+    $("#hermes-action", root).innerHTML = `<form id="hermes-rpc-form"><div class="hermes-section-heading"><h4>${esc(entry?.friendlyName || (entry?.kind === "command" ? `/${entry.name}` : entry?.name || "Custom agent control"))}</h4><span class="row">${t ? '<span class="pill">this thread</span>' : ""}${autoRead ? runButton : ""}</span></div>
+      ${entry?.friendlyName && !HERMES_WORKFLOW_DESCRIPTIONS[method] ? "" : `<p class="muted">${esc(HERMES_WORKFLOW_DESCRIPTIONS[method] || entry?.description || entry?.doc || "Call a supported upstream method. Review its parameters before running it.")}</p>`}
+      ${t && properties?.session_id ? '<label class="hermes-scope"><input type="checkbox" id="hermes-rpc-scope" checked>Use this chat’s session and profile</label>' : !t && schema?.required?.includes("session_id") ? '<p class="muted small">Open a agent chat to use this control, or choose a saved session below.</p>' : ""}
+      ${autoRead ? `<details class="hermes-filters"><summary>Options</summary><div id="hermes-rpc-fields">${fields}</div>${rawParams}</details>`
+        : `<details class="hermes-filters" open><summary>Parameters</summary><div id="hermes-rpc-fields">${fields}</div></details>${rawParams}
+      <div class="row"><span class="muted small grow">${nativeKanban && !t ? "Open an agent chat to use its task board and worker lanes." : "Nothing changes until you press " + runLabel + "."}</span>${runButton}</div>`}
+      <div id="hermes-rpc-result" class="hermes-result" aria-live="polite"></div></form>`;
+    const form = $("#hermes-rpc-form", root);
+    if (nativeKanban) {
+      const visible = { list: ["assignee", "status"], show: ["task"], create: ["title", "body", "assignee", "workspace", "model", "provider", "initial_status"], assign: ["task", "assignee"], comment: ["task", "text"], block: ["task", "text"], unblock: ["task"], complete: ["task", "text"], archive: ["task"], dispatch: ["max", "dry_run"] };
+      const paintTaskFields = () => { const action = $('[data-rpc-field="action"]', root).value; for (const field of $$("[data-rpc-field]", root)) { const shown = ["action", "board", ...(visible[action] || [])].includes(field.dataset.rpcField); field.closest(".hermes-field").classList.toggle("hidden", !shown); field.disabled = !shown; } };
+      $('[data-rpc-field="action"]', root).onchange = paintTaskFields; paintTaskFields();
+    }
+    $("#hermes-rpc-method", root).addEventListener("input", () => {
+      const custom = $("#hermes-rpc-method", root).value.trim() !== method;
+      $("#hermes-rpc-fields", root).classList.toggle("hidden", custom);
+      $$("[data-rpc-field]", root).forEach((field) => { field.disabled = custom; });
+    });
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const run = $("#hermes-rpc-run", root), output = $("#hermes-rpc-result", root);
+      const chosenMethod = $("#hermes-rpc-method", root).value.trim();
+      let params, sensitive = hermesSensitiveMethod(chosenMethod);
+      try {
+        const raw = $("#hermes-rpc-params", root).value.trim();
+        if (raw) params = JSON.parse(raw);
+        else {
+          params = {};
+          if (chosenMethod === method) for (const field of $$("[data-rpc-field]", root)) {
+            if (field.disabled || (!field.value && !field.required)) continue;
+            const type = field.dataset.fieldType;
+            params[field.dataset.rpcField] = type === "boolean" || type === "object" || type === "array" ? JSON.parse(field.value) : type === "number" || type === "integer" ? Number(field.value) : field.value;
+          }
+        }
+        if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Parameters must be a JSON object.");
+        if (!raw && chosenMethod === method && nativeKanban) params = hermesKanbanCommand(params);
+        if (!raw && chosenMethod === method && nativeGroupSend) { params.payload = { text: params.message }; delete params.message; }
+        sensitive = sensitive || hasHermesSecret(params) || $$('input[type="password"]', root).some((f) => f.value);
+        run.disabled = true; output.classList.remove("error"); output.textContent = "Running…";
+        const scoped = t && ($("#hermes-rpc-scope", root)?.checked ?? true);
+        if (scoped) await ensureLive();
+        const command = entry?.kind === "command" && chosenMethod === method;
+        const result = await executeHermesControl(chosenMethod, params, { thread: scoped ? t : null, command, kanban: nativeKanban });
+        if (!root.isConnected) return;
+        const safe = sensitive ? { status: "Completed. Sensitive details are hidden." } : hermesControlDisplayResult(chosenMethod, result);
+        const resultHtml = nativeKanban && chosenMethod === method ? hermesKanbanResultHtml(safe) : command && !sensitive ? hermesCommandResultHtml(safe, { executed: Boolean(scoped) }) : hermesNativeResultHtml(chosenMethod, safe, params.profile || S.draft.hermes.profile);
+        output.innerHTML = `${resultHtml}${!sensitive ? `<details><summary>Advanced JSON result</summary><pre class="wrap">${esc(JSON.stringify(safe, null, 2))}</pre></details>` : ""}`;
+        if (["model.save_key", "model.disconnect"].includes(chosenMethod)) { S.hermesModels = null; output.insertAdjacentHTML("beforeend", '<button type="button" class="btn sm" data-h-group="providers">Back to providers</button>'); }
+        refresh();
+      } catch (error) { output.textContent = sensitive ? "Secure control failed. Check the provider or vault connection and enter the value again." : error.message; output.classList.add("error"); }
+      finally { run.disabled = false; if (sensitive) { wipeApprovalFields($("#hermes-rpc-fields", root)); $("#hermes-rpc-params", root).value = ""; } }
+    };
+    paintCatalog();
+    $("#hermes-action", root).scrollIntoView({ block: "nearest" });
+    if (autoRead && (!nativeKanban || t) && (!schema?.required?.includes("session_id") || t)) form.requestSubmit();
+  };
+  root.addEventListener("click", (event) => {
+    const nav = event.target.closest("[data-h-group]"), entry = event.target.closest("[data-h-entry]");
+    if (nav) { group = nav.dataset.hGroup; if (mount) history.replaceState(null, "", `#/agents/manage/${group}`); $("#hermes-search", root).value = ""; paintCatalog(); const read = catalog.find((e) => e.name === HERMES_GROUP_READS[group]); if (read) choose(read, {}, true); else $("#hermes-action", root).innerHTML = ""; }
+    if (entry) { const selectedEntry = catalog[Number(entry.dataset.hEntry)]; choose(selectedEntry, {}, selectedEntry.name === "kanban" || selectedEntry.name === HERMES_GROUP_READS[group]); }
+    if (event.target.closest("[data-h-custom]")) choose(null);
+  });
+  root.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-h-model], [data-h-profile], [data-h-profile-settings], [data-h-resume], [data-h-branch], [data-h-toolset], [data-h-orbit], [data-h-learning], [data-h-job-action], [data-h-checkpoint], [data-h-room], [data-h-group-create], [data-h-task-action], [data-h-connect], [data-h-disconnect]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      if (button.dataset.hModel) {
+        const choice = { provider: button.dataset.hProvider, model: button.dataset.hModel };
+        if (t) { await ensureLive(); await api("/api/live/model", { id: t.liveId, ...choice }); t.provider = choice.provider; t.model = choice.model; }
+        else { S.draft.engine = "hermes"; S.draft.hermes = { ...S.draft.hermes, ...choice }; store.set("engine", "hermes"); store.set("hermesModel", S.draft.hermes); }
+        toast(`${modelLabel(choice.model)} selected.`); S.view?.composer?.paint?.();
+      }
+      if (button.dataset.hProfile) { S.draft.engine = "hermes"; S.draft.hermes.profile = button.dataset.hProfile; store.set("engine", "hermes"); store.set("hermesModel", S.draft.hermes); toast(`${button.dataset.hProfile} selected for new agent chats.`); S.view?.composer?.paint?.(); }
+      if (button.dataset.hProfileSettings) { const entry = catalog.find((e) => e.name === "profiles.configure"); if (entry) choose(entry, { profile: button.dataset.hProfileSettings }); }
+      if (button.dataset.hToolset) { const entry = catalog.find((e) => e.name === "tools.configure"); if (entry) choose(entry, { action: button.dataset.hToolAction, names: [button.dataset.hToolset] }); }
+      if (button.dataset.hLearning) {
+        const action = button.dataset.hLearningAction, entry = catalog.find((e) => e.name === `learning.${action}`);
+        if (entry) {
+          let preset = { id: button.dataset.hLearning };
+          if (action === "edit") { const detail = await api("/api/hermes/rpc", { method: "learning.detail", params: preset }); preset.content = detail?.content || detail?.result?.content || ""; }
+          choose(entry, preset, action === "detail");
+        }
+      }
+      if (button.dataset.hJobAction) { const entry = catalog.find((e) => e.name === "cron.manage"); if (entry) choose(entry, { action: button.dataset.hJobAction, ...(button.dataset.hJob ? { name: button.dataset.hJob } : {}) }); }
+      if (button.dataset.hCheckpoint) { const entry = catalog.find((e) => e.name === `rollback.${button.dataset.hCheckpointAction}`); if (entry) choose(entry, { hash: button.dataset.hCheckpoint }); }
+      if (button.dataset.hRoom) { const entry = catalog.find((e) => e.name === `groups.${button.dataset.hRoomAction}`); if (entry) choose(entry, { room_id: button.dataset.hRoom }, ["state", "log"].includes(button.dataset.hRoomAction)); }
+      if (button.dataset.hTaskAction) { const entry = catalog.find((e) => e.kind === "command" && e.name === "kanban"); if (entry) choose(entry, { action: button.dataset.hTaskAction, task: button.dataset.hTask || "" }, button.dataset.hTaskAction === "show"); }
+      if (button.dataset.hConnect) {
+        if (button.dataset.hConnectKind === "key") { const entry = catalog.find((e) => e.name === "model.save_key"); if (entry) choose(entry, { slug: button.dataset.hConnect }); }
+        else { const help = $("#hermes-connect-help", root); if (help) { help.innerHTML = hermesTerminalHelpHtml(button.dataset.hConnectName); help.scrollIntoView({ block: "nearest" }); } }
+      }
+      if (button.dataset.hDisconnect) { const entry = catalog.find((e) => e.name === "model.disconnect"); if (entry) choose(entry, { slug: button.dataset.hDisconnect }); }
+      if (button.hasAttribute("data-h-group-create")) { const entry = catalog.find((e) => e.name === "groups.create"); if (entry) choose(entry); }
+      if (button.dataset.hResume || button.dataset.hBranch) {
+        const live = await api("/api/threads", { engine: "hermes", ...(button.dataset.hResume ? { hermesSessionId: button.dataset.hResume } : { branchSessionId: button.dataset.hBranch }), profile: button.dataset.hSessionProfile || undefined });
+        S.startingSession = live; await refresh(); panel.close(); location.hash = `#/l/${live.id}`;
+      }
+      if (button.dataset.hOrbit) { panel.close(); await refresh(); location.hash = `#/l/${button.dataset.hOrbit}`; }
+    } catch (error) { fail(error); }
+    finally { button.disabled = false; }
+  });
+  $("#hermes-search", root).oninput = paintCatalog;
+  paintCatalog(); setStatus("Starting the isolated agent service and reading its catalog…");
+  try {
+    const payload = await api("/api/hermes/capabilities");
+    if (!root.isConnected) return;
+    S.hermes = payload; catalog = normalizeHermesCatalog(payload); loading = false;
+    if (t) { t.commands = catalog.filter((e) => e.kind === "command"); S.threadComposer?.paint(); }
+    const engine = engineAvailability("hermes");
+    setStatus(engine.available === false ? "Agents aren’t set up yet" : "Agents are ready");
+    hermesRuntimeCheck().then((check) => { if (root.isConnected && !check.ok) setStatus(`The agent can’t run yet: ${check.problem}`, "warn"); });
+    paintCatalog();
+    const first = catalog.find((e) => e.name === (initialMethod || HERMES_GROUP_READS[group]));
+    if (first) choose(first, {}, !initialMethod || first.name === HERMES_GROUP_READS[group]);
+  } catch (error) { loading = false; setStatus(error.message, "error"); paintCatalog(); }
+}
+
+export { HERMES_GROUPS, HERMES_NAV, hermesControls, pickEngine, pickHermesModel, pickHermesProfile };

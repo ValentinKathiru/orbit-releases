@@ -1,0 +1,399 @@
+// Serve files the model made so the thread's Preview panel can show them (Claude-style artifacts).
+//
+// HTML and SVG are served with a CSP sandbox, so a generated page runs its scripts in an opaque origin and cannot
+// call Orbit's API or read other local files; a page's own CSS, scripts and pictures load through /pv/ (below).
+// Word, Excel and PowerPoint files are drawn in the window itself (public/js/viewers.js); older and OpenDocument
+// formats are rendered to PDF with LibreOffice (isolated profile, cached by path + size + mtime) when it is installed.
+// Text is decoded here (UTF-8, UTF-16, Windows-1252), pictures a browser can't show are converted to PNG, video and
+// audio stream with Range requests, and archives are listed without unpacking. See docs/preview.md.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import { closeSync, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import { kindOf } from "./public/js/file-kinds.js";
+
+const TEXT = "text/plain; charset=utf-8";
+export const TYPES = {
+  ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".xhtml": "application/xhtml+xml", ".svg": "image/svg+xml",
+  ".png": "image/png", ".apng": "image/apng", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jpe": "image/jpeg", ".jfif": "image/jpeg", ".pjpeg": "image/jpeg",
+  ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".cur": "image/x-icon",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".ogv": "video/ogg", ".mkv": "video/x-matroska", ".3gp": "video/3gpp",
+  ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav", ".wave": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+  ".opus": "audio/ogg", ".flac": "audio/flac", ".weba": "audio/webm", ".aif": "audio/aiff", ".aiff": "audio/aiff", ".caf": "audio/x-caf",
+  ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".md": TEXT, ".txt": TEXT, ".csv": TEXT, ".json": TEXT, ".log": TEXT, ".py": TEXT, ".js": TEXT, ".ts": TEXT, ".css": TEXT, ".mjs": TEXT, ".tex": TEXT,
+  ".xml": TEXT, ".yaml": TEXT, ".yml": TEXT, ".sql": TEXT, ".sh": TEXT, ".ps1": TEXT,
+};
+// Every Office format, for export. Which ones need LibreOffice just to be shown is the "office" kind in file-kinds.js.
+export const OFFICE = new Set([".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".odp", ".docm", ".dotx", ".dot", ".ott", ".wpd",
+  ".xlsm", ".xltx", ".xlt", ".ots", ".pptm", ".ppsx", ".potx", ".pps", ".pot", ".otp", ".key", ".numbers", ".pages"]);
+const SECRET = /(\.ssh[\\/]|id_(rsa|ed25519|ecdsa|dsa)(\.|$)|\.aws[\\/]|\.gnupg[\\/]|\.git-credentials|Login Data|Cookies$|\.npmrc|\.pypirc|\.netrc|[\\/]\.env(\.(?!example$|sample$|template$)|$)|[\\/]auth\.json$|\.(pem|key|p12|pfx|keychain|keychain-db|kdbx)$)/i;
+export const SOFFICE = process.platform === "win32"
+  ? ["C:\\Program Files\\LibreOffice\\program\\soffice.com", "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.com"].find(existsSync)
+  : ["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/usr/bin/soffice", "/usr/local/bin/soffice", "/opt/homebrew/bin/soffice", "/snap/bin/libreoffice"].find(existsSync);
+
+export const PREVIEW_MAX = 60 * 1024 * 1024;      // bytes Orbit loads into the Preview at most (media streams in parts, so it may be larger)
+export const MEDIA_MAX = 8 * 1024 * 1024 * 1024;
+const STREAMED = new Set(["video", "audio", "archive"]);
+const within = (target, root) => { const t = target.toLowerCase(), r = resolve(root).toLowerCase().replace(/[\\/]+$/, ""); return t === r || t.startsWith(r + sep) || (r.endsWith(sep) && t.startsWith(r)); };
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const fail = (status, message) => Object.assign(new Error(message), { status });
+
+// Returns { target, ext, kind, office, exists, size, mtime } for a file Orbit may show; throws otherwise.
+// A link inside an allowed folder that points outside it (or at a key file) is refused: the real path is checked too.
+export function checkArtifact(path, roots, { allowMissing = false } = {}) {
+  if (typeof path !== "string" || !path.trim() || /\0/.test(path)) throw fail(400, "No file was named.");
+  const target = resolve(path);
+  const ext = extname(target).toLowerCase();
+  const { kind } = kindOf(target);
+  const okRoots = roots.filter(Boolean);
+  if (!okRoots.some((root) => within(target, root))) throw fail(403, "This file is outside the folders Orbit can show.");
+  if (SECRET.test(target)) throw fail(403, "Key and password files are never shown.");
+  const exists = existsSync(target) && statSync(target).isFile();
+  if (exists) {
+    const actual = real(target);
+    if (actual !== target && (!okRoots.some((root) => within(actual, real(root)) || within(actual, root)) || SECRET.test(actual)))
+      throw fail(403, "This file links to a place Orbit can't show.");
+  }
+  if (!exists && !allowMissing) {
+    if (existsSync(target)) throw fail(415, "That's a folder, not a file.");
+    throw fail(404, "This file was moved or deleted.");
+  }
+  const st = exists ? statSync(target) : null;
+  if (st && st.size > (STREAMED.has(kind) ? MEDIA_MAX : PREVIEW_MAX)) throw fail(413, `This file is too large to preview (${Math.round(st.size / 1048576)} MB).`);
+  return { target, ext, kind, office: kind === "office", exists, size: st?.size ?? 0, mtime: st?.mtimeMs ?? 0 };
+}
+
+export function headersFor(ext) {
+  const headers = { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": "no-store", "x-content-type-options": "nosniff" };
+  // Generated pages run sandboxed: scripts work, but the page has no access to Orbit or to other files.
+  if (ext === ".html" || ext === ".htm" || ext === ".xhtml" || ext === ".svg") headers["content-security-policy"] = "sandbox allow-scripts allow-modals allow-popups allow-forms allow-downloads; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'";
+  return headers;
+}
+
+// The same page, unable to load anything from outside this computer.
+export function withoutOutside(headers) {
+  const csp = headers["content-security-policy"];
+  if (!csp) return headers;
+  const here = "'self' http://127.0.0.1:* http://localhost:*";
+  return { ...headers, "content-security-policy": csp.replace(" allow-popups allow-forms", "").replace("default-src *", `default-src ${here}`) + "; form-action 'none'" };
+}
+
+// A download name that survives quotes, slashes and non-English letters (RFC 6266 / 5987).
+export function attachment(name) {
+  const plain = String(name).replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  return `attachment; filename="${plain}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+// ---------- serving bytes, in parts when asked (video and audio seek with Range requests) ----------
+
+export function sendFile(request, response, file, headers) {
+  const size = statSync(file).size;
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(request.headers.range ?? "").trim());
+  const base = { ...headers, "accept-ranges": "bytes" };
+  let start = 0, end = size - 1, status = 200;
+  if (range && (range[1] || range[2])) {
+    if (range[1]) { start = Number(range[1]); end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1; }
+    else { start = Math.max(0, size - Number(range[2])); }
+    if (start >= size || start > end) { response.writeHead(416, { ...base, "content-range": `bytes */${size}` }); response.end(); return; }
+    status = 206; base["content-range"] = `bytes ${start}-${end}/${size}`;
+  }
+  response.writeHead(status, { ...base, "content-length": size ? end - start + 1 : 0 });
+  if (request.method === "HEAD" || !size) { response.end(); return; }
+  const stream = createReadStream(file, { start, end });
+  stream.on("error", () => response.destroy());
+  response.on("close", () => stream.destroy());
+  stream.pipe(response);
+}
+
+// ---------- text: any encoding, any size ----------
+
+const TEXT_MAX = 2 * 1024 * 1024;
+function readSlice(file, { max, tail }) {
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size, length = Math.min(size, max);
+    const start = tail ? size - length : 0;
+    const buf = Buffer.alloc(length);
+    let got = 0; while (got < length) { const n = readSync(fd, buf, got, length - got, start + got); if (!n) break; got += n; }
+    return { buf: buf.subarray(0, got), size, start };
+  } finally { closeSync(fd); }
+}
+function looksUtf16(buf) {
+  const n = Math.min(buf.length, 4096) & ~1; if (n < 4) return null;
+  let evenZero = 0, oddZero = 0;
+  for (let i = 0; i < n; i += 2) { if (!buf[i]) evenZero += 1; if (!buf[i + 1]) oddZero += 1; }
+  const pairs = n / 2;
+  if (oddZero / pairs > 0.3 && evenZero / pairs < 0.05) return "utf-16le";
+  if (evenZero / pairs > 0.3 && oddZero / pairs < 0.05) return "utf-16be";
+  return null;
+}
+function isBinary(buf) {
+  const n = Math.min(buf.length, 8192); if (!n) return false;
+  let odd = 0;
+  for (let i = 0; i < n; i += 1) { const b = buf[i]; if (b === 0) return true; if (b < 7 || (b > 13 && b < 27) || (b > 27 && b < 32)) odd += 1; }
+  return odd / n > 0.1;
+}
+// Decodes the start (or, for logs, the end) of a text file. Returns { text, encoding, bom, eol, truncated, size, binary }.
+// UTF-8 is tried first; UTF-16 is found by its byte-order mark or its zero bytes; anything else is read as Windows-1252,
+// which is what most older Western text files are.
+export function readText(file, { max = TEXT_MAX, tail = false } = {}) {
+  let { buf, size, start } = readSlice(file, { max, tail });
+  const truncated = buf.length < size;
+  let encoding = "utf-8", bom = false;
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) { bom = true; buf = buf.subarray(3); }
+  else if (buf[0] === 0xff && buf[1] === 0xfe) { encoding = "utf-16le"; bom = true; buf = buf.subarray(2); }
+  else if (buf[0] === 0xfe && buf[1] === 0xff) { encoding = "utf-16be"; bom = true; buf = buf.subarray(2); }
+  else { const u16 = looksUtf16(buf); if (u16) encoding = u16; else if (isBinary(buf)) return { text: "", encoding: null, bom: false, eol: null, truncated, size, binary: true }; }
+  if (encoding.startsWith("utf-16") && buf.length % 2) buf = buf.subarray(0, buf.length - 1);
+  if (encoding === "utf-16be") { buf = Buffer.from(buf); buf.swap16(); }
+  let text;
+  if (encoding.startsWith("utf-16")) text = new TextDecoder("utf-16le").decode(buf);
+  else {
+    // A part cut from a bigger file can end (or, from the end, start) inside one character: trim to a whole one.
+    let body = buf;
+    if (truncated && !tail) { let k = body.length; while (k > 0 && k > body.length - 4 && (body[k - 1] & 0xc0) === 0x80) k -= 1; if (k > 0 && body[k - 1] >= 0xc0) k -= 1; body = body.subarray(0, k); }
+    if (truncated && tail) { let k = 0; while (k < 4 && k < body.length && (body[k] & 0xc0) === 0x80) k += 1; body = body.subarray(k); }
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(body); }
+    catch { encoding = "windows-1252"; text = new TextDecoder("windows-1252").decode(body); }
+  }
+  if (truncated && tail && start > 0) { const nl = text.indexOf("\n"); if (nl >= 0 && nl < 2000) text = text.slice(nl + 1); }
+  const crlf = (text.match(/\r\n/g) ?? []).length, lf = (text.match(/\n/g) ?? []).length - crlf;
+  const eol = crlf && crlf >= lf ? "CRLF" : lf || !crlf ? "LF" : "CRLF";
+  return { text, encoding, bom, eol, truncated, size, binary: false };
+}
+
+// ---------- pictures a browser can't show (HEIC, TIFF, PSD, ...) ----------
+
+const runQuiet = (command, args, ms = 60000, env) => new Promise((done) => {
+  let child;
+  try { child = spawn(command, args, { stdio: "ignore", windowsHide: true, env: env ? { ...process.env, ...env } : process.env }); } catch { done(-1); return; }
+  const timer = setTimeout(() => child.kill(), ms);
+  child.on("error", () => { clearTimeout(timer); done(-1); });
+  child.on("close", (code) => { clearTimeout(timer); done(code); });
+});
+const onPath = (name) => { const r = spawnSync(process.platform === "win32" ? "where" : "which", [name], { encoding: "utf8", windowsHide: true }); return r.status === 0 ? r.stdout.split(/\r?\n/)[0].trim() : null; };
+let tools = null;
+const imageTools = () => (tools ??= { sips: process.platform === "darwin" && existsSync("/usr/bin/sips") ? "/usr/bin/sips" : null, magick: onPath("magick"),
+  convert: process.platform === "win32" ? null : onPath("convert"), ffmpeg: onPath("ffmpeg"), powershell: process.platform === "win32" ? "powershell.exe" : null });
+// Windows reads HEIC (with Microsoft's free HEIF extension) and TIFF through WIC; this asks it for a PNG.
+const WIC = "Add-Type -AssemblyName PresentationCore; $m=[int]$env:ORBIT_MAX; $i=[IO.File]::OpenRead($env:ORBIT_IN); $d=[Windows.Media.Imaging.BitmapDecoder]::Create($i,'PreservePixelFormat','OnLoad'); $f=$d.Frames[0]; "
+  + "$k=1.0; if($m){$k=[Math]::Min(1.0,[double]$m/[Math]::Max($f.PixelWidth,$f.PixelHeight))}; if($k -lt 1){$t=New-Object Windows.Media.Imaging.TransformedBitmap($f,(New-Object Windows.Media.ScaleTransform($k,$k))); $f=[Windows.Media.Imaging.BitmapFrame]::Create($t)}; "
+  + "$e=if($m){New-Object Windows.Media.Imaging.JpegBitmapEncoder}else{New-Object Windows.Media.Imaging.PngBitmapEncoder}; $e.Frames.Add($f); $o=[IO.File]::Create($env:ORBIT_OUT); $e.Save($o); $o.Close(); $i.Close()";
+const cacheKey = (target, extra = "") => { const st = statSync(target); return createHash("sha1").update(`${target}|${st.size}|${st.mtimeMs}|${extra}`).digest("hex").slice(0, 16); };
+const converting = new Map();
+// A Mac's sips makes small pictures bigger when given a size, so it only gets one for a picture that is over it.
+const sipsOver = (sips, target, max) => { const r = spawnSync(sips, ["-g", "pixelWidth", "-g", "pixelHeight", target], { encoding: "utf8" }); return Math.max(0, ...[...String(r.stdout).matchAll(/pixel\w+: (\d+)/g)].map((m) => Number(m[1]))) > max; };
+// The picture as a PNG for the window; with maxSide, as a JPEG no larger than that many pixels a side, for a model.
+export async function convertImage(target, cacheDir, { maxSide = 0 } = {}) {
+  const ext = maxSide ? "jpg" : "png";
+  const outDir = join(cacheDir, cacheKey(target, maxSide ? `jpg${maxSide}` : "png")); const out = join(outDir, `image.${ext}`);
+  if (existsSync(out)) return out;
+  if (converting.has(out)) return converting.get(out);
+  const job = (async () => {
+    mkdirSync(outDir, { recursive: true });
+    const t = imageTools();
+    const smaller = maxSide ? ["-auto-orient", "-background", "white", "-flatten", "-resize", `${maxSide}x${maxSide}>`, "-quality", "88"] : [];
+    const tries = [
+      t.sips && [t.sips, ["-s", "format", maxSide ? "jpeg" : "png", ...(maxSide && sipsOver(t.sips, target, maxSide) ? ["-Z", String(maxSide)] : []), target, "--out", out]],
+      t.powershell && [t.powershell, ["-NoProfile", "-NonInteractive", "-Command", WIC], { ORBIT_IN: target, ORBIT_OUT: out, ORBIT_MAX: String(maxSide) }],
+      t.magick && [t.magick, [`${target}[0]`, ...smaller, out]],
+      t.convert && [t.convert, [`${target}[0]`, ...smaller, out]],
+      t.ffmpeg && [t.ffmpeg, ["-v", "error", "-y", "-i", target, "-frames:v", "1", ...(maxSide ? ["-vf", `scale=w='min(${maxSide},iw)':h='min(${maxSide},ih)':force_original_aspect_ratio=decrease`, "-q:v", "3"] : []), out]],
+    ].filter(Boolean);
+    for (const [command, args, env] of tries) { await runQuiet(command, args, 60000, env); if (existsSync(out) && statSync(out).size) return out; }
+    throw fail(501, process.platform === "darwin" ? "This picture couldn't be converted for viewing." : process.platform === "win32"
+      ? "Windows can't read this picture. For HEIC photos, install Microsoft's free \"HEIF Image Extensions\" from the Store."
+      : "Install ImageMagick to view this kind of picture.");
+  })().finally(() => converting.delete(out));
+  converting.set(out, job);
+  return job;
+}
+
+// ---------- archives: list what is inside without unpacking ----------
+
+const ENTRY_MAX = 5000;
+function zipEntries(file) {
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const tailLen = Math.min(size, 65557); const tail = Buffer.alloc(tailLen);
+    readSync(fd, tail, 0, tailLen, size - tailLen);
+    let eocd = -1; for (let i = tailLen - 22; i >= 0; i -= 1) if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw fail(415, "This doesn't look like a ZIP file.");
+    let count = tail.readUInt16LE(eocd + 10), cdSize = tail.readUInt32LE(eocd + 12), cdOff = tail.readUInt32LE(eocd + 16);
+    if ((count === 0xffff || cdOff === 0xffffffff) && eocd >= 20 && tail.readUInt32LE(eocd - 20) === 0x07064b50) {
+      const z64 = Number(tail.readBigUInt64LE(eocd - 12)); const rec = Buffer.alloc(56); readSync(fd, rec, 0, 56, z64);
+      if (rec.readUInt32LE(0) === 0x06064b50) { count = Number(rec.readBigUInt64LE(32)); cdSize = Number(rec.readBigUInt64LE(40)); cdOff = Number(rec.readBigUInt64LE(48)); }
+    }
+    const cd = Buffer.alloc(Math.min(cdSize, 64 * 1024 * 1024)); readSync(fd, cd, 0, cd.length, cdOff);
+    const entries = []; let p = 0;
+    for (let i = 0; i < count && p + 46 <= cd.length; i += 1) {
+      if (cd.readUInt32LE(p) !== 0x02014b50) break;
+      const flags = cd.readUInt16LE(p + 8), time = cd.readUInt16LE(p + 12), date = cd.readUInt16LE(p + 14);
+      let packed = cd.readUInt32LE(p + 20), unpacked = cd.readUInt32LE(p + 24);
+      const nLen = cd.readUInt16LE(p + 28), xLen = cd.readUInt16LE(p + 30), cLen = cd.readUInt16LE(p + 32);
+      const nameBuf = cd.subarray(p + 46, p + 46 + nLen);
+      const name = new TextDecoder("utf-8").decode(nameBuf);
+      if (unpacked === 0xffffffff || packed === 0xffffffff) {
+        let x = p + 46 + nLen; const xEnd = x + xLen;
+        while (x + 4 <= xEnd) { const id = cd.readUInt16LE(x), len = cd.readUInt16LE(x + 2); if (id === 1) { let q = x + 4; if (unpacked === 0xffffffff) { unpacked = Number(cd.readBigUInt64LE(q)); q += 8; } if (packed === 0xffffffff) packed = Number(cd.readBigUInt64LE(q)); break; } x += 4 + len; }
+      }
+      if (entries.length < ENTRY_MAX) entries.push({ name, dir: name.endsWith("/"), size: unpacked, packed, encrypted: Boolean(flags & 1),
+        mtime: new Date(1980 + (date >> 9), ((date >> 5) & 15) - 1, date & 31, time >> 11, (time >> 5) & 63, (time & 31) * 2).getTime() });
+      p += 46 + nLen + xLen + cLen;
+    }
+    return { entries, total: count, truncated: count > ENTRY_MAX };
+  } finally { closeSync(fd); }
+}
+function tarEntries(file) {
+  const r = spawnSync("tar", ["-tvf", file], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30000, windowsHide: true });
+  if (r.status !== 0) throw fail(415, process.platform === "linux" && /\.(7z|rar)$/i.test(file) ? "Orbit can list 7z and RAR archives on a Mac or Windows PC." : "Orbit couldn't read this archive.");
+  const entries = [];
+  const lines = r.stdout.split(/\r?\n/).filter(Boolean);
+  for (const line of lines.slice(0, ENTRY_MAX)) {
+    const gnu = /^(\S+)\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$/.exec(line);
+    const bsd = gnu ? null : /^(\S+)\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\w{3}\s+\d+\s+[\d:]+)\s+(.*)$/.exec(line);
+    const m = gnu ?? bsd; if (!m) continue;
+    const name = m[4].replace(/ -> .*$/, "").replace(/ link to .*$/, "");
+    entries.push({ name, dir: m[1].startsWith("d") || name.endsWith("/"), size: Number(m[2]), mtime: Date.parse(m[3]) || null });
+  }
+  return { entries, total: lines.length, truncated: lines.length > ENTRY_MAX };
+}
+export function listArchive(target) {
+  const head = readSlice(target, { max: 4, tail: false }).buf;
+  return head.length >= 4 && head.readUInt32LE(0) === 0x04034b50 || /\.(zip|jar|war|whl|nupkg|vsix|apk|epub)$/i.test(target) ? zipEntries(target) : tarEntries(target);
+}
+
+// ---------- web pages with their own files ----------
+//
+// A page Orbit made often loads style.css, app.js or pictures from its own folder. The page runs in a sandbox with no
+// access to Orbit, so it can't send Orbit's sign-in cookie; instead it is served from /pv/<token>/<file>, where the
+// token names that one folder and is signed with this launch's secret. Inside it, the page's own files load by their
+// usual relative paths. Reading files with fetch() is allowed only for data formats a page plausibly loads (JSON,
+// CSV, text, pictures, sound, 3D models), so a page can't read source code or settings from the folder it sits in.
+const PAGE_TYPES = {
+  ...TYPES, ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".cjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".map": "application/json; charset=utf-8", ".wasm": "application/wasm",
+  ".geojson": "application/geo+json", ".topojson": "application/json", ".csv": "text/csv; charset=utf-8", ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".txt": TEXT, ".md": "text/markdown; charset=utf-8", ".xml": "application/xml", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+  ".obj": TEXT, ".stl": "model/stl", ".vtt": "text/vtt; charset=utf-8", ".eot": "application/vnd.ms-fontobject", ".webmanifest": "application/manifest+json",
+};
+const FETCHABLE = /\.(json|geojson|topojson|csv|tsv|txt|md|xml|svg|png|jpe?g|gif|webp|avif|mp3|wav|ogg|m4a|webm|mp4|glb|gltf|obj|stl|bin|wasm|vtt|woff2?|ttf|otf)$/i;
+export function pageToken(dir, secret) {
+  const d = Buffer.from(resolve(dir)).toString("base64url");
+  return `${d}.${createHmac("sha256", secret).update(resolve(dir)).digest("base64url").slice(0, 22)}`;
+}
+function tokenDir(token, secret) {
+  const [d, sig] = String(token).split(".");
+  if (!d || !sig) return null;
+  const dir = Buffer.from(d, "base64url").toString();
+  if (!isAbsolute(dir)) return null;
+  const want = createHmac("sha256", secret).update(dir).digest("base64url").slice(0, 22);
+  return want.length === sig.length && createHash("sha256").update(want).digest().equals(createHash("sha256").update(sig).digest()) ? dir : null;
+}
+export const pageUrl = (target, secret) => `/pv/${pageToken(dirname(target), secret)}/${encodeURIComponent(basename(target))}`;
+// Resolves /pv/<token>/<rest> to a file, or throws { status }. `dest` is the request's Sec-Fetch-Dest.
+export function resolvePageFile(pathname, { secret, roots, dest }) {
+  const m = /^\/pv\/([^/]+)\/(.+)$/.exec(pathname);
+  const dir = m && tokenDir(m[1], secret);
+  if (!dir) throw fail(404, "not found");
+  let rel; try { rel = m[2].split("/").map((p) => decodeURIComponent(p)).join(sep); } catch { throw fail(400, "bad path"); }
+  const target = resolve(dir, rel);
+  const r = relative(dir, target);
+  if (!r || r.startsWith("..") || isAbsolute(r)) throw fail(403, "outside the page's folder");
+  if (!roots.filter(Boolean).some((root) => within(dir, root))) throw fail(403, "outside the folders Orbit can show");
+  if (SECRET.test(target) || /(^|[\\/])\.[^\\/]/.test(r) || /(^|[\\/])node_modules[\\/]\.bin/.test(r)) throw fail(403, "not served");
+  if (!existsSync(target) || !statSync(target).isFile()) throw fail(404, "not found");
+  const actual = real(target), realDir = real(dir);
+  const rr = relative(realDir, actual);
+  if (rr.startsWith("..") || isAbsolute(rr)) throw fail(403, "links outside the page's folder");
+  const ext = extname(target).toLowerCase();
+  if (!PAGE_TYPES[ext]) throw fail(415, "not a page file");
+  if ((dest === "empty" || dest === "json") && !FETCHABLE.test(ext)) throw fail(403, "pages can't read this kind of file");
+  const headers = { "content-type": PAGE_TYPES[ext], "cache-control": "no-store", "x-content-type-options": "nosniff", "access-control-allow-origin": "*",
+    "cross-origin-resource-policy": "cross-origin" };
+  if ([".html", ".htm", ".xhtml", ".svg"].includes(ext)) headers["content-security-policy"] = headersFor(ext)["content-security-policy"];
+  return { target, ext, headers };
+}
+
+// ---------- export ----------
+
+const EDGE = process.platform === "win32"
+  ? [`${process.env["ProgramFiles(x86)"]}\\Microsoft\\Edge\\Application\\msedge.exe`, `${process.env.ProgramFiles}\\Microsoft\\Edge\\Application\\msedge.exe`, `${process.env.ProgramFiles}\\Google\\Chrome\\Application\\chrome.exe`].find((p) => p && existsSync(p))
+  : ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
+
+function freeName(dir, base, ext) {
+  let target = join(dir, `${base}${ext}`);
+  for (let i = 2; existsSync(target); i += 1) target = join(dir, `${base} (${i})${ext}`);
+  return target;
+}
+
+const run = (command, args, ms = 120000) => new Promise((resolveRun, rejectRun) => {
+  const child = spawn(command, args, { stdio: "ignore", windowsHide: true });
+  const timer = setTimeout(() => child.kill(), ms);
+  child.on("error", (e) => { clearTimeout(timer); rejectRun(e); });
+  child.on("close", (code) => { clearTimeout(timer); resolveRun(code); });
+});
+
+// Export a previewed file next to the original. Web pages print through headless Edge/Chrome (best fidelity);
+// Office files go through LibreOffice; Markdown goes through the workbench's convert_document tool (`hub`).
+export async function exportArtifact(target, to, { cacheDir, hub }) {
+  const ext = extname(target).toLowerCase();
+  const dir = dirname(target), base = basename(target, extname(target));
+  to = String(to).toLowerCase();
+  if (!["pdf", "docx"].includes(to)) throw Object.assign(new Error("Export to pdf or docx."), { status: 400 });
+  if (to === "pdf" && [".html", ".htm", ".svg"].includes(ext)) {
+    if (!EDGE) throw new Error("Edge or Chrome is needed to print web pages to PDF.");
+    const out = freeName(dir, base, ".pdf");
+    await run(EDGE, ["--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--run-all-compositor-stages-before-draw", "--virtual-time-budget=4000", `--print-to-pdf=${out}`, pathToFileURL(target).href]);
+    if (!existsSync(out)) throw new Error("The browser could not print this page.");
+    return out;
+  }
+  if (to === "pdf" && OFFICE.has(ext)) {
+    const pdf = await officeToPdf(target, cacheDir);
+    const out = freeName(dir, base, ".pdf"); copyFileSync(pdf, out); return out;
+  }
+  if ([".md", ".txt"].includes(ext) || (to === "docx" && [".html", ".htm", ".odt", ".rtf", ".doc"].includes(ext))) {
+    if ([".md", ".txt"].includes(ext)) {
+      const out = freeName(dir, base, `.${to}`);
+      const { text, isError } = await hub.call("convert_document", { path: target, to, output_path: out });
+      if (isError || !existsSync(out)) throw new Error(text.slice(0, 300) || "conversion failed");
+      return out;
+    }
+    if (!SOFFICE) throw new Error("LibreOffice is needed for this conversion.");
+    const tmpDir = join(cacheDir, `export-${Date.now()}`); mkdirSync(tmpDir, { recursive: true });
+    const profile = pathToFileURL(join(cacheDir, "_lo-profile")).href;
+    await run(SOFFICE, [`-env:UserInstallation=${profile}`, "--headless", "--norestore", "--convert-to", "docx:MS Word 2007 XML", "--outdir", tmpDir, target]);
+    const made = join(tmpDir, `${base}.docx`);
+    if (!existsSync(made)) throw new Error("LibreOffice could not convert this file.");
+    const out = freeName(dir, base, ".docx"); copyFileSync(made, out); return out;
+  }
+  throw Object.assign(new Error(`Can't export ${ext || "this file"} to ${to}.`), { status: 415 });
+}
+
+const pending = new Map();
+export async function officeToPdf(target, cacheDir) {
+  if (!SOFFICE) throw Object.assign(new Error("Orbit needs LibreOffice (free, libreoffice.org) to show this older or OpenDocument format. Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) open without it."), { status: 501, code: "no-libreoffice" });
+  const st = statSync(target);
+  const key = createHash("sha1").update(`${target}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
+  const outDir = join(cacheDir, key);
+  const base = target.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+  const pdf = join(outDir, `${base}.pdf`);
+  if (existsSync(pdf)) return pdf;
+  if (pending.has(pdf)) return pending.get(pdf);
+  mkdirSync(outDir, { recursive: true });
+  const profile = pathToFileURL(join(cacheDir, "_lo-profile")).href;
+  const job = new Promise((resolveJob, rejectJob) => {
+    const child = spawn(SOFFICE, [`-env:UserInstallation=${profile}`, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", outDir, target], { stdio: "ignore", windowsHide: true });
+    const timer = setTimeout(() => child.kill(), 120000);
+    child.on("error", (e) => { clearTimeout(timer); rejectJob(e); });
+    child.on("close", () => { clearTimeout(timer); existsSync(pdf) ? resolveJob(pdf) : rejectJob(new Error("LibreOffice could not render this file")); });
+  }).finally(() => pending.delete(pdf));
+  pending.set(pdf, job);
+  return job;
+}

@@ -1,0 +1,248 @@
+// Settings › Team: the client teams a person is in, and for those who run one its people, seats, payments, rules and
+// company sign-in (docs/teams.md). What each role may see is decided by the account service (cloud/teams.mjs): this
+// page draws what it was given and nothing more. Server side: link/client.mjs, routes /api/link/team*.
+import { $, $$, api, esc, fail, pageStays, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { showMenu } from "./menus.js";
+
+const ROLE = { owner: "Owner", admin: "Admin", billing: "Billing", member: "Member" };
+const ROLE_WHAT = { member: "Has a place in the team, and a seat if you give one.", billing: "Buys seats and sees invoices. Can't see who is in the team.", admin: "Invites and removes members, gives seats and sets the rules." };
+const PRIVATE = "Your team sees your email, your name, whether you have a seat, how many devices you use and the last day you were active. It can't see your chats, files or keys.";
+const day = (t) => { const d = new Date(t); return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }); };
+const money = (p, n = 1) => { try { return new Intl.NumberFormat(undefined, { style: "currency", currency: p.currency, minimumFractionDigits: (p.amount * n) % 100 ? 2 : 0 }).format(p.amount * n / 100); } catch { return ""; } };
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const line = (ico, title, note, control = "", attrs = "") => `<div class="acct-dev"${attrs}><span class="acct-dev-ico">${icon(ico, 16)}</span><div class="grow"><b>${title}</b><span>${note}</span></div>${control}</div>`;
+const more = (what, attr) => `<button class="icon-btn" ${attr} aria-haspopup="menu" aria-label="Options for ${esc(what)}" title="Options">${icon("more", 16)}</button>`;
+
+const teamPaneHtml = (card, head) => head("Team", "Orbit Plus seats from your company, and the people in them.")
+  + `<div id="team-box">${card("", "", '<div class="acct-skel"><span class="spin"></span>Checking your teams…</div>')}</div>`;
+
+// Why a seat you hold doesn't count right now, with the way out.
+const PAUSED = {
+  seats: () => "Paused: the team has fewer seats than people right now. Its owner can add some.",
+  twoFactor: () => 'Paused until you turn on two-step sign-in or add a passkey in <a href="#/settings/profile">Profile</a>. Your team asks for it.',
+  companySignIn: () => "Paused until you confirm with your company sign-in. Your team asks for it every 30 days.",
+};
+function seatLine(t) {
+  if (t.status !== "active") return "Your place in this team is paused. Ask the team's admin.";
+  if (t.seat && !t.counts) return PAUSED[t.why]?.() ?? "Your seat is paused.";
+  if (t.seat) return `Your seat gives you Orbit Plus${t.until ? ` until ${esc(day(t.until))}` : ""}.`;
+  return "You're in the team without a seat, so it doesn't give you Orbit Plus.";
+}
+
+async function paintTeam(root, card) {
+  const box = $("#team-box", root), here = pageStays();
+  if (!box) return;
+  const repaint = () => { if (here()) paintTeam(root, card); };
+  let all;
+  try { all = await api("/api/link/teams"); }
+  catch (error) {
+    if (!here()) return;
+    const out = error.status === 401;
+    box.innerHTML = card("", "", `<p class="s-empty"><b>${out ? "Sign in to see your teams" : "Couldn't check your teams"}</b><span>${out ? 'Teams come with your Orbit account. <a href="#/settings/profile">Open Profile</a>' : esc(error.status === 404 ? "Teams aren't available yet." : error.message)}</span></p>`);
+    return;
+  }
+  // One that can't be opened (paused, or the connection dropped) still shows its own line.
+  const teams = await Promise.all(all.teams.map((t) => (t.status === "active" ? api(`/api/link/team?team=${encodeURIComponent(t.id)}`).catch(() => ({ ...t, can: [] })) : { ...t, can: [] })));
+  if (!here()) return;
+  const act = (action, input) => api("/api/link/team", { action, ...input });
+
+  const invites = all.invites.length ? card(all.invites.length === 1 ? "You're invited" : "Your invites", PRIVATE, all.invites.map((i) =>
+    line("mail", esc(i.team), `${ROLE[i.role]}${i.seat ? ", with an Orbit Plus seat" : ""}. Sent to ${esc(i.email)}, works until ${esc(day(i.expires))}.`,
+      `<button class="btn sm ghost" data-no="${esc(i.id)}">Decline</button><button class="btn sm primary" data-yes="${esc(i.id)}">Join</button>`)).join("")) : "";
+  const joinable = all.joinable.length ? card("Your company is on Orbit", "", all.joinable.map((j) => line("briefcase", esc(j.name), j.asked ? "You asked to join. An admin has to say yes." : `Because your email is ${esc(j.email)}.`,
+    `<button class="btn sm" data-ask="${esc(j.id)}" data-cancel="${j.asked ? 1 : ""}">${j.asked ? "Take back" : "Ask to join"}</button>`)).join("")) : "";
+  const none = !teams.length && !invites ? card("", "", `<div class="s-empty"><b>You're not in a team</b><span>${all.canCreate ? "Make one to give your people Orbit Plus and manage their seats in one place." : "When your company invites you, the invite shows up here."}</span></div>`) : "";
+  const create = all.canCreate ? `<div class="team-new"><button class="btn sm${teams.length ? "" : " primary"}" id="team-new">${icon("plus", 14)}Make a team</button></div>` : "";
+  box.innerHTML = invites + teams.map((t) => `<div class="team" data-team="${esc(t.id)}">${teamHtml(t, card)}</div>`).join("") + joinable + none + create;
+
+  const on = (sel, fn) => $$(sel, box).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await fn(b); } catch (error) { b.disabled = false; fail(error); } }));
+  on("[data-yes]", async (b) => { await act("invite/answer", { invite: b.dataset.yes, accept: true }); toast("You're in the team"); repaint(); });
+  on("[data-no]", async (b) => { await act("invite/answer", { invite: b.dataset.no, accept: false }); toast("Invite declined"); repaint(); });
+  on("[data-ask]", async (b) => { await act("request", { team: b.dataset.ask, cancel: Boolean(b.dataset.cancel) }); repaint(); });
+  const make = $("#team-new", box);
+  if (make) make.onclick = () => { const m = modal({ title: "Make a team", confirm: "Make team", body: '<label class="acct-label" for="tm-name">Company or team name</label><input class="acct-input" id="tm-name" maxlength="60" autocomplete="organization">',
+    onConfirm: async () => { await act("create", { name: $("#tm-name", m.el).value }); toast("Team made"); repaint(); } }); $("#tm-name", m.el).focus(); };
+  for (const t of teams) wireTeam($(`[data-team="${CSS.escape(t.id)}"]`, box), t, act, repaint);
+}
+
+// ---------- one team ----------
+function teamHtml(t, card) {
+  const people = t.can.includes("people"), sso = t.companySignIn;
+  const confirm = sso && t.status === "active" ? `<button class="btn sm${t.why === "companySignIn" ? " primary" : ""}" data-confirm>${sso.linked ? "Confirm again" : "Confirm with company sign-in"}</button>` : "";
+  const showConfirm = sso && (!sso.linked || t.why === "companySignIn");
+  let html = card(esc(t.name), "", line("briefcase", `${esc(t.email)} <span class="pill">${ROLE[t.role]}</span>`, `${seatLine(t)}${t.noEnvSync ? " Your team keeps .env files from syncing between computers." : ""}`, (showConfirm ? confirm : "") + more(t.name, "data-team-menu"))
+    + (t.can.length || !t.contacts?.length ? "" : `<p class="muted">Questions about the team? Ask ${esc(t.contacts.slice(0, 3).join(", "))}. ${PRIVATE}</p>`));
+  if (people && t.requests.length) html += card("Asking to join", "", t.requests.map((r) => line("user", esc(r.email), `Asked on ${esc(day(r.at))}`, `<button class="btn sm ghost" data-refuse="${esc(r.id)}">Refuse</button><button class="btn sm primary" data-approve="${esc(r.id)}">Let in</button>`)).join(""));
+  if (people) html += peopleHtml(t, card);
+  if (t.billing) html += seatsHtml(t, card);
+  if (people) html += rulesHtml(t, card) + signInHtml(t, card);
+  return html;
+}
+
+function peopleHtml(t, card) {
+  const free = Math.max(0, t.seats.total - t.seats.used);
+  const row = (m) => { const why = m.status !== "active" ? '<span class="pill warn">Paused</span>' : m.seat && !m.counts ? '<span class="pill warn">Seat paused</span>' : m.seat ? '<span class="pill ok">Seat</span>' : "";
+    return line("user", `${esc(m.name || m.email)}${m.me ? ' <span class="pill">You</span>' : ""}${m.role !== "member" ? ` <span class="pill">${ROLE[m.role]}</span>` : ""}${why ? ` ${why}` : ""}`,
+      [m.name ? esc(m.email) : "", m.lastActive ? `active ${esc(day(m.lastActive))}` : "not active yet", plural(m.devices, "device")].filter(Boolean).join(" · "),
+      m.me && m.role !== "owner" && !t.can.includes("people") ? "" : more(m.email, `data-member="${esc(m.id)}"`)); };
+  return card("People", t.seats.total ? `${t.seats.used} of ${plural(t.seats.total, "seat")} used${free ? "" : ". Free one or add seats to give more"}.` : "The team has no seats yet.",
+    `<div class="team-people">${t.members.map(row).join("")}${t.invites.map((i) => line("mail", `${esc(i.email)} <span class="pill">Invited</span>`, `${ROLE[i.role]}${i.seat ? ", with a seat" : ""} · works until ${esc(day(i.expires))}`, `<button class="btn sm ghost" data-uninvite="${esc(i.id)}">Take back</button>`)).join("")}</div>`,
+    `<span class="s-hint grow">Nobody in the team can see another person's chats, files or keys.</span><button class="btn sm primary" data-invite>${icon("plus", 14)}Invite people</button>`);
+}
+
+function seatsHtml(t, card) {
+  const b = t.billing, s = b.subscription, live = s && s.status !== "canceled", price = b.prices.find((p) => p.interval === s?.interval) ?? null;
+  const given = b.given ? `${plural(b.given, "seat")} from Orbit${b.givenUntil ? ` until ${esc(day(b.givenUntil))}` : ""}. ` : "";
+  if (live) {
+    const state = s.graceUntil ? `<b>The last payment didn't go through.</b> Update the card by ${esc(day(s.graceUntil))} to keep the seats.` : s.cancelAt ? `Ends on ${esc(day(s.cancelAt))}.` : s.renews ? `Renews ${s.interval === "year" ? "yearly" : "monthly"} on ${esc(day(s.renews))}.` : "Active.";
+    return card("Seats and payment", "", line("stack", plural(s.seats, "paid seat"), `${given}${price ? `${esc(money(price, s.seats))} a ${esc(s.interval)}. ` : ""}${state}`,
+      `${b.portal ? `<button class="btn sm${s.graceUntil ? " primary" : ""}" data-portal>Card and invoices</button>` : ""}${s.cancelAt || s.graceUntil ? "" : '<button class="btn sm" data-seats>Change seats</button>'}`));
+  }
+  return card("Seats and payment", "", line("stack", b.given ? plural(b.given, "seat") : "No seats yet", `${given}${b.available ? "Each seat gives one person Orbit Plus. Cancel any time." : 'To get more, write to <a href="mailto:support@orbitharness.ai">support@orbitharness.ai</a>.'}`,
+    b.available ? '<button class="btn sm primary" data-buy>Buy seats</button>' : ""));
+}
+
+const RULES = [["twoFactor", "Ask for two-step sign-in", "A seat pauses until its person has an authenticator app or a passkey."], ["companySignIn", "Ask for company sign-in", "Everyone confirms with your company every 30 days, or their seat pauses."],
+  ["noEnvSync", "Keep .env files off sync", "People with a seat can't sync .env and other secrets files between their computers."], ["joinRequests", "Let colleagues ask to join", "Anyone with an email in your domains can ask. You decide."],
+  ["autoJoin", "Let new colleagues straight in", "Whoever first signs in with your company joins without waiting for you."], ["autoSeat", "Give them a seat too", "While the team has seats left."]];
+function rulesHtml(t, card) {
+  const domains = t.domains.some((d) => d.verified), show = RULES.filter(([k]) => k === "twoFactor" || k === "noEnvSync" || (k === "joinRequests" && domains) || (t.sso?.on && (k === "companySignIn" || k === "autoJoin" || (k === "autoSeat" && t.policies.autoJoin))));
+  return card("Rules", "", show.map(([k, label, note]) => `<div class="set-row"><div class="set-text"><b>${label}</b><span>${note}</span></div><div class="set-control"><input type="checkbox" class="switch" data-rule="${k}" ${t.policies[k] ? "checked" : ""} aria-label="${label}"></div></div>`).join(""));
+}
+
+function signInHtml(t, card) {
+  const proven = t.domains.some((d) => d.verified);
+  const domains = t.domains.map((d) => `${line("globe", `${esc(d.domain)} <span class="pill ${d.verified && !d.failing ? "ok" : "warn"}">${d.failing ? "Record missing" : d.verified ? "Proven" : "Waiting for DNS"}</span>`,
+    d.verified && !d.failing ? "People with this email domain belong to your company." : "Add this TXT record where you manage the domain, then check.", `${d.verified && !d.failing ? "" : `<button class="btn sm" data-check="${esc(d.domain)}">Check</button>`}<button class="btn sm ghost" data-undomain="${esc(d.domain)}">Remove</button>`)}
+    ${d.verified && !d.failing ? "" : `<div class="team-dns"><span>Name</span><code>${esc(d.record)}</code><button class="icon-btn" data-copy="${esc(d.record)}" aria-label="Copy the name" title="Copy">${icon("copy", 14)}</button><span>Value</span><code>${esc(d.value)}</code><button class="icon-btn" data-copy="${esc(d.value)}" aria-label="Copy the value" title="Copy">${icon("copy", 14)}</button></div>`}`).join("");
+  const sso = t.sso ? line("key", `Company sign-in <span class="pill ${t.sso.on ? "ok" : ""}">${t.sso.on ? "On" : "Off"}</span>`, esc(t.sso.issuer), `<button class="btn sm" data-sso-set>Change</button>${more("company sign-in", "data-sso-menu")}`)
+    : line("key", "Company sign-in", proven ? "Your people sign in to Orbit with Google Workspace, Microsoft Entra, Okta or another provider that speaks OpenID Connect." : "Prove one of your email domains first.", proven ? '<button class="btn sm" data-sso-set>Set up</button>' : "");
+  return card("Domains and company sign-in", "", domains + sso, `<span class="s-hint grow"></span><button class="btn sm" data-domain>${icon("plus", 14)}Add a domain</button>`);
+}
+
+// Waits for something that finishes in the browser. `ask` returns true once it is done.
+function inBrowser(title, text, url, ask) {
+  window.open(url, "_blank");
+  let open = true;
+  const m = modal({ title, body: `<p>${text} This closes by itself when it's done.</p><button class="btn sm" id="tm-again">${icon("external", 14)}Open it again</button>`, onClose: () => { open = false; } });
+  $("#tm-again", m.el).onclick = () => window.open(url, "_blank");
+  const until = Date.now() + 15 * 60_000;
+  const poll = async () => {
+    if (!open) return;
+    let done = false;
+    try { done = await ask(); } catch (error) { if (error.status >= 400 && error.status < 500 && error.status !== 429) { m.close(); fail(error); return; } }
+    if (done || Date.now() > until) m.close(); else setTimeout(poll, 2000);
+  };
+  setTimeout(poll, 2000);
+}
+
+function wireTeam(el, t, act, repaint) {
+  if (!el) return;
+  const run = async (action, input, said) => { const r = await act(action, { team: t.id, ...input }); if (said) toast(said); repaint(); return r; };
+  const on = (sel, fn) => $$(sel, el).forEach((b) => (b.onclick = async (e) => { e.stopPropagation(); b.disabled = true; try { await fn(b); } catch (error) { fail(error); } finally { b.disabled = false; } }));
+  const menu = (b, items) => { const r = b.getBoundingClientRect(); showMenu(r.right - 200, r.bottom + 4, items); };
+  const typed = (title, text, confirm, go) => { const m = modal({ title, danger: true, confirm, body: `<p>${text}</p><label class="acct-label" for="tm-sure">Type <b>${esc(t.name)}</b> to confirm</label><input class="acct-input" id="tm-sure" autocomplete="off">`, onConfirm: () => go($("#tm-sure", m.el).value) }); $("#tm-sure", m.el).focus(); };
+  const owner = t.can.includes("own"), people = t.can.includes("people");
+
+  on("[data-confirm]", async () => {
+    const r = await api("/api/link/team/signin", { team: t.id });
+    inBrowser("Finish in your browser", "Sign in with your company account there.", r.url, async () => { const p = await api("/api/link/browser/poll", { id: r.id }); if (p.done) { toast("Confirmed with your company"); repaint(); } return p.done; });
+  });
+  on("[data-team-menu]", (b) => menu(b, [
+    ...(people ? [{ icon: "clock", label: "Activity…", run: () => activity(t).catch(fail) }] : []),
+    ...(owner ? [{ icon: "edit", label: "Rename…", run: () => { const m = modal({ title: "Rename the team", confirm: "Save", body: `<input class="acct-input" id="tm-name" maxlength="60" value="${esc(t.name)}" aria-label="Team name">`, onConfirm: () => run("rename", { name: $("#tm-name", m.el).value }) }); } },
+      { icon: "trash", label: "Delete the team…", danger: true, run: () => typed("Delete this team?", "Everyone loses their seat at once, and a running subscription is cancelled now. People keep their own accounts, chats and files.", "Delete team", (confirm) => run("delete", { confirm }, "Team deleted")) }]
+      : [{ icon: "arrowRight", label: "Leave the team…", danger: true, run: () => modal({ title: `Leave ${t.name}?`, danger: true, confirm: "Leave", body: "<p>Your seat ends at once. Your account, chats and files stay yours.</p>", onConfirm: () => run("leave", {}, "You left the team") }) }]),
+  ]));
+  on("[data-approve]", (b) => run("request/answer", { request: b.dataset.approve, accept: true, seat: t.seats.used < t.seats.total }, "They're in the team"));
+  on("[data-refuse]", (b) => run("request/answer", { request: b.dataset.refuse, accept: false }));
+  on("[data-uninvite]", (b) => run("invite/remove", { invite: b.dataset.uninvite }, "Invite taken back"));
+  on("[data-invite]", () => inviteDialog(t, act, repaint));
+
+  on("[data-member]", (b) => {
+    const m = t.members.find((x) => x.id === b.dataset.member), name = m.name || m.email, change = (input, said) => () => run("member", { member: m.id, ...input }, said).catch(fail);
+    const mine = owner || m.role === "member"; // admins look after members; only the owner changes the others
+    const items = [...(m.status === "active" && (mine || m.me) ? [{ icon: "spark", label: m.seat ? "Take the seat away" : "Give a seat", run: change({ seat: !m.seat }, m.seat ? "Seat freed" : "Seat given") }] : []),
+      ...(owner && m.role !== "owner" ? [{ icon: "shield", label: "Change role…", run: () => roleDialog(m, (role) => run("member", { member: m.id, role }, "Role changed")) }] : []),
+      ...(m.companySignIn && (mine || m.me) ? [{ icon: "refresh", label: "Reset company sign-in", run: change({ resetSignIn: true }, "They can confirm again") }] : []),
+      ...(owner && m.role !== "owner" && m.status === "active" ? [{ icon: "arrowRight", label: "Make owner…", run: () => typed(`Hand the team to ${esc(name)}?`, `${esc(name)} becomes the owner, with the payments and everything else. You stay as an admin.`, "Hand over", (confirm) => run("owner", { member: m.id, confirm }, "The team has a new owner")) }] : []),
+      ...(mine && !m.me && m.role !== "owner" ? ["-", m.status === "active" ? { icon: "stop", label: "Pause", run: change({ suspended: true }, "Paused, and their seat is free") } : { icon: "play", label: "Turn back on", run: change({ suspended: false }, "Back in the team") },
+        { icon: "trash", label: "Remove…", danger: true, run: () => modal({ title: `Remove ${name}?`, danger: true, confirm: "Remove", body: "<p>Their seat is free at once. Their own account, chats and files stay theirs.</p>", onConfirm: () => run("member/remove", { member: m.id }, "Removed from the team") }) }] : [])];
+    menu(b, items.length ? items : [{ icon: "info", label: "Only the owner can change this", disabled: true, run() {} }]);
+  });
+
+  $$("[data-rule]", el).forEach((x) => (x.onchange = async () => { x.disabled = true; try { await run("policies", { [x.dataset.rule]: x.checked }); } catch (error) { x.checked = !x.checked; x.disabled = false; fail(error); } }));
+  on("[data-copy]", (b) => navigator.clipboard?.writeText(b.dataset.copy).then(() => toast("Copied")));
+  on("[data-domain]", () => { const m = modal({ title: "Add an email domain", confirm: "Add", body: '<p>For the part after the @ in your work emails. You then prove it is yours with a DNS record.</p><input class="acct-input" id="tm-dom" placeholder="client.com" autocapitalize="off" spellcheck="false" aria-label="Domain">', onConfirm: () => run("domain", { domain: $("#tm-dom", m.el).value }) }); $("#tm-dom", m.el).focus(); });
+  on("[data-check]", (b) => run("domain", { domain: b.dataset.check }, "The domain is yours"));
+  on("[data-undomain]", (b) => modal({ title: `Remove ${b.dataset.undomain}?`, danger: true, confirm: "Remove", body: "<p>Company sign-in stops working for this domain. Nobody loses their place.</p>", onConfirm: () => run("domain", { domain: b.dataset.undomain, remove: true }) }));
+  on("[data-sso-set]", () => ssoDialog(t, run));
+  on("[data-sso-menu]", (b) => menu(b, [{ icon: "stop", label: t.sso.on ? "Turn off" : "Turn on", run: () => run("sso", { on: !t.sso.on }).catch(fail) }, "-",
+    { icon: "trash", label: "Remove…", danger: true, run: () => modal({ title: "Remove company sign-in?", danger: true, confirm: "Remove", body: "<p>People who only sign in this way use an emailed code from then on.</p>", onConfirm: () => run("sso", { remove: true }) }) }]));
+
+  on("[data-buy]", () => buyDialog(t, act, repaint));
+  on("[data-seats]", () => { const b = t.billing, s = b.subscription, p = b.prices.find((x) => x.interval === s.interval);
+    const m = modal({ title: "Change seats", confirm: "Change", body: `<label class="acct-label" for="tm-n">Paid seats</label><input class="acct-input" id="tm-n" type="number" min="1" max="1000" value="${s.seats}"><p class="muted" id="tm-sum"></p><p class="muted">The change starts now. Paddle charges or credits the difference for the rest of this ${esc(s.interval)}.</p>`,
+      onConfirm: () => run("billing/seats", { seats: Number($("#tm-n", m.el).value) }, "Seats changed") });
+    const n = $("#tm-n", m.el), sum = () => { $("#tm-sum", m.el).textContent = p && n.value > 0 ? `${money(p, Number(n.value))} a ${s.interval}, before tax.` : ""; }; n.oninput = sum; sum(); });
+  on("[data-portal]", async () => { const r = await act("billing/portal", { team: t.id }); if (r.url) window.open(r.url, "_blank"); });
+}
+
+function roleDialog(m, save) {
+  const d = modal({ title: `Role of ${m.name || m.email}`, confirm: "Save", body: roleChoices(m.role), onConfirm: () => save($("input[name=tm-role]:checked", d.el).value) });
+}
+const roleChoices = (now, roles = ["member", "admin", "billing"]) => `<div class="team-roles">${roles.map((r) => `<label class="acct-check"><input type="radio" name="tm-role" value="${r}" ${r === now ? "checked" : ""}><span><b>${ROLE[r]}</b><br>${ROLE_WHAT[r]}</span></label>`).join("")}</div>`;
+
+function inviteDialog(t, act, repaint) {
+  const free = Math.max(0, t.seats.total - t.seats.used);
+  const m = modal({ title: `Invite people to ${t.name}`, confirm: "Send invites", body: `<label class="acct-label" for="tm-mails">Email addresses</label><textarea class="acct-input" id="tm-mails" rows="3" placeholder="ann@client.com, bob@client.com"></textarea>
+    ${t.can.includes("own") ? `<span class="acct-label">Role</span>${roleChoices("member")}` : ""}
+    <label class="acct-check"><input type="checkbox" id="tm-seat" ${free ? "checked" : "disabled"}><span>Give each an Orbit Plus seat (${free ? `${free} free` : "none free"})</span></label>
+    <p class="muted">Each person gets an email and joins only when they accept in Orbit.</p>`,
+  onConfirm: async () => {
+    const r = await act("invite", { team: t.id, emails: $("#tm-mails", m.el).value, role: $("input[name=tm-role]:checked", m.el)?.value ?? "member", seat: $("#tm-seat", m.el).checked });
+    toast(r.unsent.length ? `Invited, but no email reached ${r.unsent.join(", ")}. Tell them to open Settings, then Team.` : r.invited.length ? `${plural(r.invited.length, "invite")} sent` : "They're already in the team"); repaint();
+  } });
+  $("#tm-mails", m.el).focus();
+}
+
+function buyDialog(t, act, repaint) {
+  const prices = t.billing.prices, need = Math.max(1, t.members?.length ?? 1);
+  const m = modal({ title: "Buy seats", confirm: "Continue to checkout", body: `<label class="acct-label" for="tm-n">Seats</label><input class="acct-input" id="tm-n" type="number" min="1" max="1000" value="${need}">
+    ${prices.length > 1 ? `<span class="acct-label">Billing</span><div class="team-roles">${prices.map((p, i) => `<label class="acct-check"><input type="radio" name="tm-int" value="${esc(p.interval)}" ${i ? "" : "checked"}><span>${p.interval === "year" ? "Yearly" : "Monthly"}, ${esc(money(p))} a seat</span></label>`).join("")}</div>` : ""}
+    <p id="tm-sum" class="muted"></p><label class="acct-label" for="tm-to">Send invoices to <i>(optional)</i></label><input class="acct-input" id="tm-to" type="email" placeholder="${esc(t.email)}">
+    <p class="muted">Checkout opens in your browser. Paddle.com sells Orbit Plus for us and handles payment and tax.</p>`,
+  onConfirm: async () => {
+    const seats = Number($("#tm-n", m.el).value), r = await act("billing/checkout", { team: t.id, seats, interval: $("input[name=tm-int]:checked", m.el)?.value ?? prices[0]?.interval, invoicesTo: $("#tm-to", m.el).value });
+    inBrowser("Finish the checkout", "Pay in the browser tab that just opened.", r.url, async () => { const now = await api(`/api/link/team?team=${encodeURIComponent(t.id)}`); const ok = now.billing?.subscription?.status === "active"; if (ok) { toast(`${plural(seats, "seat")} added. Thanks!`); repaint(); } return ok; });
+  } });
+  const n = $("#tm-n", m.el), sum = () => { const p = prices.find((x) => x.interval === $("input[name=tm-int]:checked", m.el)?.value) ?? prices[0]; $("#tm-sum", m.el).textContent = p && n.value > 0 ? `${money(p, Number(n.value))} a ${p.interval}, before tax.` : ""; };
+  n.oninput = sum; $$("input[name=tm-int]", m.el).forEach((x) => (x.onchange = sum)); sum(); n.select();
+}
+
+function ssoDialog(t, run) {
+  const s = t.sso;
+  const m = modal({ title: "Company sign-in", confirm: s ? "Save" : "Turn on", wide: true, body: `<ol class="acct-steps"><li>In Google Workspace, Microsoft Entra, Okta or your own provider, make a new web app that uses OpenID Connect.</li>
+      <li>Give it this address to come back to:<div class="team-dns one"><code>${esc(t.ssoRedirect)}</code><button class="icon-btn" id="tm-copy" aria-label="Copy the address" title="Copy">${icon("copy", 14)}</button></div></li><li>Paste what your provider shows.</li></ol>
+    <label class="acct-label" for="tm-iss">Issuer address</label><input class="acct-input" id="tm-iss" value="${esc(s?.issuer ?? "")}" placeholder="https://accounts.google.com" autocapitalize="off" spellcheck="false">
+    <label class="acct-label" for="tm-cid">Client ID</label><input class="acct-input" id="tm-cid" value="${esc(s?.clientId ?? "")}" autocomplete="off" spellcheck="false">
+    <label class="acct-label" for="tm-sec">Client secret</label><input class="acct-input" id="tm-sec" type="password" autocomplete="off" placeholder="${s ? "Leave empty to keep the one you have" : ""}">
+    <p class="muted">Orbit checks the address before saving. Try it yourself with "Confirm with company sign-in" before you ask everyone for it.</p>`,
+  onConfirm: () => run("sso", { issuer: $("#tm-iss", m.el).value, clientId: $("#tm-cid", m.el).value, clientSecret: $("#tm-sec", m.el).value }, "Company sign-in is on") });
+  $("#tm-copy", m.el).onclick = () => navigator.clipboard?.writeText(t.ssoRedirect).then(() => toast("Copied"));
+}
+
+const DID = { created: "made the team", renamed: "renamed the team", invited: "invited someone", "invite.removed": "took back an invite", declined: "Someone declined an invite", joined: "joined", approved: "let someone in", "request.refused": "refused a request", "member.changed": "changed", removed: "removed someone", left: "left",
+  "owner.changed": "handed the team to", policies: "changed the rules", "domain.verified": "proved a domain", "domain.removed": "removed a domain", "domain.lapsed": "stopped counting a domain whose DNS record was gone", "sso.set": "set up company sign-in", "sso.switched": "switched company sign-in", "sso.removed": "removed company sign-in", "sso.linked": "confirmed with company sign-in", "sso.reset": "reset the company sign-in of",
+  "checkout.started": "started a checkout", "seats.changed": "changed the paid seats", "gift.set": "changed the seats Orbit gives" };
+const STATE = { seat: (v) => (v ? "has a seat" : "no seat"), role: (v) => ROLE[v] ?? v, status: (v) => (v === "suspended" ? "paused" : "active"), seats: (v) => plural(Number(v) || 0, "seat") };
+async function activity(t) {
+  const { entries } = await api(`/api/link/team?team=${encodeURIComponent(t.id)}&part=activity`);
+  const now = (e) => Object.entries(e.after ?? {}).filter(([k, v]) => STATE[k] && (e.before == null || e.before[k] !== v)).map(([k, v]) => STATE[k](v)).join(", ");
+  const text = (e) => (e.action.startsWith("billing.") ? "The subscription changed" : e.action === "declined" ? DID.declined : `${esc(e.by)} ${DID[e.action] ?? esc(e.action)}${e.person && e.person !== e.by ? ` ${e.action === "approved" ? "(" + esc(e.person) + ")" : esc(e.person)}` : ""}`);
+  modal({ title: `Activity in ${t.name}`, wide: true, body: entries.length ? `<div class="team-log">${entries.map((e) => `<div><b>${text(e)}</b><span>${[esc(now(e)), esc(new Date(e.at).toLocaleString())].filter(Boolean).join(" · ")}</span></div>`).join("")}</div>` : '<p class="muted">Nothing yet.</p>' });
+}
+
+export { paintTeam, teamPaneHtml };

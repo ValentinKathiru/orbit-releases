@@ -1,0 +1,148 @@
+// Installs the pinned Hermes runtime from inside Orbit, so setting up agents is one button instead of terminal
+// commands. It writes only under <data>/hermes (source, venv, isolated home, runtime.json) and never touches a
+// Hermes the person installed themselves (~/.hermes).
+//
+// Steps: fetch the pinned source revision with git, check the pinned file hashes, create a Python 3.13 virtual
+// environment with uv, install the locked dependencies with the pinned extras, create the isolated home, and write
+// the manifest that resolveHermesRuntime() checks. One install runs at a time; progress is kept for the page to poll.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { guard } from "./net-guard.mjs";
+import { hermesPin, hermesRuntimePaths, resolveHermesRuntime, verifyHermesSource } from "./hermes-runtime.mjs";
+
+const STEPS = [
+  ["download", "Downloading the agent"],
+  ["check", "Checking the download"],
+  ["python", "Preparing Python"],
+  ["packages", "Installing what it needs"],
+  ["finish", "Finishing up"],
+];
+
+// uv is the one tool the install needs besides git. Look where its installer and Homebrew put it.
+export function findUv(env = process.env) {
+  const candidates = [env.ORBIT_UV, join(homedir(), ".local", "bin", "uv"), join(homedir(), ".cargo", "bin", "uv"), "/opt/homebrew/bin/uv", "/usr/local/bin/uv"].filter(Boolean);
+  return candidates.find((path) => existsSync(path)) ?? null;
+}
+
+function run(command, args, { cwd, env, onLine, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = guard.watch(spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], signal }));
+    let tail = "";
+    // Output arrives in chunks that can split a line; keep the unfinished part of each stream until it ends.
+    const taker = () => {
+      let partial = "";
+      return (chunk) => {
+        const text = String(chunk);
+        tail = (tail + text).slice(-4000);
+        const lines = (partial + text).split(/\r?\n/);
+        partial = lines.pop();
+        for (const line of lines) if (line.trim()) onLine?.(line.trim());
+      };
+    };
+    child.stdout.on("data", taker()); child.stderr.on("data", taker());
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 ? resolve(tail) : reject(new Error(`${command.split("/").pop()} ${args[0]} failed (exit ${code}): ${tail.trim().split("\n").slice(-3).join(" ")}`))));
+  });
+}
+
+export class HermesInstaller {
+  constructor({ runtimeRoot, onDone = () => {} }) {
+    this.runtimeRoot = runtimeRoot;
+    this.onDone = onDone;
+    this.job = null;
+  }
+
+  // Point agents at an account or endpoint already connected to Orbit (Settings > Online models). Claude
+  // models go over the Anthropic Messages API, so agents get Claude's own thinking levels and the real context
+  // window; everything else over the OpenAI chat API. The key stays a command when it is one (Keychain); no key is
+  // written to disk by this step.
+  async useProvider({ modelsPath, slug = null, model = null } = {}) {
+    const runtime = resolveHermesRuntime({ runtimeRoot: this.runtimeRoot });
+    if (!runtime.available) throw Object.assign(new Error(runtime.reason || "Install agents first."), { status: 409 });
+    const all = Object.entries(JSON.parse(readFileSync(modelsPath, "utf8")).providers ?? {}).filter(([s, p]) => s !== "lmstudio" && p?.baseUrl && (p.models ?? []).length);
+    const pickModel = (p) => { const ids = (p.models ?? []).map((m) => m.id); return model && ids.includes(model) ? model : ids.find((id) => /claude-opus/.test(id)) ?? ids.find((id) => /claude-sonnet/.test(id)) ?? ids[0]; };
+    const [name, p] = (slug ? all.find(([s]) => s === slug) : all.find(([, x]) => (x.models ?? []).some((m) => /^claude-/.test(m.id))) ?? all[0]) ?? [];
+    if (!p) throw Object.assign(new Error("Connect an account first, in Settings > Online models."), { status: 409 });
+    const chosen = pickModel(p);
+    const claude = /^claude-/.test(chosen);
+    const base = p.baseUrl.replace(/\/+$/, "");
+    const set = (key, value) => run(runtime.command, ["-m", "hermes_cli.main", "config", "set", key, value], { cwd: runtime.cwd, env: runtime.env });
+    const id = "orbit-account";
+    await set(`providers.${id}.name`, p.name || name);
+    await set(`providers.${id}.api`, claude ? base.replace(/\/v1$/, "") : base);
+    await set(`providers.${id}.transport`, claude ? "anthropic_messages" : "chat_completions");
+    if (String(p.apiKey ?? "").startsWith("!")) await set(`providers.${id}.key_cmd`, p.apiKey.slice(1));
+    else if (/^[A-Z][A-Z0-9_]+$/.test(String(p.apiKey ?? ""))) await set(`providers.${id}.key_env`, p.apiKey);
+    else if (p.apiKey) await set(`providers.${id}.api_key`, p.apiKey);
+    await set(`providers.${id}.default_model`, chosen);
+    await set("model.provider", id);
+    await set("model.default", chosen);
+    return { ok: true, provider: id, name: p.name || name, model: chosen };
+  }
+
+  status() {
+    const runtime = resolveHermesRuntime({ runtimeRoot: this.runtimeRoot });
+    return { installed: runtime.available, reason: runtime.available ? null : runtime.reason, uv: Boolean(findUv()), job: this.job && { ...this.job, log: this.job.log.slice(-6) } };
+  }
+
+  start() {
+    if (this.job?.state === "running") return this.status();
+    if (resolveHermesRuntime({ runtimeRoot: this.runtimeRoot }).available) return this.status();
+    this.job = { state: "running", step: STEPS[0][0], steps: STEPS.map(([id, label]) => ({ id, label })), startedAt: Date.now(), error: null, log: [] };
+    this.#install().then(() => {
+      this.job.state = "done"; this.job.step = null; this.job.finishedAt = Date.now();
+      this.onDone();
+    }, (error) => {
+      this.job.state = "failed"; this.job.error = error.message; this.job.finishedAt = Date.now();
+    });
+    return this.status();
+  }
+
+  async #install() {
+    const job = this.job;
+    const paths = hermesRuntimePaths(this.runtimeRoot);
+    const step = (id) => { job.step = id; };
+    const onLine = (line) => { job.log.push(line.slice(0, 300)); if (job.log.length > 200) job.log.splice(0, job.log.length - 200); };
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+    for (const key of Object.keys(env)) if (/^(?:VIRTUAL_ENV|PYTHONPATH|PYTHONHOME|UV_PROJECT_ENVIRONMENT)$/.test(key)) delete env[key];
+    const uv = findUv();
+    if (!uv) throw new Error("Orbit needs the free tool uv to install agents. Install it from https://docs.astral.sh/uv/ and try again.");
+    mkdirSync(paths.root, { recursive: true });
+
+    step("download");
+    // A source folder from an earlier, failed or outdated attempt is replaced. Only Orbit's own folder is touched.
+    if (existsSync(paths.source) && verifyHermesSource(paths.source)) rmSync(paths.source, { recursive: true, force: true });
+    if (!existsSync(paths.source)) {
+      mkdirSync(paths.source, { recursive: true });
+      await run("git", ["init", "-q"], { cwd: paths.source, env, onLine });
+      await run("git", ["remote", "add", "origin", hermesPin.repository], { cwd: paths.source, env, onLine });
+      await run("git", ["fetch", "-q", "--depth", "1", "origin", hermesPin.revision], { cwd: paths.source, env, onLine });
+      await run("git", ["checkout", "-q", "--detach", "FETCH_HEAD"], { cwd: paths.source, env, onLine });
+    }
+
+    step("check");
+    for (const [file, sha] of Object.entries(hermesPin.sha256)) {
+      const actual = createHash("sha256").update(readFileSync(join(paths.source, file))).digest("hex");
+      if (actual !== sha) throw new Error(`The downloaded ${file} does not match the pinned version.`);
+    }
+
+    step("python");
+    if (!existsSync(paths.command)) await run(uv, ["venv", "--quiet", "--python", "3.13", paths.venv], { cwd: paths.root, env, onLine });
+
+    step("packages");
+    await run(uv, ["sync", "--frozen", "--no-dev", ...hermesPin.extras.flatMap((extra) => ["--extra", extra])], {
+      cwd: paths.source, env: { ...env, UV_PROJECT_ENVIRONMENT: paths.venv }, onLine });
+
+    step("finish");
+    mkdirSync(paths.home, { recursive: true });
+    const version = await run(paths.command, ["-c", "import sys, json; print(json.dumps(list(sys.version_info[:3])))"], { env });
+    const python = JSON.parse(version.trim().split("\n").pop());
+    writeFileSync(paths.manifest, `${JSON.stringify({ status: "ready", revision: hermesPin.revision, release: hermesPin.release, packageVersion: hermesPin.packageVersion,
+      lockSha256: hermesPin.sha256["uv.lock"], extras: hermesPin.extras, python: { version: python }, installedAt: new Date().toISOString(), installedBy: "orbit" }, null, 2)}\n`);
+    const check = resolveHermesRuntime({ runtimeRoot: this.runtimeRoot });
+    if (!check.available) throw new Error(check.reason || "The agent was installed but does not start.");
+  }
+}

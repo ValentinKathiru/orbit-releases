@@ -1,0 +1,425 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { HermesGateway, redactSecrets } from "./hermes-gateway.mjs";
+import { HermesHostBroker } from "./hermes-host.mjs";
+// Orbit's "off" is the agent's "none" (it ignores words it does not know and would think anyway).
+const hermesEffort = (level) => (level === "off" ? "none" : level);
+
+const text = value => typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+const sessionFile = (stored, profile) => profile && profile !== "default" ? `hermes:${encodeURIComponent(profile)}:${stored}` : `hermes:${stored}`;
+function parseSessionFile(file) { const parts = file?.replace(/^hermes:/, "").split(":") ?? []; return parts.length > 1 ? { profile: decodeURIComponent(parts[0]), stored: parts.slice(1).join(":") } : { stored: parts[0] }; }
+export function normalizeHermesMessage(row) {
+  if (!row || row.role === "system" || row.display_kind === "hidden") return null;
+  const projectedBody = Object.hasOwn(row, "display_content") ? row.display_content : row.text ?? row.content;
+  if (row.display_kind && row.display_kind !== "skill_invocation") {
+    const labels = { model_switch: "Model changed", personality_switch: "Personality changed", auto_continue: "Resumed interrupted turn", async_delegation_complete: "Background agent work finished", process_complete: "Background process finished", failed_turn: "Turn failed" };
+    const display = row.display_metadata?.display_text ?? (row.display_kind === "failed_turn" ? projectedBody : null) ?? labels[row.display_kind] ?? row.display_kind;
+    return { role: "custom", parts: [{ kind: "text", text: text(redactSecrets(display)) }], displayKind: row.display_kind, rowId: row.row_id, timestamp: row.timestamp };
+  }
+  if (row.role === "tool" || row.role === "toolResult") return { role: "toolResult", toolCallId: row.tool_call_id, toolName: row.name, text: text(redactSecrets(row.text ?? row.content)), rowId: row.row_id };
+  const parts = [];
+  const reasoning = Object.hasOwn(row, "display_reasoning") ? row.display_reasoning : row.reasoning ?? row.reasoning_content;
+  if (typeof reasoning === "string" && reasoning) parts.push({ kind: "thinking", text: reasoning });
+  // The gateway projects skill scaffolding into the original invocation under text.
+  // Keep its user role and durable edit target; never fall back to a raw skill body.
+  const body = row.display_kind === "skill_invocation" ? (row.text ?? row.display_metadata?.display_text ?? "Skill invoked") : projectedBody;
+  if (typeof body === "string") { if (body) parts.push({ kind: "text", text: body }); }
+  else if (Array.isArray(body)) for (const part of body) {
+    if (part.type === "text") parts.push({ kind: "text", text: part.text });
+    else if (part.type === "image" && part.data) parts.push({ kind: "image", data: part.data, mimeType: part.mimeType });
+  }
+  for (const call of row.tool_calls ?? []) {
+    let input = call.function?.arguments ?? {}; try { if (typeof input === "string") input = JSON.parse(input); } catch {}
+    parts.push({ kind: "tool", id: call.id, name: call.function?.name, input: redactSecrets(input) });
+  }
+  return { role: row.role, parts, timestamp: row.timestamp, rowId: row.row_id };
+}
+export function normalizeHermesUsage(usage = {}) {
+  return { tokens: { input: usage.input ?? null, output: usage.output ?? null, cacheRead: usage.cache_read ?? null, cacheWrite: usage.cache_write ?? null, total: usage.total ?? null },
+    cost: typeof usage.cost_usd === "number" ? usage.cost_usd : null, costStatus: usage.cost_status ?? "unavailable", actualBilling: null,
+    reasoning: usage.reasoning ?? null, context: { tokens: usage.context_used ?? null, contextWindow: usage.context_max ?? null, percent: usage.context_percent ?? null },
+    contextTokens: usage.context_used ?? null, contextWindow: usage.context_max ?? null, rawUsage: usage };
+}
+export function normalizeHermesHistory(rows = []) {
+  const messages = [], calls = new Set();
+  for (const row of rows) {
+    if ((row.role === "tool" || row.role === "toolResult") && row.display_kind !== "hidden" && row.tool_call_id && !calls.has(row.tool_call_id)) {
+      // Native UI history projects tools as independent rows, without assistant tool_calls.
+      // Retain their name/args even when upstream intentionally elides the large result body.
+      messages.push({ role: "assistant", timestamp: row.timestamp, parts: [{ kind: "tool", id: row.tool_call_id, name: row.name, input: redactSecrets(row.args ?? {}) }] });
+      calls.add(row.tool_call_id);
+    }
+    const message = normalizeHermesMessage(row); if (!message) continue;
+    for (const part of message.parts ?? []) if (part.kind === "tool") calls.add(part.id);
+    messages.push(message);
+  }
+  return messages;
+}
+
+export class HermesSessionManager {
+  constructor({ runtimeRoot, gateway = new HermesGateway({ runtimeRoot }), host = new HermesHostBroker() } = {}) {
+    this.gateway = gateway; this.host = host; this.sessions = new Map(); this.byRuntime = new Map(); this.orphanEvents = new Map(); this.globalEvents = []; this.globalSeq = 0;
+    gateway.hostHandlers = { ...gateway.hostHandlers, ...host.handlers };
+    host.on("request", request => this.handleRequest(request));
+    host.on("answered", ({ id, session_id }) => { const s = this.byRuntime.get(session_id); if (s) { s.uiRequests.delete(id); this.push(s, { type: "ui_resolved", id, answer: "Host action completed" }); } });
+    host.on("cancel", ({ id, reason, session_id }) => { const s = this.byRuntime.get(session_id); if (s) { s.uiRequests.delete(id); this.push(s, { type: "ui_request_cancel", id, reason }); } });
+    gateway.on("host_cancel", ({ id, reason }) => host.cancel(id, reason));
+    this.indexPath = join(runtimeRoot, "hermes", "orbit-sessions.json");
+    this.index = []; try { this.index = JSON.parse(readFileSync(this.indexPath, "utf8")); } catch {}
+    gateway.on("event", event => this.handleEvent(event));
+    gateway.on("request", request => this.handleRequest(request));
+    gateway.on("answered", ({ id, session_id, cancelled }) => { const s = this.byRuntime.get(session_id); if (s) { s.uiRequests.delete(id); this.push(s, { type: "ui_resolved", id, answer: cancelled ? "dismissed" : "submitted securely" }); } });
+    gateway.on("unsupported", event => { const s = this.byRuntime.get(event.session_id); if (s) this.push(s, { type: "notice", level: "error", text: `Hermes requested ${event.method}. Orbit's native host bridge is not implemented for that surface.` }); });
+    gateway.on("disconnected", ({ message, deliberate }) => {
+      this.byRuntime.clear();
+      for (const s of this.sessions.values()) {
+        s.child = null; s.uiRequests.clear(); this.status(s, "ended");
+        this.push(s, { type: "notice", level: deliberate ? "info" : "error", text: `${message}. Reopen the saved Hermes thread to resume.` });
+      }
+    });
+  }
+  summary(s) {
+    return { id: s.id, engine: "hermes", name: s.name, title: s.title, cwd: s.cwd, provider: s.provider, model: s.model, thinking: s.thinking,
+      status: s.status, startedAt: s.startedAt, lastActivity: s.lastActivity, sessionFile: s.sessionFile, storedSessionId: s.storedSessionId,
+      hermesSessionId: s.hermesSessionId, storage: "hermes", mode: "chat", pendingApprovals: s.uiRequests.size, stats: s.stats,
+      queue: s.queue, profile: s.profile, efficiency: "upstream", pid: this.gateway.child?.pid ?? null, exitCode: null };
+  }
+  // Team telemetry (agent-trace.mjs): it listens beside this manager and is told what the person did.
+  watch(tracer) {
+    this.watcher = tracer.watch(this.gateway, { origin: "chat", sessionOf: id => { const s = this.byRuntime.get(id); return s ? { id: this.threadOf(s), model: s.model, thinking: s.thinking, fresh: !s.durable } : null; } });
+  }
+  // The same whenever the chat is opened, unlike s.id.
+  threadOf(s) { return s.storedSessionId ?? s.id; }
+  list() { return [...this.sessions.values()].map(s => this.summary(s)); }
+  get(id) { return this.sessions.get(id); }
+  eventsSince(since = 0) { return { events: this.globalEvents.filter(e => e.seq >= since), nextSeq: this.globalSeq, truncated: Boolean(this.globalEvents.length && since < this.globalEvents[0].seq) }; }
+  savedThreads() { return this.index.map(s => ({ ...s, engine: "hermes", storage: "hermes", file: sessionFile(s.storedSessionId, s.profile), status: "saved" })); }
+  persist(s) {
+    // Upstream deliberately leaves empty drafts out of its database; do not create dead saved links.
+    if (!s.storedSessionId || !s.durable) return;
+    const row = { id: s.storedSessionId, storedSessionId: s.storedSessionId, profile: s.profile, title: s.title, cwd: s.cwd, provider: s.provider, model: s.model, thinking: s.thinking, mtime: s.lastActivity, messages: s.messageCount ?? 0, tokens: s.stats?.tokens?.total ?? null, cost: s.stats?.cost ?? null };
+    this.index = [...this.index.filter(x => x.storedSessionId !== row.storedSessionId || x.profile !== row.profile), row];
+    mkdirSync(dirname(this.indexPath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.indexPath}.tmp`; writeFileSync(tmp, JSON.stringify(this.index), { mode: 0o600 }); renameSync(tmp, this.indexPath);
+  }
+  async start({ cwd, name, provider, model, thinking, resumeFile, profile, hermesSessionId, branchSessionId, messages } = {}) {
+    if (!cwd || !existsSync(cwd)) throw new Error(`working directory does not exist: ${cwd}`);
+    const parsed = parseSessionFile(resumeFile);
+    const stored = hermesSessionId ?? parsed.stored;
+    profile ??= parsed.profile ?? this.index.find(s => s.storedSessionId === stored)?.profile;
+    const saved = this.index.find(s => s.storedSessionId === (stored ?? branchSessionId) && (s.profile ?? "default") === (profile ?? "default"));
+    provider ??= saved?.provider; model ??= saved?.model; thinking ??= saved?.thinking; name ??= saved?.title;
+    const existing = [...this.sessions.values()].find(s => stored && s.storedSessionId === stored && (s.profile ?? "default") === (profile ?? "default") && s.status !== "ended");
+    if (existing) return existing;
+    // Upstream uses source=desktop to grant its client-surface toolsets and desktop lifecycle.
+    const params = stored ? { session_id: stored, source: "desktop", ...(profile ? { profile } : {}) } : { cwd, source: "desktop", ...(name ? { title: name } : {}), ...(model ? { model } : {}), ...(provider ? { provider } : {}), ...(thinking ? { reasoning_effort: hermesEffort(thinking) } : {}), ...(profile ? { profile } : {}) };
+    if (!stored && !branchSessionId && messages) params.messages = messages;
+    const result = await this.gateway.rpc(branchSessionId ? "session.branch_stored" : stored ? "session.resume" : "session.create", branchSessionId ? { parent_session_id: branchSessionId, cwd, source: "desktop", ...(profile ? { profile } : {}) } : params, 120000);
+    const session = this.adopt(result, { cwd, name, provider, model, thinking, profile, durable: Boolean(stored || branchSessionId) });
+    // Hermes resumes lazily and omits the previous reasoning setting. Restore Orbit's explicit
+    // setting before allowing a new turn; otherwise the native agent silently uses its default.
+    if ((stored || branchSessionId) && thinking) {
+      try {
+        // Materialize the lazy agent through a read-only native method first. The pinned
+        // upstream's deferred builder otherwise prefers resume_runtime_overrides over a
+        // create_reasoning_override set while lazy, and silently falls back to medium.
+        await this.rpc("rollback.list", {}, session.id);
+        await this.setThinking(session.id, thinking); session.thinking = thinking; this.persist(session);
+      }
+      catch (error) { this.sessions.delete(session.id); this.byRuntime.delete(session.hermesSessionId); throw error; }
+    }
+    if (messages?.length || branchSessionId || result.messages_omitted) await this.refreshHistory(session.id);
+    return session;
+  }
+  adopt(result, fallback = {}) {
+    if (!result?.session_id) throw new Error("Hermes did not return a session id");
+    const existing = this.byRuntime.get(result.session_id); if (existing) return existing;
+    const info = result.info ?? {}; const storedSessionId = result.stored_session_id ?? result.session_key ?? result.resumed ?? info.stored_session_id;
+    const s = { id: `h-${randomUUID().slice(0, 8)}`, engine: "hermes", hermesSessionId: result.session_id, storedSessionId,
+      sessionFile: storedSessionId ? sessionFile(storedSessionId, info.profile_name ?? fallback.profile) : null, cwd: info.cwd ?? fallback.cwd,
+      name: info.title || fallback.name || null, title: info.title || fallback.name || "New Hermes thread", provider: info.provider || fallback.provider || null,
+      model: info.model || fallback.model || null, thinking: info.reasoning_effort || fallback.thinking || null, profile: info.profile_name ?? fallback.profile,
+      status: result.running ? "working" : "ready", startedAt: new Date().toISOString(), lastActivity: Date.now(), pendingThinking: "", completionCount: 0,
+      child: this.gateway.child, durable: Boolean(fallback.durable || result.resumed || result.message_count > 0), events: [], nextSeq: 0, subscribers: new Set(), uiRequests: new Map(), stats: null, queue: { steering: [], followUp: [] }, messageCount: result.message_count ?? 0 };
+    if (!s.durable) s.counted = { tokens: {}, cost: 0 }; // a new chat counts from zero (countTurn)
+    this.sessions.set(s.id, s); this.byRuntime.set(s.hermesSessionId, s);
+    this.push(s, { type: "history", messages: normalizeHermesHistory(result.messages) });
+    this.info(s, info);
+    if (result.inflight) {
+      const row = result.inflight;
+      const lastUser = [...(result.messages ?? [])].reverse().find(m => m.role === "user");
+      const alreadyStored = lastUser && text(lastUser.text ?? lastUser.content) === row.user && (lastUser.display_kind ?? null) === (row.display_kind ?? null);
+      if (row.user && row.display_kind !== "hidden" && !alreadyStored) this.push(s, { type: "message", message: normalizeHermesMessage({ role: "user", text: row.user, display_kind: row.display_kind, display_metadata: row.display_metadata }) });
+      for (const correction of row.corrections ?? []) if (!(result.messages ?? []).some(m => m.role === "user" && text(m.text ?? m.content) === correction)) this.push(s, { type: "message", message: normalizeHermesMessage({ role: "user", text: correction }) });
+      if (row.assistant) { this.push(s, { type: "stream_start" }); this.push(s, { type: "delta", kind: "text", index: 0, delta: row.assistant }); }
+      if (row.error) this.push(s, { type: "notice", level: "error", text: row.error });
+    }
+    if (result.queued?.user) { s.queue.followUp.push(result.queued.user); this.push(s, { type: "queue", queue: structuredClone(s.queue) }); }
+    for (const event of this.orphanEvents.get(s.hermesSessionId) ?? []) this.handleEvent(event);
+    this.orphanEvents.delete(s.hermesSessionId);
+    for (const request of result.open_requests ?? []) this.gateway.receiveRequest({ jsonrpc: "2.0", ...request });
+    for (const request of this.gateway.requests.values()) if (request.params?.session_id === s.hermesSessionId) this.handleRequest(request);
+    for (const request of this.host.snapshot(s.hermesSessionId)) this.handleRequest(request);
+    if (result.pending_connection) this.handleConnection(s, result.pending_connection);
+    this.persist(s); return s;
+  }
+  push(s, event) {
+    const record = { seq: s.nextSeq++, at: Date.now(), ...event };
+    if (event.type === "message" && event.message?.role === "assistant") {
+      for (let i = s.events.length - 1; i >= 0; i--) { if (s.events[i].type === "stream_start") break; if (s.events[i].type === "delta") s.events[i] = { seq: s.events[i].seq, type: "noop" }; }
+    }
+    s.events.push(record); s.lastActivity = record.at;
+    for (const send of s.subscribers) send(record);
+  }
+  status(s, status) { if (s.status !== status) { s.status = status; this.push(s, { type: "status", status }); } }
+  subscribe(id, since, send) {
+    const s = this.require(id);
+    for (const event of s.events) if (event.seq >= since && event.type !== "noop" && (event.type !== "ui_request" || s.uiRequests.has(event.request.id))) send(event);
+    // Still-pending requests survive a browser's replay cursor/reconnect.
+    for (const request of s.uiRequests.values()) if (!s.events.some(e => e.seq >= since && e.type === "ui_request" && e.request.id === request.id)) send({ seq: s.nextSeq - 1, type: "ui_request", request });
+    s.subscribers.add(send); return () => s.subscribers.delete(send);
+  }
+  require(id) { const s = this.get(id); if (!s) throw new Error("unknown Hermes session"); return s; }
+  handleRequest(request) { const s = this.byRuntime.get(request.params?.session_id); if (!s || s.uiRequests.has(request.id)) return; s.uiRequests.set(request.id, request); this.push(s, { type: "ui_request", request }); }
+  handleConnection(s, payload) {
+    const id = `connection:${payload.op_id}`; const previous = s.uiRequests.get(id);
+    if (previous && payload.seq <= previous.params.seq) return;
+    if (payload.settled) { s.uiRequests.delete(id); this.push(s, { type: "ui_request_cancel", id, reason: payload.settled_by ?? "resolved" }); return; }
+    const request = { id, method: "connection", title: "Set up connections", message: "Choose which requested connections to set up.",
+      sensitive: true, connectionOperation: true, params: { ...redactSecrets(payload), session_id: s.hermesSessionId }, at: Date.now() };
+    s.uiRequests.set(id, request); this.push(s, { type: "ui_request", request });
+  }
+  info(s, info) {
+    for (const key of ["model", "provider", "cwd"]) if (info[key]) s[key] = info[key];
+    if (info.reasoning_effort) s.thinking = info.reasoning_effort;
+    if (info.title) { s.title = info.title; s.name = info.title; this.push(s, { type: "renamed", name: info.title }); }
+    if (info.profile_name) s.profile = info.profile_name;
+    if (info.stored_session_id) s.storedSessionId = info.stored_session_id;
+    if (s.storedSessionId) s.sessionFile = sessionFile(s.storedSessionId, s.profile);
+    if (info.usage) this.usage(s, info.usage);
+    this.push(s, { type: "state", state: { engine: "hermes", hermesSessionId: s.hermesSessionId, profile: s.profile, model: { id: s.model, provider: s.provider, contextWindow: info.usage?.context_max }, thinking: s.thinking, sessionFile: s.sessionFile, sessionName: s.name, efficiency: "upstream", hermes: redactSecrets(info) } });
+  }
+  // The engine counts a chat's tokens from its start, so a turn is what was added since the last one. A chat reopened
+  // without a reading has nothing to compare its first turn with: that one is left out rather than guessed.
+  countTurn(s, usage) {
+    if (!usage || !this.onTurn) return;
+    const now = normalizeHermesUsage(usage), then = s.counted;
+    s.counted = now;
+    if (!then) return;
+    const more = (k) => Math.max(0, (now.tokens[k] ?? 0) - (then.tokens[k] ?? 0));
+    try {
+      this.onTurn({ at: new Date().toISOString(), t: this.threadOf(s), k: "agents", m: s.model ? (s.provider ? `${s.provider}:${s.model}` : s.model) : null,
+        i: more("input"), o: more("output"), r: more("cacheRead"), w: more("cacheWrite"), n: 0, c: now.cost == null ? null : Math.max(0, now.cost - (then.cost ?? 0)) });
+    } catch { /* counting never breaks a turn */ }
+  }
+  usage(s, usage) { s.stats = normalizeHermesUsage(usage); this.push(s, { type: "stats", stats: s.stats }); }
+  handleEvent(event) {
+    const s = this.byRuntime.get(event.session_id);
+    if (!s) {
+      if (event.session_id) { const rows = this.orphanEvents.get(event.session_id) ?? []; rows.push(event); this.orphanEvents.set(event.session_id, rows.slice(-100)); }
+      else { this.globalEvents.push({ seq: this.globalSeq++, event: redactSecrets(event) }); if (this.globalEvents.length > 500) this.globalEvents.shift(); }
+      return;
+    }
+    if (s.heldEvents) { s.heldEvents.push(event); return; }
+    if (event.seq && event.seq <= (s.upstreamSeq ?? 0)) return;
+    s.upstreamSeq = event.seq ?? s.upstreamSeq;
+    const p = event.payload ?? {};
+    switch (event.type) {
+      case "message.start":
+        if (s.awaitingQueuedTurn && s.queue.followUp.length) {
+          const message = s.queue.followUp.shift(); s.awaitingQueuedTurn = false;
+          this.push(s, { type: "message", message: normalizeHermesMessage({ role: "user", text: message }) });
+          this.push(s, { type: "queue", queue: structuredClone(s.queue) });
+        }
+        s.counted ??= s.stats; // where a reopened chat stood before its first turn here
+        s.pendingThinking = ""; this.status(s, "working"); this.push(s, { type: "stream_start" }); break;
+      case "message.delta": case "reasoning.delta": case "thinking.delta":
+        if (event.type !== "message.delta") s.pendingThinking += p.text ?? "";
+        this.status(s, "working"); this.push(s, { type: "delta", kind: event.type === "message.delta" ? "text" : "thinking", index: event.type === "message.delta" ? 0 : 1, delta: p.text ?? "" }); break;
+      case "message.interim": this.push(s, { type: "message", message: normalizeHermesMessage({ role: "assistant", text: p.text, reasoning: s.pendingThinking }) }); s.pendingThinking = ""; break;
+      case "message.complete":
+        s.completionCount++;
+        if (p.persisted_turn?.user_row_id) {
+          const accepted = [...s.events].reverse().find(e => e.type === "message" && e.message?.role === "user");
+          if (accepted && !accepted.message.rowId) {
+            accepted.message.rowId = p.persisted_turn.user_row_id;
+            this.push(s, { type: "message_row", role: "user", rowId: accepted.message.rowId });
+          }
+        }
+        this.push(s, { type: "message", message: { ...normalizeHermesMessage({ role: "assistant", text: text(p.text), reasoning: p.reasoning, row_id: p.persisted_turn?.final_assistant_row_id }), errorMessage: p.error, usage: p.usage, stopReason: p.status } });
+        if (p.persisted_turn?.complete || p.persisted_turn?.user_row_id) s.durable = true;
+        s.awaitingQueuedTurn = s.queue.followUp.length > 0;
+        this.countTurn(s, p.usage); if (p.usage) this.usage(s, p.usage); this.status(s, "ready"); this.persist(s); this.syncMessageCount(s); break;
+      case "tool.start":
+        this.status(s, "working");
+        this.push(s, { type: "message", message: { role: "assistant", parts: [...(s.pendingThinking ? [{ kind: "thinking", text: s.pendingThinking }] : []), { kind: "tool", id: p.tool_id, name: p.name, input: redactSecrets(p.args ?? {}) }] } });
+        s.pendingThinking = "";
+        this.push(s, { type: "tool_start", id: p.tool_id, name: p.name, input: redactSecrets(p.args ?? {}) }); break;
+      case "tool.complete": this.push(s, { type: "tool_end", id: p.tool_id, name: p.name, text: text(redactSecrets(p.result_text ?? p.result ?? p.summary)), isError: Boolean(p.result?.error) }); break;
+      case "session.info": this.info(s, p); this.persist(s); break;
+      case "session.usage": this.usage(s, p.usage ?? p); break;
+      case "session.title": s.title = p.title; s.name = p.title; this.push(s, { type: "renamed", name: p.title }); this.persist(s); break;
+      case "request.cancel": s.uiRequests.delete(p.id); this.push(s, { type: "ui_request_cancel", id: p.id, reason: p.reason }); break;
+      case "connection.request": case "connection.update": this.handleConnection(s, p); break;
+      case "error": this.status(s, "error"); this.push(s, { type: "notice", level: "error", text: p.message }); break;
+      case "notice": case "status.update": this.push(s, { type: "notice", level: "info", text: p.message ?? p.text }); break;
+      default: this.push(s, { type: "hermes_event", event: redactSecrets(event) });
+    }
+  }
+  async rpc(method, params = {}, sessionId) {
+    const s = sessionId ? this.require(sessionId) : null;
+    // Hermes validates unknown keys. App/profile-scoped methods must not receive a session_id.
+    let properties;
+    try { properties = this.gateway.catalog().methods.find(m => m.name === method)?.params?.properties; } catch {}
+    const scoped = { ...params };
+    if (s) {
+      if (s.profile && properties?.profile) scoped.profile ??= s.profile;
+      if (properties?.session_id || !properties) scoped.session_id ??= s.hermesSessionId;
+      if (properties?.parent_session_id && method === "session.branch_stored") scoped.parent_session_id ??= s.storedSessionId;
+    }
+    let result;
+    // Native compression can legitimately wait630s for a compute host. Stay above its
+    // ceiling so a running compaction does not become a false timeout in Orbit.
+    const compressing = method === "session.compress" || (method === "command.dispatch" && /^(compress|compact)$/.test(String(scoped.name ?? "").replace(/^\//, ""))) || (method === "slash.exec" && /^\/(compress|compact)(?:\s|$)/.test(scoped.command ?? ""));
+    const timeoutMs = compressing ? 660000 : 120000;
+    try { result = await this.gateway.rpc(method, scoped, timeoutMs); }
+    catch (error) {
+      if (method !== "command.dispatch" || error.code !== 4018) throw error;
+      // Most native built-ins (including Kanban) belong to the slash worker, whereas
+      // plugin/skill/quick commands belong to command.dispatch. The caller need not know.
+      result = await this.gateway.rpc("slash.exec", { ...(scoped.session_id ? { session_id: scoped.session_id } : {}), ...(scoped.profile ? { profile: scoped.profile } : {}), command: `/${String(scoped.name ?? "").replace(/^\//, "")}${scoped.arg ? ` ${scoped.arg}` : ""}` }, timeoutMs);
+    }
+    if (s && method === "session.undo") await this.refreshHistory(s.id);
+    if (["session.branch", "session.branch_whole", "session.branch_stored", "session.resume", "session.activate", "session.create"].includes(method) && result?.session_id) {
+      const adopted = this.adopt(result, s ?? {});
+      if (result.messages_omitted || method.startsWith("session.branch")) await this.refreshHistory(adopted.id);
+      return { ...result, orbitSession: this.summary(adopted) };
+    }
+    return result;
+  }
+  prompt(id, input = {}) {
+    const s = this.require(id);
+    const run = (s.submitChain ?? Promise.resolve()).catch(() => {}).then(async () => {
+      // Native worker events may arrive before the submit RPC reply. Buffer only during
+      // admission so the accepted user input precedes its stream, and failed inputs never appear.
+      s.heldEvents = [];
+      try { return await this.submit(id, input); }
+      finally { const events = s.heldEvents; s.heldEvents = null; for (const event of events) this.handleEvent(event); }
+    });
+    s.submitChain = run; return run;
+  }
+  async submit(id, { message, images = [], behavior } = {}) {
+    const s = this.require(id);
+    for (const image of images) await this.rpc("image.attach_bytes", { content_base64: image.data }, id);
+    // Match the pinned native slash contract; an absolute file path is ordinary prose.
+    if (/^\/[^\s/]*(?:\s|$)/.test(message) && !images.length) return this.dispatch(id, message);
+    const isSteer = s.status === "working" && behavior !== "followUp" && !images.length;
+    let steering = isSteer, result;
+    try { result = await this.rpc(isSteer ? "session.steer" : "prompt.submit", { text: message, ...(!isSteer && behavior === "followUp" ? { queued: true } : {}) }, id); }
+    catch (error) {
+      if (!isSteer || error.code !== 4010) throw error;
+      steering = false; result = await this.rpc("prompt.submit", { text: message, queued: true }, id);
+    }
+    if (isSteer && result.status === "rejected") { steering = false; result = await this.rpc("prompt.submit", { text: message }, id); }
+    if (result.user_row_id) s.durable = true;
+    this.recordInput(s, message, result, { steering });
+    if (s.title === "New Hermes thread") { s.title = message.split("\n")[0].slice(0, 120); this.persist(s); }
+    if (result.status === "streaming") this.status(s, "working");
+    return result;
+  }
+  async dispatch(id, line, depth = 0) {
+    if (depth > 4) throw new Error("Hermes command alias cycle");
+    const parts = /^(\S+)([\s\S]*)$/.exec(line.replace(/^\/+/, ""));
+    const name = parts?.[1]?.toLowerCase() ?? "", arg = parts?.[2]?.trim() ?? "";
+    let result;
+    try { result = await this.rpc("command.dispatch", { name, arg }, id); }
+    catch (error) { if (error.code !== 4018) throw error; result = await this.rpc("slash.exec", { command: line }, id); }
+    if (result.type === "alias") return this.dispatch(id, `${result.target}${arg ? ` ${arg}` : ""}`, depth + 1);
+    if (result.output || result.notice || result.display) this.push(this.require(id), { type: "notice", level: "info", text: result.output ?? result.notice ?? result.display });
+    if (result.type === "prefill") { await this.refreshHistory(id); this.push(this.require(id), { type: "composer_prefill", text: result.message ?? "" }); return result; }
+    if (["send", "skill"].includes(result.type)) {
+      if (!result.message) throw new Error("Hermes command returned an empty prompt");
+      const response = await this.rpc("prompt.submit", { text: result.message, ...(["queue", "q"].includes(name) ? { queued: true } : {}) }, id);
+      if (response.user_row_id) { const s = this.require(id); s.durable = true; this.persist(s); }
+      this.recordInput(this.require(id), result.display ?? line, response);
+      return response;
+    }
+    return result;
+  }
+  recordInput(s, message, result, { steering = false } = {}) {
+    if (steering) this.watcher?.steered(s.hermesSessionId);
+    if (steering) this.push(s, { type: "notice", level: "info", text: `Steering queued for the active turn: ${message}` });
+    else if (result.status === "queued") { s.queue.followUp.push(message); this.push(s, { type: "queue", queue: structuredClone(s.queue) }); }
+    else this.push(s, { type: "message", message: normalizeHermesMessage({ role: "user", text: message, row_id: result.user_row_id }) });
+  }
+  async syncMessageCount(s) {
+    if (!this.gateway.child) return;
+    try {
+      const result = await this.rpc("session.active_list", { current_session_id: s.hermesSessionId }, s.id);
+      const row = result.sessions?.find(r => r.id === s.hermesSessionId);
+      if (row && Number.isInteger(row.message_count)) { s.messageCount = row.message_count; this.persist(s); }
+    } catch { /* A disconnect leaves the last proven count; history refresh repairs it. */ }
+  }
+  async abort(id) { this.watcher?.stopping(this.require(id).hermesSessionId); const result = await this.rpc("session.interrupt", {}, id); const s = this.require(id); s.queue = { steering: [], followUp: [] }; s.awaitingQueuedTurn = false; this.push(s, { type: "queue", queue: structuredClone(s.queue) }); return result; }
+  async refreshHistory(id, attempt = 0) {
+    const s = this.require(id); const completed = s.completionCount;
+    const result = await this.rpc("session.history", {}, id);
+    if (s.completionCount !== completed) return attempt < 2 ? this.refreshHistory(id, attempt + 1) : result;
+    s.messageCount = result.messages?.length ?? s.messageCount; this.persist(s);
+    this.push(s, { type: "history", messages: normalizeHermesHistory(result.messages) });
+    return result;
+  }
+  async edit(id, { rowId, message, confirm, confirmEmpty = false } = {}) {
+    const s = this.require(id);
+    if (s.status === "working") throw new Error("Stop the active turn before editing an earlier message.");
+    if (confirm !== true || !Number.isSafeInteger(rowId) || rowId < 1 || typeof message !== "string" || !message.trim()) throw new Error("Editing requires a saved message, replacement text, and explicit confirmation.");
+    const completed = s.completionCount;
+    this.watcher?.edited(s.hermesSessionId, rowId);
+    // Only this explicit edit action can send truncation fields; ordinary prompts never inherit them.
+    const result = await this.rpc("prompt.submit", { text: message, truncate_before_row_id: rowId, confirm_truncate: true, ...(confirmEmpty ? { confirm_empty_truncate: true } : {}) }, id);
+    if (result.user_row_id) s.durable = true;
+    await this.refreshHistory(id);
+    if (result.status === "streaming" && s.completionCount === completed) this.status(s, "working");
+    return result;
+  }
+  compact(id) { return this.rpc("session.compress", {}, id); }
+  clearQueue() { throw new Error("Hermes does not expose queue-only clearing. Use Stop to interrupt the session and its queued follow-up."); }
+  async commands(id) { const r = await this.rpc("commands.catalog", {}, id); return { commands: (r.pairs ?? []).map(([name, description]) => ({ name: name.replace(/^\//, ""), description, source: "hermes" })) }; }
+  async rename(id, name) { const r = await this.rpc("session.title", { title: name }, id); const s = this.require(id); s.title = name; s.name = name; this.persist(s); return r; }
+  setModel(id, provider, model) { return this.rpc("config.set", { key: "model", value: `${provider}:${model}` }, id); }
+  setRelay() { return { ok: false, mode: "off", reason: "Relay is not available for Agents yet" }; }
+  async setThinking(id, level) {
+    const result = await this.rpc("config.set", { key: "reasoning", value: hermesEffort(level), scope: "session" }, id);
+    const s = this.require(id); s.thinking = level; this.persist(s);
+    this.push(s, { type: "state", state: { thinking: level } });
+    return result;
+  }
+  async respondUi(id, requestId, answer) {
+    const s = this.require(id); const request = s.uiRequests.get(requestId);
+    if (!request) throw new Error("that request is no longer pending in this session");
+    if (request.nativeHost) return this.host.answer(requestId, answer);
+    if (!request.connectionOperation) return this.gateway.answer(requestId, answer);
+    const result = answer.cancelled ? { settled_by: "continue" } : answer.result;
+    if (!result || typeof result !== "object") throw new Error("a connection result is required");
+    const known = new Set(request.params.targets.map(t => t.name));
+    for (const row of result.targets ?? []) if (!known.has(row.name) || !["approved", "skipped"].includes(row.status)) throw new Error("invalid connection target answer");
+    const response = await this.rpc("connection.respond", { owner: { type: "session", session_id: s.hermesSessionId }, op_id: request.params.op_id, result }, id);
+    if (response.settled) { s.uiRequests.delete(requestId); this.push(s, { type: "ui_resolved", id: requestId, answer: "submitted securely" }); }
+    return response;
+  }
+  claimHost(id, requestId, clientId) {
+    const request = this.require(id).uiRequests.get(requestId);
+    if (!request?.nativeHost) throw new Error("That host request is no longer pending in this session.");
+    return this.host.claim(requestId, clientId);
+  }
+  async history(file) {
+    const saved = this.savedThreads().find(x => x.file === file); if (!saved) throw new Error("Hermes thread not found");
+    const s = await this.start({ cwd: saved.cwd, resumeFile: file, profile: saved.profile });
+    const result = await this.rpc("session.history", {}, s.id);
+    s.messageCount = result.messages?.length ?? s.messageCount; this.persist(s);
+    return { ...saved, ...this.summary(s), file, liveId: s.id, messages: normalizeHermesHistory(result.messages) };
+  }
+  async stop(id) { const s = this.require(id); await this.rpc("session.close", {}, id); for (const r of this.host.snapshot(s.hermesSessionId)) this.host.cancel(r.id, "Session closed"); this.byRuntime.delete(s.hermesSessionId); s.uiRequests.clear(); s.child = null; this.status(s, "ended"); return true; }
+  forget(id) { return this.stop(id).then(() => this.sessions.delete(id)); }
+}

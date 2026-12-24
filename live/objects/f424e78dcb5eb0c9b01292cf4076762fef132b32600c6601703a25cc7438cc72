@@ -1,0 +1,198 @@
+// The Lab: where usage goes (lab-usage.js), how each model has done on your own work, what Orbit has learned
+// (lab-learning.js), and the same question put to several models side by side.
+import { $, $$, api, elapsed, emptyState, esc, fail, fmt, pageHead, pageStays, short, store, toast } from "./util.js";
+import { classifyError } from "./error-codes.js";
+import { icon } from "./icons.js";
+import { S, loadModels, modelCatalog, modelLabel } from "./state.js";
+import { topbar } from "./router.js";
+import { md } from "./markdown.js";
+import { pickAnyModel } from "./pickers.js";
+import { readDraft, saveDraft } from "./drafts.js";
+import { UsageLab, dollars } from "./lab-usage.js";
+import { LearningLab } from "./lab-learning.js";
+import { logo } from "./logos.js";
+
+const TABS = [["usage", "Usage"], ["models", "Your models"], ["learning", "Learning"], ["compare", "Compare"]];
+
+function LabView({ tab }) {
+  const [name, ...more] = String(tab).split("/");
+  const on = TABS.some(([k]) => k === name) ? name : "usage";
+  topbar(`<div class="crumbs"><span class="title">Lab</span></div><span class="spacer"></span><span class="seg" id="lab-tabs">${TABS.map(([k, l]) => `<button data-href="#/lab/${k}" class="${on === k ? "on" : ""}">${l}</button>`).join("")}</span>`);
+  $("#view").innerHTML = '<div class="page lab-page"></div>';
+  const page = $("#view .page");
+  if (on === "usage") UsageLab(page);
+  if (on === "models") ModelsLab(page);
+  if (on === "learning") LearningLab(page);
+  return on === "compare" ? CompareLab(page, more.map(decodeURIComponent)) : {};
+}
+
+// ---------- your models ----------
+const FEW = 5; // fewer turns than this say little, so no percentage is shown
+// Each column: its name, what it means, the value it sorts by, and what its cell shows.
+const share = (n, of) => (of >= FEW ? n / of : null);
+const shareCell = (n, of) => (of >= FEW ? `<span class="lab-share"><i><i style="width:${((n / of) * 100).toFixed(0)}%"></i></i><b>${Math.round((n / of) * 100)}%</b></span>` : `<span class="faint">${of ? "Too few" : "None yet"}</span>`);
+const COLUMNS = {
+  turns: ["Replies", "", (m) => m.turns, (m) => fmt(m.turns)],
+  kept: ["Kept", "Replies you didn't retry, edit or swap for another version", (m) => share(m.kept, m.done), (m) => shareCell(m.kept, m.done)],
+  tests: ["Tests passed", "Replies where the project's own tests ran, and passed at the end", (m) => share(m.passed, m.tests), (m) => shareCell(m.passed, m.tests)],
+  ms: ["Usual time", "The middle one of all your finished replies", (m) => m.ms, (m) => (m.ms == null ? "" : elapsed(m.ms))],
+  cost: ["Usual price", "The middle one of all your finished replies, at list price", (m) => (m.local ? 0 : m.cost), (m) => (m.local ? "Free" : m.cost == null ? '<span class="faint">Unknown</span>' : dollars(m.cost))],
+  won: ["Won", "Times you picked it in Compare", (m) => (m.compared ? m.won / m.compared : null), (m) => (m.compared ? `${m.won} of ${m.compared}` : "")],
+};
+const LOW_FIRST = ["ms", "cost"]; // for these, less is better
+
+async function ModelsLab(page) {
+  let days = [30, 90, 365].includes(store.get("labModelDays")) ? store.get("labModelDays") : 90;
+  let r = null, by = "turns", up = false;
+  page.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+  const here = pageStays();
+  async function load() {
+    try { if (!S.models.length) await loadModels(); const got = await api(`/api/lab/models?days=${days}`); if (here()) { r = got; paint(); } } catch (error) { if (here()) fail(error); }
+  }
+  function paint() {
+    const periods = `<span class="seg" role="group" aria-label="Period">${[[30, "30 days"], [90, "90 days"], [365, "12 months"]].map(([k, l]) => `<button data-days="${k}" aria-pressed="${k === days}" class="${k === days ? "on" : ""}">${l}</button>`).join("")}</span>`;
+    const off = r.learning ? "" : `<div class="lab-note">${icon("alert", 14)}<span>Learning is off, so new replies aren't added here. <a href="#/settings/privacy">Turn it on in Settings</a></span></div>`;
+    const value = COLUMNS[by][2], list = [...r.models].sort((a, b) => { // a model with nothing to go on stays last either way
+      const x = value(a), y = value(b); if (x == null || y == null) return (x == null) - (y == null); return up ? x - y : y - x; });
+    page.innerHTML = pageHead("Your models", "How each model has done on your own work, not on a benchmark.", periods) + off + (!list.length ? emptyState("cpu", "No replies in this period", "Use a few models and Orbit shows how each one does for you.")
+      : `<section class="card flush lab-models"><div class="lab-scroll"><table class="t"><thead><tr><th>Model</th>${Object.entries(COLUMNS).map(([k, [name, title]]) => `<th class="num" aria-sort="${k !== by ? "none" : up ? "ascending" : "descending"}"><button data-sort="${k}" ${title ? `title="${title}"` : ""}>${name}${icon("up", 11)}</button></th>`).join("")}</tr></thead><tbody>
+        ${list.map((m) => `<tr><td><span class="lab-model">${modelMark(m)}${esc(modelLabel(m.model))}</span></td>${Object.values(COLUMNS).map(([, , , cell]) => `<td class="num">${cell(m)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>
+        <p class="lab-foot">Harder work takes longer and gets retried more, so a model you save for hard tasks can look worse here than it is. For a fair test, put the same question to both in <a href="#/lab/compare">Compare</a>. Percentages appear after ${FEW} replies. All of this stays on this computer.</p>`);
+    $$("[data-days]", page).forEach((b) => (b.onclick = async () => { days = Number(b.dataset.days); store.set("labModelDays", days); await load(); $(`[data-days="${days}"]`, page)?.focus(); }));
+    $$("[data-sort]", page).forEach((b) => (b.onclick = () => { const k = b.dataset.sort; up = k === by ? !up : LOW_FIRST.includes(k); by = k; paint(); $(`[data-sort="${k}"]`, page)?.focus(); }));
+  }
+  load();
+}
+// The maker's mark for a model id, or a chip for one that runs here.
+function modelMark(m) {
+  const id = String(m.model ?? m).replace(/^[\w-]+:/, "");
+  const maker = [[/claude/i, "anthropic"], [/^(openai\/)?(gpt|o\d)/i, "openai"], [/gemini|gemma/i, "google"], [/deepseek/i, "deepseek"], [/qwen/i, "qwen"], [/mistral|codestral/i, "mistral"], [/llama/i, "meta"], [/grok/i, "xai"]].find(([re]) => re.test(id))?.[1];
+  return maker ? logo(maker, 15, modelLabel(m.model ?? m)) : icon("cpu", 15);
+}
+
+// ---------- compare ----------
+const LETTERS = ["A", "B", "C"];
+const IDEAS = [["Explain something", "Explain compound interest to a teenager in five sentences, with one example in numbers."],
+  ["Write an email", "Write a short, friendly email asking a customer to pay an invoice that is two weeks late."],
+  ["Make a decision", "I can fix my nine-year-old car for $2,400 or replace it for $9,000. What should I think about before I choose?"]];
+function CompareLab(page, wanted) {
+  const kept = store.get("labCompare", {});
+  let known = [], models = [];
+  const has = (v) => known.some((m) => m.value === v);
+  // What to compare first: what the link asked for, else the last comparison, else the chat's model and the next one.
+  function choose() {
+    known = modelCatalog("chat").filter((m) => m.runs !== false && !m.offline);
+    const asked = wanted.filter(has), last = (kept.models ?? []).filter(has);
+    if (!asked.length && last.length === 3) { models = last; return; }
+    models = [...new Set([...asked, ...(asked.length ? [] : last), S.draft.localModel || S.localDefault, ...known.map((m) => m.value)])].filter(has).slice(0, 2);
+  }
+  let blind = kept.blind !== false, text = "", runs = [], pick = null, control = null, frame = 0;
+  const keep = () => store.set("labCompare", { models, blind });
+  const busy = () => runs.some((r) => r.state === "loading" || r.state === "writing");
+  // Nothing is left to guess once every model is done and fewer than two answered.
+  const hidden = () => blind && !pick && (busy() || runs.filter((r) => r.state === "done").length > 1);
+
+  function paint() {
+    page.innerHTML = `${pageHead("Compare", "Ask several models the same thing and see which answer you like best.")}
+      ${known.length < 2 ? emptyState("cpu", "You need two models for this", "Connect an account, or add a model that runs on this computer.", '<a class="btn sm primary" href="#/settings/models/add">Connect an account</a>') : `
+      <section class="card lab-ask"><textarea id="cmp-text" rows="3" placeholder="Ask something you'd really ask, like a question from work" aria-label="Your message">${esc(text)}</textarea>
+        <div class="lab-ask-b">${models.map((m, i) => `<span class="lab-chip"><button class="btn sm" data-model="${i}">${modelMark(m)}${esc(modelLabel(m))}</button>${models.length > 2 ? `<button class="lab-x-btn" data-drop="${i}" aria-label="Remove ${esc(modelLabel(m))}">${icon("x", 12)}</button>` : ""}</span>`).join("")}
+          ${models.length < 3 && known.length > models.length ? `<button class="btn sm ghost" data-add>${icon("plus", 14)}Add a third</button>` : ""}<span class="spacer"></span>
+          <label class="lab-blind"><input type="checkbox" class="switch" id="cmp-blind" ${blind ? "checked" : ""}>Hide names until I pick</label>
+          ${busy() ? '<button class="btn" id="cmp-stop">Stop</button>' : '<button class="btn primary" id="cmp-go">Ask them</button>'}</div></section>
+      ${runs.length ? "" : `<div class="lab-ideas"><span>Or start from one of these</span><div>${IDEAS.map(([name, ask], i) => `<button data-idea="${i}"><b>${name}</b><p>${ask}</p></button>`).join("")}</div></div>`}
+      <div class="lab-answers n${runs.length}" id="cmp-out"></div>
+      <p class="lab-foot">Each model answers once, on its own: no tools, no memory and no Relay. It uses your accounts like ${models.length} normal messages. Orbit keeps which one you picked, not the question or the answers.</p>`}`;
+    const on = (s, run) => { const b = $(s, page); if (b) b.onclick = run; };
+    const box = $("#cmp-text", page); if (!box) return;
+    box.oninput = () => { text = box.value; };
+    box.onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); go(); } };
+    $$("[data-model]", page).forEach((b) => (b.onclick = () => pickAnyModel(b, { scope: "chat", current: models[b.dataset.model], onPick: (v) => {
+      if (models.includes(v)) { toast("That model is already in the comparison."); return; }
+      models[b.dataset.model] = v; keep(); paint();
+    } })));
+    $$("[data-drop]", page).forEach((b) => (b.onclick = () => { models.splice(Number(b.dataset.drop), 1); keep(); paint(); }));
+    on("[data-add]", (e) => pickAnyModel(e.currentTarget, { scope: "chat", current: null, onPick: (v) => { if (!models.includes(v)) models.push(v); keep(); paint(); } }));
+    $("#cmp-blind", page).onchange = (e) => { blind = e.target.checked; keep(); answers(); };
+    $$("[data-idea]", page).forEach((b) => (b.onclick = () => { text = IDEAS[b.dataset.idea][1]; box.value = text; box.focus(); }));
+    on("#cmp-go", go); on("#cmp-stop", () => control?.abort());
+    answers();
+  }
+
+  function answers() {
+    const out = $("#cmp-out", page); if (!out) return;
+    const ready = runs.length > 1 && !busy(), good = runs.filter((r) => r.state === "done").length > 1;
+    out.innerHTML = runs.map((r, i) => {
+      const name = hidden() ? `Answer ${LETTERS[i]}` : modelLabel(r.model);
+      // While names are hidden, so is everything that would give one away.
+      const facts = r.state === "loading" ? "Getting ready…" : r.state === "writing" ? (r.text ? "Writing…" : "Thinking…") : r.state === "stopped" ? "Stopped" : r.state === "error" ? "Didn't answer"
+        : hidden() ? "Done" : [elapsed(r.ms), r.local ? "Free" : r.cost != null ? dollars(r.cost) : null, r.tokens ? `${short(r.tokens.output)} tokens written` : null].filter(Boolean).join(" · ");
+      return `<article class="card lab-answer ${pick === r.model ? "won" : ""}"><header><b>${hidden() ? "" : modelMark(r.model)}${esc(name)}</b><span>${busy() && ["loading", "writing"].includes(r.state) ? '<i class="spin"></i>' : ""}${esc(facts)}</span></header>
+        <div class="lab-answer-b md">${r.state === "error" ? `<p class="lab-err">${esc(classifyError({ message: r.error }).message)}</p>` : md(r.text, { live: r.state === "writing" })}</div>
+        ${ready && r.state === "done" ? `<footer>${!pick && good ? `<button class="btn sm primary" data-best="${i}">This one is best</button>` : pick === r.model ? `<span class="lab-won">${icon("check", 14)}Your pick</span>` : ""}
+          ${hidden() ? "" : `<button class="btn sm" data-use="${i}">Start a chat with it</button>`}</footer>` : ""}</article>`;
+    }).join("");
+    $$("[data-best]", out).forEach((b) => (b.onclick = async () => {
+      pick = runs[b.dataset.best].model;
+      answers();
+      try { await api("/api/lab/pick", { models: runs.filter((r) => r.state === "done").map((r) => r.model), pick }); } catch (error) { fail(error); }
+    }));
+    $$("[data-use]", out).forEach((b) => (b.onclick = () => {
+      S.draft.localModel = runs[b.dataset.use].model; S.draft.chatProject = null;
+      const typed = readDraft("new:chat"); // something already waiting there stays, below
+      saveDraft("new:chat", { ...typed, text: [text.trim(), typed?.text].filter(Boolean).join("\n\n") });
+      store.set("localModel", S.draft.localModel);
+      location.hash = "#/";
+    }));
+  }
+  const soon = () => { if (!frame) frame = setTimeout(() => { frame = 0; if (page.isConnected) answers(); }, 120); };
+
+  async function ask(run, signal) {
+    let started = Date.now();
+    try {
+      const res = await fetch("/api/lab/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: run.model, message: text }), signal });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let rest = "";
+      for (;;) {
+        const { done, value } = await reader.read(); if (done) break;
+        rest += value; const lines = rest.split("\n\n"); rest = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const e = JSON.parse(line.slice(6));
+          if (e.type === "start") { run.state = "writing"; started = Date.now(); }
+          else if (e.type === "text") run.text += e.delta;
+          else if (e.type === "done") Object.assign(run, { state: run.text.trim() ? "done" : "error", error: "It finished without an answer.", ms: Date.now() - started, cost: e.cost, tokens: e.tokens, local: e.local });
+          else if (e.type === "error") Object.assign(run, { state: "error", error: e.message });
+        }
+        soon();
+      }
+      if (!["done", "error"].includes(run.state)) Object.assign(run, { state: "error", error: "The connection closed before the answer was finished." });
+    } catch (error) { Object.assign(run, signal.aborted ? { state: "stopped" } : { state: "error", error: error.message }); }
+  }
+  async function go() {
+    if (busy()) return;
+    if (!text.trim()) { $("#cmp-text", page).focus(); return; }
+    control = new AbortController(); pick = null; keep();
+    runs = models.map((model) => ({ model, state: "loading", text: "", error: "" }));
+    // In a random order while names are hidden, so the place doesn't tell.
+    if (blind) runs = runs.map((r) => [Math.random(), r]).sort((a, b) => a[0] - b[0]).map(([, r]) => r);
+    const { signal } = control, mine = runs;
+    paint();
+    await Promise.all(mine.map((r) => ask(r, signal)));
+    if (!page.isConnected || runs !== mine) return;
+    const box = $("#cmp-text", page), typing = document.activeElement === box ? [box.selectionStart, box.selectionEnd] : null;
+    paint();
+    if (typing) { const b = $("#cmp-text", page); b.focus({ preventScroll: true }); b.setSelectionRange(...typing); }
+  }
+  const begin = () => { choose(); paint(); $("#cmp-text", page)?.focus(); };
+  if (S.models.length) begin();
+  else { // opened straight from a link, before the list of models has arrived
+    page.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+    const here = pageStays();
+    loadModels().then(() => { if (here()) begin(); });
+  }
+  return { unmount() { control?.abort(); clearTimeout(frame); } };
+}
+
+export { LabView };

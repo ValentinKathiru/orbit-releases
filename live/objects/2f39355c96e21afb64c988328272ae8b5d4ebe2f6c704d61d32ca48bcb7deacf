@@ -1,0 +1,54 @@
+// The team's pages (accounts, usage, telemetry, errors) inside Orbit, for admin accounts only. They are the account
+// service's own pages (cloud/admin-page.mjs and friends), fetched here and drawn in a locked-down frame by
+// public/js/admin-view.js. See docs/accounts.md, "In the app".
+//
+// Being signed in to Orbit is not enough: the admin signs in to these pages as on the web (an emailed code, then the
+// two-step code when the account has one). The service's 12-hour session goes to the window and is never stored by
+// this server, so a program or an agent that can reach Orbit's API still can't read or change anything here.
+export const ADMIN_PAGES = { accounts: "/admin", usage: "/stats", team: "/telemetry", errors: "/errors" };
+const SESSION = /^[A-Za-z0-9_-]{43}$/;
+const fail = (status, message, code) => Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
+
+export function createAdminView({ link, url, fetchImpl = fetch }) {
+  // `link.status().admin` only decides what is offered; the service checks every request itself.
+  function me() {
+    const s = link.status();
+    if (!url || !s.signedIn || !s.admin) throw fail(403, "This page is for Orbit's admins.", "not_admin");
+    return s;
+  }
+  async function ask(path, { method = "GET", body, session } = {}) {
+    try {
+      return await fetchImpl(url + path, { method, redirect: "error", signal: AbortSignal.timeout(30_000),
+        headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(session ? { cookie: `orbit_admin=${session}` } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    } catch { throw fail(503, "Orbit can't reach the account service. Check your connection and try again.", "offline"); }
+  }
+  async function step(name, body) {
+    const r = await ask(`/v1/admin/signin/${name}`, { method: "POST", body });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw fail(r.status, d.error || "The account service didn't answer. Try again in a moment.", d.code);
+    const session = /(?:^|[\s,;])orbit_admin=([A-Za-z0-9_-]{43})(?:;|$)/.exec(r.headers.get("set-cookie") ?? "")?.[1];
+    return session ? { session } : d.mfa ? { mfa: true, ticket: d.ticket } : {};
+  }
+  return {
+    async page(name) {
+      me();
+      if (!Object.hasOwn(ADMIN_PAGES, name)) throw fail(404, "No such page.");
+      const r = await ask(ADMIN_PAGES[name]);
+      if (!r.ok) throw fail(502, "The account service didn't answer. Try again in a moment.");
+      return { html: await r.text() };
+    },
+    async start() { const { email } = me(); await step("start", { email }); return { email }; },
+    code(code) { return step("code", { email: me().email, code: String(code ?? "").trim() }); },
+    mfa(ticket, code) { me(); return step("mfa", { ticket: String(ticket ?? ""), code: String(code ?? "").trim() }); },
+    // One request a page makes. Only the admin API, and never its sign-in: a page has no business there.
+    async call({ session, method = "GET", path, body } = {}) {
+      me();
+      if (!SESSION.test(String(session ?? ""))) throw fail(400, "Sign in first.", "admin_signin");
+      const to = new URL(String(path ?? ""), "http://x");
+      if (to.host !== "x" || !to.pathname.startsWith("/v1/admin/") || to.pathname.startsWith("/v1/admin/signin") || !["GET", "POST"].includes(method)) throw fail(400, "Not an admin request.");
+      const r = await ask(to.pathname + to.search, { method, session, ...(method === "POST" ? { body: body ?? {} } : {}) });
+      return { status: r.status, body: await r.text() };
+    },
+  };
+}
