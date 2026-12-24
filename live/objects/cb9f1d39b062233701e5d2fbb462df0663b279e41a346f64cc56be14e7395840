@@ -1,0 +1,55 @@
+// "While you were away": the chats this computer was in the middle of when it shut down, slept, lost its connection or
+// its power, and what became of them. Shown as a card when the person is back (public/js/away.js); nothing moves back by
+// itself.
+//
+// A chat is written down when a turn starts here (nothing can be written once the power is gone) and crossed out when the
+// turn ends here. What is still written down at the next start was cut off. A turn that goes on here crosses it out too.
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const KEEP_MS = 7 * 24 * 3600_000;
+const SETTLE_MS = 10_000; // after connecting: what the others sent meanwhile is still coming in
+
+export class Away {
+  constructor({ relay, local, chatSync, dir, now = () => Date.now(), settleMs = SETTLE_MS, log = () => {} }) {
+    Object.assign(this, { relay, local, chatSync, now, settleMs, log, file: join(dir, "away.json") });
+    this.chats = new Map(Object.entries(readJsonFile(this.file, {}).chats ?? {}));
+    for (const [id, c] of this.chats) {
+      if (!c.why) c.why = "stopped";
+      if (!(this.now() - c.at < KEEP_MS)) this.chats.delete(id);
+    }
+    this.connectedAt = relay.connected ? this.now() : null;
+    relay.on("status", (st) => { this.connectedAt = st?.connected ? this.connectedAt ?? this.now() : null; });
+  }
+  #save() { try { writeFileSafe(this.file, JSON.stringify({ chats: Object.fromEntries(this.chats) })); } catch (error) { this.log(`link: away list not saved: ${error.message}`); } }
+
+  // A turn runs here / it ended here / it was cut short here. why: "shut down", "sleep", "cut" (no connection).
+  began(id) { this.chats.set(id, { at: this.now() }); this.#save(); }
+  ended(id) { const c = this.chats.get(id); if (c && !c.why && this.chats.delete(id)) this.#save(); }
+  left(id, why) { this.chats.set(id, { at: this.now(), why }); this.#save(); }
+  dismiss(ids = null) { for (const id of ids ?? [...this.chats.keys()]) if (this.chats.get(id)?.why) this.chats.delete(id); this.#save(); }
+
+  // [{ id, title, why, at, state: "working" | "finished" | "stopped", on }]; `on` is the other computer's name.
+  list() {
+    if (!this.relay.running || !this.relay.connected) return [];
+    const settled = this.connectedAt !== null && this.now() - this.connectedAt >= this.settleMs;
+    const names = new Map(this.relay.presence().map((p) => [p.id, p.name]));
+    const out = []; let changed = false;
+    for (const [id, c] of this.chats) {
+      if (!c.why || this.local.isRunning(id)) continue;
+      const data = this.local.readSaved(id);
+      if (!data) { if (settled) { this.chats.delete(id); changed = true; } continue; }
+      const lease = this.relay.leaseOf(`chat:${id}`), there = lease?.device && !lease.mine && lease.online;
+      // Who went on with it is remembered here: chat sync only knows until the next start.
+      const from = there ? lease.device : this.chatSync.lastRemote(id)?.from;
+      const by = (there ? lease.name : names.get(from)) ?? c.by ?? null;
+      if (by !== (c.by ?? null)) { c.by = by; changed = true; }
+      const state = there ? "working" : this.local.hasUnfinishedTurn(id) ? "stopped" : "finished";
+      if (state !== "working" && !settled) continue;
+      if (state === "finished" && !by) { this.chats.delete(id); changed = true; continue; } // its last step was done before it left
+      out.push({ id, title: data.name || data.title || "Chat", why: c.why, at: c.at, state, on: by });
+    }
+    if (changed) this.#save();
+    return out.sort((a, b) => b.at - a.at);
+  }
+}
