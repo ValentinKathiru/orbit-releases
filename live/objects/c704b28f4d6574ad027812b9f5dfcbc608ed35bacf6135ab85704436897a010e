@@ -1,0 +1,180 @@
+// Settings > Privacy and data > Encryption: keep Orbit's data folder in an encrypted container (vault.mjs).
+import { $, api, esc, fail, toast } from "./util.js";
+import { COUNTS } from "./usage-stats-schema.js";
+
+async function paintVault(root) {
+  const box = $("#vault-box", root);
+  if (!box) return;
+  let v;
+  try { v = await api("/api/privacy/vault"); } catch { box.innerHTML = '<p class="muted">Couldn’t check encryption.</p>'; return; }
+  if (!box.isConnected) return;
+  if (!v.supported) { box.innerHTML = '<p class="muted">Encryption isn’t available on this computer yet.</p>'; return; }
+  const mac = v.kind === "apfs";
+  const want = v.pending ?? v.on;
+  const note = v.pending != null
+    ? `<b>Orbit will ${v.pending ? "encrypt" : "decrypt"} your data the next time it opens.</b> Quit Orbit (${mac ? "⌘Q" : "close it"}) and open it again.`
+    : v.on
+      ? `On. ${mac ? "The key is in your Mac’s Keychain." : "Tied to your Windows sign-in."} Agents can still look at your other chats. Code history set to “Shared” is kept by the Pi app, so it isn’t covered.`
+      : `Chats, Code history, what agents remember, sign-ins and uploads. ${mac ? "The key stays in your Mac’s Keychain, so backups and cloud copies can’t be read." : "Uses Windows file encryption, tied to your sign-in."}`;
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Encrypt my data on this ${mac ? "Mac" : "computer"}</b><span>${note}</span>${v.error ? `<span class="warn">${esc(v.error)}</span>` : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-vault" aria-label="Encrypt my data" ${want ? "checked" : ""}></div></div>`;
+  $("#set-vault", box).onchange = async (e) => {
+    try { await api("/api/privacy/vault", { on: e.target.checked }); } catch (error) { fail(error); }
+    paintVault(root);
+  };
+}
+
+const vaultCardHtml = (card) => card("Encryption", "", '<div id="vault-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Learning: everything Orbit learns from this person's work (learning.mjs), one switch
+// for all of it, and Auto / On / Off per part. Auto follows the evidence from their own turns.
+const PART_TEXT = {
+  router: ["Picking the model for each request", "Learns from your own chats which model suits a request, so your plan lasts longer."],
+  playbooks: ["Project lessons", "After work in a project, Orbit notes what it learned there (how to run the tests, conventions, mistakes to avoid) and reads those notes next time."],
+  reader: ["Reading long outputs on this computer", "The model on this computer reads long results (web pages, logs, documents) and passes on only what matters, so online models cost less."],
+  verifier: ["Checking work on this computer", "The model on this computer checks finished work instead of an online model, once its checks have matched the online ones often enough."],
+  draftMemory: ["Faster writing on this computer", "Learns how the model on this computer usually writes, from its own past answers here, so it can write ahead."],
+};
+
+const pct = (x) => (x === null || x === undefined ? "–" : `${Math.round(x * 100)}%`);
+const plural = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+// One line on where a part stands and why, in plain words.
+function partState(id, p) {
+  const ev = p.evidence ?? {};
+  const half = (a, label) => `${plural(a.n, "turn")} ${label}${a.n ? ` (${pct(a.rate)} went well)` : ""}`;
+  const test = () => (ev.with && ev.with.n + ev.without.n ? `${half(ev.with, "with it")}, ${half(ev.without, "without")}` : "");
+  switch (p.stage) {
+    case "off":
+      if (p.why === "learning off") return "Off, with learning.";
+      if (p.why === "not used" && id === "router") return "Off for now: in our tests its picks were no better than chance.";
+      return p.why === "not used" && id === "playbooks" ? "Off for now: in our tests it saved nothing. You can still turn it on." : "Off.";
+    case "waiting": return p.why === "no local model" ? "Waiting for a model on this computer." : "Waiting: the model on this computer isn’t fast enough yet for this to help.";
+    case "paused": return `Paused: it didn’t help your work${test() ? ` (${test()})` : ""}. Orbit tries again in a month.`;
+    case "on":
+      if (p.forced) return "On, because you turned it on.";
+      if (id === "verifier") return `On: its checks matched the online ones ${pct(ev.agree)} of the time (${plural(ev.cases, "check")}).`;
+      if (id === "router") return `On: its picks were right ${pct(1 - (ev.wrong ?? 0))} of the time on ${plural(ev.turns, "turn")}.`;
+      return `On: it helped${test() ? ` (${test()})` : ""}.`;
+    case "testing": return `Testing on half of your chats, to see if it helps${test() ? `: ${test()}` : ""}.`;
+    case "learning":
+      if (id === "verifier") return `Learning quietly: ${plural(ev.cases ?? 0, "check")} compared so far${ev.cases ? `, ${pct(ev.agree)} matched` : ""}.`;
+      if (id === "router") return ev.model ? `Learning quietly: ${plural(ev.turns ?? 0, "guess", "guesses")} checked against how turns went.` : `Learning quietly: ${plural(ev.training?.labelled ?? 0, "turn")} to learn from so far.`;
+      return "Learning quietly.";
+    default: return "";
+  }
+}
+
+async function paintLearn(root) {
+  const box = $("#learn-box", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/learning"); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const o = st.summary ?? {};
+  const count = o.turns ? `${plural(o.turns, "turn")} recorded${st.parts.playbooks.lessons ? `, ${plural(st.parts.playbooks.lessons, "lesson")} in ${plural(st.parts.playbooks.projects, "project")}` : ""}.` : "Nothing learned yet.";
+  const sh = st.sharing;
+  const shared = sh?.on
+    ? `Shared with your other computers${sh.computers ? ` (${sh.computers})` : ""}, end-to-end encrypted: what one learns, all of them use.${st.linkedTurns ? ` ${plural(st.linkedTurns, "turn")} came from them.` : ""}`
+    : sh && !sh.plus ? "With Orbit Plus, what this computer learns is used on all your linked computers too." : "";
+  const rows = Object.entries(PART_TEXT).map(([id, [title, text]]) => {
+    const p = st.parts[id];
+    if (!p) return "";
+    const seg = ["auto", "on", "off"].map((k) => `<button data-part="${id}" data-k="${k}" class="${p.choice === k ? "on" : ""}" ${st.on ? "" : "disabled"}>${{ auto: "Auto", on: "On", off: "Off" }[k]}</button>`).join("");
+    return `<div class="set-row"><div class="set-text"><b>${esc(title)}</b><span>${esc(text)}</span><span class="muted">${esc(partState(id, p))}</span></div>
+      <div class="set-control"><span class="seg" role="group" aria-label="${esc(title)}">${seg}</span></div></div>`;
+  }).join("");
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Learn from my work</b><span>Orbit gets better at your work over time. It keeps a small note of each turn (which model did it, cost, whether checks and tests passed, whether you asked again), never your messages, answers, code or file names. Everything it learns stays on this computer. Each part below is tried on half of your chats first and kept only if it helps; Auto follows that.</span></div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-learn" aria-label="Learn from my work" ${st.on ? "checked" : ""}></div></div>
+    ${rows}
+    <div class="set-row"><div class="set-text"><b>What’s been learned</b><span>${esc(count)}</span>${shared ? `<span class="muted">${esc(shared)}</span>` : ""}</div>
+    <div class="set-control"><button class="btn sm" id="learn-export" ${o.turns || st.parts.playbooks.lessons ? "" : "disabled"}>Download</button> <button class="btn sm" id="learn-clear">Clear</button></div></div>`;
+  $("#set-learn", box).onchange = async (e) => {
+    try { await api("/api/memory/settings", { learn: e.target.checked }); toast(e.target.checked ? "Orbit will learn from your work" : "Orbit stopped learning from your work"); } catch (error) { fail(error); }
+    paintLearn(root);
+  };
+  for (const b of box.querySelectorAll(".seg button")) b.onclick = async () => {
+    try { await api("/api/learning/choice", { part: b.dataset.part, choice: b.dataset.k }); } catch (error) { fail(error); }
+    paintLearn(root);
+  };
+  $("#learn-export", box).onclick = async () => {
+    try {
+      const data = await api("/api/learning/export");
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-learning.json" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+  const clear = $("#learn-clear", box);
+  clear.onclick = async () => {
+    if (clear.dataset.armed !== "1") { clear.dataset.armed = "1"; clear.textContent = sh?.on ? "Click again to forget it on every computer" : "Click again to forget all of it"; return; }
+    try { await api("/api/learning/clear", {}); toast("Orbit forgot what it learned"); } catch (error) { fail(error); }
+    paintLearn(root);
+  };
+}
+
+const learnCardHtml = (card) => card("Learning", "", '<div id="learn-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Error reports (error-reports.mjs): what is sent, where, and a switch to stop it.
+async function paintErrors(root) {
+  const box = $("#errors-box", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/errors/settings"); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const where = st.destination ? `Orbit’s own server (${esc(st.destination)})` : "nowhere (this build has no error server)";
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Send error reports</b><span>When something goes wrong, Orbit sends ${where} the error’s code, its type, a scrubbed message and stack trace, Orbit’s version, your OS and processor type, and a random id for this install. Never your messages, answers, files, folder names, keys or account. Kept 90 days. Each error you see shows a reference you can quote to support.</span>${st.forcedOff ? '<span class="warn">Turned off by ORBIT_ERROR_REPORTS=off.</span>' : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-errors" aria-label="Send error reports" ${st.enabled ? "checked" : ""} ${st.forcedOff ? "disabled" : ""}></div></div>
+    <div class="set-row"><div class="set-text"><b>See what’s sent</b><span>Every report this computer sent, exactly as sent.</span></div>
+    <div class="set-control"><button class="btn sm" id="errors-export">Download</button></div></div>`;
+  $("#set-errors", box).onchange = async (e) => {
+    try { await api("/api/errors/settings", { on: e.target.checked }); toast(e.target.checked ? "Error reports are on" : "Error reports are off"); } catch (error) { fail(error); }
+    paintErrors(root);
+  };
+  $("#errors-export", box).onclick = async () => {
+    try {
+      const { reports } = await api("/api/errors/sent");
+      if (!reports.length) { toast("Nothing has been sent yet"); return; }
+      const url = URL.createObjectURL(new Blob([reports.map((r) => JSON.stringify(r)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-error-reports.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+}
+
+const errorsCardHtml = (card) => card("Error reports", "", '<div id="errors-box"><p class="muted">Checking…</p></div>');
+
+// Settings > Privacy and data > Usage statistics (usage-stats.mjs): one anonymous ping a day, what's in it, a switch.
+async function paintStats(root) {
+  const box = $("#stats-box", root);
+  if (!box) return;
+  let st;
+  try { st = await api("/api/stats/settings"); } catch { box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; return; }
+  if (!box.isConnected) return;
+  const where = st.destination ? `Orbit’s own server (${esc(st.destination)})` : "nowhere (this build has no stats server)";
+  const today = Object.entries(st.today ?? {}).sort((a, b) => b[1] - a[1]);
+  const label = (k) => COUNTS[k] ?? (k.startsWith("provider.") ? `Turns with ${k.slice(9)}` : k.startsWith("model.") ? `Turns with ${k.slice(6)}` : k);
+  const list = today.length ? `<ul class="stats-today">${today.slice(0, 40).map(([k, n]) => `<li>${esc(label(k))}: <b>${n.toLocaleString()}</b></li>`).join("")}</ul>` : "Nothing counted yet today.";
+  box.innerHTML = `<div class="set-row"><div class="set-text"><b>Share anonymous usage statistics</b><span>Once a day Orbit sends ${where} counts of what was used that day (like how many chats, which features, which kinds of model), Orbit’s version, your OS and processor type, and whether this is a new install. There is no id in it, so it can’t be tied to you, your account or your other days. Never your messages, answers, files, folder names or keys. It helps decide what to fix and build next.</span>${st.forcedOff ? '<span class="warn">Turned off by ORBIT_USAGE_STATS=off.</span>' : ""}</div>
+    <div class="set-control"><input type="checkbox" class="switch" id="set-stats" aria-label="Share anonymous usage statistics" ${st.enabled ? "checked" : ""} ${st.forcedOff ? "disabled" : ""}></div></div>
+    ${st.enabled ? `<div class="set-row"><div class="set-text"><b>Counted so far today</b><span>${list}</span></div></div>` : ""}
+    <div class="set-row"><div class="set-text"><b>See what’s sent</b><span>Every ping this computer sent, exactly as sent.</span></div>
+    <div class="set-control"><button class="btn sm" id="stats-export">Download</button></div></div>`;
+  $("#set-stats", box).onchange = async (e) => {
+    try { await api("/api/stats/settings", { on: e.target.checked }); toast(e.target.checked ? "Usage statistics are on" : "Usage statistics are off. Today’s counts were deleted."); } catch (error) { fail(error); }
+    paintStats(root);
+  };
+  $("#stats-export", box).onclick = async () => {
+    try {
+      const { pings } = await api("/api/stats/sent");
+      if (!pings.length) { toast("Nothing has been sent yet"); return; }
+      const url = URL.createObjectURL(new Blob([pings.map((r) => JSON.stringify(r)).join("\n") + "\n"], { type: "application/x-ndjson" }));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "orbit-usage-stats.jsonl" });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { fail(error); }
+  };
+}
+
+const statsCardHtml = (card) => card("Usage statistics", "", '<div id="stats-box"><p class="muted">Checking…</p></div>');
+
+export { paintErrors, paintLearn, paintStats, paintVault, errorsCardHtml, learnCardHtml, statsCardHtml, vaultCardHtml };
