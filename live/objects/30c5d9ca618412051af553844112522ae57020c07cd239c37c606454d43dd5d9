@@ -1,0 +1,110 @@
+// Starting programs the same way on every system. Windows cannot start .cmd and .bat files (npm, npx, tsc...)
+// directly: they go through cmd.exe, which needs exact quoting or a folder with a space in it ("C:\Program Files",
+// "C:\Users\Ana Maria") is cut in two.
+import { spawn, spawnSync } from "node:child_process";
+import { fenceHere } from "../fence.mjs";
+import { forRun, guard } from "../net-guard.mjs";
+
+const isScript = (command) => /\.(cmd|bat)$/i.test(command);
+const quote = (s) => { const t = String(s); return !t || /[\s"&|<>^(),;=%!]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+
+// The one line cmd.exe is given for a script and its arguments.
+export const cmdLine = (command, args) => `"${[command, ...args].map(quote).join(" ")}"`;
+
+export function spawnCommand(command, args = [], options = {}) {
+  if (process.platform === "win32" && isScript(command)) {
+    return spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", cmdLine(command, args)], { windowsHide: true, ...options, windowsVerbatimArguments: true });
+  }
+  return spawn(command, args, { windowsHide: true, ...options });
+}
+
+const POWERSHELL_UTF8 = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ";
+
+// The PowerShell every Windows has (5.1) knows neither && nor ||: "cd app && npm test" is a syntax error there. A chain
+// at the top level of a command is rewritten to what it means. Anything else, or anything unclear, is left as it was.
+export function chainsForPowerShell(command) {
+  const text = String(command), statements = [[""]], joins = [[]];
+  if (!/&&|\|\|/.test(text)) return text;
+  const add = (s) => { const parts = statements.at(-1); parts[parts.length - 1] += s; };
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i], two = text.slice(i, i + 2);
+    if (two === "@'" || two === '@"') return text; // a here-string: line by line rules of its own
+    if (c === "`") { add(two); i += 1; continue; }
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += c === '"' && text[j] === "`" ? 2 : 1;
+      if (j >= text.length) return text;
+      add(text.slice(i, j + 1)); i = j; continue; // a doubled quote inside reads as two strings side by side: same text
+    }
+    if (c === "#" && (i === 0 || /[\s;(){}]/.test(text[i - 1]))) {
+      const end = text.indexOf("\n", i), stop = end < 0 ? text.length : end;
+      i = stop - 1; continue;
+    }
+    if ("({[".includes(c)) depth += 1;
+    if (")}]".includes(c)) { depth -= 1; if (depth < 0) return text; }
+    if (depth) { add(c); continue; }
+    if (two === "&&" || two === "||") { statements.at(-1).push(""); joins.at(-1).push(two); i += 1; continue; }
+    if (c === "\n" && joins.at(-1).length === statements.at(-1).length - 1 && statements.at(-1).length > 1 && !statements.at(-1).at(-1).trim()) continue; // "a &&" goes on on the next line
+    if (c === ";" || c === "\n") { statements.push([""]); joins.push([]); continue; }
+    add(c);
+  }
+  if (depth || !joins.some((j) => j.length) || statements.some((parts) => parts.length > 1 && parts.some((p) => !p.trim()))) return text;
+  // A program's exit code decides; a command of PowerShell's own has none, so whether it worked ($?) does.
+  const step = (part) => `$global:LASTEXITCODE = $null; ${part.trim()}; $orbitOk = $?; if ($null -ne $global:LASTEXITCODE) { $orbitOk = $global:LASTEXITCODE -eq 0 }`;
+  const kept = statements.map((parts, n) => ({ parts, joins: joins[n] })).filter(({ parts }) => parts.length > 1 || parts[0].trim());
+  return kept.map(({ parts, joins: how }, n) => {
+    if (parts.length === 1) return parts[0];
+    const chain = parts.map((part, k) => (k === 0 ? step(part) : `if (${how[k - 1] === "&&" ? "$orbitOk" : "-not $orbitOk"}) { ${step(part)} }`)).join("; ");
+    return n === kept.length - 1 ? `${chain}; if (-not $orbitOk) { if ($global:LASTEXITCODE) { exit $global:LASTEXITCODE } else { exit 1 } } else { exit 0 }` : chain;
+  }).join("\n");
+}
+
+// A shell command line, in its own process group so all of it can be stopped. Nothing is on its input: a command that
+// asks a question gets an end of file instead of waiting for ever. PowerShell answers in the computer's old code page
+// unless told otherwise, which garbles every accent.
+export function spawnShell(command, { cwd, env, platform = process.platform }) {
+  const stdio = ["ignore", "pipe", "pipe"];
+  // Offline mode, or a chat that stays on this computer: it starts without a way out where the system can do that.
+  const run = platform === "win32" ? forRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_UTF8 + chainsForPowerShell(command)], env)
+    : forRun("/bin/bash", ["-c", command], { ...env, PAGER: "cat", GIT_PAGER: "cat", TERM: "dumb" });
+  const child = spawn(run.command, run.args, { cwd, env: run.env, stdio, ...(platform === "win32" ? { windowsHide: true } : { detached: true }) });
+  child.fence = fenceHere(); // says so when the command fails on it
+  return keepTrack(child);
+}
+
+// Until all of it has ended, a command is stopped with Orbit, and when offline mode is switched on. Its output closing
+// doesn't mean it has: "npm start > log 2>&1 &" goes on without the shell and without its output.
+export function keepTrack(child) {
+  if (!child.pid) return child;
+  const stop = () => killTree(child);
+  RUNNING.add(child); guard.watch(child, stop);
+  child.once("close", () => {
+    if (!groupAlive(child)) { RUNNING.delete(child); return; }
+    guard.programs.set(child, stop);
+    const look = setInterval(() => { if (!groupAlive(child)) { clearInterval(look); RUNNING.delete(child); guard.programs.delete(child); } }, 2000);
+    look.unref?.();
+  });
+  return child;
+}
+// Whether anything of a command still runs (its process group; Windows has none to ask about).
+export function groupAlive(child) {
+  if (!child?.pid || process.platform === "win32") return false;
+  try { process.kill(-child.pid, 0); return true; } catch { return false; }
+}
+
+// Stops a spawnShell command and everything it started. On Windows killing the shell alone leaves its dev server or
+// test run going, holding its port and files.
+export function killTree(child, signal = "SIGKILL") {
+  if (!child?.pid) return;
+  try {
+    if (process.platform === "win32") {
+      const r = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", timeout: 10_000, windowsHide: true });
+      if (r.status !== 0) child.kill();
+    } else process.kill(-child.pid, signal);
+  } catch { /* already gone */ }
+}
+
+// Every command that still runs, in front or left running on purpose ("npm start &"); none of them outlives Orbit.
+const RUNNING = new Set();
+process.once("exit", () => { for (const child of RUNNING) killTree(child, "SIGTERM"); });

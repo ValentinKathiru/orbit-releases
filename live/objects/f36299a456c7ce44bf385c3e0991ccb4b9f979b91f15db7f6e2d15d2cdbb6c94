@@ -1,0 +1,227 @@
+// Permission modes: when Orbit asks before it acts.
+//
+//   manual  asks before every action that changes something or runs code (reading and searching never ask)
+//   auto    Orbit checks each action itself and asks only when it is risky: it deletes or moves things for good,
+//           reaches the network from code, runs other programs, touches credentials or works outside the folder
+//   bypass  never asks
+//
+// The mode is chosen per chat, per project (a chat project or a Code folder) and as the default in Settings; the
+// nearest one wins. The auto check is plain code (no model call), so it costs nothing and gives the same answer
+// every time for the same action.
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { commandRisk, lookOnly } from "../harness-package/extensions/lib/command-check.mjs";
+import { controlAsk, isGranted } from "./computer-tools/policy.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+export const PERMISSION_MODES = ["manual", "auto", "bypass"]; // from asking most to never
+export const DEFAULT_MODE = "auto";
+const valid = (mode) => PERMISSION_MODES.includes(mode);
+
+export class Permissions {
+  constructor(file, { liveDir = join(dirname(file), "permissions-live") } = {}) {
+    this.file = file;
+    this.liveDir = liveDir;
+    this.listeners = new Set();
+  }
+
+  read() {
+    const s = readJsonFile(this.file);
+    return { default: valid(s.default) ? s.default : DEFAULT_MODE, projects: s.projects ?? {}, chats: s.chats ?? {} };
+  }
+
+  #write(state) {
+    writeFileSafe(this.file, JSON.stringify(state, null, 2) + "\n");
+    for (const fn of this.listeners) { try { fn(); } catch { /* a listener's problem is its own */ } }
+  }
+
+  // mode null clears a project or chat choice, so it follows the next level up again.
+  set({ scope, mode, project, chat }) {
+    if (mode !== null && !valid(mode)) throw Object.assign(new Error(`unknown permission mode: ${mode}`), { status: 400 });
+    const state = this.read();
+    if (scope === "default") { if (!mode) throw Object.assign(new Error("the default needs a mode"), { status: 400 }); state.default = mode; }
+    else if (scope === "project") {
+      if (!project) throw Object.assign(new Error("which project?"), { status: 400 });
+      const key = resolve(project);
+      if (mode) state.projects[key] = mode; else delete state.projects[key];
+    } else if (scope === "chat") {
+      if (!chat) throw Object.assign(new Error("which chat?"), { status: 400 });
+      if (mode) state.chats[chat] = mode; else delete state.chats[chat];
+    } else throw Object.assign(new Error("scope is default, project or chat"), { status: 400 });
+    this.#write(state);
+    return state;
+  }
+
+  // A project's folder got a new name (or, with `to` null, is gone): its choice follows it. Returns that choice, or null.
+  moveProject(from, to) {
+    const state = this.read(), key = resolve(from), mode = state.projects[key] ?? null;
+    if (!mode) return null;
+    delete state.projects[key];
+    if (to) state.projects[resolve(to)] = mode;
+    this.#write(state);
+    return mode;
+  }
+
+  // The mode in force, and where it comes from: "chat", "project" or "default". `parent`: the chat a helper works for,
+  // whose choice also holds for the part of its work the helper does.
+  resolve({ chat = null, parent = null, project = null, override = null } = {}) {
+    const state = this.read();
+    if (valid(override)) return { mode: override, source: "chat" };
+    for (const id of [chat, parent]) if (id && valid(state.chats[id])) return { mode: state.chats[id], source: "chat" };
+    const key = project ? resolve(project) : null;
+    if (key && valid(state.projects[key])) return { mode: state.projects[key], source: "project" };
+    return { mode: state.default, source: "default" };
+  }
+
+  // Code threads: the approval guard extension reads the mode from a small file each time it checks a tool call,
+  // so a change takes effect at the next action without restarting the agent.
+  liveFile(id) { return join(this.liveDir, `${String(id).replace(/[^\w.-]/g, "_")}.json`); }
+  writeLive(id, mode) {
+    mkdirSync(this.liveDir, { recursive: true });
+    const file = this.liveFile(id);
+    writeFileSync(`${file}.tmp`, JSON.stringify({ mode }));
+    renameSync(`${file}.tmp`, file);
+    return file;
+  }
+  dropLive(id) { try { rmSync(this.liveFile(id), { force: true }); } catch { /* already gone */ } }
+}
+
+// ---------- the auto check ----------
+
+const inside = (root, path) => { const rel = relative(resolve(root), resolve(path)); return !/^\.\.([\\/]|$)/.test(rel) && !isAbsolute(rel); };
+// Where a tool that is given this path will work: engine/code-tools.mjs and sheets.mjs read it the same way.
+const fullPath = (path, cwd) => { const raw = String(path ?? "").trim().replace(/^~(?=[\\/]|$)/, () => homedir()); return raw && (isAbsolute(raw) ? raw : join(cwd, raw)); };
+const SECRET_PATH = /((^|[\\/"'\s])\.ssh\b|id_(rsa|ed25519|ecdsa)\b|\.aws[\\/]|\.git-credentials|Login Data|\.npmrc|\.pypirc|[\\/]auth\.json\b|Keychains?[\\/]|\.gnupg|\.netrc|\.env\b)/i;
+// Programs a script may start in auto mode: they only read and print.
+const READ_ONLY_PROGRAMS = new Set(["pdftotext", "pdfinfo", "pdffonts", "file", "ls", "cat", "head", "tail", "wc", "grep", "which", "stat", "mdls", "uname", "date", "sw_vers", "echo", "sort", "uniq", "diff", "du", "df", "textutil"]);
+
+function outsidePath(literal, cwd) {
+  const raw = literal.replace(/^~(?=[\\/]|$)/, homedir());
+  if (!isAbsolute(raw)) return false;
+  return !inside(cwd, raw) && !inside(tmpdir(), raw) && !inside("/tmp", raw) && !inside("/private/tmp", raw);
+}
+
+// Python with every import said on a line of its own and by its full name, and what it brings in called by that name:
+// after "from shutil import rmtree as rm" or "import json, shutil as sh", rm(x) and sh.rmtree(x) read shutil.rmtree(x).
+// The rules below then see one spelling.
+function plainImports(code) {
+  const names = new Map(); // what the code calls it -> what it is
+  const entries = (list) => list.replace(/#[^\n]*/g, "").split(",").map((x) => /^\s*([\w.]+)(?:\s+as\s+(\w+))?\s*$/.exec(x)).filter(Boolean);
+  let src = code.replace(/\\\r?\n/g, " ");
+  src = src.replace(/(^|[;:])([ \t]*)from[ \t]+([\w.]+)[ \t]+import[ \t]*(\([^)]*\)|(?![\s*])[^;\n(]+)/gm, (_all, before, gap, from, list) => `${before}${gap}${entries(list.replace(/^\(|\)$/g, "")).map(([, name, as]) => { names.set(as ?? name, `${from}.${name}`); return `import ${from}.${name}`; }).join("; ")}`);
+  src = src.replace(/(^|[;:])([ \t]*)import[ \t]+([\w.]+(?:[ \t]+as[ \t]+\w+)?(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as[ \t]+\w+)?)*)/gm, (_all, before, gap, list) => `${before}${gap}${entries(list).map(([, name, as]) => { if (as) names.set(as, name); return `import ${name}`; }).join("; ")}`);
+  if (!names.size) return src;
+  return src.replace(/(?<![\w.])(?<!\bimport[ \t]+)[A-Za-z_]\w*(?=\s*[.(,)])/g, (word) => names.get(word) ?? word);
+}
+
+// Why a piece of Python is risky, or null when auto mode can run it without asking.
+export function pythonRisk(code, cwd = process.cwd()) {
+  const src = plainImports(String(code ?? ""));
+  if (SECRET_PATH.test(src) || /\bsecurity\s+find-(generic|internet)-password\b|\bkeyring\b/.test(src)) return "it touches passwords or credential files";
+  if (/\b(pip|pip3|conda|brew|npm)\b[^\n]*\binstall\b|ensurepip/.test(src)) return "it installs software";
+  if (/\b(os\.(system|popen|exec\w*|spawn\w*|startfile|kill|killpg)\b|pty\.|asyncio\.create_subprocess_\w+|from\s+(os|subprocess)\s+import\s*\*)/.test(src)) return "it starts other programs";
+  const calls = src.match(/\bsubprocess\.\w+\s*\(/g) ?? [];
+  if (calls.length) {
+    if (/shell\s*=\s*True/.test(src)) return "it runs shell commands";
+    const named = [...src.matchAll(/\bsubprocess\.\w+\s*\(\s*\[\s*(["'])([\w.+-]+)\1/g)].map((m) => m[2]);
+    if (named.length < calls.length || named.some((p) => !READ_ONLY_PROGRAMS.has(p))) return "it starts other programs";
+  }
+  if (/\b(shutil\.(rmtree|move)|os\.(remove|unlink|rmdir|removedirs|rename|replace)|send2trash)\b|from\s+shutil\s+import\s*\*|\.(unlink|rmdir)\s*\(|\.rename\s*\(\s*[\w"']/.test(src)) return "it deletes, moves or renames files";
+  if (/\b(import|from)\s+(socket|requests|urllib(?!\.(parse|error)\b)|http\.client|httpx|aiohttp|smtplib|ftplib|paramiko|websocket|websockets|telnetlib|imaplib|poplib)\b|urlopen\s*\(|\bread_\w+\s*\(\s*[rf]?["'](https?|ftp|s3|gs):/.test(src)) return "it uses the network";
+  if (/\b(import|from)\s+(ctypes|winreg|_winreg)\b|\bos\.(chmod|chown|setuid|setgid)\b|\bsignal\.|\bsys\.setrecursionlimit\b/.test(src)) return "it changes system settings or permissions";
+  if (/(^|[^\w.])(exec|eval|compile)\s*\(|__import__\s*\(|\bimportlib\b/.test(src)) return "it runs code it builds while running";
+  // Writes: a literal path outside the chat's folder, or a path built from the home folder.
+  const writes = /open\s*\(\s*([rbuf]?["'])([^"'\n]+)["']\s*,\s*(?:(?:[^()\n]*?,\s*)?mode\s*=\s*)?["'][^"']*[wax+]|(["'])([^"'\n]+)\3\s*\)?\s*\.(?:open\s*\(\s*(?:mode\s*=\s*)?["'][^"']*[wax+]|(write_text|write_bytes|to_csv|to_excel|to_json|to_parquet|savefig|save)\s*\()|\.(to_csv|to_excel|to_json|to_parquet|savefig|save|write_text|write_bytes)\s*\(\s*(["'])([^"'\n]+)\7/g;
+  for (const m of src.matchAll(writes)) {
+    const path = m[2] ?? m[4] ?? m[8];
+    if (path && outsidePath(path, cwd)) return "it writes outside this chat's folder";
+  }
+  if (/(expanduser|Path\.home\s*\(|environ\s*\[\s*["']HOME|getenv\s*\(\s*["']HOME)/.test(src) && /(["']\s*\)?\s*,\s*(mode\s*=\s*)?["'][^"']*[wax+]|\.write_(text|bytes)\s*\(|\.to_(csv|excel|json|parquet)\s*\(|savefig\s*\(|shutil\.copy)/.test(src)) return "it writes into your home folder";
+  return null;
+}
+
+export { commandRisk }; // Code's bash tool: one list with the older coding agent's guard
+
+const READ_TOOL = /^(read|search|fetch|list|get|find|lookup|query|describe|view|show|open_nodes|search_nodes|read_graph)(_|$)|_(read|search|list|get)$/i;
+// What a connected tool's name says it does for good, in the words of the card, or null.
+const LASTING = [["delete remove trash purge destroy erase wipe drop", "can delete things for good"], ["send publish post reply", "sends something in your name"], ["pay refund charge transfer purchase", "moves money"]];
+const LOOKING = new Set("read search fetch list get find lookup query describe view show count".split(" "));
+const CHANGING = new Set("create add update set edit mark write put insert append move rename copy upload save enable disable invite assign archive close complete clear reset replace merge import approve toggle change modify make subscribe unsubscribe reorder schedule cancel share mute pin follow star".split(" "));
+// The acts a name stands for: "find_and_replace" is two. The first verb of each says what it does; the words behind it say
+// to what ("delete_list" deletes, "list_deleted_items" lists).
+const acts = (name) => String(name).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+and[^a-z0-9]+|[^a-z0-9]+then[^a-z0-9]+/).map((part) => part.split(/[^a-z0-9]+/));
+const lastingVerb = (word) => LASTING.find(([verbs]) => verbs.split(" ").includes(word))?.[1] ?? null;
+function lastingAct(name) {
+  for (const words of acts(name)) for (const w of words) { if (LOOKING.has(w)) break; const act = lastingVerb(w); if (act) return act; }
+  return null;
+}
+const changesFirst = (name) => acts(name).some((words) => { const verb = words.find((w) => LOOKING.has(w) || CHANGING.has(w) || lastingVerb(w)); return Boolean(verb) && !LOOKING.has(verb); });
+const EXECUTABLE = /\.(app|command|sh|bash|zsh|tool|pkg|dmg|exe|msi|bat|cmd|ps1|scpt|applescript|workflow|jar|vbs|lnk)$/i;
+
+// The tools that start programs, which the fence keeps inside the project (fence.mjs).
+export const runsPrograms = (name) => name === "bash" || name === "python";
+// Whether the text of a command names a place outside the folder, or runs as administrator. Folders of the system's own
+// programs don't count: naming /usr/bin/env changes nothing there.
+const SYSTEM_PLACE = /^\/(usr|bin|sbin|dev|proc|sys|lib\w*|System|Library|Applications|opt\/homebrew)(\/|$)|^[a-z]:[\\/](Windows|Program Files)/i;
+export function namesOutside(text, cwd) {
+  const s = String(text ?? "");
+  if (/\bsudo\b|\$\{?HOME\b|\$env:(USERPROFILE|HOMEPATH|APPDATA|LOCALAPPDATA)\b|expanduser|Path\.home\s*\(/i.test(s)) return true;
+  return [...s.matchAll(/(?<![\w.:/\\~$}-])(~(?=[\\/\s"'`;)]|$)|\/(?=[\w.])|[a-z]:[\\/])[^\s"'`;|&<>(){}]*/gi)].some(([path]) => !SYSTEM_PLACE.test(path) && (path === "~" || outsidePath(path, cwd)));
+}
+
+// What Orbit does with one chat tool call in a mode: { ask: false } or { ask: true, reason } (the reason is shown on
+// the card in auto mode, so the person sees why it stopped). `granted`: the apps and browsers of theirs that the person
+// already said yes to in this chat (computer-tools/policy.mjs). `fenced`: commands are held inside the project; then the
+// answer's `outside` says that this one may leave it: the model asked for that, or the person says yes to a card that says so.
+export function decide(mode, call) {
+  const verdict = decideAsk(mode, call), { name, args = {}, cwd = process.cwd(), fenced = false } = call;
+  if (!fenced || !runsPrograms(name)) return verdict;
+  if (args?.outside === true) return { ...verdict, outside: true };
+  if (!verdict.ask || !namesOutside(name === "bash" ? args?.command : args?.code, cwd)) return verdict;
+  return { ...verdict, outside: true, reason: `${verdict.reason} It can change files outside this folder.` };
+}
+function decideAsk(mode, { name, args = {}, annotations = null, cwd = process.cwd(), privateData = false, connected = false, granted = null, fenced = false }) {
+  if (mode === "bypass") return { ask: false };
+  const control = controlAsk(name, args);
+  if (control) {
+    if (!isGranted(control, granted)) return { ask: true, reason: `${mode === "manual" ? "Manual mode, and" : "Auto mode asks because"} ${control.reason}.`, control };
+    return mode === "manual" && name === "computer_act" ? { ask: true, reason: "Manual mode asks before each action." } : { ask: false };
+  }
+  if (name === "browser_use") return { ask: false }; // back to Orbit's own
+  const a = args ?? {};
+  let risk = null, changes = true;
+  if (name === "python") risk = pythonRisk(a.code, cwd);
+  else if (name === "bash") { risk = commandRisk(a.command); changes = !lookOnly(String(a.command ?? "")); }
+  else if (name === "write" || name === "edit") {
+    const full = fullPath(a.path ?? a.file_path, cwd);
+    risk = SECRET_PATH.test(full) ? "it writes a credential file" : full && ![cwd, tmpdir(), "/tmp", "/private/tmp"].some((root) => inside(root, full)) ? "it writes outside this folder" : null;
+  } else if (name === "spreadsheet") {
+    changes = a.action === "edit";
+    const full = fullPath(a.path, cwd);
+    risk = changes && full && !inside(cwd, full) ? "it changes a workbook outside this folder" : null;
+  } else if (name === "output" || name === "code_map" || name === "code_search") changes = false; // reads or stops a command this thread started
+  else if (["read", "grep", "find", "ls"].includes(name)) { changes = false; risk = SECRET_PATH.test(fullPath(a.path, cwd)) ? "it reads a credential file" : null; }
+  else if (name === "run_python") risk = a.allow_system_access ? "it runs outside the sandbox, with full access to this computer" : null;
+  else if (name === "manage_files") {
+    const action = String(a.action ?? "");
+    changes = ["delete", "move", "rename", "write", "create", "copy", "mkdir"].includes(action) || !action;
+    const away = [a.path, a.destination].filter(Boolean).some((p) => !inside(cwd, isAbsolute(String(p)) ? String(p) : join(cwd, String(p))));
+    risk = ["delete", "move", "rename"].includes(action) && away ? "it moves or deletes files outside this chat's folder" : null;
+  } else if (name === "open_file") risk = EXECUTABLE.test(String(a.path ?? "")) ? "it opens a program or installer" : null;
+  else if (["delete_entities", "delete_observations", "delete_relations"].includes(name)) risk = "it deletes from long-term memory";
+  // Google data (Gmail, Drive...): anything that isn't marked read-only asks, in every mode but "Never ask", because
+  // a message or file Orbit just read could try to make it act.
+  else if (privateData && annotations?.readOnlyHint !== true) risk = "it changes or sends your Google data";
+  // A picture only looks, but one of an address opens that page first, like browser_open.
+  else if (annotations?.readOnlyHint === true) changes = /(^|_)browser_screenshot$/.test(name) && Boolean(a.url);
+  else if (annotations?.destructiveHint === true) risk = "the tool says it can change or delete things";
+  // Many connected tools say nothing about what they do; then the name does.
+  else if (connected && annotations?.destructiveHint !== false && lastingAct(name)) risk = `it ${lastingAct(name)}`;
+  else if ((READ_TOOL.test(name) && !changesFirst(name)) || ["read_file", "search", "search_past_chats", "read_past_chat", "read_skill", "search_project_files", "delegate", "load_tools"].includes(name)) changes = false; // delegate: each helper asks for its own actions
+  if (fenced && runsPrograms(name) && a.outside === true) { risk = risk ? `${risk}, and it can change files outside this folder` : "it can change files outside this folder"; changes = true; }
+  if (mode === "manual") return changes || risk ? { ask: true, reason: risk ? `Manual mode, and ${risk}.` : "Manual mode asks before each action." } : { ask: false };
+  return risk ? { ask: true, reason: `Auto mode asks because ${risk}.` } : { ask: false };
+}
+
+export const modeLabel = (mode) => ({ manual: "Ask each time", auto: "Auto", bypass: "Never ask" })[mode] ?? mode;

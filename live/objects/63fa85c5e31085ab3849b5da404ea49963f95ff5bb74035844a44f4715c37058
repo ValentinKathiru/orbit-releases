@@ -1,0 +1,61 @@
+// Settings > Permissions: the default for when Orbit asks before it acts, and the projects that chose their own.
+import { THIS_COMPUTER, $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { home } from "./state.js";
+import { PERMISSION_CHOICES, permissionLabel } from "./pickers.js";
+import { chooseFolderDialog } from "./overlays.js";
+
+const permissionsPaneHtml = (card, head) => head("Permissions", "When Orbit asks you before it acts. Reading, searching and answering never ask.")
+  + card("Default", "Used in Chat and in Code unless a project or the chat itself chooses differently. Change one chat with the shield button under its message box.", '<div id="perm-default" class="perm-choices"><p class="muted">Loading…</p></div>')
+  + card("Where commands can write", "In Chat and in Code, whichever choice you made above.", '<div id="perm-fence"><p class="muted">Loading…</p></div>')
+  + card("Questions first", "When a request is unclear, Orbit asks up to three quick questions before it starts, each with a suggested answer. You can always skip them. Scheduled jobs and “Never ask” are never held up by a question.", '<div id="perm-questions"></div>')
+  + card("Projects with their own choice", "", '<div id="perm-projects"><p class="muted">Loading…</p></div>')
+  + card("", "", `<p class="s-hint">Agents keep their own approval rules. In “Auto”, Orbit checks each action with fixed rules on ${THIS_COMPUTER} (no model call), so it costs nothing and decides the same way every time. A card always says why Orbit stopped to ask.</p>`);
+
+async function wireFence(box, state = null) {
+  try { state ??= await api("/api/command-fence"); } catch (error) { box.innerHTML = `<p class="muted">${esc(error.message)}</p>`; return; }
+  if (!state.held) { box.innerHTML = `<p class="muted">Orbit can't hold commands to a folder on ${THIS_COMPUTER}. It still asks before the risky ones it recognizes.</p>`; return; }
+  const save = (patch) => api("/api/command-fence", patch).then((next) => wireFence(box, next), (error) => { fail(error); wireFence(box, state); });
+  const row = (title, note, control) => `<div class="set-row"><div class="set-text"><b>${title}</b><span>${note}</span></div><div class="set-control">${control}</div></div>`;
+  const folders = state.on ? state.folders : [];
+  box.innerHTML = row("Keep commands inside the project", "Commands Orbit runs can change files only in the project's folder, temporary folders and the caches of package managers. They can still read other files. When a command has to change something elsewhere, the choice above decides whether Orbit asks you.",
+    `<input type="checkbox" class="switch" ${state.on ? "checked" : ""} aria-label="Keep commands inside the project">`)
+    + folders.map((f, i) => row(esc(f.split(/[\\/]/).pop() || f), `${esc(home(f))} · every project's commands can write here`, `<button class="btn sm ghost" data-fence-drop="${i}">${icon("x", 13)}Remove</button>`)).join("")
+    + (state.on ? row("Another folder", "For a place your projects write to often, like a shared output folder.", `<button class="btn sm" id="perm-fence-add">${icon("plus", 14)}Allow a folder</button>`) : "");
+  $("input", box).onchange = (e) => save({ on: e.target.checked });
+  $$("[data-fence-drop]", box).forEach((b) => (b.onclick = () => save({ remove: folders[Number(b.dataset.fenceDrop)] })));
+  const add = $("#perm-fence-add", box);
+  if (add) add.onclick = () => chooseFolderDialog({ title: "Which folder can commands write in?", confirm: "Allow this folder", onPick: async (path) => wireFence(box, await api("/api/command-fence", { add: path })) });
+}
+
+async function wirePermissionsPane(root) {
+  const box = $("#perm-default", root), list = $("#perm-projects", root);
+  if (!box) return;
+  wireFence($("#perm-fence", root));
+  let state;
+  try { state = await api("/api/permissions"); } catch (error) { box.innerHTML = `<p class="muted">${esc(error.message)}</p>`; return; }
+  const paint = () => {
+    box.innerHTML = PERMISSION_CHOICES.map(([v, label, d]) => `<label class="perm-choice ${state.default === v ? "on" : ""} ${v === "bypass" ? "danger" : ""}"><input type="radio" name="perm-default" value="${v}" ${state.default === v ? "checked" : ""}><span class="grow"><b>${label}</b><span>${esc(d)}</span></span></label>`).join("");
+    const projects = Object.entries(state.projects ?? {});
+    list.innerHTML = projects.length
+      ? projects.map(([path, mode]) => `<div class="set-row"><div class="set-text"><b>${esc(path.split(/[\\/]/).pop() || path)}</b><span>${esc(home(path))} · ${esc(permissionLabel(mode))}</span></div><div class="set-control"><button class="btn sm ghost" data-perm-clear="${esc(path)}">${icon("x", 13)}Use the default</button></div></div>`).join("")
+      : '<p class="muted">None. A project gets its own choice from the shield button in one of its chats.</p>';
+  };
+  paint();
+  const ask = $("#perm-questions", root);
+  api("/api/capabilities").then(({ builtins }) => {
+    const on = builtins.find((b) => b.id === "ask_user")?.on !== false;
+    ask.innerHTML = `<div class="set-row"><div class="set-text"><b>Ask when a request is unclear</b><span>Off: Orbit goes ahead with its best guess and says what it assumed.</span></div><div class="set-control"><input type="checkbox" class="switch" ${on ? "checked" : ""} aria-label="Ask when a request is unclear"></div></div>`;
+    $("input", ask).onchange = (e) => api("/api/capabilities/builtin", { id: "ask_user", on: e.target.checked }).catch(fail);
+  }).catch((error) => { ask.innerHTML = `<p class="muted">${esc(error.message)}</p>`; });
+  box.onchange = async (e) => {
+    const mode = e.target.value;
+    try { state = await api("/api/permissions", { scope: "default", mode }); paint(); toast(`Default: ${permissionLabel(mode)}`); } catch (error) { fail(error); }
+  };
+  list.onclick = async (e) => {
+    const b = e.target.closest("[data-perm-clear]"); if (!b) return;
+    try { state = await api("/api/permissions", { scope: "project", project: b.dataset.permClear, mode: null }); paint(); } catch (error) { fail(error); }
+  };
+}
+
+export { permissionsPaneHtml, wirePermissionsPane };
