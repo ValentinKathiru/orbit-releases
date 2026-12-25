@@ -1,0 +1,94 @@
+// Lab > Learning: what Orbit has picked up from this person's work, and how the test of each part is going. The server
+// (learningView in server.mjs) decides which numbers are ready to be shown; nothing here claims a saving.
+import { $, $$, ago, api, emptyState, esc, fail, fmt, pageHead, pageStays } from "./util.js";
+import { icon } from "./icons.js";
+
+const PARTS = {
+  playbooks: ["bulb", "Project lessons", "After work in a project, Orbit notes what it learned there and reads it before the next task."],
+  reader: ["file", "Reading long outputs here", "The model on this computer reads long pages, logs and documents, and passes on only what matters."],
+  verifier: ["check", "Checking work here", "The model on this computer checks finished work, once its checks have proved right often enough."],
+  draftMemory: ["edit", "Faster writing here", "Orbit learns how the model on this computer usually writes, so it can write ahead."],
+};
+const STAGES = { learning: ["Learning", "accent"], testing: ["Being tested", "accent"], on: ["On", "ok"], paused: ["Paused", "warn"], waiting: ["Waiting", ""], off: ["Off", ""] };
+const FEW = 4; // lessons shown per project before "Show all"
+
+const count = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
+const percent = (x) => `${Math.round(x * 100)}%`;
+const when = (at) => { const t = at ? ago(at) : ""; return /[mhd]$/.test(t) ? `${t} ago` : t; };
+
+// Why a test ended the way it did.
+const VERDICTS = {
+  better: "In your chats, replies went well more often with it, so it stays on.", cheaper: "In your chats, replies went just as well with it and cost less, so it stays on.",
+  worse: "In your chats, replies went well less often with it, so Orbit stopped using it.", "costs more": "In your chats, it cost more without doing better, so Orbit stopped using it.",
+  "no gain": "A long test found no clear difference, so Orbit stopped using it.",
+};
+
+const meter = (name, n, need) => `<div class="lab-meter"><span>${name}</span><div role="progressbar" aria-label="${name}" aria-valuemin="0" aria-valuemax="${need}" aria-valuenow="${Math.min(n, need)}"><i style="width:${Math.min(100, (n / need) * 100).toFixed(1)}%"></i></div><b>${fmt(n)} of ${need}</b></div>`;
+
+// Parts that are off because our own tests found no use for them.
+const NOT_USED = {
+  playbooks: "In our tests it saved nothing, so it stays off unless you want it. ",
+  verifier: "In our tests it missed too many mistakes or doubted good work, so it stays off unless you want it. ",
+};
+
+// How far the test has come, or how it ended.
+function evidence(p) {
+  if (p.stage === "off") return `<p>${(p.why === "not used" && NOT_USED[p.id]) || ""}You can turn it on in <a href="#/settings/privacy">Settings</a>.</p>`;
+  if (p.stage === "waiting") return `<p>${p.why === "no local model" ? 'It needs a model on this computer. <a href="#/library">Find one that fits</a>' : "The model on this computer isn't quick enough for this to help yet."}</p>`;
+  if (p.forced) return "<p>On for every chat because you turned it on, so there's nothing to compare it with.</p>";
+  if (p.checks) {
+    const { n, need, agree } = p.checks;
+    return meter("Checks compared", n, need) + `<p>${agree == null ? `Its checks are compared with a second opinion. The result shows after ${need}.` : `So far, ${percent(agree)} of its checks matched the second opinion.`}</p>`;
+  }
+  if (!p.test) return "";
+  if (p.stage === "on") return `<p>${VERDICTS[p.why] ?? "It did well enough in the test to stay on."} A few chats still go without it, to keep checking.</p>`;
+  if (p.stage === "paused") return `<p>${VERDICTS[p.why] ?? "It didn't help your work, so Orbit stopped using it."} It gets another try after a month.</p>`;
+  return meter("With it", p.test.with, p.test.need) + meter("Without it", p.test.without, p.test.need)
+    + `<p>${p.why === "undecided" ? `No clear difference yet. Orbit looks again when each half has ${p.test.need} chats.` : `Half of your chats use it and half don't. Orbit compares them when each half has ${p.test.need}.`}</p>`;
+}
+
+function partHtml(p) {
+  const [ic, name, text] = PARTS[p.id], [stage, tone] = STAGES[p.stage] ?? STAGES.learning;
+  return `<article class="lab-part"><span class="lab-part-i">${icon(ic, 16)}</span><div class="lab-part-t"><h3>${name}<span class="pill ${tone}">${stage}</span></h3><p>${text}</p></div><div class="lab-part-e">${evidence(p)}</div></article>`;
+}
+
+// Without a model on this computer, everything that runs on one waits for the same thing: said once.
+function partsHtml(parts) {
+  const waiting = parts.filter((p) => p.stage === "waiting" && p.why === "no local model");
+  if (waiting.length < 2) return parts.map(partHtml).join("");
+  return parts.filter((p) => !waiting.includes(p)).map(partHtml).join("") + `<article class="lab-part"><span class="lab-part-i">${icon("cpu", 16)}</span><div class="lab-part-t"><h3>With a model on this computer<span class="pill">Waiting</span></h3><p>Orbit can also learn to read long outputs and write faster with a model that runs here, for free.</p></div>
+    <div class="lab-part-e"><a class="btn sm" href="#/library">Find a model that fits</a></div></article>`;
+}
+
+const bookName = (b) => (b.general ? "Chats without a project" : b.name ?? "A project no longer here");
+
+function LearningLab(page) {
+  let d = null, open = null, all = false;
+  page.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+  const here = pageStays();
+
+  function lessonsHtml() {
+    if (!d.books.length) return `<section class="card">${emptyState("bulb", "No lessons yet", d.parts.some((p) => p.id === "playbooks" && p.stage === "off") ? "Project lessons are off, so Orbit doesn't note any." : "They appear here after Orbit has worked in one of your projects a few times.")}</section>`;
+    const book = d.books.find((b) => b.id === open) ?? d.books[0];
+    const shown = all ? book.lessons : book.lessons.slice(0, FEW);
+    return `<section class="card lab-lessons"><nav aria-label="Projects">${d.books.map((b) => `<button data-book="${esc(b.id)}" aria-pressed="${b === book}">${icon(b.general ? "message" : "folder", 15)}<span>${esc(bookName(b))}</span><small>${b.lessons.length}</small></button>`).join("")}</nav>
+      <div><ul>${shown.map((l) => `<li><p>${esc(l.text)}</p><small>${esc(when(l.at))}</small></li>`).join("")}</ul>${book.lessons.length > shown.length ? `<button class="ua-all" data-all>Show ${book.lessons.length - shown.length} more</button>` : ""}</div></section>`;
+  }
+  function paint() {
+    const lessons = d.books.reduce((n, b) => n + b.lessons.length, 0);
+    const kept = d.parts.filter((p) => p.stage === "on" && !p.forced).length, trying = d.parts.filter((p) => ["testing", "learning"].includes(p.stage)).length;
+    const facts = [["Replies learned from", fmt(d.turns + d.linkedTurns), d.computers ? `on ${count(d.computers + 1, "computer")}` : "on this computer"], ["Lessons kept", fmt(lessons), d.books.length ? `in ${count(d.books.length, "project")}` : "none yet"],
+      [...(kept ? ["Kept after testing", fmt(kept)] : trying ? ["Being tested", fmt(trying)] : ["Turned on", fmt(d.parts.filter((p) => p.stage === "on").length)]), `of ${d.parts.length} ways to learn`]];
+    page.innerHTML = `${pageHead("Learning", "What Orbit has picked up from your work, and whether it helps.", '<a class="btn" href="#/settings/privacy">Learning settings</a>')}
+      ${d.on ? "" : `<div class="lab-note">${icon("alert", 14)}<span>Learning is off, so nothing new is added and nothing here is used. <a href="#/settings/privacy">Turn it on in Settings</a></span></div>`}
+      <section class="card lab-facts">${facts.map(([k, v, m]) => `<div><span>${k}</span><b>${v}</b><small>${m}</small></div>`).join("")}</section>
+      <h2 class="lab-h">What it learned</h2>${lessonsHtml()}
+      <h2 class="lab-h">Does it help?</h2><section class="card lab-parts">${partsHtml(d.parts)}</section>
+      <p class="lab-foot">A part on Auto is tried on some of your chats first and stays only if it helps. A reply went well when it finished, you didn't ask again, and the project's tests passed if they ran. ${d.computers ? "What one of your computers learns, the others use too, end-to-end encrypted." : "All of this stays on this computer."}</p>`;
+    $$("[data-book]", page).forEach((b) => (b.onclick = () => { open = b.dataset.book; all = false; paint(); $(`[data-book="${open}"]`, page)?.focus(); }));
+    const more = $("[data-all]", page); if (more) more.onclick = () => { all = true; paint(); };
+  }
+  api("/api/lab/learning").then((r) => { if (here()) { d = r; paint(); } }, (error) => { if (here()) fail(error); });
+}
+
+export { LearningLab };
