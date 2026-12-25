@@ -1,0 +1,184 @@
+// Orbit's live view of its browser: the page the agent is using, streamed into Orbit's side panel, with the
+// person's clicks, scrolling and typing passed through. The browser itself runs hidden (browser-server.mjs writes
+// where to reach it into the profile folder); this connects to it as a second DevTools client, so the agent and the
+// person share one page.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Cdp, STATE_FILE, WINDOW_SIZE, profileDir } from "./cdp.mjs";
+
+// The page size that fills a panel of this shape. Sites keep their computer layout (1280 wide or more) unless the
+// panel is so tall and narrow that the page would pass 1900 px: some models refuse pictures over 2000 px a side.
+export function pageSizeFor({ width, height }) {
+  const shape = height / width;
+  const w = Math.min(1920, Math.max(1280, width), 1900 / shape);
+  return { width: Math.round(w), height: Math.round(w * shape) };
+}
+
+export class BrowserView {
+  constructor({ dir = profileDir(), call = null } = {}) {
+    this.dir = dir;
+    this.call = call; // (tool, args) => tool result, through Orbit's tool hub (opens the browser, shows the window)
+    this.clients = new Set();
+    this.cdp = null; this.ws = null; this.target = null; this.session = null;
+    this.frame = null; this.meta = { running: false };
+    this.panel = null; // the side panel's size, in its own pixels
+    this.fitted = new Set(); // the windows that were given the panel's shape
+    this.timer = null;
+    this.busy = false;
+  }
+
+  state() { try { return JSON.parse(readFileSync(join(this.dir, STATE_FILE), "utf8")); } catch { return {}; } }
+
+  // A watcher: gets { meta } when the page or mode changes and { frame } for each new picture.
+  subscribe(send) {
+    this.clients.add(send);
+    send({ meta: this.meta });
+    if (this.frame) send({ frame: this.frame });
+    if (!this.timer) { this.timer = setInterval(() => this.#sync().catch(() => {}), 400); this.#sync().catch(() => {}); }
+    return () => {
+      this.clients.delete(send);
+      if (!this.clients.size) { clearInterval(this.timer); this.timer = null; this.#unfit(); this.#disconnect(); }
+    };
+  }
+  #emit(value) { for (const send of this.clients) { try { send(value); } catch { /* a closed stream */ } } }
+  #setMeta(patch) {
+    const next = { ...this.meta, ...patch };
+    if (JSON.stringify(next) === JSON.stringify(this.meta)) return;
+    this.meta = next; this.#emit({ meta: next });
+  }
+
+  // Follow the browser: connect when it starts, move to the tab the agent is on, let go when it stops.
+  async #sync() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const st = this.state();
+      const running = Boolean(st.ws);
+      if (!running || st.ws !== this.ws) this.#disconnect();
+      this.#setMeta({ running, headless: st.headless !== false, canShow: st.canShow !== false, switching: Boolean(st.switching), passkey: st.passkey ?? null });
+      if (!running) { this.frame = null; return; }
+      if (!this.cdp) {
+        this.cdp = await Cdp.connect(st.ws);
+        this.ws = st.ws;
+        this.cdp.on((method, p, sid) => this.#event(method, p, sid));
+        this.cdp.ws.addEventListener("close", () => this.#disconnect());
+      }
+      if (st.current && st.current !== this.target) await this.#watch(st.current);
+      // Chrome's own DevTools for this tab, served by the browser itself, for the side panel's DevTools pane.
+      const port = String(st.ws).match(/:(\d+)\//)?.[1];
+      this.#setMeta({ devtools: port && this.target ? `http://127.0.0.1:${port}/devtools/devtools_app.html?ws=127.0.0.1:${port}/devtools/page/${this.target}` : null });
+      if (this.session && st.headless !== false && !st.switching) await this.#fit().catch(() => {});
+      if (this.session) {
+        const r = await this.cdp.send("Runtime.evaluate", { expression: "[document.title, location.href]", returnByValue: true }, this.session, 2000).catch(() => null);
+        const h = await this.cdp.send("Page.getNavigationHistory", {}, this.session, 2000).catch(() => null);
+        const [title, url] = r?.result?.value ?? [this.meta.title, this.meta.url];
+        this.#setMeta({ title, url, canBack: h ? h.currentIndex > 0 : false, canForward: h ? h.currentIndex < h.entries.length - 1 : false });
+      }
+    } finally { this.busy = false; }
+  }
+
+  // The panel's size, sent when it opens and when it changes.
+  async resize({ width, height }) {
+    const w = Math.round(Number(width)), h = Math.round(Number(height));
+    if (!(w >= 100 && h >= 100 && w <= 10000 && h <= 10000)) throw Object.assign(new Error("bad size"), { status: 400 });
+    this.panel = { width: w, height: h };
+    if (this.clients.size) this.#sync().catch(() => {});
+    return { ok: true };
+  }
+
+  // Give the hidden browser's window the panel's shape, so the page fills the panel with no empty strip. The window is
+  // resized, not the page's emulated size: the agent uses that one to look at a page as on a phone.
+  async #fit() {
+    if (!this.panel) return;
+    const want = pageSizeFor(this.panel);
+    const { windowId, bounds } = await this.cdp.send("Browser.getWindowForTarget", { targetId: this.target }, null, 2000);
+    const r = await this.cdp.send("Runtime.evaluate", { expression: "[innerWidth, innerHeight]", returnByValue: true }, this.session, 2000);
+    const [iw, ih] = r.result?.value ?? [];
+    if (iw === want.width && ih === want.height) return;
+    // The window is bigger than its page (tab strip, address bar) by an amount that differs between browsers. The page's
+    // own outerWidth can't tell it: Brave makes that number up. A difference no window frame has means the agent is
+    // looking at the page at another width, so the next look tries again.
+    const dw = bounds.width - iw, dh = bounds.height - ih;
+    if (!(dw >= 0 && dw <= 40 && dh >= 0 && dh <= 250)) return;
+    const size = { width: want.width + dw, height: want.height + dh };
+    if (size.width === bounds.width && size.height === bounds.height) return;
+    this.fitted.add(windowId);
+    await this.cdp.send("Browser.setWindowBounds", { windowId, bounds: size }, null, 2000);
+  }
+  // Nobody is watching any more: back to the usual size.
+  #unfit() {
+    for (const windowId of this.fitted) this.cdp?.send("Browser.setWindowBounds", { windowId, bounds: WINDOW_SIZE }).catch(() => {});
+  }
+
+  async #watch(targetId) {
+    if (this.session) { await this.cdp.send("Page.stopScreencast", {}, this.session).catch(() => {}); await this.cdp.send("Target.detachFromTarget", { sessionId: this.session }).catch(() => {}); }
+    this.session = null; this.target = targetId;
+    const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    this.session = sessionId;
+    await this.cdp.send("Page.enable", {}, sessionId).catch(() => {});
+    await this.cdp.send("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: 2000, maxHeight: 2000, everyNthFrame: 1 }, sessionId);
+  }
+
+  #event(method, p, sid) {
+    if (method !== "Page.screencastFrame" || sid !== this.session) return;
+    this.cdp.send("Page.screencastFrameAck", { sessionId: p.sessionId }, sid).catch(() => {});
+    const m = p.metadata;
+    this.frame = { data: p.data, width: m.deviceWidth, height: m.deviceHeight, top: m.offsetTop ?? 0 };
+    this.#emit({ frame: this.frame });
+  }
+
+  #disconnect() {
+    if (this.cdp) { try { this.cdp.close(); } catch { /* closed */ } }
+    this.cdp = null; this.ws = null; this.target = null; this.session = null;
+    this.fitted.clear();
+  }
+
+  // The person's input, in page coordinates (CSS pixels of the browser's viewport).
+  async input(ev) {
+    if (!this.cdp || !this.session) throw Object.assign(new Error("the browser isn't open"), { status: 409 });
+    const s = (method, params) => this.cdp.send(method, params, this.session, 5000);
+    const modifiers = Number(ev.modifiers) || 0;
+    const x = Number(ev.x) || 0, y = Number(ev.y) || 0;
+    if (ev.kind === "mouse") {
+      const type = { down: "mousePressed", up: "mouseReleased", move: "mouseMoved" }[ev.type];
+      if (!type) throw Object.assign(new Error("bad mouse event"), { status: 400 });
+      const button = ["left", "middle", "right"][Number(ev.button) || 0] ?? "left";
+      // Fire and forget: a click that opens an alert would hold the request until it is answered.
+      s("Input.dispatchMouseEvent", { type, x, y, modifiers, button: type === "mouseMoved" && !ev.buttons ? "none" : button, buttons: Number(ev.buttons) || 0, clickCount: Number(ev.clickCount) || (type === "mouseMoved" ? 0 : 1) }).catch(() => {});
+    } else if (ev.kind === "wheel") {
+      s("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, modifiers, deltaX: Number(ev.dx) || 0, deltaY: Number(ev.dy) || 0 }).catch(() => {});
+    } else if (ev.kind === "key") {
+      const text = typeof ev.text === "string" && ev.text.length === 1 && !(modifiers & (2 | 4)) ? ev.text : undefined;
+      const commands = modifiers & (2 | 4) ? ({ a: ["selectAll"], z: ["undo"], x: ["cut"], c: ["copy"] })[String(ev.key).toLowerCase()] : undefined;
+      s("Input.dispatchKeyEvent", { type: ev.type === "up" ? "keyUp" : text ? "keyDown" : "rawKeyDown", key: ev.key, code: ev.code, modifiers,
+        windowsVirtualKeyCode: Number(ev.keyCode) || 0, nativeVirtualKeyCode: Number(ev.keyCode) || 0, ...(text && ev.type !== "up" ? { text, unmodifiedText: text } : {}), ...(commands && ev.type !== "up" ? { commands } : {}) }).catch(() => {});
+    } else if (ev.kind === "text") {
+      await s("Input.insertText", { text: String(ev.text ?? "") });
+    } else throw Object.assign(new Error("unknown input"), { status: 400 });
+    return { ok: true };
+  }
+
+  async nav({ action, url }) {
+    if (action === "open") {
+      if (!this.call) throw new Error("the browser tool is not available");
+      const r = await this.call("browser_open", { url: String(url ?? "") });
+      if (r?.isError) throw Object.assign(new Error(String(r.text).replace(/^Browser: /, "")), { status: 422 }); // the site, not Orbit
+      return { ok: true };
+    }
+    if (!this.session) throw Object.assign(new Error("the browser isn't open"), { status: 409 });
+    if (action === "reload") await this.cdp.send("Page.reload", {}, this.session);
+    else if (action === "back" || action === "forward") {
+      const h = await this.cdp.send("Page.getNavigationHistory", {}, this.session);
+      const e = h.entries[h.currentIndex + (action === "back" ? -1 : 1)];
+      if (e) await this.cdp.send("Page.navigateToHistoryEntry", { entryId: e.id }, this.session);
+    } else throw Object.assign(new Error("unknown action"), { status: 400 });
+    return { ok: true };
+  }
+
+  async window(show) {
+    if (!this.call) throw new Error("the browser tool is not available");
+    const r = await this.call("browser_window", { show: Boolean(show) });
+    if (r?.isError) throw new Error(r.text);
+    return { ok: true };
+  }
+}
