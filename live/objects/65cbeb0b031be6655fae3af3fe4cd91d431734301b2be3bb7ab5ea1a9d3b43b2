@@ -1,0 +1,84 @@
+// The right-click menu for text, links, pictures and empty space in the desktop app, which (unlike a browser) has none of
+// its own. Newer apps show the system's menu for text, with spelling (main.cjs, "context-menu"): then only the rest is here.
+import { $, IS_MAC, fail, keys, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { copyText, showMenu } from "./menus.js";
+
+const inApp = () => Boolean(window.orbitShell) || /Electron\//.test(navigator.userAgent);
+const NOT_TEXT = ["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"];
+// The box you can type in at this spot. A terminal types through a hidden one, which xterm fills with what is selected.
+function fieldAt(target) {
+  const term = target.closest(".xterm"); if (term) return term.querySelector("textarea");
+  const el = target.closest("input, textarea, [contenteditable='true']");
+  return el && !el.disabled && !NOT_TEXT.includes(el.type) ? el : null;
+}
+function selectedIn(el) {
+  if (el.type === "password") return "";
+  if (typeof el.selectionStart === "number") return el.value.slice(el.selectionStart, el.selectionEnd);
+  return String(getSelection());
+}
+// Pastes as the keyboard would: the page hears a paste first (the message box takes pictures that way), then text goes in.
+async function pasteInto(el) {
+  const data = new DataTransfer();
+  try {
+    for (const item of await navigator.clipboard.read()) for (const type of item.types) {
+      const blob = await item.getType(type);
+      if (type.startsWith("image/")) data.items.add(new File([blob], `image.${type.slice(6)}`, { type }));
+      else data.setData(type, await blob.text());
+    }
+  } catch { toast(`Orbit can't read the clipboard from here. Press ${keys("⌘V")} to paste.`); return; }
+  el.focus();
+  const text = data.getData("text/plain");
+  if (el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true })) && text) document.execCommand("insertText", false, text);
+}
+// The clipboard takes pictures as PNG only.
+async function copyImage(img) {
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+  canvas.getContext("2d").drawImage(img, 0, 0);
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": new Promise((ok, no) => canvas.toBlob((b) => (b ? ok(b) : no(new Error("This picture can't be copied."))), "image/png")) })]);
+  toast("Picture copied");
+}
+
+function textMenu(e) {
+  if (!inApp() || e.defaultPrevented || e.target.closest(".ctxmenu")) return;
+  const shellText = window.orbitShell?.textMenu === true;
+  const hint = (key) => keys(`⌘${key}`);
+  const field = fieldAt(e.target), selected = field ? selectedIn(field) : String(getSelection());
+  const link = e.target.closest("a[href]"), img = e.target.closest("img");
+  if (shellText && (field || selected.trim())) return;
+  const items = [];
+  if (field) {
+    const terminal = Boolean(field.closest(".xterm")), fixed = field.readOnly;
+    const copy = () => { if (terminal || !document.execCommand("copy")) return navigator.clipboard.writeText(selected); };
+    if (!terminal && !fixed) items.push({ icon: "edit", label: "Cut", hint: hint("X"), disabled: !selected, run: () => document.execCommand("cut") });
+    items.push({ icon: "copy", label: "Copy", ...(terminal && !IS_MAC ? {} : { hint: hint("C") }), disabled: !selected, run: copy });
+    if (!fixed) items.push({ icon: "file", label: "Paste", hint: hint("V"), run: () => pasteInto(field) });
+    if (!terminal) items.push("-", { icon: "check", label: "Select all", hint: hint("A"), run: () => { field.focus(); document.execCommand("selectAll"); } });
+  } else {
+    if (selected.trim()) items.push({ icon: "copy", label: "Copy", hint: hint("C"), run: () => { if (String(getSelection()) !== selected || !document.execCommand("copy")) return navigator.clipboard.writeText(selected); } });
+    if (link) {
+      items.push({ icon: "external", label: "Open link", run: () => link.click() });
+      if (/^(https?|mailto):/.test(link.href)) items.push({ icon: "link", label: "Copy link", run: () => copyText(link.href.replace(/^mailto:/, ""), "Link") });
+    }
+    if (img?.naturalWidth && !link) items.push({ icon: "copy", label: "Copy picture", run: () => copyImage(img).catch(fail) });
+    // What the message's own Copy button copies.
+    const code = e.target.closest(".codewrap")?.querySelector("pre")?.textContent;
+    const mine = e.target.closest(".u-msg"), whole = (mine ?? e.target.closest("section.turn"))?.querySelector(mine ? ".u-actions [data-copy]" : ".answer-foot [data-copy]")?.dataset.copy;
+    if (code) items.push({ icon: "copy", label: "Copy code", run: () => copyText(code, "Code") });
+    if (whole) items.push({ icon: "message", label: mine ? "Copy message" : "Copy answer", run: () => copyText(whole, mine ? "Message" : "Answer") });
+    if (!$(".overlay")) {
+      if (items.length) items.push("-");
+      items.push({ icon: "compose", label: "New chat", hint: keys("⌘⇧O"), run: () => $("#btn-new").click() }, { icon: "search", label: "Search…", hint: hint("K"), run: () => $("#btn-search").click() },
+        { icon: "settings", label: "Settings", hint: hint(","), run: () => $("#btn-settings").click() });
+    }
+  }
+  if (!items.length) return;
+  e.preventDefault();
+  S.menuAlt = false;
+  // With the mouse, the typing place stays where it is: a name being edited in place would be saved and closed otherwise.
+  showMenu(e.clientX, e.clientY, items, { keepFocus: e.pointerType !== "" });
+}
+
+export { textMenu };

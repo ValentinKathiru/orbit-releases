@@ -1,0 +1,140 @@
+// Moving chats and projects: by dragging a row, or from "Move to project…" in its menu.
+import { $, $$, api, esc, fail, toast, undoToast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, codeProjects, kindIcon, kindOf, projectName, refresh } from "./state.js";
+import { route } from "./router.js";
+import { chatProjectOf, isChatThread } from "./chat.js";
+import { paintThreadChrome } from "./timeline.js";
+import { renderSidebar } from "./sidebar.js";
+
+const isLocal = (t) => Boolean(t.file?.startsWith("local:"));
+// Orbit's own chats started by a job, a helper or the phone stay with what started them, and a temporary chat isn't saved.
+const movable = (t) => Boolean(t.file) && !t.temporary && !(isLocal(t) && t.origin);
+const busy = (t) => t.status === "working" || t.status === "running";
+// Makes a chat's row something you can drag, wherever the row is.
+const dragAttrs = (t) => (t?.file && !t.temporary ? `draggable="true" data-drag-file="${esc(t.file)}"` : "");
+
+// Lists on the page itself (Sessions, a project's chats) are drawn when the page opens.
+function repaintList() { if (["tasks", "chatProject", "project"].includes(S.route?.name)) route(); }
+
+// Moves a Code chat to another project. It keeps its history and continues in that folder.
+async function moveThread(file, project) {
+  const t = S.data.threads.find((x) => x.file === file);
+  if (!t || t.project === project) return;
+  if (busy(t)) { toast("Wait until it finishes, then move it."); return; }
+  const go = async (to) => {
+    if (isLocal(t)) {
+      const { cwd } = await api("/api/chat/move", { file, folder: to });
+      if (S.thread?.file === file) { S.thread.cwd = cwd; paintThreadChrome(); }
+    } else await api("/api/thread-meta", { file, project: to });
+    S.expanded.add(to);
+    await refresh(); repaintList();
+  };
+  try {
+    const from = t.project;
+    await go(project);
+    // A chat that began in the Chat section shows under Code only while it is in a project's folder.
+    const now = S.data.threads.find((x) => x.file === file);
+    undoToast(now && isChatThread(now) ? "Moved to Chat" : `Moved to ${projectName(project)}. It continues in that folder.`, () => go(from).catch(fail));
+  } catch (error) { fail(error); }
+}
+// Puts a chat of the Chat section in a Chat project, or in none (null).
+async function moveChat(t, project) {
+  if (busy(t)) { toast("Wait until it finishes, then move it."); return; }
+  const go = async (to) => {
+    const r = await api("/api/chat/move", { file: t.file, project: to });
+    await refresh();
+    if (S.thread?.file === t.file) { S.thread.cwd = r.cwd; paintThreadChrome(); } else repaintList();
+    return r;
+  };
+  const { from } = await go(project);
+  undoToast(project ? `Moved to ${project}. It now follows that project's instructions.` : `Moved out of ${from}`, () => go(from ?? null));
+}
+// Puts a project before or after another one. The sidebar groups pinned, engineering and business projects, so a
+// project dropped among another group's joins that group.
+async function moveProject(path, target, after) {
+  const all = codeProjects().filter((p) => !p.hidden), p = all.find((x) => x.path === path), beside = all.find((x) => x.path === target);
+  if (!p || !beside || p === beside) return;
+  const order = $$("#side-projects .proj").map((x) => x.dataset.proj).filter((x) => x !== path);
+  order.splice(order.indexOf(target) + (after ? 1 : 0), 0, path);
+  const group = (x) => ({ pinned: Boolean(x.pinned), ...(x.pinned ? {} : { kind: kindOf(x) }) });
+  const was = { pinned: Boolean(p.pinned), kind: kindOf(p) }, now = group(beside), before = all.map((x) => x.path);
+  const joins = JSON.stringify(group(p)) !== JSON.stringify(now);
+  const go = async (paths, meta) => { if (joins) await api("/api/projects", { path, ...meta }); await api("/api/projects/order", { paths }); await refresh(); };
+  try { await go(order, now); undoToast("Project moved", () => go(before, was).catch(fail)); } catch (error) { fail(error); }
+}
+
+// ---------- dragging ----------
+// While something is dragged the lists stay as they are (refresh and renderSidebar look at S.dragging): redrawing the
+// row that is being dragged would end the drag. The places a chat can go that the sidebar doesn't show already are in a
+// tray over its lower part.
+const FILE = "text/orbit-thread", PROJECT = "text/orbit-project";
+const TARGET = ".proj, [data-drop]";
+const clearMarks = () => $$(".drop-on, .drop-before, .drop-after").forEach((x) => x.classList.remove("drop-on", "drop-before", "drop-after"));
+function endDrag() {
+  if (!S.dragging) return;
+  S.dragging = null;
+  document.body.classList.remove("dragging-thread", "dragging-project");
+  $("#drop-tray")?.remove(); clearMarks(); renderSidebar();
+}
+async function showTray(t) {
+  const chat = isChatThread(t);
+  const row = (drop, ic, label, value = "") => `<div class="drop-row" data-drop="${drop}" data-value="${esc(value)}">${ic}<span class="ellipsis">${esc(label)}</span></div>`;
+  let places = "";
+  if (chat) {
+    const now = chatProjectOf(t.cwd), { projects } = await api("/api/chat-projects");
+    places = projects.filter((p) => p.name !== now).map((p) => row("chat-project", icon("folder", 15), p.name, p.name)).join("") + (now ? row("chat-project", icon("message", 15), "No project") : "");
+  } else if (movable(t) && S.section !== "code") {
+    places = codeProjects().filter((p) => !p.hidden && p.exists && p.path !== t.project).map((p) => row("folder", kindIcon(p, 15), p.name, p.path)).join("");
+  }
+  if (S.dragging?.file !== t.file) return; // dropped while the projects were read
+  const tray = document.createElement("div");
+  tray.id = "drop-tray"; tray.className = "drop-tray";
+  tray.innerHTML = `${places ? `<div class="side-label"><span>Move to</span></div><div class="drop-places">${places}</div>` : ""}<div class="drop-acts">${row("pin", icon("pin", 15), t.pinned ? "Unpin" : "Pin to top")}${row("archive", icon("archive", 15), t.archived ? "Unarchive" : "Archive")}</div>`;
+  $("#side-projects").after(tray);
+}
+// Where the thing being dragged would land: { el, run }, or null where it can't go.
+function landing(e) {
+  const d = S.dragging, el = e.target.closest?.(TARGET); if (!d || !el) return null;
+  if (d.project) return el.matches(".proj") && el.dataset.proj !== d.project ? { el, run: (after) => moveProject(d.project, el.dataset.proj, after) } : null;
+  const t = S.data.threads.find((x) => x.file === d.file); if (!t) return null;
+  if (el.matches(".proj")) return movable(t) && !isChatThread(t) && el.dataset.proj !== t.project ? { el, run: () => moveThread(t.file, el.dataset.proj) } : null;
+  const { drop, value } = el.dataset;
+  if (drop === "folder") return { el, run: () => moveThread(t.file, value) };
+  if (drop === "chat-project") return isChatThread(t) && movable(t) && (value || null) !== chatProjectOf(t.cwd) ? { el, run: () => moveChat(t, value || null) } : null;
+  const patch = drop === "pin" ? { pinned: !t.pinned } : { archived: !t.archived };
+  const said = drop === "pin" ? (t.pinned ? "Unpinned" : "Pinned") : t.archived ? "Unarchived" : "Archived. You can find it under Archived in Sessions.";
+  const set = async (p) => { await api("/api/thread-meta", { file: t.file, ...p }); await refresh(); repaintList(); };
+  return { el, run: async () => { await set(patch); undoToast(said, () => set(drop === "pin" ? { pinned: Boolean(t.pinned) } : { archived: Boolean(t.archived) })); } };
+}
+const isAfter = (el, e) => { const r = el.getBoundingClientRect(); return e.clientY > r.top + Math.min(r.height, 34) / 2; };
+
+document.addEventListener("dragstart", (e) => {
+  const row = e.target.closest?.("[data-drag-file]"), head = row ? null : e.target.closest?.("[data-drag-proj]");
+  if (!row && !head) return;
+  S.dragging = row ? { file: row.dataset.dragFile } : { project: head.dataset.dragProj };
+  e.dataTransfer.setData(row ? FILE : PROJECT, row ? S.dragging.file : S.dragging.project);
+  e.dataTransfer.effectAllowed = "move";
+  document.body.classList.add(row ? "dragging-thread" : "dragging-project");
+  const t = row && S.data.threads.find((x) => x.file === S.dragging.file);
+  if (t) setTimeout(() => showTray(t).catch(fail)); // changing the page inside dragstart can end the drag
+});
+document.addEventListener("dragover", (e) => {
+  if (!S.dragging) return;
+  const to = landing(e); clearMarks();
+  if (!to) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = "move";
+  to.el.classList.add(S.dragging.file ? "drop-on" : isAfter(to.el, e) ? "drop-after" : "drop-before");
+});
+document.addEventListener("drop", async (e) => {
+  if (!S.dragging) return;
+  const to = landing(e);
+  e.preventDefault();
+  const after = to && isAfter(to.el, e);
+  endDrag();
+  try { await to?.run(after); } catch (error) { fail(error); }
+});
+document.addEventListener("dragend", endDrag);
+document.addEventListener("pointerdown", endDrag, true); // a drag whose end was never reported
+
+export { dragAttrs, movable, moveChat, moveThread, repaintList };
