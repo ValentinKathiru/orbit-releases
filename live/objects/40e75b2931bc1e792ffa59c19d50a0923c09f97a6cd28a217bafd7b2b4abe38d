@@ -1,0 +1,36 @@
+// Hybrid logical clock for Orbit Link: a time stamp that sorts the same on every device even when their wall clocks
+// disagree. Format "<ms base36, 9>.<counter base36, 4>.<device id>": plain string order is time order, and the
+// device id breaks ties, so two devices never produce equal stamps.
+const pad = (n, w) => n.toString(36).padStart(w, "0");
+export const ZERO = "000000000.0000.";
+
+export function parse(stamp) {
+  const [ms, counter, device = ""] = String(stamp ?? "").split(".");
+  return { ms: parseInt(ms, 36) || 0, counter: parseInt(counter, 36) || 0, device };
+}
+
+// A stamp from further ahead than this was made by a computer whose clock was wrong.
+const AHEAD = 864e5;
+
+export class Clock {
+  constructor(device, now = () => Date.now()) { Object.assign(this, { device, now, ms: 0, counter: 0 }); }
+  #stamp() { return `${pad(this.ms, 9)}.${pad(this.counter, 4)}.${this.device}`; }
+  // A stamp for a change made here, after `past`: the stamp of the value it replaces.
+  tick(past = null) {
+    const wall = this.now();
+    if (wall > this.ms) { this.ms = wall; this.counter = 0; } else this.counter += 1;
+    const stamp = this.#stamp();
+    if (!past || stamp > past) return stamp;
+    const p = parse(past); // from a clock that was ahead: just after it, without taking its time over
+    return `${pad(p.ms, 9)}.${pad(p.counter + 1, 4)}.${this.device}`;
+  }
+  // Too far ahead to be true: it says nothing about which of two changes came later.
+  ahead(stamp) { return parse(stamp).ms > this.now() + AHEAD; }
+  // Seeing another device's stamp moves this clock past it, so the next local change sorts after it. Not to a time that
+  // can't be true, which would spread from one computer with a wrong clock to every setting of all of them.
+  observe(stamp) {
+    const r = parse(stamp);
+    if (this.ahead(stamp)) return;
+    if (r.ms > this.ms || (r.ms === this.ms && r.counter >= this.counter)) { this.ms = r.ms; this.counter = r.counter; }
+  }
+}

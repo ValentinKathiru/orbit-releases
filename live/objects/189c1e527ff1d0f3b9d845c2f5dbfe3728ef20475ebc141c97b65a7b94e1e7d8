@@ -1,0 +1,230 @@
+// .env and other local secret files across the person's computers (docs/link.md, ".env files").
+//
+// Code follows a chat between computers through Git (link/workspaces.mjs), and Git ignores .env files on purpose, which
+// is where "works there, not here" usually comes from. By default they stay on their computer: Orbit only tells the
+// other computers which of them exist (names, never contents), so a computer can say "this project's .env is on
+// Quant_Rig, not here". The person can switch syncing on for one file; from then on that file's contents go to every
+// linked computer, sealed with the account's sync key (the relay sees ciphertext only), and wait in the mailbox for a
+// computer that's off. Each computer keeps its copy inside Orbit's data folder (encrypted at rest when the vault is on)
+// and puts it in its own clone of the repository.
+//
+// Never overwritten: a file changed on this computer since the last synced version stays as it is; the other
+// computer's version is written next to it as "<name>.from-<computer>" and the person picks. Each version says which ones
+// it came after (had), so two changes made at the same moment are seen as two, and a folder that still has an old version
+// (a chat's own copy of the repository, say) gets the new one instead of bringing the old one back.
+//
+// A client team can keep these files off sync for the people it gives a seat (docs/teams.md): then no contents leave or
+// arrive here, whatever was switched on before. Names still show, and files already here stay.
+//
+// Messages (stored, to every computer): env.list { key, paths } names only; env.put { key, path, b64, hash, at };
+// env.off { key, path }.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { placeFor, runGit } from "./workspaces.mjs";
+
+// What counts as a local secrets file: .env and its variants, Wrangler's .dev.vars, and a few common credential files.
+export const ENV_FILE = /(^|\/)(\.env(\.[\w.-]+)?|[\w.-]+\.env|\.dev\.vars|\.secrets?(\.[\w.-]+)?|secrets?\.(json|ya?ml|toml)|credentials\.json|\.npmrc|local\.settings\.json)$/i;
+const SKIP = /(^|\/)(node_modules|\.git|\.venv|venv|dist|build|target|\.next|vendor)\//;
+const MAX_SIZE = 256 * 1024;
+const WATCH_MS = 20_000;
+const HAD = 50; // earlier versions of a file a new one says it came after
+const sha = (buf) => createHash("sha256").update(buf).digest("base64url").slice(0, 22);
+const safeRel = (p) => { const s = String(p ?? "").replace(/\\/g, "/"); return s && !s.startsWith("/") && !s.split("/").some((x) => x === ".." || x === "") && !/^[a-z]:/i.test(s) ? s : null; };
+
+export class EnvFiles {
+  // barred(): the name of the team that keeps these files off sync, or null. relay: RelayClient; workspaces: Workspaces (describe, findClone); dir: link folder (in Orbit's data folder).
+  constructor({ relay, workspaces, dir, log = () => {}, git = (args, opts) => runGit(args, opts), watchMs = WATCH_MS, name = () => "this computer", barred = () => null }) {
+    Object.assign(this, { relay, workspaces, log, git, name, barred });
+    this.dir = join(dir, "env");
+    this.file = join(this.dir, "state.json");
+    this.state = { repos: {}, ...readJsonFile(this.file) };
+    // repos[key] = { sync: { path: { hash (last synced), from, at: { folder: the version last put or read there }, had: [versions
+    // before it], unsent, beside: [{ file, hash, top }] (other versions, waiting for the person) } }, elsewhere: { device: { name, paths, at } }, top }
+    relay.on("message", (m) => { if (m.kind.startsWith("env.")) return this.#receive(m).catch((error) => this.log(`link env: ${error.message}`)); });
+    if (watchMs) { this.timer = setInterval(() => this.check().catch(() => {}), watchMs); this.timer.unref?.(); }
+  }
+
+  #save() { writeFileSafe(this.file, JSON.stringify(this.state), { mode: 0o600 }); }
+  #repo(key) { return (this.state.repos[key] ??= { sync: {}, elsewhere: {} }); }
+  #copy(key, path) { return join(this.dir, sha(Buffer.from(key)), ...path.split("/")); }
+  #nameOf(id) { return this.relay.presence?.().find((p) => p.id === id)?.name ?? this.relay.accessOf?.()?.names?.[id] ?? "your other computer"; }
+
+  // The secrets files in a repository, ignored by Git, a few folders deep at most.
+  async scan(top) {
+    const out = (await this.git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"], { cwd: top }).catch(() => Buffer.from(""))).toString().split("\0").filter(Boolean);
+    return out.map((p) => p.replace(/\\/g, "/")).filter((p) => ENV_FILE.test(p) && !SKIP.test(`${p}`) && p.split("/").length <= 4).sort();
+  }
+
+  // What the person sees for a chat's folder: each secrets file here or on another computer, whether it syncs.
+  async status(cwd) {
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind !== "repo") return { repo: false, files: [] };
+    const repo = this.#repo(place.key);
+    if (repo.top !== place.top) { repo.top = place.top; this.#save(); }
+    const here = await this.scan(place.top);
+    const all = new Set([...here, ...Object.keys(repo.sync), ...Object.values(repo.elsewhere).flatMap((e) => e.paths ?? [])]);
+    this.#tell(place.key, here);
+    return { repo: true, barred: this.barred(), files: [...all].sort().map((path) => ({ path, here: here.includes(path), synced: Boolean(repo.sync[path]),
+      elsewhere: Object.entries(repo.elsewhere).filter(([, e]) => e.paths?.includes(path)).map(([id, e]) => e.name ?? this.#nameOf(id)) })) };
+  }
+
+  // Names only, and only when they changed: the other computers learn what exists where.
+  #tell(key, paths) {
+    const repo = this.#repo(key), sig = paths.join("\n");
+    if (repo.told === sig) return;
+    repo.told = sig;
+    const again = () => { if (repo.told === sig) { delete repo.told; this.#save(); } }; // told the next time
+    this.#save();
+    try { this.relay.send("env.list", { key, paths }).then((r) => { if (r?.sent === false && !r.queued) again(); }, again); } catch { again(); /* not linked: nothing to tell */ }
+  }
+
+  // Switch syncing for one file of the repository a chat's folder is in.
+  async set(cwd, path, on) {
+    path = safeRel(path);
+    if (!path || !ENV_FILE.test(path)) throw Object.assign(new Error("Only .env and similar secrets files sync this way."), { status: 400 });
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind !== "repo") throw Object.assign(new Error("This folder isn't in a Git repository."), { status: 400 });
+    if (on && this.barred()) throw Object.assign(new Error(`${this.barred()} keeps secrets files from syncing between computers.`), { status: 403, code: "team_no_env" });
+    const repo = this.#repo(place.key);
+    repo.top = place.top;
+    if (!on) { delete repo.sync[path]; this.#save(); await this.relay.send("env.off", { key: place.key, path }); return this.status(cwd); }
+    const full = join(place.top, ...path.split("/")), data = this.#file(full);
+    if (data?.length > MAX_SIZE) throw Object.assign(new Error(`${path} is over ${MAX_SIZE / 1024} KB, which is too big to sync this way.`), { status: 400 });
+    repo.sync[path] = repo.sync[path] ?? { hash: null };
+    this.#save();
+    if (data && !this.#beside(repo.sync[path]).length) await this.#push(place.key, path, data, place.top);
+    else if (!data) this.#apply(place.key, path, place.top); // not here: take the copy that arrived, if any
+    return this.status(cwd);
+  }
+  // A file's contents, or null when there is none. One that is there but can't be read is an error, never "none".
+  #file(full) { try { return statSync(full).isFile() ? readFileSync(full) : null; } catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) return null; throw error; } }
+  // Other versions the person hasn't decided about yet: they are still beside the file.
+  #beside(rec) { return (rec.beside ?? (rec.conflict ? [{ file: rec.conflict, hash: null }] : [])).filter((b) => existsSync(b.file)); }
+  // The folder to look in: the one where the person has to decide, before the one that was opened last.
+  #where(rec, top) { const at = rec.beside?.[0]?.top; return at && existsSync(at) ? at : top; }
+  // The version last put into, or read from, this folder of the project (null: none yet).
+  #at(rec, top) { return rec.at ? rec.at[top] ?? null : rec.hash; }
+  #settle(repo, path, top, hash, more = {}) {
+    const rec = repo.sync[path] ?? { hash: null }, { beside: _, incoming: __, came: ___, apart: ____, ...rest } = rec;
+    repo.sync[path] = { ...rest, hash, at: { ...(rec.at ?? (repo.top && rec.hash ? { [repo.top]: rec.hash } : {})), [top]: hash }, had: [...new Set([...(rec.had ?? []), ...(more.had ?? []), rec.hash, rec.incoming].filter((h) => h && h !== hash))].slice(-HAD), from: more.from ?? rec.from };
+    return repo.sync[path];
+  }
+
+  async #push(key, path, data, top) {
+    if (this.barred()) return;
+    if (data.length > MAX_SIZE) { this.log(`link env: ${path} is over ${MAX_SIZE / 1024} KB; not synced`); return; }
+    const repo = this.#repo(key), hash = sha(data);
+    this.#store(key, path, data);
+    const rec = this.#settle(repo, path, top, hash, { from: "here" });
+    rec.unsent = true; // until the relay has it, or keeps it for later
+    this.#save();
+    const r = await this.relay.send("env.put", { key, path, b64: data.toString("base64"), hash, had: rec.had, at: Date.now() });
+    if (r?.sent === false && !r.queued) throw new Error(r.error ?? "not sent");
+    if (repo.sync[path]?.hash === hash) { delete repo.sync[path].unsent; this.#save(); }
+  }
+
+  #store(key, path, data) { writeFileSafe(this.#copy(key, path), data, { mode: 0o600 }); }
+
+  // Synced files that changed on this computer go out (checked every watchMs and after each turn).
+  async check() {
+    for (const [key, repo] of Object.entries(this.state.repos)) {
+      if (!repo.top || !existsSync(repo.top)) continue;
+      for (const path of Object.keys(repo.sync)) {
+        try { await this.#checkOne(key, repo, path, repo.top); }
+        catch (error) { this.log(`link env: ${path}: ${error.message}`); } // the next look tries again; the other files go on
+      }
+    }
+  }
+  async #checkOne(key, repo, path, top) {
+    const rec = repo.sync[path];
+    top = this.#where(rec, top);
+    const full = join(top, ...path.split("/"));
+    // Both sides changed it: nothing goes out until the person has picked (and removed the other version).
+    if (this.#beside(rec).length) return;
+    const data = this.#file(full);
+    if (data?.length > MAX_SIZE) return;
+    if (rec.beside?.length || rec.conflict) {
+      delete rec.conflict; delete rec.beside;
+      if (data) return this.#push(key, path, data, top); // picked: it comes after both
+    }
+    if (!data) return this.#apply(key, path, top); // a copy that arrived before this computer had the repository
+    const hash = sha(data);
+    if (hash === (rec.incoming ?? rec.hash)) { if (rec.unsent) return this.#push(key, path, data, top); if (rec.incoming || this.#at(rec, top) !== hash) { this.#settle(repo, path, top, hash); this.#save(); } return; }
+    // Changed here since: it goes out, unless a newer version came meanwhile. As it was: it only lacks the newer one.
+    if (!rec.incoming && rec.hash && hash !== this.#at(rec, top) && this.#at(rec, top) === rec.hash) return this.#push(key, path, data, top);
+    if (!rec.hash && !rec.incoming) return this.#push(key, path, data, top);
+    return this.#apply(key, path, top);
+  }
+
+  async #receive(m) {
+    const d = m.data ?? {}, key = String(d.key ?? "");
+    if (!key) return;
+    const repo = this.#repo(key);
+    if (m.kind === "env.list") { repo.elsewhere[m.from] = { name: m.fromName ?? this.#nameOf(m.from), paths: (d.paths ?? []).map(safeRel).filter(Boolean), at: Date.now() }; this.#save(); return; }
+    const path = safeRel(d.path);
+    if (!path || !ENV_FILE.test(path)) return;
+    if (m.kind === "env.off") { delete repo.sync[path]; this.#save(); return; }
+    if (m.kind !== "env.put" || this.barred()) return;
+    const data = Buffer.from(String(d.b64 ?? ""), "base64");
+    if (sha(data) !== d.hash) return;
+    let rec = repo.sync[path] ?? { hash: null };
+    const had = Array.isArray(d.had) ? d.had.filter((h) => typeof h === "string").slice(-HAD) : null;
+    if (had && (rec.had ?? []).includes(d.hash) && !had.includes(rec.hash)) return; // older than what is here
+    if (d.hash === rec.hash && !rec.incoming) return; // here already
+    // The version from before isn't in the folder in use yet (it was changed in another one here): first that one, so it is
+    // never skipped.
+    if (rec.hash && !rec.incoming && !had?.includes(rec.hash) && repo.top && existsSync(repo.top) && this.#at(rec, this.#where(rec, repo.top)) !== rec.hash) { this.#apply(key, path, repo.top); rec = repo.sync[path]; }
+    this.#store(key, path, data);
+    // apart: made without knowing of the version here, so putting it in place would undo a change.
+    repo.sync[path] = { ...rec, incoming: d.hash, came: had, apart: Boolean(rec.hash && had && !had.includes(rec.hash)), from: m.fromName ?? this.#nameOf(m.from) };
+    this.#save();
+    let top = repo.top && existsSync(repo.top) ? repo.top : null;
+    if (!top) top = await this.workspaces.findClone({ key, url: null }).catch(() => null);
+    if (top) { repo.top = top; this.#apply(key, path, top); }
+  }
+
+  // Puts the last copy that arrived into the clone: written when the file is missing or unchanged since the last synced
+  // version; otherwise kept beside it, so nothing the person changed here is lost.
+  #apply(key, path, top) {
+    if (this.barred()) return;
+    const repo = this.#repo(key), rec = repo.sync[path], copy = this.#copy(key, path);
+    if (!rec || !existsSync(copy)) return;
+    top = this.#where(rec, top);
+    const data = readFileSync(copy), hash = sha(data);
+    if (hash !== (rec.incoming ?? rec.hash)) return; // half of a change that never became one
+    // Never through a link or into .git: null when that's where it would go.
+    const full = placeFor(top, path), mine = this.#file(full ?? join(top, ...path.split("/")));
+    const came = rec.came ?? [], over = (b) => b.hash === hash || came.includes(b.hash); // this version came after that one
+    const gone = (b) => { if (over(b) && sha(this.#file(b.file) ?? "") === b.hash) try { rmSync(b.file); return true; } catch { /* the person sees it is an old one */ } return false; };
+    const settle = () => {
+      const wait = this.#beside(rec).filter((b) => !gone(b));
+      this.#settle(repo, path, top, hash, { had: came });
+      if (wait.length) repo.sync[path].beside = wait;
+      this.#save();
+    };
+    if (mine && sha(mine) === hash) { settle(); return; }
+    if (full && (!mine || (sha(mine) === this.#at(rec, top) && !rec.apart))) {
+      writeFileSafe(full, data, { mode: mine ? statSync(full).mode & 0o777 : 0o600 });
+      settle();
+      return;
+    }
+    // Beside it. One it came after is replaced, unless the person wrote in it.
+    const wait = this.#beside(rec), name = `${path}.from-${String(rec.from === "here" ? "this-computer" : rec.from ?? "other").replace(/[^\w.-]+/g, "-")}`;
+    let beside = wait.find((b) => over(b) && sha(this.#file(b.file) ?? "") === b.hash)?.file ?? null;
+    for (let k = 1; !beside && k < 100; k++) {
+      const at = placeFor(top, k > 1 ? `${name}-${k}` : name);
+      if (!at) return;
+      const there = this.#file(at);
+      if (!there || sha(there) === hash) beside = at;
+    }
+    if (!beside) return;
+    writeFileSafe(beside, data, { mode: 0o600 });
+    this.log(`link env: ${path} changed here and on ${rec.from}; theirs is in ${beside}`);
+    // Its version counts as known from here on: what the person picks comes after both.
+    const { conflict: _, ...rest } = rec;
+    repo.sync[path] = { ...rest, had: [...new Set([...(rec.had ?? []), ...came, hash])].slice(-HAD), beside: [...wait.filter((b) => b.file !== beside && !gone(b)), { file: beside, hash, top }] };
+    this.#save();
+  }
+}

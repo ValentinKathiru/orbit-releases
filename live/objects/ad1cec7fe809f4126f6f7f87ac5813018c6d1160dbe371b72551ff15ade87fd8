@@ -1,0 +1,80 @@
+// What this computer still has to send to the others (relay-client.mjs), on disk from the moment it is sent until the
+// relay has it. A log that only grows at its end: one line per message, and a line that says how far they have gone. So a
+// send costs one short write however much waits, and a crash or a full disk in the middle of one harms that line only.
+import { appendFileSync, closeSync, fsyncSync, openSync, renameSync, rmSync } from "node:fs";
+import { readWaiting, writeFileSafe } from "../safe-files.mjs";
+
+export const OUTBOX_CHARS = 64 * 1024 * 1024; // the relay keeps no more than this for one account either
+export const OUTBOX_MAX = 20_000;
+const TRY_MS = 5000; // a full disk is tried again this often at most: each try writes everything that waits
+const TIDY_OVER = 1024 * 1024; // sent lines are cleared out once they take this much and more than what waits
+
+export class Outbox {
+  constructor(file, { log = () => {}, before = [] } = {}) {
+    Object.assign(this, { file, log, items: [], chars: 0, last: 0, gone: 0, unsaved: false, synced: true, tried: 0 });
+    let text = "";
+    try { text = readWaiting(file); } catch (error) {
+      if (error.code !== "ENOENT") { this.log(`link relay: what waits to be sent couldn't be read and was set aside: ${error.message}`); try { renameSync(file, `${file}.unreadable`); } catch { /* kept where it is */ } }
+    }
+    let upTo = 0, bad = 0;
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      let x; try { x = JSON.parse(line); } catch { bad += 1; continue; }
+      if (Number.isSafeInteger(x?.sent)) upTo = Math.max(upTo, x.sent);
+      else if (Number.isSafeInteger(x?.n) && valid(x)) { this.#hold(x); this.last = Math.max(this.last, x.n); }
+    }
+    this.last = Math.max(this.last, upTo);
+    if (bad) this.log(`link relay: ${bad} damaged line(s) in what waits to be sent; the rest goes`);
+    const all = this.items; this.items = []; this.chars = 0;
+    for (const x of all) if (x.n > upTo) this.#hold(x);
+    this.gone = text.length - this.chars;
+    this.torn = Boolean(text) && !text.endsWith("\n");
+    // Orbit up to 0.11.6 kept them in relay.json.
+    for (const x of before) if (valid(x)) this.add(x);
+  }
+  get length() { return this.items.length; }
+  #hold(x) { this.items.push(x); this.chars += x.body.length; }
+  full(size) { return this.items.length >= OUTBOX_MAX || this.chars + size > OUTBOX_CHARS; }
+
+  add(item) {
+    const x = { n: ++this.last, ...item };
+    this.#hold(x);
+    this.#line(JSON.stringify(x));
+    return x;
+  }
+  // The first `count` have gone (or never can).
+  shift(count) {
+    const went = this.items.splice(0, count);
+    if (!went.length) return;
+    for (const x of went) { this.chars -= x.body.length; this.gone += x.body.length; }
+    if (this.items.length && !(this.gone > TIDY_OVER && this.gone > this.chars)) return this.#line(JSON.stringify({ sent: went.at(-1).n }));
+    this.unsaved = true; this.save();
+  }
+  #line(text) {
+    // The disk was full a moment ago: all of it again, when it can be written (save).
+    if (this.unsaved) return void this.save();
+    try { appendFileSync(this.file, `${this.torn ? "\n" : ""}${text}\n`, { mode: 0o600 }); this.torn = false; this.synced = false; }
+    catch (error) {
+      if (error.code === "ENOENT") { this.unsaved = true; return void this.save(); } // the folder isn't there yet
+      this.torn = this.unsaved = this.complained = true; this.tried = performance.now(); this.log(`link relay: what waits to be sent couldn't be saved: ${error.message}`);
+    }
+  }
+  // Everything that waits is on the disk itself when this returns true. Written whole after a failed write.
+  save({ now = false } = {}) {
+    if (this.unsaved && this.tried && !now && performance.now() - this.tried < TRY_MS) return false;
+    try {
+      if (this.unsaved) {
+        if (this.items.length) writeFileSafe(this.file, this.items.map((x) => `${JSON.stringify(x)}\n`).join(""), { mode: 0o600 });
+        else rmSync(this.file, { force: true });
+        Object.assign(this, { unsaved: false, torn: false, gone: 0 });
+      } else if (!this.synced && this.items.length) { const fd = openSync(this.file, "r+"); try { fsyncSync(fd); } finally { closeSync(fd); } }
+      Object.assign(this, { synced: true, complained: false, tried: 0 });
+      return true;
+    } catch (error) {
+      this.tried = performance.now();
+      if (!this.complained) this.log(`link relay: what waits to be sent couldn't be saved: ${error.message}`);
+      this.complained = true; return false;
+    }
+  }
+}
+const valid = (x) => Boolean(x) && typeof x.kind === "string" && typeof x.body === "string" && x.body.includes(".") && (x.to === "all" || Array.isArray(x.to));

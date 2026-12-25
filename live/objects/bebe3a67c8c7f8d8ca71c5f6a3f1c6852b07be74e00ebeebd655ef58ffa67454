@@ -1,0 +1,182 @@
+// Scheduled jobs across the person's computers: every computer knows every job, and each run happens once.
+//
+// A job has a home: the computer it was made on, or the one the person chose. The home runs it. When the home is off at
+// the time, another computer does, so a run isn't missed because one computer was asleep. A job that works in a folder
+// stays with its home, because the folder is there; it runs when that computer is back.
+//
+// Before a run, a computer takes the job's lease on the relay (only one can hold it), waits for messages already on
+// their way, checks that the run is still due, tells the others that it takes this run (job.claim), and only then lets
+// the lease go and starts. So whoever comes next has already heard. A claim that can't be sent means no run yet: it is
+// tried again at the next tick.
+//
+// Messages, sealed like every Link message and kept for computers that are off:
+//   job.set    { job }           made or changed; the newer change wins
+//   job.remove { id, at }
+//   job.claim  { id, slot, next } the run due at `slot` is taken; `next` is the one after
+//   job.run    { id, run }       a run started, waits or ended
+//   job.start  { id }            "Run now" pressed on another computer: the home runs it
+//   job.hello  { have, gone }    on connecting: what this computer knows, so the others send what it is missing
+import { existsSync } from "node:fs";
+
+const GRACE_MS = 2 * 60_000;       // the home is off this long after the time: another computer runs the job
+const SETTLE_MS = 2000;            // for a claim made just before this computer took the lease
+const CONNECTED_MS = 5000;         // after connecting: messages that waited are read first
+const NO_CONNECTION_MS = 10 * 60_000; // started without a connection: the home runs its jobs anyway after this
+const AHEAD_MS = 864e5;            // a slot further ahead than this comes from a computer whose clock was wrong
+const DEFINITION = ["id", "name", "prompt", "kind", "cwd", "model", "thinking", "schedule", "enabled", "createdAt", "nextRun", "home", "updatedAt", "lastSlot"];
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const pick = (job) => Object.fromEntries(DEFINITION.map((k) => [k, job[k] ?? null]));
+
+export class JobSync {
+  constructor({ relay, jobs, keepsHere = () => false, hasModel = () => true, here = existsSync, now = () => Date.now(), log = () => {}, settleMs = SETTLE_MS, connectedMs = CONNECTED_MS }) {
+    Object.assign(this, { relay, jobs, keepsHere, hasModel, here, now, log, settleMs, connectedMs });
+    this.startedAt = now();
+    this.connectedAt = relay.connected ? now() : null;
+    this.othersWereOn = null; // whether another computer was online when the connection dropped; null: never connected
+    jobs.share = this;
+    relay.on("status", (st) => {
+      if (st?.connected) { this.connectedAt = this.now(); this.hello(); }
+      else { this.connectedAt = null; this.othersWereOn = this.#others().some((p) => p.online); }
+    });
+    relay.on("message", (m) => { if (m.kind?.startsWith("job.")) this.#receive(m); }); // one that fails (the list couldn't be saved) comes again
+  }
+
+  time() { return this.now() + (this.relay.skew || 0); } // the relay's clock, the same on every computer
+  #real(slot) { return typeof slot === "string" && Date.parse(slot) - this.time() < AHEAD_MS ? slot : null; }
+
+  // ---------- who ----------
+  me() { try { return this.relay.running ? this.relay.accessOf()?.device ?? null : null; } catch { return null; } }
+  #others() { try { return this.relay.presence(); } catch { return []; } } // phones aren't in it: they never run work
+  isHome(job) { const me = this.me(); return me && job.home ? job.home === me : !job.elsewhere; }
+  // The home was removed from the account: any computer that has what the job needs may run it.
+  #homeless(job) { return Boolean(job.home) && !this.isHome(job) && !this.#others().some((p) => p.id === job.home); }
+  #canRun(job) { return (!job.cwd || (this.#homeless(job) && this.here(job.cwd))) && this.hasModel(job.model); }
+  #shared(job) { return !this.keepsHere(job.cwd); }
+  computers() {
+    const me = this.me();
+    if (!me) return [];
+    const others = this.#others();
+    return others.length ? [{ id: me, name: this.relay.accessOf()?.names?.[me] ?? "This computer", here: true, online: true }, ...others.map((p) => ({ id: p.id, name: p.name ?? "Another computer", here: false, online: Boolean(p.online) }))] : [];
+  }
+  // For the lists: which other computer a job belongs to, and whether its last run is going on somewhere else.
+  view(job) {
+    const p = this.isHome(job) ? null : this.#others().find((x) => x.id === job.home);
+    const run = job.runs?.[0], where = run?.by ?? run?.on, there = Boolean(where) && where !== this.me(), by = there ? this.#others().find((x) => x.id === where) : null;
+    return { on: p ? { id: p.id, name: p.name ?? "another computer", online: Boolean(p.online) } : null, homeId: job.home ?? this.me(), runOn: there ? by?.name ?? "another computer" : null, runningThere: Boolean(by?.online) };
+  }
+
+  // ---------- what this computer tells the others ----------
+  #send(kind, data, to = null, opts = {}) {
+    if (!this.me()) return Promise.resolve({ sent: false });
+    const ids = to ?? this.#others().map((p) => p.id);
+    try { return this.relay.send(kind, data, { to: ids.length ? ids : "all", ...opts }).catch(() => ({ sent: false })); } catch { return Promise.resolve({ sent: false }); }
+  }
+  changed(job) { if (this.#shared(job)) this.#send("job.set", { job: pick(job) }); }
+  removed(id, at) { this.#send("job.remove", { id, at }); }
+  ran(job, run) { if (this.#shared(job)) this.#send("job.run", { id: job.id, run: this.#plain(run) }); }
+  #plain({ threadId, startedAt, endedAt = null, status, error = null, on = null, by = null, cut = false }) { return { threadId, startedAt, endedAt, status, error, on: on ?? this.me(), by: by ?? this.me(), ...(cut ? { cut } : {}) }; }
+  hello() {
+    const me = this.me();
+    if (!me) return;
+    for (const job of this.jobs.jobs) if (!job.home && !job.elsewhere) job.home = me;
+    this.#send("job.hello", { have: Object.fromEntries(this.jobs.jobs.filter((j) => this.#shared(j)).map((j) => [j.id, j.updatedAt ?? 0])), gone: this.jobs.gone });
+  }
+  // "Run now" on another computer than the job's. true: its home was asked to; false: run it here (the home is off).
+  startAtHome(job) {
+    if (this.isHome(job)) return false;
+    const p = this.#others().find((x) => x.id === job.home);
+    if (p?.online && this.relay.connected) { this.#send("job.start", { id: job.id }, [job.home], { queue: false }); return true; }
+    if (this.#canRun(job)) return false;
+    if (!job.cwd) throw Object.assign(new Error("This computer doesn't have the job's model, and the computer it belongs to is off."), { status: 409 });
+    throw Object.assign(new Error(`This job works in a folder on ${p?.name ?? "another computer"}, which is off. It can run when that computer is on.`), { status: 409 });
+  }
+
+  // ---------- one run, one computer ----------
+  // Whether this computer does the run of `job` that is due now. false: not now (asked again at the next tick).
+  async claim(job, next) {
+    const slot = job.nextRun, home = this.isHome(job);
+    if (!this.me() || !this.#shared(job)) return home;
+    if (!this.relay.connected) {
+      if (!home) return false;
+      // The others may think this computer is off and take the run. With none of them on, nobody can.
+      if (this.othersWereOn ?? this.now() - this.startedAt < NO_CONNECTION_MS) return false;
+      this.#send("job.claim", { id: job.id, slot, next });
+      return true;
+    }
+    if (!this.#others().length) return home;
+    if (this.connectedAt === null || this.now() - this.connectedAt < this.connectedMs) return false;
+    if (!home) {
+      const p = this.#others().find((x) => x.id === job.home);
+      // job.unsure: this computer's claim may have arrived although its answer didn't. Then nobody else does the run.
+      if ((p?.online && job.unsure !== slot) || this.time() - Date.parse(slot) < GRACE_MS || !this.#canRun(job)) return false;
+    }
+    // The others have to know the job before they hear that its run is taken.
+    if (this.relay.outbox?.items.some((x) => x.kind === "job.set")) return false;
+    const name = `job:${job.id}`;
+    const r = await this.relay.acquire(name).catch(() => null);
+    if (!r?.held) return false;
+    try {
+      await new Promise((done) => setTimeout(done, this.settleMs));
+      if (!this.relay.connected || job.nextRun !== slot || !job.enabled || !this.jobs.jobs.includes(job)) return false;
+      // Never kept to go later: by then this computer may not be the one that does the run.
+      const sent = await this.#send("job.claim", { id: job.id, slot, next }, null, { queue: false });
+      if (sent.unsure) { job.unsure = slot; this.jobs.save(); }
+      return Boolean(sent.sent);
+    } finally { await this.relay.release(name).catch(() => {}); }
+  }
+
+  // ---------- what the others tell this one ----------
+  #receive(m) {
+    const d = m.data ?? {}, { jobs } = this;
+    if (m.kind === "job.hello") {
+      for (const [id, at] of Object.entries(d.gone ?? {})) this.#remove(id, at);
+      const have = d.have ?? {};
+      for (const job of jobs.jobs) {
+        if (!this.#shared(job)) continue;
+        if (have[job.id] === undefined || (job.updatedAt ?? 0) > have[job.id]) this.#send("job.set", { job: pick(job) }, [m.from]);
+        else if (job.lastSlot) this.#send("job.claim", { id: job.id, slot: job.lastSlot, next: job.nextRun }, [m.from]);
+        for (const run of (job.runs ?? []).filter((x) => (x.by ? x.by === this.me() : !x.on)).slice(0, 3).reverse()) this.#send("job.run", { id: job.id, run: this.#plain(run) }, [m.from]);
+      }
+      for (const [id, at] of Object.entries(jobs.gone)) if (have[id] !== undefined) this.#send("job.remove", { id, at }, [m.from]);
+      return;
+    }
+    if (m.kind === "job.remove") return this.#remove(d.id, d.at);
+    if (m.kind === "job.set") return this.#set(d.job);
+    const job = jobs.jobs.find((j) => j.id === d.id);
+    if (!job) return;
+    // From a moment ago only: one that waited while this computer was off isn't wanted any more.
+    if (m.kind === "job.start") { if (this.isHome(job) && !(m.at && this.now() - m.at > GRACE_MS)) jobs.run(job.id).catch((error) => this.log(`job ${job.id}: ${error.message}`)); return; }
+    if (m.kind === "job.claim") {
+      if (!this.#real(d.slot) || !(d.slot > (this.#real(job.lastSlot) ?? ""))) return;
+      job.lastSlot = d.slot;
+      if (job.nextRun && job.nextRun <= d.slot) {
+        // The next time is the home's own: another computer may be in another time zone.
+        const own = this.isHome(job) && job.schedule && !job.schedule.at;
+        job.nextRun = own ? this.#nextAfter(job, d.slot) : d.next ?? null;
+        if (own && job.nextRun !== d.next) { jobs.touch(job); this.changed(job); }
+      }
+      jobs.save();
+    } else if (m.kind === "job.run") {
+      const run = d.run;
+      if (!run || !ID.test(String(run.threadId ?? "")) || typeof run.startedAt !== "string") return;
+      jobs.heard(job, run, m.from);
+    }
+  }
+  // The next time after a run that was taken. A clock that is slow hasn't reached that run yet, and would name it again.
+  #nextAfter(job, slot) { return this.jobs.nextFor(job, new Date(Math.max(this.now(), Date.parse(slot)))); }
+  #remove(id, at) {
+    const job = this.jobs.jobs.find((j) => j.id === id);
+    if (job && (job.updatedAt ?? 0) <= Number(at)) this.jobs.forget(id, Number(at));
+  }
+  #set(theirs) {
+    if (!theirs || !ID.test(String(theirs.id ?? "")) || typeof theirs.prompt !== "string" || (this.jobs.gone[theirs.id] ?? -1) >= (theirs.updatedAt ?? 0)) return;
+    const mine = this.jobs.jobs.find((j) => j.id === theirs.id);
+    if (mine && (mine.updatedAt ?? 0) >= (theirs.updatedAt ?? 0)) return;
+    const lastSlot = [mine?.lastSlot, theirs.lastSlot].filter((x) => this.#real(x)).sort().at(-1) ?? null;
+    const job = Object.assign(mine ?? { runs: [] }, pick(theirs), { lastSlot, elsewhere: theirs.home !== this.me() });
+    // A run this computer already heard was taken doesn't come back with an older copy of the job.
+    if (job.nextRun && lastSlot && job.nextRun <= lastSlot) job.nextRun = this.#nextAfter(job, lastSlot);
+    if (!mine) this.jobs.jobs.push(job);
+    this.jobs.save();
+  }
+}

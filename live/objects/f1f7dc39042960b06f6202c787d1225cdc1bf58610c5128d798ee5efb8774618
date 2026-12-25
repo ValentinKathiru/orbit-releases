@@ -1,0 +1,126 @@
+// What one of the person's computers learns, all of them use (Orbit Plus; docs/learning.md, "Across computers").
+//
+// Two things travel, sealed with the account's sync key like every Link message (the relay sees ciphertext only):
+//   - outcome records (learning.mjs, outcomes.mjs): counts and verdicts, never words. Each computer keeps the others'
+//     in their own files, so the router trains on all of the person's turns and the playbook tests compare more of them.
+//   - project lessons (playbooks.mjs): keyed by the repository (the same on every computer, unlike its folder), merged
+//     item by item, and joined into a folder's playbook once a turn there shows which repository it is.
+// Draft memory stays on its computer: it is built for one model file. Nothing is shared on the free plan, with
+// learning switched off, or for turns that touched Google data (those never reach the outcome log or the lessons).
+//
+// Messages (stored, so a computer that's off gets them later):
+//   learn.hello    { have: { device: last record time }, count: { device: { month: records } } }  on connecting: "send me
+//                  what I'm missing". Counted by month, so a record that got lost on the way is noticed although later ones
+//                  arrived, and one dated wrongly by a clock that was ahead doesn't hide all that follow. Orbits from
+//                  before the counts go by the last time.
+//   learn.outcomes { records }                              new records (and, to a hello, the ones it was missing)
+//   learn.lessons  { key, book }                           a repository's lessons changed
+//   learn.clear    {}                                       the person forgot everything learned
+import { SHARED, recordKey } from "../outcomes.mjs";
+
+const month = (r) => String(r.at).slice(0, 7);
+const BATCH = 400;
+const MAX_BACKFILL = 20_000;
+const FLUSH_MS = 5000;
+
+export class LearningSync {
+  // relay: RelayClient; learning: Learning; workspaces: Workspaces (describe); plus(): the account is on Orbit Plus.
+  constructor({ relay, learning, workspaces, plus = () => false, log = () => {}, flushMs = FLUSH_MS }) {
+    Object.assign(this, { relay, learning, workspaces, plus, log, flushMs });
+    this.pending = [];
+    learning.sharing = () => ({ on: this.on(), plus: Boolean(this.plus()), computers: this.#others().length });
+    learning.outcomes.onAppend = (record) => { if (this.on()) { this.pending.push(record); this.#schedule(); } };
+    learning.events.on("turn", (cwd) => this.#learnKey(cwd).catch((error) => this.log(`link learning: ${error.message}`)));
+    learning.events.on("playbook", (cwd, book) => this.#shareLessons(cwd, book).catch((error) => this.log(`link learning: ${error.message}`)));
+    learning.events.on("clear", () => { if (this.on()) this.#send("learn.clear", {}); });
+    relay.on("message", (m) => { if (m.kind.startsWith("learn.")) { try { this.#receive(m); } catch (error) { this.log(`link learning: ${error.message}`); } } });
+    relay.on("status", (st) => { if (st?.connected) this.hello(); });
+  }
+
+  // Sharing needs Orbit Plus, learning on, and this computer linked.
+  on() {
+    try { return Boolean(this.plus()) && this.learning.on() && Boolean(this.relay.accessOf?.()); } catch { return false; }
+  }
+  #others() { try { return (this.relay.presence?.() ?? []).filter((p) => !p.self); } catch { return []; } }
+
+  // To the person's other computers, not their phones (they don't learn). Stored for the ones that are off.
+  #send(kind, data, opts = {}) {
+    const ids = this.#others().map((p) => p.id);
+    try { return this.relay.send(kind, data, { to: ids.length ? ids : "all", ...opts }).catch(() => null); } catch { return null; }
+  }
+
+  #schedule() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, this.flushMs);
+    this.timer.unref?.();
+  }
+  // Sends the records written here since the last send.
+  flush() {
+    const batch = this.pending.splice(0);
+    for (let i = 0; i < batch.length; i += BATCH) this.#send("learn.outcomes", { records: batch.slice(i, i + BATCH) });
+  }
+
+  // On connecting: ask the other computers for the records this one doesn't have yet.
+  hello() {
+    if (!this.on()) return;
+    const have = {}, count = {};
+    for (const r of this.learning.outcomes.read({ linked: true })) {
+      if (!r._from) continue;
+      if (!have[r._from] || r.at > have[r._from]) have[r._from] = r.at;
+      const by = (count[r._from] ??= {}); by[month(r)] = (by[month(r)] ?? 0) + 1;
+    }
+    this.#send("learn.hello", { have, count });
+  }
+
+  #receive(m) {
+    if (!this.on()) return;
+    const d = m.data ?? {};
+    if (m.kind === "learn.outcomes") {
+      const n = this.learning.outcomes.appendLinked(m.from, d.records ?? []);
+      if (n) this.learning.afterTurn();
+    } else if (m.kind === "learn.hello") {
+      // What it doesn't have of this computer's records, and every project's lessons.
+      const me = this.relay.accessOf()?.device, since = d.have?.[me] ?? null;
+      const mine = d.count && typeof d.count === "object" ? this.#missing(d.count[me] ?? {}) : this.learning.outcomes.read({ since }).filter((r) => !since || r.at > since).slice(-MAX_BACKFILL);
+      for (let i = 0; i < mine.length; i += BATCH) this.#send("learn.outcomes", { records: mine.slice(i, i + BATCH) }, { to: [m.from] });
+      for (const { key, book } of this.learning.sharedBooks()) this.#send("learn.lessons", { key, book: slim(book) }, { to: [m.from] });
+    } else if (m.kind === "learn.lessons") {
+      if (typeof d.key === "string" && d.key.length < 500) this.learning.receiveLessons(d.key, d.book);
+    } else if (m.kind === "learn.clear") {
+      this.pending = [];
+      this.learning.clear({ quiet: true });
+      this.log(`link learning: ${m.fromName ?? "another computer"} cleared what Orbit learned; cleared here too`);
+    }
+  }
+
+  // The months of this computer's records of which the other one has fewer, whole (it skips the ones it has), newest first
+  // until there are enough for one time.
+  #missing(theirs) {
+    const months = new Map();
+    for (const r of this.learning.outcomes.read()) if (SHARED.has(r.type) && typeof r.at === "string") { const m = month(r); if (!months.has(m)) months.set(m, new Map()); months.get(m).set(recordKey(r), r); }
+    const out = [];
+    for (const [m, records] of [...months].sort(([a], [b]) => (a < b ? 1 : -1))) if (records.size > (Number(theirs[m]) || 0) && (!out.length || out.length + records.size <= MAX_BACKFILL)) out.push(...records.values());
+    return out;
+  }
+
+  // Which repository a folder is, so its lessons can be shared and joined. Remembered once per folder.
+  async #learnKey(cwd) {
+    if (!cwd || !this.on() || this.learning.keyOf(cwd)) return;
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind !== "repo" || !place.key) return;
+    this.learning.rememberKey(cwd, place.key);
+    const book = this.learning.playbooks.read(cwd);
+    if (book.items?.length) this.#send("learn.lessons", { key: place.key, book: slim(book) });
+  }
+
+  async #shareLessons(cwd, book) {
+    if (!this.on() || !cwd) return;
+    await this.#learnKey(cwd);
+    const key = this.learning.keyOf(cwd);
+    if (key) this.#send("learn.lessons", { key, book: slim(book) });
+  }
+}
+
+// A playbook as sent: lessons and their counts only.
+const slim = (book) => ({ v: 1, updated: book?.updated ?? null, turns: book?.turns ?? 0,
+  items: (book?.items ?? []).map(({ id, text, helpful, harmful, created, at }) => ({ id, text, helpful, harmful, created, at })) });

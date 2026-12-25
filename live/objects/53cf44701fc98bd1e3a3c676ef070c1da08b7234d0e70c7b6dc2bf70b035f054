@@ -1,0 +1,67 @@
+// Orbit's own small state files (settings, chats, jobs, sign-ins): written whole or not at all, and never a reason for
+// Orbit not to open.
+//
+// writeFileSafe: the new contents go to a file beside the real one, onto the disk itself (fsync: a power cut right
+// after a rename otherwise leaves an empty file), and then take its place. A full disk, a crash or a forced quit in the
+// middle leaves the old file as it was.
+// readJsonFile: what was saved, or the fallback. A file that can't be read as an object is set aside as
+// "<name>.unreadable" (nothing is thrown away) and Orbit starts without it.
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { log } from "./log.mjs";
+
+// The disk has no room (or takes no writes): the person's to fix, not a fault of Orbit's.
+const NO_ROOM = new Set(["ENOSPC", "EDQUOT", "EROFS"]);
+export const diskFull = (error) => NO_ROOM.has(error?.code);
+
+// Windows: an antivirus or indexer can hold a file for a moment just after it was written.
+const HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function replace(from, to, platform = process.platform) {
+  for (let i = 0; ; i += 1) {
+    try { renameSync(from, to); return; }
+    catch (error) { if (platform !== "win32" || !HELD.has(error.code) || i >= 6) throw error; pause(10 * 2 ** i); }
+  }
+}
+
+const nameOf = (file) => file.split(/[\\/]/).pop();
+const unread = new Set(); // files that were there but couldn't be opened, so what is about to be saved lacks what is in them
+// A file held for a moment (Windows), or too many files open at once, passes.
+const PASSES = new Set(["EMFILE", "ENFILE", ...(process.platform === "win32" ? HELD : [])]);
+export function readWaiting(file) {
+  for (let i = 0; ; i += 1) {
+    try { return readFileSync(file, "utf8"); }
+    catch (error) { if (i >= 4 || !PASSES.has(error.code) || unread.has(file)) throw error; pause(10 * 2 ** i); }
+  }
+}
+
+let n = 0;
+export function writeFileSafe(file, data, { mode } = {}) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}-${(n += 1)}.tmp`;
+  try {
+    const fd = openSync(tmp, "w", mode ?? 0o666);
+    try { writeFileSync(fd, data); try { fsyncSync(fd); } catch (error) { if (diskFull(error) || error.code === "EIO") throw error; /* some network folders have no fsync */ } }
+    finally { closeSync(fd); }
+    if (mode !== undefined) try { chmodSync(tmp, mode); } catch { /* Windows: the profile folder is already private */ }
+    if (unread.has(file)) { try { replace(file, `${file}.unreadable`); } catch (error) { if (error.code !== "ENOENT") throw error; } unread.delete(file); }
+    replace(tmp, file);
+  } catch (error) { try { rmSync(tmp, { force: true }); } catch { /* nothing there */ } throw error; }
+}
+
+export function readJsonFile(file, fallback = {}) {
+  let text;
+  try { text = readWaiting(file); unread.delete(file); }
+  catch (error) {
+    // There, but closed to Orbit right now: writeFileSafe keeps it before it puts anything in its place.
+    if (error.code !== "ENOENT" && !unread.has(file)) { unread.add(file); log.warn(`${nameOf(file)} could not be opened (${error.code}); Orbit goes on without it`); }
+    return fallback;
+  }
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === "object" && Array.isArray(value) === Array.isArray(fallback)) return value;
+  } catch { /* set aside below */ }
+  try { renameSync(file, `${file}.unreadable`); } catch { /* kept where it is */ }
+  log.warn(`${nameOf(file)} could not be read; it was set aside and Orbit starts without it`);
+  return fallback;
+}

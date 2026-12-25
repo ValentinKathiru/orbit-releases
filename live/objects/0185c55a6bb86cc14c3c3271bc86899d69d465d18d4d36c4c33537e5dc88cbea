@@ -1,0 +1,436 @@
+// Orbit Link disk space: what Orbit's own copies of the person's projects take on this computer, and a limit on it.
+//
+// A chat that comes from another computer may work in a copy of the repository of its own (a Git worktree beside it, in
+// .orbit-worktrees; see workspaces.mjs). Those pile up. This counts them per project, and "puts away" the ones nobody is
+// using: everything in the copy is stored in the repository itself (as a commit no branch shows) or, for files Git ignores,
+// in Orbit's data folder, and then the copy is removed. It comes back exactly as it was the next time its chat is opened
+// (bringBack). Only things a tool makes again by itself (installed packages, caches: REBUILT) are not kept.
+//
+// The person's own folders are only measured, never touched. Earlier versions of files (folder-store.mjs) are counted, but
+// the limit never deletes them. A copy is left alone while a turn or a program works in it, and whenever it holds
+// something that couldn't be put back exactly (half a merge, a repository inside it, submodules).
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { readdir, lstat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { hashFile } from "./folder-store.mjs";
+
+const GB = 1024 ** 3, DAY = 864e5;
+export const LIMITS = [5, 10, 20, 50, 100, 0]; // GB; 0: no limit
+const DEFAULT_LIMIT = 20;
+const UNUSED_MS = 30 * DAY;      // a copy nobody used this long is put away, whatever the limit
+const RESTING_MS = DAY;          // over the limit: only copies nobody used this long
+const ASIDE_MAX = 200 * 1024 * 1024; // ignored files kept in Orbit's data folder, per copy
+const SWEEP_MS = 3600_000;
+const ANSWER_MS = 20_000;
+const LOOK_MS = 4000;            // measuring one of the person's own folders stops after this
+const KEPT = ["files", "index", "head", "log"]; // refs/orbit/away/<name>/…
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const sha = (text) => createHash("sha256").update(text).digest("base64url").slice(0, 16);
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const inside = (root, path) => { const r = relative(root, path); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+export const within = (folder, path) => Boolean(path) && inside(real(folder), real(path));
+
+// Ignored folders and files that a package manager, test runner or interpreter makes again.
+const REBUILT = new Set(["node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".turbo", ".parcel-cache", ".svelte-kit", ".gradle", ".DS_Store", "Thumbs.db"]);
+const rebuilt = (top, path) => {
+  const full = join(top, path), name = basename(full);
+  if (REBUILT.has(name) || /\.pyc$/.test(name)) return true;
+  return existsSync(join(full, "pyvenv.cfg")) || (name === "target" && existsSync(join(full, "CACHEDIR.TAG"))); // a Python environment; a Rust build
+};
+
+// The bytes under a folder and when something in it last changed. Links aren't followed. `until`: give up then ({ more }).
+export async function measure(root, { until = Infinity, skip = () => false } = {}) {
+  let bytes = 0, newest = 0, more = false;
+  const folders = [root];
+  while (folders.length) {
+    if (Date.now() > until) { more = true; break; }
+    const dir = folders.pop();
+    let entries; try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const files = [];
+    for (const e of entries) { const full = join(dir, e.name); if (e.isDirectory()) { if (!skip(full)) folders.push(full); } else if (e.isFile()) files.push(full); }
+    for (let i = 0; i < files.length; i += 64) for (const st of await Promise.all(files.slice(i, i + 64).map((f) => lstat(f).catch(() => null)))) if (st) { bytes += st.size; if (st.mtimeMs > newest) newest = st.mtimeMs; }
+  }
+  return { bytes, newest, more };
+}
+
+export class Disk {
+  // projects(): the person's project folders, [{ path, name }]; stays(path): it stays on this computer; kept(): bytes of
+  // earlier versions.
+  constructor({ relay, workspaces, local, dir, projects = () => [], stays = () => false, kept = () => 0, log = () => {}, now = () => Date.now(), sweepMs = SWEEP_MS }) {
+    Object.assign(this, { relay, workspaces, local, projects, stays, kept, log, now, dir: join(dir, "put-away"), file: join(dir, "disk.json") });
+    const saved = readJsonFile(this.file);
+    this.limit = LIMITS.includes(saved.limit) ? saved.limit : DEFAULT_LIMIT;
+    this.away = saved.away ?? {};  // folder -> what is needed to bring it back
+    this.used = new Map(Object.entries(saved.used ?? {})); // folder -> when it was last brought back
+    this.busy = [];                // functions (folder) => true while something runs in or below it
+    this.sizes = new Map();        // folder -> { at, bytes, newest }
+    this.moving = new Map();       // folder -> promise, while it is put away or brought back
+    this.asking = new Map();       // req -> resolve
+    workspaces.disk = this;
+    this.#afterRestart();
+    relay?.on("message", (m) => { if (m.kind === "disk.ask" || m.kind === "disk.tell") return this.#receive(m).catch((error) => this.log(`link: disk: ${error.message}`)); });
+    if (sweepMs) {
+      const sweep = () => this.sweep().catch((error) => this.log(`link: disk: ${error.message}`));
+      setTimeout(sweep, sweepMs / 6).unref?.();
+      this.timer = setInterval(sweep, sweepMs); this.timer.unref?.();
+    }
+  }
+  // Orbit was closed while a copy was being put away: one that wasn't checked yet goes back in its place.
+  #afterRestart() {
+    let changed = false;
+    for (const [path, a] of Object.entries(this.away)) {
+      const going = this.#going(path, a.name);
+      try {
+        if (a.done) { if (existsSync(going)) rmSync(going, { recursive: true, force: true }); continue; }
+        if (existsSync(going)) { if (existsSync(path)) continue; renameSync(going, path); } // something else is in its place: it waits (#bringBack)
+        if (existsSync(path)) { delete this.away[path]; changed = true; }
+      } catch (error) { this.log(`link: ${path} after a restart: ${error.message}`); }
+    }
+    if (changed) this.#save();
+  }
+  #going(path, name) { return join(dirname(path), `.going-${name}`); }
+  #coming(path, name) { return join(dirname(path), `.coming-${name}`); }
+  #save() { writeFileSafe(this.file, JSON.stringify({ limit: this.limit, away: this.away, used: Object.fromEntries(this.used) }), { mode: 0o600 }); }
+  #git(args, cwd, opts = {}) { return this.workspaces.git(args, { cwd, ...opts }).then((b) => b.toString().trim()); }
+
+  // ---------- the copies ----------
+  // [{ path, clone, chat }]: every worktree in an .orbit-worktrees folder that still belongs to its repository.
+  #copies() {
+    const chats = this.workspaces.copies(), out = [];
+    for (const folder of this.workspaces.copyFolders()) {
+      let entries = []; try { entries = readdirSync(folder, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith(".")) continue;
+        const path = real(join(folder, e.name));
+        let gitDir; try { gitDir = /^gitdir: (.+)$/m.exec(readFileSync(join(path, ".git"), "utf8"))?.[1].trim(); } catch { continue; }
+        const clone = gitDir && /[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.test(gitDir) ? dirname(dirname(dirname(resolve(path, gitDir)))) : null;
+        if (clone && existsSync(gitDir)) out.push({ path, clone: real(clone), chat: chats.get(path) ?? null });
+      }
+    }
+    return out;
+  }
+  async #size(path, options = {}) {
+    const known = this.sizes.get(path);
+    if (known && this.now() - known.at < 600_000) return known;
+    const size = { at: this.now(), ...(await measure(path, options)) };
+    this.sizes.set(path, size);
+    return size;
+  }
+  async #lastUsed(c) {
+    const saved = c.chat ? this.local.readSaved(c.chat) : null;
+    return Math.max((await this.#size(c.path)).newest, Date.parse(saved?.updatedAt ?? "") || 0, this.used.get(c.path) ?? 0);
+  }
+  #inUse(path) {
+    return Boolean(this.workspaces.workingIn(path)) || this.busy.some((f) => { try { return f(path); } catch { return true; } });
+  }
+
+  // ---------- what the window shows ----------
+  // { limit, used, kept, projects: [{ id, name, copies, bytes, own, more, away }] }. remote: for another computer, so nothing
+  // about projects that stay on this one.
+  async view({ remote = false } = {}) {
+    const rows = new Map(), known = this.projects();
+    const row = (path) => {
+      const at = real(path), p = known.find((x) => real(x.path) === at);
+      if (!rows.has(at)) rows.set(at, { id: sha(at), path: at, name: p?.name ?? basename(at), private: Boolean(this.stays(at)), copies: 0, bytes: 0, own: null, more: false, away: 0 });
+      return rows.get(at);
+    };
+    for (const p of known) if (existsSync(p.path)) row(p.path);
+    for (const c of this.#copies()) { const r = row(c.clone); r.copies += 1; r.bytes += (await this.#size(c.path)).bytes; }
+    for (const a of Object.values(this.away)) if (existsSync(a.clone)) row(a.clone).away += 1;
+    const until = Date.now() + 3 * LOOK_MS, copies = (dir) => basename(dir) === ".orbit-worktrees";
+    await Promise.all([...rows.values()].map(async (r) => { const s = await this.#size(r.path, { until: Math.min(until, Date.now() + LOOK_MS), skip: copies }); r.own = s.bytes; r.more = Boolean(s.more); }));
+    const projects = [...rows.values()].sort((a, b) => b.bytes - a.bytes || (b.own ?? 0) - (a.own ?? 0));
+    const kept = this.kept();
+    return { limit: this.limit, limits: LIMITS, kept, used: projects.reduce((n, p) => n + p.bytes, kept),
+      projects: projects.filter((p) => !(remote && p.private)).map(({ path, private: _, ...p }) => (remote ? p : { ...p, path })) };
+  }
+  setLimit(gb) {
+    if (!LIMITS.includes(gb)) throw fail(400, "Choose one of the listed limits.");
+    this.limit = gb; this.#save();
+    this.sweep().catch((error) => this.log(`link: disk: ${error.message}`));
+    return { limit: gb };
+  }
+
+  // ---------- making room ----------
+  // The person asked for it: every copy of a project (or of all) that nothing works in. { freed, count, left: [why] }
+  async free(id = null) {
+    let freed = 0, count = 0; const left = [];
+    for (const c of this.#copies()) {
+      if (id && sha(c.clone) !== id) continue;
+      const r = await this.putAway(c.path);
+      if (r.ok) { freed += r.bytes; count += 1; } else left.push(r.why);
+    }
+    return { freed, count, left: [...new Set(left)], more: left.length };
+  }
+  // By itself: copies nobody used for a month, and over the limit the longest unused ones first.
+  async sweep() {
+    if (this.sweeping) return 0;
+    this.sweeping = true;
+    try {
+      const copies = [];
+      for (const c of this.#copies()) copies.push({ ...c, bytes: (await this.#size(c.path)).bytes, used: await this.#lastUsed(c) });
+      let total = copies.reduce((n, c) => n + c.bytes, this.kept()), n = 0;
+      for (const c of copies.sort((a, b) => a.used - b.used)) {
+        const rest = this.now() - c.used, over = this.limit && total > this.limit * GB;
+        if (!(rest > UNUSED_MS || (over && rest > RESTING_MS))) continue;
+        if ((await this.putAway(c.path)).ok) { total -= c.bytes; n += 1; }
+      }
+      if (n) this.log(`link: put away ${n} unused project cop${n === 1 ? "y" : "ies"} to save space`);
+      return n;
+    } finally { this.sweeping = false; }
+  }
+
+  #one(path, work) {
+    const next = (this.moving.get(path) ?? Promise.resolve()).catch(() => {}).then(work).finally(() => { if (this.moving.get(path) === next) this.moving.delete(path); });
+    this.moving.set(path, next);
+    return next;
+  }
+
+  // { ok, bytes } or { ok: false, why }
+  async putAway(folder) {
+    const path = real(folder), copy = this.#copies().find((c) => c.path === path);
+    if (!copy) return { ok: false, why: "not a copy of Orbit's" };
+    if (this.moving.has(path) || this.#inUse(path)) return { ok: false, why: "in use right now" };
+    return this.#one(path, () => this.#putAway(copy)).catch((error) => { this.log(`link: ${path} not put away: ${error.message}`); return { ok: false, why: "couldn't be stored safely" }; });
+  }
+  async #putAway({ path, clone, chat }) {
+    const { bytes } = await measure(path);
+    // The copies that test runs use hold nothing of anybody's and are made again when needed (project-run.mjs).
+    if (!chat && path.startsWith(join(dirname(path), `${basename(clone)}-tests`)) && /-tests(-\d)?$/.test(path)) {
+      if (this.#inUse(path)) return { ok: false, why: "in use right now" };
+      await this.#git(["worktree", "remove", "--force", path], clone);
+      this.sizes.delete(path);
+      return { ok: true, bytes };
+    }
+    const why = await this.#cantStore(path);
+    if (why) return { ok: false, why };
+    const { drop, keep } = await this.#ignored(path);
+    const before = await this.#look(path, keep);
+    if (before.bytes > ASIDE_MAX) return { ok: false, why: "holds large files that aren't in Git" };
+
+    const name = `${sha(path)}-${this.now().toString(36)}`;
+    const head = await this.#git(["rev-parse", "--verify", "HEAD"], path);
+    const branch = await this.#git(["symbolic-ref", "-q", "HEAD"], path).catch(() => null);
+    const state = await this.workspaces.stateOf(path, "Orbit: a chat's copy, put away");
+    const staged = await this.#git(["write-tree"], path);
+    const ident = { GIT_AUTHOR_NAME: "Orbit", GIT_AUTHOR_EMAIL: "orbit@localhost", GIT_COMMITTER_NAME: "Orbit", GIT_COMMITTER_EMAIL: "orbit@localhost" };
+    const index = await this.#git(["commit-tree", staged, "-m", "Orbit: its index"], path, { env: ident });
+    const store = join(this.dir, name), going = this.#going(path, name);
+    const undo = async () => { for (const r of KEPT) await this.#git(["update-ref", "-d", `refs/orbit/away/${name}/${r}`], clone).catch(() => {}); rmSync(store, { recursive: true, force: true }); rmSync(`${store}.log`, { force: true }); };
+    try {
+      for (const [r, commit] of [["files", state], ["index", index], ["head", head]]) await this.#git(["update-ref", `refs/orbit/away/${name}/${r}`, commit], clone);
+      await this.#history(path, clone, name, `${store}.log`, head, ident);
+      this.#aside(path, store, keep);
+      await this.#asWritten(path, head, state, store);
+    } catch (error) { await undo(); throw error; }
+
+    // Moved out of the way first: on Windows that fails while any program has the folder open. Then looked at once more, in
+    // case something was written there meanwhile.
+    this.away[path] = { clone, name, head, branch, state, index, chat, bytes, at: this.now(), done: false };
+    try { this.#save(); } catch (error) { delete this.away[path]; await undo(); throw error; }
+    try { renameSync(path, going); } catch { delete this.away[path]; this.#save(); await undo(); return { ok: false, why: "in use right now" }; }
+    const same = async () => {
+      const [a, b] = [await this.workspaces.stateOf(going, "Orbit: check"), await this.#ignored(going)];
+      return await this.#git(["rev-parse", `${a}^{tree}`], going) === await this.#git(["rev-parse", `${state}^{tree}`], clone)
+        && b.keep.length === keep.length && b.keep.every((p, i) => p === keep[i])
+        && (await this.#look(going, keep)).stamp === before.stamp && !this.#inUse(path);
+    };
+    if (!(await same().catch(() => false)) || existsSync(path)) {
+      // Something else is in its place by now: the copy waits beside it and goes back once that is free (#bringBack).
+      if (existsSync(path)) return { ok: false, why: "something else is in its place" };
+      renameSync(going, path);
+      delete this.away[path]; this.#save(); await undo();
+      return { ok: false, why: "in use right now" };
+    }
+    this.away[path].done = true; // from here on the stored state is the copy
+    try { this.#save(); } catch (error) { // no room to write that down: it goes back instead
+      this.away[path].done = false; renameSync(going, path); delete this.away[path];
+      try { this.#save(); } catch { /* the next start sees that it is there */ }
+      await undo();
+      throw error;
+    }
+    try { rmSync(going, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (error) { this.log(`link: ${going} goes at the next start: ${error.message}`); }
+    // This one only: a general prune would also drop the person's worktrees on a drive that isn't plugged in.
+    await this.#git(["worktree", "remove", "--force", path], clone).catch(() => {});
+    this.sizes.delete(path);
+    return { ok: true, bytes };
+  }
+  #aside(from, to, paths) {
+    for (const p of paths) {
+      mkdirSync(dirname(join(to, p)), { recursive: true, mode: 0o700 });
+      cpSync(join(from, p), join(to, p), { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+    }
+  }
+  // The folder's own history (git reflog): the way back to commits that were undone or replaced in it.
+  async #history(path, clone, name, to, head, env) {
+    const log = resolve(path, await this.#git(["rev-parse", "--git-path", "logs/HEAD"], path));
+    if (!existsSync(log)) return;
+    const all = [...new Set(readFileSync(log, "utf8").split("\n").map((l) => l.split(" ")[1]).filter((c) => /^[0-9a-f]{40,64}$/.test(c ?? "")))].slice(-500);
+    const there = (await this.#git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], path, { input: all.join("\n") })).split("\n").filter((l) => l.endsWith(" commit")).map((l) => l.split(" ")[0]);
+    if (there.length < 2) return;
+    const commit = await this.#git(["commit-tree", `${head}^{tree}`, ...there.flatMap((c) => ["-p", c]), "-m", "Orbit: its history"], path, { env });
+    await this.#git(["update-ref", `refs/orbit/away/${name}/log`, commit], clone);
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 }); copyFileSync(log, to);
+  }
+  // Files that would come back with other line endings (Git writes them as its settings say, not as they were): kept as they are.
+  async #asWritten(path, head, state, store) {
+    const names = (await this.workspaces.git(["diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z", head, state], { cwd: path })).toString();
+    if (!names) return;
+    const tmp = join(tmpdir(), `orbit-away-${randomUUID()}`), env = { GIT_INDEX_FILE: `${tmp}.index` };
+    try {
+      await this.#git(["read-tree", state], path, { env });
+      await this.workspaces.git(["checkout-index", "-z", "--stdin", `--prefix=${tmp}/`], { cwd: path, env, input: names });
+      const other = [];
+      for (const p of names.split("\0").filter(Boolean)) if (lstatSync(join(path, p)).isFile() && await hashFile(join(path, p)) !== await hashFile(join(tmp, p))) other.push(p);
+      this.#aside(path, store, other);
+    } finally { rmSync(tmp, { recursive: true, force: true }); rmSync(env.GIT_INDEX_FILE, { force: true }); }
+  }
+  // How large these files are, and a stamp that changes when one of them does.
+  async #look(top, paths) {
+    let bytes = 0, stamp = "";
+    for (const p of paths) {
+      const st = lstatSync(join(top, p)), m = st.isDirectory() ? await measure(join(top, p)) : { bytes: st.size, newest: st.mtimeMs };
+      bytes += m.bytes; stamp += `${m.bytes}:${m.newest};`;
+    }
+    return { bytes, stamp };
+  }
+  // Why a copy's state couldn't be put back exactly, or null.
+  async #cantStore(path) {
+    const at = async (name) => existsSync(resolve(path, await this.#git(["rev-parse", "--git-path", name], path)));
+    for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG", "locked"]) if (await at(name)) return "in the middle of a merge or rebase";
+    if (await this.#git(["rev-parse", "--verify", "-q", "HEAD"], path).then(() => false, () => true)) return "has no commits yet";
+    if (existsSync(join(path, ".gitmodules"))) return "holds other repositories";
+    if (await this.#git(["config", "--bool", "core.sparseCheckout"], path).catch(() => "") === "true") return "shows only a part of its repository";
+    const listed = (await this.workspaces.git(["ls-files", "-v", "-s", "-z"], { cwd: path })).toString().split("\0").filter(Boolean);
+    if (listed.some((l) => / 160000 |^160000 /.test(l))) return "holds other repositories";
+    if (listed.some((l) => /^[a-z] |^S /.test(l))) return "has files Git was told to overlook"; // changes in them wouldn't be seen
+    const fresh = (await this.workspaces.git(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: path })).toString().split("\0");
+    if (fresh.some((p) => p.endsWith("/"))) return "holds other repositories";
+    return null;
+  }
+  // Files Git ignores: { drop: made again by a tool, keep: everything else }.
+  async #ignored(top) {
+    const drop = [], keep = [];
+    const look = (list) => { for (const p of list) { if (!p) continue; const clean = p.replace(/\/$/, ""); (clean.split("/").some((_, i, all) => rebuilt(top, all.slice(0, i + 1).join("/"))) ? drop : keep).push(clean); } };
+    look((await this.workspaces.git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: top })).toString().split("\0"));
+    return { drop, keep: keep.sort() };
+  }
+
+  // ---------- a copy comes back ----------
+  has(cwd) { return Boolean(cwd && this.#awayAt(cwd)); }
+  #awayAt(cwd) {
+    if (!Object.keys(this.away).length) return null;
+    // The folder itself isn't there, so its real path is found through the one around it.
+    let at = resolve(cwd), rest = [];
+    while (!existsSync(at) && dirname(at) !== at) { rest.unshift(basename(at)); at = dirname(at); }
+    const full = join(real(at), ...rest);
+    return Object.keys(this.away).find((p) => inside(p, full)) ?? null;
+  }
+  // Puts a chat's copy back as it was, if it was put away. true when it did.
+  async bringBack(cwd) {
+    const path = cwd ? this.#awayAt(cwd) ?? [...this.moving.keys()].find((p) => inside(p, resolve(cwd))) : null;
+    if (!path) return false;
+    return this.#one(path, () => (this.away[path] ? this.#bringBack(path) : false));
+  }
+  async #bringBack(path) {
+    const a = this.away[path], store = join(this.dir, a.name);
+    if (!existsSync(a.clone)) throw new Error(`${basename(a.clone)}, the repository this chat works in, isn't on this computer any more.`);
+    const going = this.#going(path, a.name), coming = this.#coming(path, a.name);
+    const taken = () => new Error(`Orbit can't put this chat's folder back, because there is something else at ${path}. Move it away and try again.`);
+    // Orbit was closed right after it was put in its place: it is all there, and may have been worked in since.
+    const back = a.coming === "placing" && existsSync(path) && !existsSync(coming);
+    if (!back) {
+      if (existsSync(path)) {
+        if (a.coming !== true) throw taken();
+        // Half of it, from an Orbit that brought copies back in place. Moved aside, as somebody may have written in it.
+        for (let k = 1; ; k++) { const to = `${path}-before${k > 1 ? `-${k}` : ""}`; if (!existsSync(to)) { renameSync(path, to); this.log(`link: what was at ${path} is in ${to}`); break; } }
+      }
+      mkdirSync(dirname(path), { recursive: true });
+      if (!a.done && existsSync(going)) { // it never left for good: the folder itself is still here
+        renameSync(going, path);
+        await this.#forget(path, a);
+        return true;
+      }
+      await this.#build(path, a, store, coming);
+      a.coming = "placing"; this.#save();
+      try { if (existsSync(path)) throw taken(); await this.#git(["worktree", "move", coming, path], a.clone); }
+      catch (error) {
+        if (!existsSync(coming)) throw error;
+        await this.#git(["worktree", "remove", "--force", coming], a.clone).catch(() => {});
+        delete a.coming; this.#save();
+        throw error;
+      }
+    }
+    await this.#forget(path, a);
+    this.sizes.delete(path); this.used.set(path, this.now()); this.#save();
+    return true;
+  }
+  // The copy as it was, in a folder beside its place: nobody finds half of it there.
+  async #build(path, a, store, coming) {
+    for (const old of [path, coming]) await this.#git(["worktree", "remove", "--force", old], a.clone).catch(() => {}); // what Git still lists for a folder that is gone
+    rmSync(coming, { recursive: true, force: true });
+    try {
+      await this.#git(["-c", `core.hooksPath=${join(this.dir, "no-hooks")}`, "worktree", "add", "--quiet", "--force", "--detach", coming, a.head], a.clone);
+      await this.#git(["read-tree", "-m", "-u", a.head, a.state], coming);
+      if (existsSync(store)) cpSync(store, coming, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+      await this.#git(["read-tree", `${a.index}^{tree}`], coming);
+      await this.#git(["update-index", "-q", "--refresh"], coming).catch(() => {}); // it says which files differ; that is fine
+      if (existsSync(`${store}.log`)) copyFileSync(`${store}.log`, resolve(coming, await this.#git(["rev-parse", "--git-path", "logs/HEAD"], coming)));
+      // On its branch again, unless that went on or is open in another folder meanwhile.
+      if (a.branch) {
+        const [tip, open] = [await this.#git(["rev-parse", "--verify", "-q", a.branch], a.clone).catch(() => null), await this.#git(["worktree", "list", "--porcelain"], a.clone)];
+        if (tip === a.head && !open.split("\n").includes(`branch ${a.branch}`)) await this.#git(["symbolic-ref", "HEAD", a.branch], coming);
+      }
+    } catch (error) {
+      await this.#git(["worktree", "remove", "--force", coming], a.clone).catch(() => {});
+      rmSync(coming, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  // It is back: what was stored for it goes, once the list on the disk no longer needs it.
+  async #forget(path, a) {
+    delete this.away[path];
+    try { this.#save(); } catch (error) { this.away[path] = a; throw error; }
+    for (const r of KEPT) await this.#git(["update-ref", "-d", `refs/orbit/away/${a.name}/${r}`], a.clone).catch(() => {});
+    rmSync(join(this.dir, a.name), { recursive: true, force: true }); rmSync(join(this.dir, `${a.name}.log`), { force: true });
+  }
+
+  // ---------- the person's other computers ----------
+  // Every copy of a project that was put away, back in its place: { back }
+  async restore(id) {
+    let back = 0;
+    for (const [path, a] of Object.entries(this.away)) if (sha(a.clone) === id && await this.bringBack(path)) back += 1;
+    return { back };
+  }
+  // what: "view", "limit" (value: GB), "free" (value: a project's id, or null for all) or "back" (a project's id).
+  async on(device, what, value = null) {
+    const me = this.relay?.accessOf?.()?.device ?? null;
+    if (!device || device === me) return this.#do(what, value, false);
+    const to = this.relay.presence().find((c) => c.id === device);
+    if (!to) throw fail(404, "That computer isn't linked any more.");
+    if (!to.online) throw fail(409, `${to.name ?? "That computer"} is off right now.`);
+    const req = randomUUID(), answer = new Promise((r) => { this.asking.set(req, r); });
+    await this.relay.send("disk.ask", { req, what, value }, { to: [device], live: true });
+    const wait = what === "free" || what === "back" ? 10 * ANSWER_MS : ANSWER_MS;
+    const r = await Promise.race([answer, new Promise((no) => setTimeout(() => no(null), wait).unref?.())]);
+    this.asking.delete(req);
+    if (!r) throw fail(504, `${to.name ?? "That computer"} isn't answering. It may have an older Orbit.`);
+    if (r.error) throw fail(409, r.error);
+    return r.value;
+  }
+  async #do(what, value, remote) {
+    if (what === "limit") return this.setLimit(Number(value));
+    if (what === "free") return this.free(value === null ? null : String(value));
+    if (what === "back") return this.restore(String(value ?? ""));
+    return this.view({ remote });
+  }
+  async #receive(m) {
+    if (m.kind === "disk.tell") { this.asking.get(m.data?.req)?.(m.data); return; }
+    if ((this.relay.accessOf()?.viewers ?? []).includes(m.from)) return; // a phone or browser
+    const answer = await this.#do(m.data?.what, m.data?.value ?? null, true).then((value) => ({ value }), (error) => ({ error: error.status ? error.message : "Something went wrong there." }));
+    await this.relay.send("disk.tell", { req: m.data?.req, ...answer }, { to: [m.from], live: true });
+  }
+}

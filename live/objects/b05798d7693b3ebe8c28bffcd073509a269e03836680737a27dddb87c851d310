@@ -1,0 +1,50 @@
+// The settings that follow a person to every device signed in to their Orbit account (free and paid plans alike).
+//
+// Each entry names a JSON file in Orbit's data folder and the fields of it that sync. Only things that mean the same
+// on every computer are listed: switches and choices, not folder paths, model files, keys or sign-ins. Each field
+// syncs on its own, so changing the theme on one computer and a chat switch on another both stick.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeFileSafe } from "../safe-files.mjs";
+
+export function settingsDocs(dataDir) {
+  return [
+    // Memory, past-chat search, long-dash rewriting, Relay, where Code history is kept...
+    { doc: "chat", file: join(dataDir, "chat-settings.json"), fields: "*" },
+    // The default permission mode. Per-project and per-chat choices name folders and chats of one computer.
+    { doc: "permissions", file: join(dataDir, "permissions.json"), fields: ["default"] },
+    // Theme and profile (name, colour).
+    { doc: "prefs", file: join(dataDir, "ui-state.json"), base: ["prefs"], fields: ["theme", "profile"] },
+  ];
+}
+
+// What is in a settings file: {} when there is none, null when it is there but can't be read right now.
+function readJson(file) {
+  try { const v = JSON.parse(readFileSync(file, "utf8")); return v && typeof v === "object" && !Array.isArray(v) ? v : null; }
+  catch (error) { return error.code === "ENOENT" ? {} : null; }
+}
+const at = (obj, path) => path.reduce((o, k) => (o && typeof o === "object" ? o[k] : undefined), obj);
+
+// field -> value for one entry; absent fields are left out. null when the file can't be read: nothing is known about its
+// fields then, and least of all that the person removed them.
+export function readFields(entry) {
+  const json = readJson(entry.file);
+  if (!json) return null;
+  const base = at(json, entry.base ?? []) ?? {};
+  const out = new Map();
+  const names = entry.fields === "*" ? Object.keys(base) : entry.fields;
+  for (const f of names) if (base[f] !== undefined) out.set(f, base[f]);
+  return out;
+}
+
+export function writeField(entry, field, value, deleted = false) {
+  if (entry.fields !== "*" && !entry.fields.includes(field)) return false;
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(field)) return false;
+  const json = readJson(entry.file);
+  if (!json) throw Object.assign(new Error(`${entry.doc}: this computer's settings can't be read right now`), { code: "unreadable" }); // never written over
+  let base = json;
+  for (const k of entry.base ?? []) { if (!base[k] || typeof base[k] !== "object") base[k] = {}; base = base[k]; }
+  if (deleted) delete base[field]; else base[field] = value;
+  writeFileSafe(entry.file, JSON.stringify(json, null, 2) + "\n");
+  return true;
+}

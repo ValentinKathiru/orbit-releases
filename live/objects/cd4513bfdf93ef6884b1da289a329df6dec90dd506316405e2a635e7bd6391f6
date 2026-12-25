@@ -1,0 +1,173 @@
+// Orbit Link: a repository folder changed on two computers (docs/link.md, "Choosing a version").
+//
+// A chat's code arrives while the folder it used here has changed since: workspaces.mjs leaves that folder alone, puts the
+// other computer's code in a folder of its own, and saves this computer's changes on a branch orbit/<computer>-<date>. Here
+// the person brings those changes into the chat's folder: files only one side changed, and text changed in different places,
+// go together by themselves; for the rest they choose this computer's version, the chat's, or both.
+//
+// Compared file by file against the folder as this computer last left it (refs/orbit/left/<chat>). It only ever changes files
+// in the chat's folder, uncommitted, and each one it replaces is kept first (folder-store.mjs). The branch stays.
+import { chmodSync, closeSync, copyFileSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { basename, dirname, extname, join } from "node:path";
+import { hashOf } from "./folder-store.mjs";
+import { asText, diffText, endedLike, lineEnd, mergeText } from "./merge-text.mjs";
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const MAX = 100 * 1024 * 1024;
+const NONE = /^0+$/;
+
+export class RepoVersions {
+  // workspaces: Workspaces (its records, git, placeFor); store(): FolderStore; busy(id): the chat's turn is running.
+  constructor({ workspaces, store, busy = () => false }) { Object.assign(this, { workspaces, store, busy }); this.texts = new Map(); }
+
+  // A version of a file as this computer's Git would write it (line endings). null for no file.
+  async #data(a, commit, path, id) {
+    if (!id) return null;
+    const key = `${id} ${path}`;
+    let data = this.texts.get(key);
+    if (!data) {
+      data = await this.workspaces.git(["cat-file", "--filters", `${commit}:${path}`], { cwd: a.top });
+      if (this.texts.size > 60) this.texts.clear(); // the same few files, looked at again and again
+      if (data.length <= 1024 * 1024) this.texts.set(key, data);
+    }
+    return data;
+  }
+  // Every file changed here meanwhile, and what bringing it in would take. Versions are compared by Git's own ids, in a
+  // handful of git runs however many files there are.
+  async #plan(id) {
+    const a = this.workspaces.asideOf(id);
+    if (a && !existsSync(a.top)) await this.workspaces.bringBack?.(a.top); // it was put away to save space
+    if (!a || !existsSync(a.top)) return null;
+    const { top, base, commit } = a, git = (args, input = null) => this.workspaces.git(args, { cwd: top, input });
+    const raw = (await git(["diff", "--raw", "--no-renames", "--no-abbrev", "-z", base, commit])).toString().split("\0");
+    const items = [];
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const [oldMode, mode, was, theirs] = raw[i].slice(1).split(" "), path = raw[i + 1];
+      if (a.done?.includes(path)) continue;
+      const full = this.workspaces.placeFor(top, path), item = { path, full, was: NONE.test(was) ? null : was, theirs: NONE.test(theirs) ? null : theirs, mine: null, sig: null, size: 0, exec: mode === "100755" };
+      // Made runnable here, or no longer (null: that didn't change). Windows has no such thing.
+      item.run = process.platform !== "win32" && oldMode !== mode && !NONE.test(was) && !NONE.test(theirs) ? item.exec : null;
+      item.odd = !full || path.includes("\n") || path.startsWith('"') || // Git reads a quote there as its own
+         [oldMode, mode].some((m) => !["000000", "100644", "100755"].includes(m));
+      if (!item.odd) { const st = this.#stat(full); item.odd = st.odd; item.sig = st.sig; item.size = st.size; }
+      items.push(item);
+    }
+    const there = items.filter((i) => !i.odd && i.sig);
+    if (there.length) {
+      const ids = (await git(["-c", "core.safecrlf=false", "hash-object", "--stdin-paths"], there.map((i) => `${i.path}\n`).join(""))).toString().trim().split("\n");
+      there.forEach((i, k) => { i.mine = ids[k]; });
+    }
+    const blobs = items.filter((i) => !i.odd && i.theirs);
+    if (blobs.length) {
+      const sizes = (await git(["cat-file", "--batch-check=%(objectsize)"], blobs.map((i) => `${i.theirs}\n`).join(""))).toString().trim().split("\n");
+      blobs.forEach((i, k) => { i.theirSize = Number(sizes[k]); if (!(i.theirSize <= MAX)) i.odd = true; });
+    }
+    const out = [];
+    for (const i of items) {
+      if (i.odd) { out.push({ ...i, how: "left" }); continue; }
+      if (i.mine === i.theirs) { if (i.run !== null && Boolean(lstatSync(i.full).mode & 0o100) !== i.run) out.push({ ...i, how: "run" }); continue; }
+      if (i.mine === i.was) { out.push({ ...i, how: "take" }); continue; }
+      let text = null;
+      if (i.was && i.mine && i.theirs && i.size <= 1024 * 1024 && i.theirSize <= 1024 * 1024) {
+        const [b, m, t] = [await this.#data(a, base, i.path, i.was), this.#mine(i), await this.#data(a, commit, i.path, i.theirs)].map(asText);
+        // Git on Windows writes \r\n where an editor may have saved \n: that alone is no change, and the file keeps what it has.
+        const same = b !== null && t !== null && lineEnd(b) === lineEnd(t);
+        if (b !== null && m !== null && t !== null) text = same ? mergeText(endedLike(b, m), m, endedLike(t, m)) : mergeText(b, m, t);
+      }
+      out.push(text !== null ? { ...i, how: "merge", result: Buffer.from(text) } : { ...i, how: "ask" });
+    }
+    return { a, items: out };
+  }
+  // A file in the folder: its signature (null: not there), or odd: something Orbit leaves alone (a link, a folder, too big).
+  #stat(full) {
+    try { const st = lstatSync(full, { bigint: true }); return st.isFile() && st.size <= MAX ? { sig: `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`, size: Number(st.size), odd: false } : { sig: null, size: 0, odd: true }; }
+    catch (error) { return { sig: null, size: 0, odd: error.code !== "ENOENT" }; }
+  }
+  #mine(i) { return i.sig ? readFileSync(i.full) : null; }
+
+  async status(id) {
+    const plan = await this.#plan(id);
+    if (!plan) return null;
+    const { a, items } = plan, ask = items.filter((i) => i.how === "ask"), ready = items.filter((i) => ["take", "merge", "run"].includes(i.how));
+    return { branch: a.branch, from: a.from, at: a.at, ready: ready.map((i) => i.path), left: items.filter((i) => i.how === "left").map((i) => i.path),
+      clashes: ask.map((i) => ({ path: i.path, ...this.#views(i, { name: "this computer", here: true }) })) };
+  }
+  #views(i, o) {
+    const view = (h, size) => (h === null ? { h, gone: true, size: 0 } : { h, size });
+    return { mine: view(i.mine, i.size), others: [{ ...view(i.theirs, i.theirSize), ...o }] };
+  }
+
+  #write(id, item, data, { top, why = "chosen" }) {
+    const { full, path, mine } = item, moved = () => fail(409, `${path} is being changed right now. Try again in a moment.`);
+    if (this.#stat(full).sig !== item.sig) throw moved();
+    const info = { unit: `repo:${id}`, path, why, by: null, top };
+    const h = mine === null ? null : hashOf(readFileSync(full));
+    if (data === null) { if (mine !== null) this.store().keepMoved(full, { ...info, h }); return; }
+    mkdirSync(dirname(full), { recursive: true });
+    const tmp = join(dirname(full), `.orbit-sync-${randomBytes(6).toString("hex")}.tmp`);
+    try {
+      writeFileSync(tmp, data, { flag: "wx" });
+      const fd = openSync(tmp, "r+"); try { fsyncSync(fd); } catch { /* some network folders have no fsync */ } finally { closeSync(fd); }
+      if (process.platform !== "win32") chmodSync(tmp, mine !== null ? this.#mode(full, item.run ?? null) : item.exec ? 0o755 : 0o644);
+      if (mine === null) { try { linkSync(tmp, full); } catch (error) { if (error.code === "EEXIST") throw moved(); copyFileSync(tmp, full, constants.COPYFILE_EXCL); } return; }
+      this.store().keepCopy(full, { ...info, h });
+      if (this.#stat(full).sig !== item.sig) throw moved();
+      renameSync(tmp, full);
+    } finally { try { unlinkSync(tmp); } catch { /* renamed */ } }
+  }
+  #mode(full, run) { const mode = lstatSync(full).mode & 0o777; return run === null ? mode : run ? mode | 0o111 : mode & ~0o111; }
+  #free(id) { if (this.busy(id)) throw fail(409, "Orbit is working in this chat. Choose when it is done, or stop it first."); }
+
+  // Everything that goes together by itself goes in; what is left is the person's to choose.
+  async combine(id) {
+    this.#free(id);
+    const plan = await this.#plan(id);
+    if (!plan) return null;
+    const { a, items } = plan, done = [];
+    try { for (const i of items) if (i.how === "run") { chmodSync(i.full, this.#mode(i.full, i.run)); done.push(i.path); } else if (["take", "merge"].includes(i.how)) { this.#write(id, i, i.how === "merge" ? i.result : await this.#data(a, a.commit, i.path, i.theirs), { top: a.top, why: i.how === "merge" ? "merged" : "updated" }); done.push(i.path); } }
+    finally { this.workspaces.asideDone(id, a.commit, done); }
+    return this.#finish(id);
+  }
+  async versions(id, path) {
+    const plan = await this.#plan(id), i = plan?.items.find((x) => x.path === path && x.how === "ask");
+    if (!i) throw fail(404, "There is nothing to choose for this file any more.");
+    const text = (d) => (d && d.length <= 200_000 ? asText(d) : null);
+    const mine = i.size <= 200_000 ? text(this.#mine(i)) : null, theirs = i.theirSize <= 200_000 ? text(await this.#data(plan.a, plan.a.commit, path, i.theirs)) : null;
+    const v = this.#views(i, { text: theirs, diff: mine !== null && theirs !== null ? diffText(mine, endedLike(theirs, mine)) || diffText(mine, theirs) : null, name: "this computer", here: true });
+    return { path, ...v, mine: { ...v.mine, text: mine } };
+  }
+  // keep: "mine" (the chat's), "theirs" (changed on this computer meanwhile), "both".
+  async choose(id, { path, keep, mine, others = [] }) {
+    this.#free(id);
+    if (!["mine", "theirs", "both"].includes(keep)) throw fail(400, "Choose one of the versions, or both.");
+    const plan = await this.#plan(id), i = plan?.items.find((x) => x.path === path && x.how === "ask");
+    if (!i || i.mine !== mine || i.theirs !== (others[0] ?? null)) throw fail(409, "One of the versions has changed since you opened this. Look again before choosing.");
+    const data = keep === "mine" ? null : await this.#data(plan.a, plan.a.commit, path, i.theirs);
+    if (keep === "theirs" || (keep === "both" && i.mine === null)) this.#write(id, i, data, plan.a);
+    else if (keep === "both" && i.theirs !== null) {
+      const ext = extname(path), stem = join(dirname(i.full), basename(path, ext));
+      for (let k = 1; ; k++) { try { writeFileSync(`${stem} (this computer${k > 1 ? ` ${k}` : ""})${ext}`, data, { flag: "wx", flush: true }); break; } catch (error) { if (error.code !== "EEXIST") throw error; } }
+    }
+    this.workspaces.asideDone(id, plan.a.commit, [path]);
+    return this.#finish(id);
+  }
+  async #finish(id) {
+    const s = await this.status(id);
+    if (s && !s.clashes.length && !s.ready.length) this.workspaces.asideClose(id);
+    return this.status(id);
+  }
+  // Files this replaced in the chat's folder, for 30 days, and putting one back (what it replaces is kept too).
+  kept(id) { return { files: this.store().keptOf(`repo:${id}`).filter((k) => k.top && existsSync(k.top)).map(({ id: k, path, at, size, why }) => ({ id: k, path, at, size, why })) }; }
+  restore(id, keptId) {
+    this.#free(id);
+    const k = this.store().keptPath(keptId);
+    if (!k || k.unit !== `repo:${id}` || !k.top || !existsSync(k.top)) throw fail(404, "That version is no longer kept.");
+    const full = this.workspaces.placeFor(k.top, k.path), st = full ? this.#stat(full) : { odd: true };
+    if (st.odd) throw fail(409, `Something else is in the place of ${k.path} now.`);
+    this.#write(id, { full, path: k.path, mine: st.sig, sig: st.sig, exec: false }, readFileSync(k.file), { top: k.top, why: "restored" });
+    return { ok: true };
+  }
+  // The changes stay on their branch and aren't offered any more.
+  dismiss(id) { this.workspaces.asideClose(id); return { ok: true }; }
+}

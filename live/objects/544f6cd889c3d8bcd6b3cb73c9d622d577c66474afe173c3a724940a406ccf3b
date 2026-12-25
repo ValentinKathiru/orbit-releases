@@ -1,0 +1,448 @@
+// Orbit Link chat sync (remote control step 2): every chat is on every linked computer, so it can be read and
+// continued anywhere, even when the computer it started on is off.
+//
+// A chat is two growing lists (the model history and the displayed messages) plus a few fields. After each save only
+// the changed tail goes out: the first item that differs from what was last sent, and everything after it. Each delta
+// names the hash chain of the items before it, so a computer applies it only on top of the same prefix; one that
+// can't (it missed something, or never had the chat) asks the sender for the whole chat. A new computer learns which
+// chats exist from the others' indexes and asks for each one once, from one computer.
+//
+// A chat deleted on one computer is deleted on all of them. Each computer remembers the deletion, so one that was off
+// and still has the chat can't bring it back. A chat used after it was deleted elsewhere (or working right then) is kept
+// and returns everywhere: work the person did later is never lost to an older deletion.
+//
+// Sends are batched: within half a second while another computer is online (someone may be watching), every 30 s
+// otherwise (it waits in the relay's mailbox anyway). Messages are end-to-end encrypted by the relay client.
+import { createHash, randomUUID } from "node:crypto";
+import { deflateRawSync } from "node:zlib";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const TAIL = 32;                 // item hashes remembered per list, to find what changed
+const CHUNK = 192 * 1024;        // characters of items per message, before compression and encryption
+const PIECE = 320 * 1024;        // bytes of a change per message when one item alone is too big for the relay (a photo)
+const MAX_PIECES = 200;
+const GONE_MS = 365 * 24 * 3600_000; // how long a deletion is remembered
+const GONE_CHUNK = 500;          // deletions per message
+const ASK_AGAIN_MS = 60_000;     // a whole chat that was asked for and didn't come is asked for again after this
+const FAST_MS = 500, SLOW_MS = 30_000;
+
+const itemHash = (item) => createHash("sha256").update(JSON.stringify(item ?? null)).digest("base64url").slice(0, 16);
+// The chain over the first n item hashes: equal chains mean equal prefixes.
+export function chainOf(hashes, n) {
+  let h = "";
+  for (let i = 0; i < n; i++) h = createHash("sha256").update(`${h}\0${hashes[i]}`).digest("base64url").slice(0, 22);
+  return h;
+}
+const META_SKIP = new Set(["history", "display",
+  "turnOpen", "carriedOn", "queue", "queuedImages"]); // about the turn on this computer (local-sessions.mjs), not the chat
+const metaOf = (data) => Object.fromEntries(Object.entries(data).filter(([k]) => !META_SKIP.has(k)));
+const size = (v) => JSON.stringify(v).length;
+
+// What was last sent for one list: its length, the chain before the remembered tail, and the tail's hashes.
+const remember = (hashes) => { const start = Math.max(0, hashes.length - TAIL); return { n: hashes.length, pre: chainOf(hashes, start), tail: hashes.slice(start) }; };
+// The chain over a whole remembered list.
+const chainOfRemembered = (r) => { let h = r.pre; for (const x of r.tail) h = createHash("sha256").update(`${h}\0${x}`).digest("base64url").slice(0, 22); return h; };
+// a is the start of b (by item hashes).
+const prefixOf = (a, b) => a.length <= b.length && a.every((x, i) => x === b[i]);
+const nameOf = (data) => itemHash([data.title ?? null, data.name ?? null]);
+const sentAs = (data, h = (data.history ?? []).map(itemHash), d = (data.display ?? []).map(itemHash)) => ({ h: remember(h), d: remember(d), meta: itemHash(metaOf(data)), name: nameOf(data) });
+const markOf = (data) => { const h = (data.history ?? []).map(itemHash); return { n: h.length, h: chainOf(h, h.length) }; };
+// The list has everything the mark stands for, and more after it.
+const wentOn = (list, mark) => { const h = Number.isInteger(mark?.n) && (list?.length ?? 0) > mark.n ? list.map(itemHash) : null; return Boolean(h) && chainOf(h, mark.n) === mark.h; };
+// The same chat, by its messages and its name.
+const sameAs = (data, c) => markOf(data).h === c.h && chainOf((data.display ?? []).map(itemHash), data.display?.length ?? 0) === c.d && (!c.name || nameOf(data) === c.name);
+function firstChange(hashes, sent) {
+  if (!sent) return 0;
+  const start = sent.n - sent.tail.length;
+  if (start > hashes.length || chainOf(hashes, start) !== sent.pre) return 0;
+  const end = Math.min(sent.n, hashes.length);
+  for (let i = start; i < end; i++) if (hashes[i] !== sent.tail[i - start]) return i;
+  return end;
+}
+
+export class ChatSync {
+  // relay: RelayClient; local: LocalSessionManager (readSaved, applyRemote, savedThreads, onSaved).
+  // modelHere(model, from) names the chat's model as this computer reaches it (local-sessions.mjs).
+  // localize(remoteCwd, mineCwd) picks the folder a chat uses on this computer (workspaces.mjs); each computer keeps its own.
+  constructor({ relay, local, dir, log = () => {}, now = () => Date.now(), fastMs = FAST_MS, slowMs = SLOW_MS, localize = null, modelHere = null }) {
+    Object.assign(this, { relay, local, dir, log, now, fastMs, slowMs, localize, modelHere });
+    this.file = join(dir, "chat-sync.json");
+    const saved = readJsonFile(this.file);
+    this.sent = saved.sent ?? {};          // chat id -> { h, d, meta } as last sent
+    this.known = new Set(saved.known ?? []); // computers this one has sent its index to
+    this.gone = Object.fromEntries(Object.entries(saved.gone ?? {}).filter(([, at]) => this.now() - Date.parse(at) < GONE_MS)); // deleted chat id -> when
+    this.goneAs = saved.goneAs ?? {};      // deleted chat id -> { n, h }: how far it had come when it was deleted
+    this.dirty = new Set();
+    this.asked = new Map();                // chat id -> { from, at }: requested, and not here yet
+    this.held = saved.held ?? {};          // chat id -> { from, fromName, copyId, as }: another computer's version, kept beside a chat that was working here
+    this.lane = Promise.resolve();         // one send at a time: parts of two sends must not mix, and "flushed" means sent
+    this.indexed = false;
+    this.remote = new Map();               // chat id -> { from, len } when the latest steps came from another computer
+    this.building = new Map();             // chat id -> the other computer's version, while a forked chat arrives in parts
+    this.pieces = new Map();               // "<computer> <chat>" -> a change arriving in pieces: { set, got, left }
+    local.onSaved = (data) => this.saved(data);
+    relay.on("message", (m) => this.#receive(m)); // one that fails (the chat couldn't be saved) comes again
+    relay.on("status", (st) => {
+      if (!st.connected) return;
+      if (!this.indexed) { this.indexed = true; this.#sendIndex("all"); }
+      if (this.dirty.size) this.flush().catch((error) => this.log(`link: chat sync: ${error.message}`));
+    });
+    relay.on("presence", (list) => { for (const p of list) if (p.online && !this.known.has(p.id)) this.#sendIndex([p.id]); });
+  }
+
+  #save() {
+    writeFileSafe(this.file, JSON.stringify({ sent: this.sent, known: [...this.known], gone: this.gone, goneAs: this.goneAs, held: this.held }));
+  }
+
+  // ---------- this computer changed a chat ----------
+  // Chats that stay on this computer (privacy.mjs) are never sent, listed or taken over.
+  #private(data) { return Boolean(this.local.keepsHere?.(data)); }
+  // Where a chat's latest steps came from: { from, len } if another computer wrote them, else null.
+  lastRemote(id) { return this.remote.get(id) ?? null; }
+
+  saved(data) {
+    if (!data?.id || data.origin === "helper" || this.#private(data)) return;
+    if (this.remote.get(data.id)?.len !== data.history?.length) this.remote.delete(data.id);
+    this.dirty.add(data.id);
+    this.#soon();
+  }
+  #soon() {
+    const fast = this.relay.presence().some((p) => p.online);
+    const due = this.now() + (fast ? this.fastMs : this.slowMs);
+    if (this.timer && this.dueAt <= due) return;
+    clearTimeout(this.timer);
+    this.dueAt = due;
+    this.timer = setTimeout(() => { this.timer = null; this.flush().catch((error) => this.log(`link: chat sync: ${error.message}`)); }, due - this.now());
+    this.timer.unref?.();
+  }
+
+  // ---------- a chat deleted for good ----------
+  // Deletes chats here and on every linked computer. Computers that are off do it when they are next on.
+  // `at`: as of when. A computer where the chat was used after that keeps it, and it comes back from there.
+  async remove(id, { at = new Date(this.now() + (this.relay.skew ?? 0)).toISOString() } = {}) {
+    const data = this.local.readSaved(id);
+    if (data) this.goneAs[id] = markOf(data);
+    const ids = await this.#removeHere([[id, at]]);
+    if (this.relay.running) await this.#sendGone(ids, "all");
+    return ids;
+  }
+  async #removeHere(list) {
+    const removed = [];
+    for (const [id, at] of list) for (const one of new Set([id, ...await this.local.remove(id)])) {
+      this.gone[one] = at; removed.push(one);
+      delete this.sent[one]; this.dirty.delete(one); this.remote.delete(one); this.building.delete(one); this.asked.delete(one);
+    }
+    this.#save();
+    if (removed.length) try { this.local.onRemoved?.(removed); } catch (error) { this.log(`link: chat sync: ${error.message}`); }
+    return removed;
+  }
+  async #sendGone(ids, to) {
+    const list = ids.filter((id) => this.gone[id]).map((id) => [id, this.gone[id], ...(this.goneAs[id] ? [this.goneAs[id]] : [])]);
+    for (let i = 0; i < list.length; i += GONE_CHUNK) {
+      try { await this.relay.send("chat.gone", { chats: list.slice(i, i + GONE_CHUNK) }, { to }); }
+      catch (error) { this.log(`link: chat sync: ${error.message}`); return; } // the next index names them again
+    }
+  }
+  // When a chat was last used, by the relay's clock like a deletion: the computers' own clocks may be far apart. One whose
+  // newest steps came from another computer has that one's time.
+  #usedAt(data) {
+    const t = Date.parse(data.updatedAt ?? ""), skew = this.sent[data.id]?.by && this.sent[data.id].h.n === (data.history?.length ?? 0) ? 0 : this.relay.skew ?? 0;
+    return Number.isFinite(t) ? new Date(t + skew).toISOString() : "";
+  }
+  // Another computer deleted these.
+  async #applyGone(list) {
+    const remove = [];
+    for (const [id, at, as] of Array.isArray(list) ? list : []) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(id)) || !Number.isFinite(Date.parse(at)) || this.gone[id] >= at) continue;
+      const mine = this.#mine(id);
+      // Used since, by the time or because it went on from where it was deleted (clocks may disagree).
+      if (mine && (this.local.get(id)?.running || this.#usedAt(mine) > at || wentOn(mine.history, as))) { delete this.sent[id]; this.saved(mine); continue; } // it stays, and goes back to the others whole
+      if (as) this.goneAs[id] = as;
+      remove.push([id, at]);
+    }
+    if (remove.length) await this.#removeHere(remove);
+  }
+
+  // Sends every changed chat now (also before sleeping or quitting). Done when they are on their way, also those that
+  // an earlier call began with. A chat that couldn't be sent stays to be sent.
+  flush() { return this.#inLane(() => this.#flush()); }
+  #inLane(work) { const run = this.lane.then(work); this.lane = run.catch(() => {}); return run; }
+  async #flush() {
+    if (!this.relay.running) return;
+    this.#settleHeld();
+    for (const id of [...this.dirty]) {
+      this.dirty.delete(id);
+      const data = this.local.readSaved(id);
+      try { if (data && !this.#private(data) && !(await this.#sendChat(data, "all"))) this.dirty.add(id); }
+      catch (error) { this.dirty.add(id); throw error; }
+    }
+    this.#save();
+  }
+
+  // This chat as saved here, or null when there is none. One that can't be read right now (another program holds the
+  // file) isn't "none": writing or deleting then would throw away what is in it.
+  #mine(id) {
+    const data = this.local.readSaved(id);
+    if (!data && this.local.unreadable?.(id)) throw new Error(`chat ${id} can't be read right now`);
+    return data;
+  }
+
+  // true when everything is with the relay, or waits in this computer's outbox.
+  async #sendChat(data, to, full = false) {
+    const h = (data.history ?? []).map(itemHash), d = (data.display ?? []).map(itemHash);
+    const prev = full ? null : this.sent[data.id];
+    const meta = metaOf(data), metaHash = itemHash(meta);
+    let fh = firstChange(h, prev?.h), fd = firstChange(d, prev?.d);
+    if (prev && fh === h.length && fd === d.length && prev.h.n === h.length && prev.d.n === d.length && prev.meta === metaHash) return true; // nothing new
+    // Cut into messages of at most CHUNK characters of items; each is a delta on its own, applied in order.
+    const parts = [];
+    let part = { h: [], d: [], hFrom: fh, dFrom: fd }, used = 0;
+    const push = () => { parts.push(part); part = { h: [], d: [], hFrom: fh, dFrom: fd }; used = 0; };
+    for (; fh < h.length; fh++) { const n = size(data.history[fh]); if (used && used + n > CHUNK) push(); part.h.push(data.history[fh]); used += n; }
+    part.dFrom = fd;
+    for (; fd < d.length; fd++) { const n = size(data.display[fd]); if (used && used + n > CHUNK) { push(); part.hFrom = h.length; } part.d.push(data.display[fd]); used += n; }
+    parts.push(part);
+    for (const [i, p] of parts.entries()) {
+      // A later part leaves the other list where the earlier parts put it.
+      const hFrom = p.hFrom, dFrom = p.dFrom;
+      // was: the lists this computer had before this change (what it built on). A computer whose own copy went another way
+      // since (offline work) can tell a fork from an edit made on top of what it already had.
+      const r = await this.#sendDelta({ id: data.id, last: i === parts.length - 1, used: this.#usedAt(data), meta: i === parts.length - 1 ? meta : null, was: prev ? { h: chainOfRemembered(prev.h), d: chainOfRemembered(prev.d), name: prev.name } : null,
+        h: { from: hFrom, base: chainOf(h, hFrom), items: p.h, len: hFrom + p.h.length }, d: { from: dFrom, base: chainOf(d, dFrom), items: p.d, len: dFrom + p.d.length } }, to);
+      if (r?.sent === false && !r.queued) { this.log(`link: chat ${data.id} not sent: ${r.error}`); return false; }
+    }
+    if (to === "all") this.sent[data.id] = sentAs(data, h, d);
+    return true;
+  }
+
+  // A message with a photo in it is one item, and bigger than the relay takes: its change goes out in pieces.
+  async #sendDelta(delta, to) {
+    const bytes = Buffer.from(JSON.stringify(delta));
+    if (bytes.length <= PIECE || deflateRawSync(bytes).length <= PIECE) return this.relay.send("chat.delta", delta, { to });
+    const n = Math.ceil(bytes.length / PIECE), set = randomUUID();
+    if (n > MAX_PIECES) return { sent: false, error: "one message in it is too big to sync" };
+    let r;
+    for (let i = 0; i < n; i++) {
+      r = await this.relay.send("chat.piece", { id: delta.id, set, i, n, data: bytes.subarray(i * PIECE, (i + 1) * PIECE).toString("base64") }, { to });
+      if (r?.sent === false && !r.queued) return r;
+    }
+    return r;
+  }
+  // One piece arrived: applies the change once they are all here. Pieces lost on the way (this computer quit in
+  // between) mean the next change doesn't fit, and then the whole chat is asked for.
+  async #piece(from, p, fromName) {
+    const key = `${from} ${p?.id}`, i = Number(p?.i), n = Number(p?.n);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_PIECES || !Number.isInteger(i) || i < 0 || i >= n) return;
+    let c = this.pieces.get(key);
+    if (c?.set !== p.set || c.got.length !== n) { c = { set: p.set, got: new Array(n).fill(null), left: n }; this.pieces.set(key, c); }
+    if (c.got[i]) return;
+    c.got[i] = Buffer.from(String(p.data ?? ""), "base64"); c.left -= 1;
+    if (c.left) return;
+    this.pieces.delete(key);
+    return this.#apply(from, JSON.parse(Buffer.concat(c.got).toString("utf8")), fromName);
+  }
+
+  #sendIndex(to) {
+    const chats = this.local.savedThreads().map((t) => {
+      const data = this.local.readSaved(t.id); if (!data || this.#private(data)) return null;
+      const h = (data.history ?? []).map(itemHash), d = (data.display ?? []).map(itemHash), sent = this.sent[data.id];
+      // Changed, but this computer stopped before it could send that.
+      if (sent && (sent.h.n !== h.length || sent.d.n !== d.length || chainOfRemembered(sent.h) !== chainOf(h, h.length) || chainOfRemembered(sent.d) !== chainOf(d, d.length))) this.saved(data);
+      return { id: data.id, updated: data.updatedAt ?? null, used: this.#usedAt(data), n: h.length, h: chainOf(h, h.length), d: chainOf(d, d.length), name: nameOf(data) };
+    }).filter(Boolean);
+    if (Array.isArray(to)) for (const id of to) this.known.add(id);
+    else for (const p of this.relay.presence()) this.known.add(p.id);
+    this.#save();
+    this.#sendGone(Object.keys(this.gone), to);
+    return this.#send("chat.index", { chats }, to);
+  }
+  async #send(kind, data, to) { try { return await this.relay.send(kind, data, { to }); } catch { return null; } }
+  // Asks a computer for a whole chat; not again while an answer can still come.
+  async #ask(id, from) {
+    const a = this.asked.get(id), online = (d) => this.relay.presence().some((p) => p.id === d && p.online);
+    if (a && Math.abs(this.now() - a.at) < ASK_AGAIN_MS && (a.from === from || online(a.from))) return;
+    this.asked.set(id, { from, at: this.now() });
+    await this.relay.send("chat.need", { id }, { to: [from] });
+  }
+
+  // ---------- another computer changed a chat ----------
+  async #receive(m) {
+    if (m.kind === "chat.delta") return this.#apply(m.from, m.data, m.fromName);
+    if (m.kind === "chat.piece") return this.#piece(m.from, m.data, m.fromName);
+    if (m.kind === "chat.gone") return this.#applyGone(m.data?.chats);
+    if (m.kind === "chat.need") {
+      const id = String(m.data?.id ?? "");
+      const data = /^[A-Za-z0-9_-]{1,64}$/.test(id) ? this.local.readSaved(id) : null; // an id is a file name here
+      if (data && !this.#private(data)) await this.#inLane(() => this.#sendChat(data, [m.from], true));
+      return;
+    }
+    if (m.kind === "chat.index") {
+      const theirs = new Map((m.data?.chats ?? []).map((c) => [String(c?.id ?? ""), c]));
+      for (const c of theirs.values()) {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(c?.id ?? ""))) continue;
+        if (this.gone[c.id]) { if (!(String(c.used ?? c.updated ?? "") > this.gone[c.id]) && !(c.n > this.goneAs[c.id]?.n)) { await this.#sendGone([c.id], [m.from]); continue; } this.#ungone(c.id); }
+        const mine = this.local.readSaved(c.id);
+        if (mine && (sameAs(mine, c) || (String(mine.updatedAt ?? "") >= String(c.updated ?? "") && !(c.n > (mine.history?.length ?? 0))))) continue;
+        await this.#ask(c.id, m.from);
+      }
+      // What that computer doesn't have, or has an older version of (it was off longer than the relay keeps messages, or
+      // lost its chats): it hears of that too, and asks. An answer isn't answered.
+      if (m.data?.answer) return;
+      const news = this.local.savedIds().map((id) => {
+        const c = theirs.get(id), data = this.local.readSaved(id);
+        if (!data?.display?.length || data.origin === "helper" || this.#private(data)) return null;
+        if (c && (sameAs(data, c) || !(String(data.updatedAt ?? "") > String(c.updated ?? "") || (data.history?.length ?? 0) > c.n))) return null;
+        const h = markOf(data);
+        return { id, updated: data.updatedAt ?? null, used: this.#usedAt(data), n: h.n, h: h.h, d: chainOf((data.display ?? []).map(itemHash), data.display.length), name: nameOf(data) };
+      }).filter(Boolean);
+      if (news.length) await this.#send("chat.index", { chats: news, answer: true }, [m.from]);
+    }
+  }
+  #ungone(id) { delete this.gone[id]; delete this.goneAs[id]; this.asked.delete(id); this.#save(); }
+
+  // Two versions of one chat that went their own ways. Both computers decide the same: the one saved last stays the chat
+  // (ties go by what is in them), the other is kept as "<title> (on <computer> while offline)", under an id both
+  // computers derive from its contents, so it exists once on each.
+  #fork(id, from, fromName, mine, theirs) {
+    const access = this.relay.accessOf?.() ?? {};
+    const last = this.remote.get(id)?.from; // the version here may be a third computer's
+    const myName = access.names?.[last] ?? access.names?.[access.device] ?? "this computer";
+    const mineAt = String(mine.updatedAt ?? ""), theirAt = String(theirs.meta?.updatedAt ?? "");
+    const keepMine = mineAt > theirAt || (mineAt === theirAt && itemHash([mine.history, mine.display]) > itemHash([theirs.history, theirs.display]));
+    const theirsFull = { ...mine, ...theirs.meta, id, history: theirs.history, display: theirs.display };
+    // Working in it right now on this computer: theirs waits beside it until the turn is over.
+    if (this.local.isRunning(id)) return this.#hold(from, fromName, theirsFull);
+    const other = keepMine ? theirsFull : mine;
+    const where = keepMine ? fromName ?? "your other computer" : myName;
+    const copyId = this.#copyId(id, other);
+    const copy = { ...other, id: copyId, title: `${other.title ?? "Chat"} (on ${where} while offline)`, name: null, cwd: mine.cwd ?? other.cwd };
+    // The copy first: a full disk or a crash in between must not leave only the other version.
+    // It goes out too: the version it holds may never have reached the others.
+    if (!this.local.readSaved(copyId) && !this.gone[copyId]) { this.local.applyRemote(copy); this.saved(copy); }
+    if (!keepMine) {
+      const next = { ...theirsFull };
+      if (this.localize) next.cwd = this.localize(next.cwd, mine.cwd ?? null); else if (mine.cwd) next.cwd = mine.cwd;
+      if (next.model && this.modelHere) next.model = this.modelHere(next.model, from);
+      if (this.local.applyRemote(next) !== "ok") throw new Error(`chat ${id} is in use`); // it comes again
+      this.sent[id] = { ...sentAs(next), by: from };
+      this.remote.set(id, { from, len: next.history.length });
+      this.dirty.delete(id);
+    } else { delete this.sent[id]; this.saved(mine); } // whole: that computer may have lost it on the way
+    this.log(`link: chat ${id} went two ways (here and on ${fromName ?? from}); kept both, the other as ${copyId}`);
+    this.#save();
+  }
+  #copyId(id, data) { return `${id.slice(0, 55)}-${itemHash([data.history, data.display]).replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}`; }
+
+  // Another computer's version of a chat that is working here right now: kept as a chat beside it at once, and sorted out
+  // like any two versions when the turn is over. A newer version replaces it, unless the person went on in it.
+  #hold(from, fromName, data) {
+    const id = data.id, before = this.held[id];
+    let copyId = `${id.slice(0, 59)}-${String(from).slice(0, 4)}`;
+    const there = this.local.readSaved(copyId);
+    const ours = there && before?.copyId === copyId && before.as === itemHash([there.history, there.display]) && !this.local.isRunning(copyId);
+    if (there && !(ours && prefixOf(there.history.map(itemHash), data.history.map(itemHash)))) {
+      copyId = this.#copyId(id, data);
+      if (this.local.readSaved(copyId)) return; // kept before, and maybe used since
+    }
+    const copy = { ...data, id: copyId, title: `${data.title ?? "Chat"} (from ${fromName ?? "another computer"})`, name: null };
+    if (this.local.applyRemote(copy) === "busy") throw new Error(`chat ${copyId} is in use`);
+    this.held[id] = { from, fromName: fromName ?? null, copyId, as: itemHash([copy.history, copy.display]), title: data.title ?? null, name: data.name ?? null };
+    this.#save(); this.#soon();
+    this.log(`link: chat ${id} changed on ${fromName ?? from} while working here; kept both`);
+  }
+  #settleHeld() {
+    for (const [id, held] of Object.entries(this.held)) {
+      if (this.local.isRunning(id)) { this.#soon(); continue; }
+      const copy = this.local.readSaved(held.copyId), mine = this.#mine(id);
+      delete this.held[id];
+      // Used, or deleted, by the person meanwhile: it is a chat of its own now.
+      if (!copy || !mine || this.local.get(held.copyId) || itemHash([copy.history, copy.display]) !== held.as) continue;
+      const theirs = { meta: { ...metaOf(copy), title: held.title, name: held.name, cwd: mine.cwd }, history: copy.history, display: copy.display };
+      const h = mine.history.map(itemHash), th = theirs.history.map(itemHash);
+      if (!(prefixOf(th, h) && prefixOf(theirs.display.map(itemHash), mine.display.map(itemHash)))) {
+        this.#fork(id, held.from, held.fromName, mine, theirs);
+        // Now the chat itself, or a copy under the name every computer gives it.
+        if (this.held[id]) continue;
+      }
+      if (this.#copyId(id, copy) !== held.copyId) this.local.remove(held.copyId).catch((error) => this.log(`link: chat sync: ${error.message}`));
+    }
+  }
+
+  async #apply(from, delta, fromName) {
+    const id = String(delta?.id ?? "");
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+    if (this.gone[id]) {
+      // Sent before the other computer heard of the deletion: nothing to keep. Saved after it: the chat is in use again.
+      if (!(String(delta.used ?? delta.meta?.updatedAt ?? "") > this.gone[id]) && !(delta.h.len > this.goneAs[id]?.n)) return;
+      this.#ungone(id);
+    }
+    const mine = this.#mine(id) ?? { id, history: [], display: [] };
+    const h = (mine.history ?? []).map(itemHash), d = (mine.display ?? []).map(itemHash);
+    const fits = (list, hashes) => list.from <= hashes.length && chainOf(hashes, list.from) === list.base;
+    // A fork arriving in parts: the parts after the first build on the other computer's version, not this one's.
+    const building = this.building.get(id);
+    if (building && building.from === from) {
+      const bh = building.history.map(itemHash), bd = building.display.map(itemHash);
+      if (fits(delta.h, bh) && fits(delta.d, bd)) {
+        building.history = [...building.history.slice(0, delta.h.from), ...delta.h.items];
+        building.display = [...building.display.slice(0, delta.d.from), ...delta.d.items];
+        Object.assign(building.meta, delta.meta ?? {});
+        if (delta.last) { this.building.delete(id); return this.#fork(id, from, fromName, mine, building); }
+        return;
+      }
+      this.building.delete(id);
+    }
+    if (!fits(delta.h, h) || !fits(delta.d, d)) {
+      // Missed something (or never had this chat): ask for the whole chat.
+      return this.#ask(id, from);
+    }
+    // Offline catch-up: both computers went on from the same point (one was offline, or they couldn't reach each other).
+    // Neither version is dropped: one stays the chat, the other is kept beside it as its own chat.
+    const theirs = { meta: { ...(delta.meta ?? {}) }, history: [...(mine.history ?? []).slice(0, delta.h.from), ...delta.h.items], display: [...(mine.display ?? []).slice(0, delta.d.from), ...delta.d.items] };
+    // What is here is exactly what that computer sent before: nothing of this one's is in it, so its newer version replaces it.
+    const last = this.sent[id], theirOwn = last?.by === from && last.h.n === h.length && last.d.n === d.length && chainOfRemembered(last.h) === chainOf(h, h.length) && chainOfRemembered(last.d) === chainOf(d, d.length);
+    const forked = (theirList, hashes, was) => {
+      const th = theirList.map(itemHash);
+      if (theirOwn) return false;
+      if (prefixOf(hashes, th) || prefixOf(th, hashes)) return false;
+      return !(was && chainOf(hashes, hashes.length) === was); // they edited on top of exactly what this computer has: theirs
+    };
+    if (forked(theirs.history, h, delta.was?.h) || forked(theirs.display, d, delta.was?.d)) {
+      if (!delta.last) { this.building.set(id, { from, ...theirs }); return; }
+      return this.#fork(id, from, fromName, mine, theirs);
+    }
+    // A delta that only repeats what this computer already has, while this computer has gone further (the other one
+    // sent it before it heard about the newer steps, say a title saved just after its turn): keep the longer list.
+    const stale = (list, mineList, hashes) => mineList.length > list.len && list.items.every((item, i) => hashes[list.from + i] === itemHash(item));
+    const keepH = stale(delta.h, mine.history ?? [], h), keepD = stale(delta.d, mine.display ?? [], d);
+    const next = { ...mine, ...(delta.meta ?? {}), id,
+      history: keepH ? mine.history : [...(mine.history ?? []).slice(0, delta.h.from), ...delta.h.items],
+      display: keepD ? mine.display : [...(mine.display ?? []).slice(0, delta.d.from), ...delta.d.items] };
+    // Still as new as its newest step: with the older time, a deletion made before that step would take it along.
+    if ((keepH || keepD) && String(mine.updatedAt ?? "") > String(next.updatedAt ?? "")) next.updatedAt = mine.updatedAt;
+    // The folder is this computer's own: a path from the other computer may not exist here.
+    if (this.localize) next.cwd = this.localize(next.cwd, mine.cwd ?? null);
+    else if (mine.cwd) next.cwd = mine.cwd;
+    if (delta.meta?.model && this.modelHere) next.model = this.modelHere(next.model, from);
+    // Renamed on both computers before they heard of each other: the last one counts, on both.
+    const renamed = delta.last && delta.was?.name && mine.updatedAt && nameOf(next) !== nameOf(mine) && delta.was.name !== nameOf(mine)
+      && String(mine.updatedAt) > String(delta.meta?.updatedAt ?? "") && this.sent[id]?.name !== nameOf(mine);
+    if (renamed) Object.assign(next, { title: mine.title, name: mine.name ?? null, updatedAt: mine.updatedAt });
+    this.asked.delete(id);
+    if (this.local.isRunning(id)) {
+      // This computer is working in the chat right now: keep the other computer's version next to it, never lose either.
+      // Nothing to keep when it has only what is here already.
+      if ((keepH || prefixOf(next.history.map(itemHash), h)) && (keepD || prefixOf(next.display.map(itemHash), d))) return;
+      if (!delta.last) { this.building.set(id, { from, ...theirs }); return; }
+      return this.#hold(from, fromName, next);
+    }
+    if (this.local.applyRemote(next) !== "ok") throw new Error(`chat ${id} is in use`); // it comes again
+    // This computer is ahead: make sure the other one gets the newer steps.
+    if (keepH || keepD || renamed) { this.saved(next); return; }
+    if (delta.last) this.remote.set(id, { from, len: next.history.length });
+    // What this computer now has is what the other one sent: no need to send it back.
+    this.sent[id] = { ...sentAs(next), by: from };
+    if (delta.last) this.#save();
+  }
+}

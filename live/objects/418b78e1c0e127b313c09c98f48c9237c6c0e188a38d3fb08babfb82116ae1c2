@@ -1,0 +1,209 @@
+// Orbit Link "Send to": a chat goes to a computer the person chose, instead of following them.
+//
+// - A chat or project kept on another computer (placement.mjs): a message typed here is written into the chat here, the chat
+//   goes over, and that computer runs the turn (chat.take). Typed while it is working there, the message lands at its next
+//   step (chat.steer). When that computer is off, the message waits; "Run here" runs it on this one after all.
+// - "Send to": a chat is put on another computer, with its code, so it is open and waiting there. A turn that is running
+//   stops at its next step and carries on over there.
+//
+// The writer lease (handoff.mjs) still decides who works in a chat, so a message that waited is never run twice. The
+// computer that runs it answers with chat.took; until then this one shows what it is waiting for.
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { Handoff } from "./handoff.mjs";
+
+const ANSWER_MS = 45_000;     // the other computer is on: how long until this one says it isn't answering
+const SETTLE_MS = 120_000;    // a request found in the mailbox: how long to wait for the rest of what is in it
+const KEEP_MS = 30 * 24 * 3600_000;
+const CHAT = /^[A-Za-z0-9_-]{1,64}$/;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref?.());
+const fail = (status, message) => Object.assign(new Error(message), { status });
+
+// Why the other computer couldn't run it, in the person's words.
+const WHY = {
+  provider: (name, d) => `${name} isn't connected to ${d.what ?? "this chat's model provider"}. Connect it there, or pick another model.`,
+  model: (name, d) => `${name} doesn't have this chat's model${d.what ? ` (${d.what})` : ""}. Pick another model.`,
+  behind: (name) => `${name} didn't get the end of this chat yet.`,
+  error: (name) => `${name} couldn't start it.`,
+};
+
+export class SendTo {
+  constructor({ relay, placement, handoff, chatSync, local, workspaces, dir, log = () => {}, now = () => Date.now(), answerMs = ANSWER_MS }) {
+    Object.assign(this, { relay, placement, handoff, chatSync, local, workspaces, log, now, answerMs, file: join(dir, "sent.json") });
+    const saved = readJsonFile(this.file);
+    this.waiting = new Map(Object.entries(saved.waiting ?? {}).filter(([, w]) => this.now() - w.at < KEEP_MS));  // chat -> { req, device, name, at, why }
+    this.arrived = new Map(Object.entries(saved.arrived ?? {}).filter(([, a]) => this.now() - a.at < KEEP_MS)); // chat -> { from, at }, sent here on purpose
+    this.answers = new Map();   // req -> resolve(answer)
+    this.sending = new Map();   // chat -> promise while it is on its way
+    this.cancelled = new Set(); // requests taken back
+    handoff.placement = placement;
+    handoff.onHere = (id) => this.#runsHere(id);
+    local.elsewhere = (s) => this.target(s);
+    local.sendOn = (s, on, message) => this.message(s, on, message);
+    relay.on("message", (m) => { if (HANDLES.has(m.kind)) return this.#receive(m).catch((error) => this.log(`link: send to: ${error.message}`)); });
+    // It runs somewhere now: nothing waits any more.
+    relay.on("lease", ({ workspace, lease }) => { const id = /^chat:(.+)$/.exec(workspace ?? "")?.[1]; if (id && lease?.device && !lease.mine) this.#clear(id); });
+  }
+  #save() { try { writeFileSafe(this.file, JSON.stringify({ waiting: Object.fromEntries(this.waiting), arrived: Object.fromEntries(this.arrived) })); } catch (error) { this.log(`link: what waits for another computer not saved: ${error.message}`); } }
+  #clear(id, req = null) { const w = this.waiting.get(id); if (!w || (req && w.req !== req)) return; this.waiting.delete(id); this.#save(); }
+  #name(device) { return this.placement.computer(device)?.name ?? "your other computer"; }
+
+  // The other computer a chat is kept on, or null when it runs where it is typed.
+  async target(s) {
+    const on = await this.placement.computerFor({ cwd: s.cwd, chat: s.id });
+    return on && !on.me ? on : null;
+  }
+
+  // ---------- a message for a chat kept on another computer ----------
+  // add(): writes the message into the chat here. text null: nothing new is said, the turn just goes on there.
+  async message(s, on, { text = null, images = [], add = null } = {}) {
+    const id = s.id, ws = Handoff.workspace(id);
+    await this.sending.get(id); // the message before this one is still on its way
+    const holder = this.relay.connected ? this.relay.leaseOf(ws) : null;
+    if (text !== null && holder?.device === on.device && holder.online) {
+      if (images.length) throw fail(409, `${on.name} is working in this chat. Send pictures when it is done, or send this message without them.`);
+      await this.relay.send("chat.steer", { id, text }, { to: [on.device] });
+      this.local.notice(s, `Your message went to ${on.name}. It reads it at its next step.`);
+      return { ok: true, queued: "remote", on: on.name };
+    }
+    // This computer writes the message, so nobody else may be writing at that moment.
+    const held = await this.handoff.hold(s, { text, quiet: holder?.device === on.device });
+    if (!held.ok) return { ok: true, queued: held.steered ? "remote" : null };
+    const behind = this.workspaces.behind(id);
+    add?.();
+    this.#go(id, on.device, { run: true, behind });
+    return { ok: true, queued: "remote", on: on.name };
+  }
+
+  // Sends the chat (and its code, when the newest is here) over and asks that computer to take it.
+  #go(id, device, { run, open = false, behind = this.workspaces.behind(id) }) {
+    const req = randomUUID(), name = this.#name(device);
+    const before = this.waiting.get(id);
+    if (before && before.device !== device) this.#takeBack(id, before);
+    if (run) { this.waiting.set(id, { req, device, name, at: this.now(), why: null }); this.#save(); }
+    this.handoff.away?.ended(id);
+    const job = (async () => {
+      await this.handoff.capture(id, { behind });
+      await this.chatSync.flush().catch(() => {});
+      await this.relay.release(Handoff.workspace(id)).catch(() => {});
+      const data = this.local.readSaved(id);
+      if (!data) return { ok: false };
+      const answer = new Promise((resolve) => { this.answers.set(req, resolve); });
+      const online = this.placement.computer(device)?.online;
+      await this.relay.send("chat.take", { id, req, len: data.history?.length ?? 0, run, open }, { to: [device] });
+      if (!online) return { ok: true, waits: true };
+      const r = await Promise.race([answer, sleep(this.answerMs).then(() => null)]);
+      if (!r && run) this.#why(id, req, `${name} isn't answering.`);
+      return r ?? { ok: false, why: `${name} isn't answering.` };
+    })().catch((error) => { this.log(`link: chat ${id} not sent to ${name}: ${error.message}`); this.#why(id, req, `This chat couldn't be sent to ${name}.`); return { ok: false }; })
+      .finally(() => { if (this.sending.get(id) === job) this.sending.delete(id); });
+    this.sending.set(id, job);
+    return job;
+  }
+  #why(id, req, why) { const w = this.waiting.get(id); if (w?.req !== req) return; w.why = why; this.#save(); }
+  #takeBack(id, w) { this.waiting.delete(id); this.#save(); Promise.resolve().then(() => this.relay.send("chat.untake", { id, req: w.req }, { to: [w.device] })).catch(() => {}); }
+  // A turn starts here: what waited for another computer isn't its to run any more.
+  #runsHere(id) { const w = this.waiting.get(id); if (w) this.#takeBack(id, w); }
+
+  // ---------- "Send to" ----------
+  async send(id, device) {
+    if (!CHAT.test(String(id))) throw fail(400, "Unknown chat.");
+    const to = this.placement.computer(device);
+    if (!to) throw fail(404, "That computer isn't linked any more.");
+    const data = this.local.get(id) ?? this.local.readSaved(id);
+    if (!data) throw fail(404, "This chat isn't saved yet. Send a message first.");
+    if (this.local.notShared(data)) throw fail(409, data.temporary ? "A temporary chat is never copied, so it can't go to another computer." : "This chat stays on this computer only, so it can't go to another one.");
+    if (!this.relay.connected) throw fail(503, "This computer is offline. Try again when it is connected.");
+    const ws = Handoff.workspace(id), lease = this.relay.leaseOf(ws), running = this.local.isRunning(id);
+    if (to.me) {
+      if (!lease?.device || lease.mine) return { ok: true, already: true, name: to.name };
+      const s = this.local.get(id) ?? this.local.start({ resumeFile: `local:${id}` });
+      return { ...(await this.local.continueTurn(s.id, { here: true })), name: to.name };
+    }
+    if (!running && lease?.device === device && lease.online) return { ok: true, already: true, name: to.name };
+    if (!running && lease?.device && !lease.mine && lease.online) {
+      await this.relay.send("chat.send", { id, device }, { to: [lease.device] });
+      return { ok: true, name: to.name, online: to.online, running: true };
+    }
+    if (running) {
+      if (!to.online) throw fail(409, `${to.name} is off, so the chat keeps running here.`);
+      const s = this.local.get(id);
+      this.local.notice(s, `Moving to ${to.name}. It carries on there after this step.`);
+      this.#afterStep(id, device).catch((error) => this.log(`link: sending ${id}: ${error.message}`));
+      return { ok: true, name: to.name, online: true, running: true };
+    }
+    // One that waits here for a usage limit goes on over there: with that computer's accounts, or it waits there.
+    const run = this.waiting.has(id) || Boolean(this.local.limitWaits?.take(id));
+    const r = await Promise.race([this.#go(id, device, { run, open: true }), sleep(4000).then(() => ({ ok: true }))]);
+    if (r.ok === false) throw fail(502, r.why ?? `${to.name} isn't answering. The chat itself is on all your computers, so you can still open it there.`);
+    return { ok: true, name: to.name, online: to.online, running: false };
+  }
+  async #afterStep(id, device) {
+    while (this.local.isRunning(id)) { this.local.requestMove(id); await this.local.settled(id); }
+    // It may just have finished: then it only opens there.
+    await this.#go(id, device, { run: this.local.hasUnfinishedTurn(id), open: true });
+  }
+
+  // ---------- messages ----------
+  async #receive(m) {
+    const id = String(m.data?.id ?? ""), req = String(m.data?.req ?? "");
+    if (!CHAT.test(id)) return;
+    if (m.kind === "chat.send") { if (this.local.isRunning(id)) await this.send(id, String(m.data.device ?? "")); return; }
+    if (m.kind === "chat.untake") { this.cancelled.add(req); return; }
+    if (m.kind === "chat.took") {
+      const w = this.waiting.get(id), name = this.#name(m.from), d = m.data;
+      const why = d.ok ? null : (WHY[d.reason] ?? WHY.error)(name, d);
+      const elsewhere = d.reason === "elsewhere" && !this.relay.leaseOf(Handoff.workspace(id))?.mine;
+      if (w?.req === req) { if (d.ok || elsewhere) this.#clear(id, req); else this.#why(id, req, why); }
+      this.answers.get(req)?.({ ok: Boolean(d.ok), why }); this.answers.delete(req);
+      return;
+    }
+    // chat.take. From the mailbox: what came after it (a newer step, or the request taken back) is still to be read.
+    for (const end = this.now() + SETTLE_MS; !this.relay.connected && this.now() < end;) await sleep(100);
+    if (this.cancelled.delete(req)) return;
+    const { len, run, open } = m.data;
+    if (open) { this.arrived.set(id, { from: m.fromName ?? null, at: this.now() }); this.#save(); }
+    const r = run ? await this.handoff.carry(id, { len, from: m.from, fromName: m.fromName, why: "sent" }) : await this.#bringIn(id, len, m.from);
+    this.log(`link: chat ${id} from ${m.fromName ?? m.from}: ${r.ok ? "taken" : `not taken (${r.reason})`}`);
+    await this.relay.send("chat.took", { id, req, ok: Boolean(r.ok || r.reason === "finished"), reason: r.reason ?? null, what: r.what ?? null }, { to: [m.from] });
+  }
+  // Nothing to run: the chat's code or files are put in place, so it is ready when the person opens it here.
+  async #bringIn(id, len, from) {
+    if (this.local.isRunning(id)) return { ok: true };
+    if (!(await this.handoff.caughtUp(id, len, from))) return { ok: false, reason: "behind" };
+    const p = await this.workspaces.prepare(id).catch((error) => ({ note: error.message }));
+    if (p?.note) this.log(`link: chat ${id}: ${p.note}`);
+    return { ok: true };
+  }
+
+  // ---------- what the window shows ----------
+  // { computers: how many others, pin, on: the computer working in it, waiting: { name, online, why } }
+  async state(id) {
+    const others = this.placement.computers().filter((c) => !c.me);
+    const data = CHAT.test(String(id)) ? this.local.get(id) ?? this.local.readSaved(id) : null;
+    if (!others.length || !data || this.local.notShared(data)) return { computers: 0, pin: null, on: null, waiting: null };
+    const pin = await this.placement.computerFor({ cwd: data.cwd, chat: id });
+    const running = this.local.isRunning(id), lease = running ? null : this.relay.leaseOf(Handoff.workspace(id));
+    const on = lease?.device && !lease.mine && lease.online ? { device: lease.device, name: lease.name ?? "Your other computer" } : null;
+    let waiting = null;
+    const w = this.waiting.get(id);
+    if (w && (running || on || !this.local.hasUnfinishedTurn(id))) this.#clear(id);
+    else if (w) { const c = this.placement.computer(w.device); if (c) waiting = { name: c.name, online: c.online, why: w.why }; else this.#clear(id); }
+    // The computer it is kept on went away in the middle of it, and nobody takes it over from there.
+    else if (!running && !on && pin && !pin.me && !pin.online && this.local.hasUnfinishedTurn(id)) waiting = { name: pin.name, online: false, why: null };
+    return { computers: others.length, pin, on, waiting, messages: data.display?.length ?? 0 };
+  }
+  // Chats sent to this computer on purpose, until the person opened them: [{ id, title, from, at, state }].
+  list() {
+    const out = [];
+    for (const [id, a] of this.arrived) {
+      const data = this.local.readSaved(id);
+      if (data) out.push({ id, title: data.name || data.title || "Chat", at: a.at, state: "sent", from: a.from, running: this.local.isRunning(id) });
+    }
+    return out;
+  }
+  seen(ids = null) { let n = 0; for (const id of ids ?? [...this.arrived.keys()]) n += Number(this.arrived.delete(id)); if (n) this.#save(); }
+  forget(ids) { this.seen(ids); for (const id of ids) this.#clear(id); this.placement.forget(ids); }
+}
+const HANDLES = new Set(["chat.take", "chat.took", "chat.untake", "chat.send"]);

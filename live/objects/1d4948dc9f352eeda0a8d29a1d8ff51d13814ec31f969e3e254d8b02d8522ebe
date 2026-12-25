@@ -1,0 +1,276 @@
+// Port tunnels between the person's computers (docs/link.md, "Port tunnels"): a dev server on one computer
+// (localhost:3000 on the desktop) opens on another (http://localhost:3000 on the laptop), in Orbit's browser or any.
+//
+// The laptop listens on a local port; every connection to it becomes a stream of bytes to the desktop, which connects to
+// the same port on its own localhost and sends the answer back. Plain TCP, so pages, APIs, hot-reload websockets and
+// anything else on that port work. Bytes travel through the Link relay sealed with the account's sync key (the relay sees
+// ciphertext only), as `live` messages: never stored, gone if the other side is offline.
+//
+// Only computers of the person's own account can open a tunnel, never a phone, and only to the computer's own
+// localhost. Orbit's own ports are never reachable this way. A computer can switch sharing off (Settings, Devices).
+//
+// Messages: tun.probe { rid, port } -> tun.probed { rid, open }; tun.open { cid, port }; tun.data { cid, seq, b64 };
+//           tun.close { cid, seq, error? }; tun.ack { cid, upTo }; tun.resend { cid, from }. Each direction of a
+//           connection is ordered by seq. Live messages can be lost when a connection blips, so each side keeps what it
+//           sent until the other acknowledges it, sends it again when asked (a hole in the order) or when no
+//           acknowledgement comes, and stops reading its socket while too much is unacknowledged (flow control).
+import { randomUUID } from "node:crypto";
+import { connect, createServer } from "node:net";
+
+const BATCH_MS = 8;            // bytes are gathered this long before they go
+const BATCH_BYTES = 192 * 1024; // or once this many have gathered (a relay message holds 512K characters)
+const WINDOW = 4 * 1024 * 1024; // unacknowledged bytes in flight before this side stops reading its socket
+const ACK_MS = 150;             // acknowledgements are gathered this long
+const GAP_MS = 1000;            // a hole in the order this old is asked for again
+const RESEND_MS = 3000;         // what isn't acknowledged this long is sent again
+const GIVE_UP_MS = 60_000;      // and after this long the connection ends
+const ENDED_MS = 2 * GIVE_UP_MS; // an ended connection is remembered, so a repeat doesn't start it again
+
+export class Tunnels {
+  // relay: RelayClient. shared(): whether this computer lets the others reach its ports. blocked: ports never offered
+  // (Orbit's own). listenHost: where tunnels listen on this computer (127.0.0.1 only).
+  constructor({ relay, shared = () => true, blocked = () => [], log = () => {}, listenHost = "127.0.0.1", batchMs = BATCH_MS, batchBytes = BATCH_BYTES, gapMs = GAP_MS, resendMs = RESEND_MS }) {
+    Object.assign(this, { relay, shared, blocked, log, listenHost, batchMs, batchBytes, gapMs, resendMs });
+    this.open = new Map();    // "device:port" -> { device, port, localPort, server, conns:Set, at } (this computer listening)
+    this.conns = new Map();   // cid -> connection state (either side)
+    this.ended = new Map();   // cid -> { peer, upTo, at }: over
+    this.probes = new Map();  // rid -> resolve
+    relay.on("message", (m) => { if (m.kind.startsWith("tun.")) this.#receive(m).catch((error) => this.log(`link tunnel: ${error.message}`)); });
+    // Back online after a dropped connection: whatever was in flight may be lost. Catch up now.
+    relay.on("status", (st) => { if (st?.connected) for (const c of this.conns.values()) c.catchUp?.(); });
+    relay.on("presence", () => {
+      // The other computer went away: its connections end now.
+      const online = new Set((relay.presence?.() ?? []).filter((p) => p.online).map((p) => p.id));
+      for (const [cid, c] of this.conns) if (!online.has(c.peer)) this.#end(cid, "That computer went offline.");
+    });
+  }
+
+  #computer(id) { return (this.relay.presence?.() ?? []).find((p) => p.id === id); }
+
+  // ---------- this computer reaching another's port ----------
+
+  // Opens `port` of computer `device` here. Listens on the same port when it is free (so links in the app keep working),
+  // else on any free one. Returns { device, name, port, localPort, url }.
+  async start({ device, port, localPort = null }) {
+    port = Number(port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Object.assign(new Error("Pick a port between 1 and 65535."), { status: 400 });
+    const c = this.#computer(device);
+    if (!c || c.viewer) throw Object.assign(new Error("That isn't one of your computers."), { status: 404 });
+    const key = `${device}:${port}`;
+    if (this.open.has(key)) return this.#view(this.open.get(key));
+    if (!c.online) throw Object.assign(new Error(`${c.name ?? "That computer"} is off or asleep. Turn it on, then open the port again.`), { status: 409, kind: "offline" });
+    let answer = await this.probe(device, port);
+    if (answer.timeout) answer = await this.probe(device, port); // lost on the way: once more
+    if (answer.timeout) throw Object.assign(new Error(`${c.name ?? "That computer"} didn't answer. Check that Orbit is running there, then try again.`), { status: 504, kind: "offline" });
+    if (answer.refused) throw Object.assign(new Error(answer.refused), { status: 403 });
+    if (!answer.open) throw Object.assign(new Error(`Nothing is running on port ${port} on ${c.name ?? "that computer"} yet. Start the server there, then try again.`), { status: 409 });
+    const t = { device, port, name: c.name ?? null, conns: new Set(), at: Date.now() };
+    t.server = createServer((socket) => this.#outgoing(t, socket));
+    t.localPort = await this.#listen(t.server, localPort ?? port).catch(() => this.#listen(t.server, 0));
+    this.open.set(key, t);
+    return this.#view(t);
+  }
+
+  #listen(server, port) {
+    return new Promise((resolve, reject) => {
+      const fail = (e) => { server.off("listening", ok); reject(e); };
+      const ok = () => { server.off("error", fail); resolve(server.address().port); };
+      server.once("error", fail); server.once("listening", ok);
+      server.listen(port, this.listenHost);
+    });
+  }
+
+  async stop({ device, port }) {
+    const key = `${device}:${Number(port)}`, t = this.open.get(key);
+    if (!t) return { ok: true };
+    this.open.delete(key);
+    for (const cid of t.conns) this.#end(cid, null, { tell: true });
+    await new Promise((r) => t.server.close(() => r()));
+    return { ok: true };
+  }
+  async stopAll() { for (const t of [...this.open.values()]) await this.stop(t); }
+
+  list() { return [...this.open.values()].map((t) => this.#view(t)); }
+  #view(t) { return { device: t.device, name: this.#computer(t.device)?.name ?? t.name, port: t.port, localPort: t.localPort, url: `http://localhost:${t.localPort}`, connections: t.conns.size, online: Boolean(this.#computer(t.device)?.online) }; }
+
+  // Whether something answers on `port` on that computer.
+  async probe(device, port, ms = 8000) {
+    const rid = randomUUID();
+    const answer = new Promise((resolve) => { this.probes.set(rid, resolve); setTimeout(() => { if (this.probes.delete(rid)) resolve({ open: false, timeout: true }); }, ms).unref?.(); });
+    await this.relay.send("tun.probe", { rid, port }, { to: [device], live: true });
+    return answer;
+  }
+
+  #outgoing(t, socket) {
+    const cid = randomUUID();
+    // The bytes follow the open, never overtake it: each send waits for the one before.
+    const opened = this.relay.send("tun.open", { cid, port: t.port }, { to: [t.device], live: true });
+    const c = this.#conn(cid, t.device, socket, t, opened);
+    t.conns.add(cid);
+    opened.then((r) => { if (r?.sent === false) this.#end(cid, "the other computer couldn't be reached"); }, () => this.#end(cid, "the other computer couldn't be reached"));
+    c.ready = true;
+  }
+
+  // ---------- another computer reaching this one's port ----------
+
+  async #receive(m) {
+    const d = m.data ?? {};
+    const peer = this.#computer(m.from);
+    if (!peer || peer.viewer) return; // phones and browsers don't open tunnels
+    switch (m.kind) {
+      case "tun.probe": {
+        const refused = this.#refuse(d.port);
+        const open = refused ? false : await new Promise((resolve) => {
+          const s = connect({ port: Number(d.port), host: "127.0.0.1" });
+          const done = (v) => { s.destroy(); resolve(v); };
+          s.once("connect", () => done(true)); s.once("error", () => done(false));
+          s.setTimeout(3000, () => done(false));
+        });
+        await this.relay.send("tun.probed", { rid: d.rid, open, ...(refused ? { refused } : {}) }, { to: [m.from], live: true });
+        return;
+      }
+      case "tun.probed": { const r = this.probes.get(String(d.rid)); if (r) { this.probes.delete(String(d.rid)); r(d); } return; }
+      case "tun.open": {
+        const cid = String(d.cid ?? "");
+        if (!cid || this.#over(cid, m.from)) return;
+        if (this.conns.has(cid)) { this.conns.get(cid).ackNow?.(); return; } // sent again: the first one arrived
+        const refused = this.#refuse(d.port);
+        if (refused) { await this.relay.send("tun.close", { cid, seq: 0, error: refused }, { to: [m.from], live: true }); return; }
+        const socket = connect({ port: Number(d.port), host: "127.0.0.1" });
+        const c = this.#conn(cid, m.from, socket, null);
+        c.opened = true;
+        socket.once("connect", () => { c.ready = true; c.flushIn(); c.ackNow(); });
+        return;
+      }
+      case "tun.data": case "tun.close": {
+        const c = this.conns.get(String(d.cid ?? ""));
+        if (!c) return void this.#over(String(d.cid ?? ""), m.from);
+        if (m.from !== c.peer) return;
+        const seq = Number(d.seq);
+        if (!Number.isInteger(seq) || seq < c.seqIn) { c.ack(); return; } // sent again: already have it
+        c.held.set(seq, { kind: m.kind, d });
+        c.flushIn();
+        return;
+      }
+      case "tun.ack": { const c = this.conns.get(String(d.cid ?? "")); if (c && m.from === c.peer) c.acked(Number(d.upTo) || 0); return; }
+      case "tun.resend": { const c = this.conns.get(String(d.cid ?? "")); if (c && m.from === c.peer) c.resend(Number(d.from) || 0); return; }
+      default: return;
+    }
+  }
+
+  // Sent again after it all ended here, because the last acknowledgement was lost: say so once more. Opening it anew would
+  // make the same request to the dev server a second time.
+  #over(cid, from) {
+    const e = this.ended.get(cid);
+    if (e?.peer === from) this.relay.send("tun.ack", { cid, upTo: e.upTo }, { to: [from], live: true }).catch(() => {});
+    return Boolean(e);
+  }
+
+  #refuse(port) {
+    port = Number(port);
+    if (!this.shared()) return "That computer doesn't share its ports. Turn it on in Settings, Devices, on that computer.";
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return "Not a port.";
+    if (this.blocked().includes(port)) return "That port is Orbit's own, so it can't be opened from another computer.";
+    return null;
+  }
+
+  // One connection, either side: bytes from the local socket go to the peer in ordered batches; bytes from the peer are
+  // written to the socket in order. What was sent is kept until acknowledged.
+  #conn(cid, peer, socket, tunnel, first = Promise.resolve()) {
+    let seqOut = 0, pending = [], size = 0, timer = null, sending = first.catch(() => {});
+    const c = { cid, peer, socket, tunnel, held: new Map(), seqIn: 0, ready: false, closed: false, opened: false,
+      unacked: [], inFlight: 0, lastAck: Date.now(), lastResend: 0, gapSince: null, ackTimer: null, waiting: false, asked: 0 };
+    const raw = (kind, data) => this.relay.send(kind, data, { to: [peer], live: true });
+    const send = (kind, data) => {
+      const x = { kind, data: { cid, seq: seqOut++, ...data }, bytes: data.b64?.length ?? 0 };
+      if (!c.unacked.length) c.lastAck = Date.now(); // the clock for "no acknowledgement" starts with the oldest unacknowledged
+      c.unacked.push(x); c.inFlight += x.bytes;
+      return raw(x.kind, x.data);
+    };
+    const resume = () => { if (!c.closed && !c.waiting) socket.resume(); };
+    const flushOut = () => {
+      clearTimeout(timer); timer = null;
+      if (!pending.length) return sending;
+      const buf = Buffer.concat(pending); pending = []; size = 0;
+      socket.pause();
+      sending = sending.then(() => send("tun.data", { b64: buf.toString("base64") })).catch(() => {}).finally(() => {
+        if (c.inFlight > WINDOW) c.waiting = true; // too much unacknowledged: wait for the other side before reading more
+        resume();
+      });
+      return sending;
+    };
+    socket.on("data", (chunk) => {
+      pending.push(chunk); size += chunk.length;
+      if (size >= this.batchBytes) flushOut();
+      else if (!timer) { timer = setTimeout(flushOut, this.batchMs); timer.unref?.(); }
+    });
+    // The socket closing ends this side's stream; the connection is forgotten once the other side has everything.
+    const finish = (data = {}) => { if (c.closed) return; c.closed = true; flushOut().then(() => send("tun.close", data).catch(() => {})).then(() => c.settle()); };
+    socket.on("end", () => finish());
+    socket.on("error", (error) => finish({ error: error.code ?? error.message }));
+    socket.on("close", () => finish());
+    c.settle = () => { if (c.closed && (!c.unacked.length || c.peerClosed)) { this.#forget(cid); clearInterval(c.timer); } };
+    // Acknowledged once written: a slow reader here holds the other side back instead of piling up in memory.
+    c.ack = () => {
+      if (c.ackTimer || c.draining) return;
+      if (socket.writableNeedDrain) { c.draining = true; socket.once("drain", () => { c.draining = false; c.ack(); }); return; }
+      c.ackTimer = setTimeout(() => { c.ackTimer = null; raw("tun.ack", { cid, upTo: c.seqIn }).catch(() => {}); }, ACK_MS); c.ackTimer.unref?.();
+    };
+    c.ackNow = () => { clearTimeout(c.ackTimer); c.ackTimer = null; raw("tun.ack", { cid, upTo: c.seqIn }).catch(() => {}); };
+    c.acked = (upTo) => {
+      c.opened = true; c.lastAck = Date.now();
+      while (c.unacked.length && c.unacked[0].data.seq < upTo) c.inFlight -= c.unacked.shift().bytes;
+      if (c.waiting && c.inFlight <= WINDOW / 2) { c.waiting = false; resume(); }
+      c.settle();
+    };
+    c.resend = (from) => {
+      c.lastResend = Date.now();
+      if (!c.opened && tunnel) raw("tun.open", { cid, port: tunnel.port }).catch(() => {});
+      for (const x of c.unacked) if (x.data.seq >= from) raw(x.kind, x.data).catch(() => {});
+    };
+    c.flushIn = () => {
+      if (!c.ready) return;
+      while (c.held.has(c.seqIn)) {
+        const { kind, d } = c.held.get(c.seqIn); c.held.delete(c.seqIn); c.seqIn += 1;
+        if (kind === "tun.data") socket.write(Buffer.from(String(d.b64 ?? ""), "base64"));
+        else {
+          c.peerClosed = true; c.ackNow();
+          if (d.error) this.log(`link tunnel: closed by the other side: ${d.error}`);
+          if (!c.closed) { c.closed = true; flushOut().then(() => send("tun.close", {}).catch(() => {})); socket.end(); }
+          c.settle(); return;
+        }
+      }
+      c.gapSince = c.held.size ? c.gapSince ?? Date.now() : null;
+      c.ack();
+    };
+    // Lost on the way: a hole in what arrives is asked for again; what the other side hasn't acknowledged is sent again.
+    c.catchUp = () => {
+      if (c.held.size || c.seqIn) raw("tun.resend", { cid, from: c.seqIn }).catch(() => {});
+      if (c.unacked.length || !c.opened) c.resend(c.unacked[0]?.data.seq ?? 0);
+    };
+    c.timer = setInterval(() => {
+      const t = Date.now();
+      if (c.gapSince && t - c.gapSince > this.gapMs && t - c.asked > this.gapMs) { c.asked = t; raw("tun.resend", { cid, from: c.seqIn }).catch(() => {}); }
+      if ((c.unacked.length || !c.opened) && t - c.lastAck > this.resendMs && t - c.lastResend > this.resendMs) {
+        if (t - c.lastAck > GIVE_UP_MS) return this.#end(cid, "the other computer stopped answering");
+        c.resend(c.unacked[0]?.data.seq ?? 0);
+      }
+    }, Math.min(500, this.gapMs));
+    c.timer.unref?.();
+    c.end = (tell) => {
+      clearInterval(c.timer); clearTimeout(c.ackTimer);
+      if (!c.closed) { c.closed = true; if (tell) sending.then(() => send("tun.close", {})).catch(() => {}); }
+      socket.destroy(); this.#forget(cid);
+    };
+    this.conns.set(cid, c);
+    return c;
+  }
+
+  #forget(cid) { const c = this.conns.get(cid); if (c) clearInterval(c.timer); this.conns.delete(cid); c?.tunnel?.conns.delete(cid);
+    if (!c) return;
+    const t = Date.now();
+    this.ended.set(cid, { peer: c.peer, upTo: c.seqIn, at: t });
+    for (const [id, e] of this.ended) if (t - e.at > ENDED_MS) this.ended.delete(id); else break;
+  }
+  #end(cid, why, { tell = false } = {}) { const c = this.conns.get(cid); if (!c) return; if (why) this.log(`link tunnel: ${why}`); c.end(tell); }
+}
