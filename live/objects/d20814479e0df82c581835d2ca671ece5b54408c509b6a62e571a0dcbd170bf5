@@ -1,0 +1,348 @@
+// Orbit Computer's Mac driver, run by the system's own osascript (JavaScript for Automation), so there is nothing to
+// compile or install. Reads windows and presses buttons through the Accessibility API, and moves the mouse and types with
+// CGEvents. One JSON request a line on stdin, one answer a line on stdout (process-driver.mjs).
+//
+// Traps of this bridge: a value that came back through Ref() has to go through castRefToObject before it is used again,
+// AXValueGetValue with a plain Ref() crashes osascript (frames are read from their description instead), and
+// bindFunction aborts on a type name it doesn't know. NSEvent's CGEvent comes back empty, so events are made with
+// CGEventCreateMouseEvent, and a CGPoint in bindFunction arrives as NaN: two doubles land in the same registers.
+ObjC.import("ApplicationServices");
+ObjC.import("AppKit");
+ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]);
+ObjC.bindFunction("CGRequestScreenCaptureAccess", ["bool", []]);
+ObjC.bindFunction("CGEventCreateKeyboardEvent", ["void*", ["void*", "unsigned short", "bool"]]);
+ObjC.bindFunction("CGEventKeyboardSetUnicodeString", ["void", ["void*", "unsigned long", "void*"]]);
+ObjC.bindFunction("CGEventSetFlags", ["void", ["void*", "unsigned long long"]]);
+ObjC.bindFunction("CGEventPost", ["void", ["unsigned int", "void*"]]);
+ObjC.bindFunction("CGEventPostToPid", ["void", ["int", "void*"]]);
+ObjC.bindFunction("CGEventSetIntegerValueField", ["void", ["void*", "unsigned int", "long long"]]);
+// Working behind other windows needs three functions Apple doesn't promise to keep. Without them all else still works.
+let behind = true;
+for (const [name, types] of [["SLEventSetWindowLocation", ["void", ["void*", "double", "double"]]], ["SLPSPostEventRecordTo", ["int", ["void*", "void*"]]], ["GetProcessForPID", ["int", ["int", "void*"]]]]) {
+  try { ObjC.bindFunction(name, types); } catch (e) { behind = false; }
+}
+
+const TIMEOUT = -25204; // an open menu keeps the app from answering: the press still happened
+const js = (v) => { try { return v == null ? null : ObjC.deepUnwrap(v); } catch (e) { return null; } };
+const copy = (el, name) => { const r = Ref(); return $.AXUIElementCopyAttributeValue(el, $(name), r) === 0 ? ObjC.castRefToObject(r[0]) : null; };
+const list = (arr) => { const out = []; if (!arr) return out; const n = Number(arr.count) || 0; for (let i = 0; i < n; i++) out.push(arr.objectAtIndex(i)); return out; };
+const set = (el, name, v) => $.AXUIElementSetAttributeValue(el, $(name), $(v));
+const pump = () => $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.01)); // news about apps comes through it
+const rect = (v) => { const m = /x:(-?[\d.]+) y:(-?[\d.]+) w:(-?[\d.]+) h:(-?[\d.]+)/.exec(String(js(v && v.description))); return m ? { x: +m[1], y: +m[2], w: +m[3], h: +m[4] } : null; };
+
+const about = (a) => ({ pid: Number(a.processIdentifier), name: js(a.localizedName) || "", id: js(a.bundleIdentifier) || "", program: a.executableURL && !a.executableURL.isNil() ? js(a.executableURL.lastPathComponent) : "" });
+const appOf = (pid) => { const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid); return a.isNil() ? null : a; };
+const elements = {}; // pid -> application element
+function element(pid) {
+  if (!elements[pid]) {
+    const el = elements[pid] = $.AXUIElementCreateApplication(pid);
+    $.AXUIElementSetMessagingTimeout(el, 3);
+    // Electron apps describe their windows only when asked to.
+    if (set(el, "AXManualAccessibility", true) === 0) delay(0.4);
+  }
+  return elements[pid];
+}
+// Windows on the screen, front to back.
+function windows() {
+  const all = js(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || [];
+  return all.map((w) => ({ id: w.kCGWindowNumber, pid: w.kCGWindowOwnerPID, layer: w.kCGWindowLayer, alpha: w.kCGWindowAlpha, x: w.kCGWindowBounds.X, y: w.kCGWindowBounds.Y, w: w.kCGWindowBounds.Width, h: w.kCGWindowBounds.Height }));
+}
+const mainWindow = (el) => copy(el, "AXFocusedWindow") || copy(el, "AXMainWindow") || list(copy(el, "AXWindows"))[0] || null;
+// The window to picture: the one the outline is of, found by its place, else the app's front one.
+function windowBox(pid) {
+  const mine = windows().filter((w) => w.pid === pid && w.layer === 0 && w.w > 40 && w.h > 40);
+  const win = mainWindow(element(pid)), f = win && rect(copy(win, "AXFrame"));
+  return (f && mine.find((w) => Math.abs(w.x - f.x) < 3 && Math.abs(w.y - f.y) < 3 && Math.abs(w.w - f.w) < 3 && Math.abs(w.h - f.h) < 3)) || mine[0] || null;
+}
+
+const ROLES = { AXButton: "button", AXLink: "link", AXTextField: "textbox", AXTextArea: "textbox", AXSearchField: "textbox", AXCheckBox: "checkbox", AXRadioButton: "radio", AXPopUpButton: "combobox", AXComboBox: "combobox", AXMenuButton: "button",
+  AXSlider: "slider", AXMenuItem: "menuitem", AXMenuBarItem: "menuitem", AXIncrementor: "stepper", AXDisclosureTriangle: "disclosure", AXColorWell: "button", AXDockItem: "button", AXStaticText: "text", AXHeading: "heading", AXImage: "image",
+  AXWindow: "window", AXSheet: "sheet", AXDrawer: "sheet", AXPopover: "popover", AXToolbar: "toolbar", AXList: "list", AXTable: "table", AXOutline: "tree", AXBrowser: "group", AXRow: "row", AXCell: "cell", AXMenu: "menu", AXTabGroup: "tablist", AXWebArea: "webarea", AXGroup: "group" };
+const SUBROLES = { AXTabButton: "tab", AXSwitch: "switch", AXToggle: "switch", AXSearchField: "textbox", AXSecureTextField: "textbox", AXDialog: "dialog", AXSystemDialog: "dialog" };
+const ASKED = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXFrame", "AXChildren", "AXEnabled", "AXFocused", "AXSelected", "AXExpanded", "AXPlaceholderValue", "AXRoleDescription"];
+const ASKED_OBJC = $(ASKED);
+let last = []; // the elements of the latest tree, by number
+
+function read(el) {
+  const r = Ref();
+  if ($.AXUIElementCopyMultipleAttributeValues(el, ASKED_OBJC, 0, r) !== 0) return null;
+  const vals = ObjC.castRefToObject(r[0]), out = {};
+  ASKED.forEach((name, i) => {
+    const v = vals.objectAtIndex(i);
+    if (name === "AXFrame") out.frame = rect(v);
+    else if (name === "AXChildren") out.children = v.isKindOfClass($.NSArray) ? v : null; // a missing one is an error value
+    else if (v.isKindOfClass($.NSString)) out[name] = String(js(v)).slice(0, 600);
+    else if (v.isKindOfClass($.NSNumber)) out[name] = js(v);
+  });
+  return out;
+}
+
+const woken = []; // browsers asked to describe their pages; told that nobody needs it any more at the end
+function tree({ pid, web }) {
+  const el = element(pid), win = mainWindow(el), nodes = [], started = Date.now();
+  last = [];
+  if (!win) return { title: "", nodes };
+  const top = read(win) || {}, area = top.frame;
+  const away = (f) => area && f && f.w > 0 && f.h > 0 && (f.x + f.w <= area.x || f.y + f.h <= area.y || f.x >= area.x + area.w || f.y >= area.y + area.h);
+  let cut = false;
+  const walk = (e, parent, depth, menu) => {
+    if (nodes.length >= 1500 || Date.now() - started > 8000 || depth > 60) { cut = true; return; }
+    const a = read(e);
+    if (!a || (!menu && depth && away(a.frame))) return;
+    const secure = a.AXSubrole === "AXSecureTextField", role = SUBROLES[a.AXSubrole] || ROLES[a.AXRole] || "group";
+    const isText = role === "text" || role === "heading";
+    const f = a.frame || { x: 0, y: 0, w: 0, h: 0 };
+    const on = ["checkbox", "radio", "switch", "tab"].includes(role) && (a.AXValue === 1 || a.AXValue === true);
+    const value = secure || ["checkbox", "radio", "switch", "tab"].includes(role) || a.AXValue == null ? null : String(a.AXValue);
+    const i = last.length;
+    last.push(e);
+    nodes.push({ i, parent, role, name: (isText ? value : null) || a.AXTitle || a.AXDescription || (role === "textbox" ? a.AXPlaceholderValue : role === "button" ? a.AXRoleDescription : "") || "", value: isText ? null : value,
+      x: f.x, y: f.y, w: f.w, h: f.h, disabled: a.AXEnabled === false || a.AXEnabled === 0, focused: Boolean(a.AXFocused), selected: Boolean(a.AXSelected), expanded: Boolean(a.AXExpanded), checked: on, secure, can: role === "row" });
+    const kids = (a.AXRole === "AXTable" || a.AXRole === "AXOutline") && copy(e, "AXVisibleRows") || a.children;
+    for (const c of list(kids)) walk(c, i, depth + 1, menu || role === "menu");
+  };
+  walk(win, -1, 0, false);
+  for (const c of list(copy(el, "AXChildren"))) if (js(copy(c, "AXRole")) === "AXMenu") walk(c, -1, 0, true); // a menu that was opened with a right click
+  if (web && !woken.includes(el) && !nodes.some((n) => n.parent >= 0 && nodes[n.parent].role === "webarea")) { set(el, "AXEnhancedUserInterface", true); woken.push(el); }
+  return { title: top.AXTitle || "", nodes, cut };
+}
+
+const point = (x, y) => $.CGPointMake(x, y);
+function mouse(type, x, y, button, clicks) {
+  const e = $.CGEventCreateMouseEvent(null, type, point(x, y), button || 0);
+  if (clicks) $.CGEventSetIntegerValueField(e, 1, clicks);
+  $.CGEventPost(0, e);
+}
+const CODES = { a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12, w: 13, e: 14, r: 15, y: 16, t: 17, 1: 18, 2: 19, 3: 20, 4: 21, 6: 22, 5: 23, "=": 24, 9: 25, 7: 26, "-": 27, 8: 28, 0: 29, "]": 30, o: 31, u: 32, "[": 33, i: 34, p: 35, enter: 36, l: 37, j: 38, "'": 39, k: 40, ";": 41, "\\": 42, ",": 43, "/": 44, n: 45, m: 46, ".": 47, tab: 48, space: 49, "`": 50, backspace: 51, esc: 53,
+  f5: 96, f6: 97, f7: 98, f3: 99, f8: 100, f9: 101, f11: 103, f10: 109, f12: 111, home: 115, pageup: 116, delete: 117, f4: 118, end: 119, f2: 120, pagedown: 121, f1: 122, left: 123, right: 124, down: 125, up: 126 };
+const FLAGS = { cmd: 0x100000, shift: 0x20000, ctrl: 0x40000, alt: 0x80000 };
+function key(code, flags) {
+  for (const down of [true, false]) { const e = $.CGEventCreateKeyboardEvent(null, code, down); $.CGEventSetFlags(e, flags || 0); $.CGEventPost(0, e); delay(0.012); }
+}
+// ---------- In the background: events go straight to the app's process, for one window of it ----------
+// The person's mouse, keyboard and front app stay theirs. Without a window location an app sees every click at its
+// window's corner.
+const BG = { move: 5, leftDown: 1, leftUp: 2, rightDown: 3, rightUp: 4, leftDrag: 6 };
+let bgGesture = 7000, bgKeyed = null; // the window that believes it is the key one
+const inFront = (pid) => { pump(); return Number($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) === pid; };
+const canBehind = () => { if (!behind) throw new Error("this version of macOS doesn't let Orbit do that behind other windows; try again with front: true"); };
+// The window of this app at a point: an open menu or list is a window of its own, in front of the others.
+function windowAt(pid, x, y) {
+  canBehind();
+  const main = windowBox(pid), at = windows().find((w) => w.pid === pid && w.alpha > 0 && w.layer < 1000 && x >= w.x && y >= w.y && x < w.x + w.w && y < w.y + w.h);
+  if (!main && !at) throw new Error("this app has no window on this desktop; use action open first");
+  return at && (at.layer > 0 || !main) ? at : main;
+}
+// Tells only this app that its window is (or no longer is) the key one. The app in front is told nothing and keeps the keyboard.
+function bgKeyState(pid, num, on) {
+  const psn = $.NSMutableData.dataWithLength(8);
+  if ($.GetProcessForPID(pid, psn.mutableBytes) !== 0) throw new Error("that app is gone");
+  const b = new Array(0xf8).fill(0); b[4] = 0xf8; b[8] = 0x0d; b[0x8a] = on ? 1 : 2;
+  for (let i = 0; i < 4; i++) b[0x3c + i] = (num >>> (8 * i)) & 255;
+  const T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let s = "";
+  for (let i = 0; i < b.length; i += 3) { const n = (b[i] << 16) | ((b[i + 1] || 0) << 8) | (b[i + 2] || 0); s += T[n >> 18] + T[(n >> 12) & 63] + (i + 1 < b.length ? T[(n >> 6) & 63] : "=") + (i + 2 < b.length ? T[n & 63] : "="); }
+  return $.SLPSPostEventRecordTo(psn.bytes, $.NSData.alloc.initWithBase64EncodedStringOptions($(s), 0).bytes);
+}
+// Fields and lists only react in a key window, so the app believes it has one until Orbit turns to another app or is done.
+// The first press after that only wakes a web page up, so it gets one far away from everything: on the window's own
+// corner it resized Chrome's window, and at -1,-1 of the screen Chrome once came to the front.
+function bgRest() {
+  const k = bgKeyed; bgKeyed = null;
+  if (k && !inFront(k.pid)) try { bgKeyState(k.pid, k.num, false); } catch (e) { /* the app is gone */ }
+}
+function bgWake(pid, win) {
+  if (inFront(pid)) { bgKeyed = null; return; } // it has the keyboard already
+  if (bgKeyed && bgKeyed.pid === pid && bgKeyed.num === win.id) return;
+  bgRest(); bgKeyState(pid, win.id, true); bgKeyed = { pid, num: win.id }; delay(0.05);
+  const g = ++bgGesture;
+  for (const type of ["leftDown", "leftUp"]) { bgMouse(pid, win, type, -1, -1, 1, g, { x: 5000, y: 5000 }); delay(0.02); }
+  delay(0.05);
+}
+function bgSend(pid, num, e, fields) {
+  for (const [f, v] of [[40, pid], [51, num], [91, num], [92, num], ...fields]) $.CGEventSetIntegerValueField(e, f, v);
+  $.CGEventPostToPid(pid, e);
+}
+function bgMouse(pid, win, type, x, y, clicks, gesture, from) {
+  const e = $.CGEventCreateMouseEvent(null, BG[type], point(x, y), /^right/.test(type) ? 1 : 0), o = from || win;
+  $.SLEventSetWindowLocation(e, x - o.x, y - o.y);
+  bgSend(pid, win.id, e, [[0, gesture], [1, clicks], [58, gesture]]);
+}
+function bgKeyTo(pid, code, flags, text) {
+  canBehind();
+  const win = windowBox(pid); if (!win) throw new Error("this app has no window on this desktop; use action open first");
+  bgWake(pid, win);
+  for (const down of [true, false]) {
+    const e = $.CGEventCreateKeyboardEvent(null, code, down); $.CGEventSetFlags(e, flags || 0);
+    if (text) $.CGEventKeyboardSetUnicodeString(e, text.length, $(text).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding).bytes);
+    for (const [f, v] of [[40, pid], [51, win.id]]) $.CGEventSetIntegerValueField(e, f, v);
+    $.CGEventPostToPid(pid, e); delay(0.01);
+  }
+}
+const centre = (el) => { const f = rect(copy(el, "AXFrame")); return f && f.w > 0 ? { x: f.x + f.w / 2, y: f.y + f.h / 2 } : null; };
+
+const same = (s) => String(s || "").replace(/…/g, "...").replace(/\.\.\.$/, "").trim().toLowerCase();
+
+const ops = {
+  permissions() {
+    if (!$.AXIsProcessTrusted()) {
+      $.AXIsProcessTrustedWithOptions($({ AXTrustedCheckOptionPrompt: true }));
+      return { problem: "macOS hasn't allowed Orbit to use other apps yet. Ask the person to switch Orbit on in System Settings > Privacy & Security > Accessibility, then try again" };
+    }
+    if ($.CGPreflightScreenCaptureAccess()) return {};
+    $.CGRequestScreenCaptureAccess();
+    return { noPicture: "macOS hasn't allowed Orbit to take pictures of the screen. The person can switch Orbit on in System Settings > Privacy & Security > Screen & System Audio Recording and reopen Orbit." };
+  },
+  apps() {
+    pump();
+    const shown = windows().filter((w) => w.layer === 0 && w.w > 40 && w.h > 40), front = Number($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
+    return list($.NSWorkspace.sharedWorkspace.runningApplications).filter((a) => Number(a.activationPolicy) < 2)
+      .map((a) => { const o = about(a); return { ...o, windows: shown.filter((w) => w.pid === o.pid).length, front: o.pid === front, dock: Number(a.activationPolicy) === 0 }; })
+      .filter((o) => o.dock || o.windows); // one that lives in the menu bar counts while it has a window open
+  },
+  activate({ pid }) {
+    const el = element(pid), win = mainWindow(el), app = appOf(pid);
+    if (app) app.activateWithOptions(3);
+    set(el, "AXFrontmost", true);
+    if (win) { if (js(copy(win, "AXMinimized"))) set(win, "AXMinimized", false); $.AXUIElementPerformAction(win, $("AXRaise")); }
+    return { ok: true };
+  },
+  front() {
+    pump();
+    const a = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (a.isNil()) return null;
+    const o = about(a), f = copy(element(o.pid), "AXFocusedUIElement");
+    return { ...o, secure: Boolean(f && js(copy(f, "AXSubrole")) === "AXSecureTextField") };
+  },
+  at({ x, y }) {
+    // Asked of the system first, which looks through pictures other programs lay over the screen.
+    const r = Ref();
+    if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), x, y, r) === 0) {
+      const p = Ref();
+      if ($.AXUIElementGetPid(ObjC.castRefToObject(r[0]), p) === 0) { const a = appOf(p[0]); if (a && Number(a.activationPolicy) < 2) return about(a); }
+    }
+    const w = windows().find((v) => v.alpha > 0 && v.layer < 1000 && x >= v.x && y >= v.y && x < v.x + v.w && y < v.y + v.h), a = w && appOf(w.pid);
+    return a ? about(a) : null;
+  },
+  tree,
+  windowBox: ({ pid }) => windowBox(pid),
+  displayBox({ display }) {
+    const all = list($.NSScreen.screens), s = all[(display || 1) - 1];
+    if (!s) throw new Error(`there is no display ${display}; there ${all.length === 1 ? "is 1" : `are ${all.length}`}`);
+    const f = s.frame, h0 = all[0].frame.size.height;
+    return { x: f.origin.x, y: h0 - f.origin.y - f.size.height, w: f.size.width, h: f.size.height };
+  },
+  middle({ pid }) { const b = windowBox(pid); if (!b) throw new Error("this app has no window on the screen"); return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; },
+  press({ i }) { const code = last[i] ? $.AXUIElementPerformAction(last[i], $("AXPress")) : -1; return { ok: code === 0 || code === TIMEOUT, at: last[i] ? centre(last[i]) : null }; },
+  focus({ i }) { if (!last[i]) return { ok: false }; set(last[i], "AXFocused", true); delay(0.08); return { ok: Boolean(js(copy(last[i], "AXFocused"))) }; },
+  focused({ i }) { return { ok: Boolean(last[i] && js(copy(last[i], "AXFocused"))) }; },
+  menu({ pid, path }) {
+    let at = copy(element(pid), "AXMenuBar");
+    if (!at) return { ok: false, error: "this app has no menu bar" };
+    for (let n = 0; n < path.length; n++) {
+      const items = list(copy(at, "AXChildren")), names = items.map((e) => js(copy(e, "AXTitle")) || "");
+      const hit = names.findIndex((t) => same(t) === same(path[n]));
+      if (hit < 0) return { ok: false, missing: path[n], have: names.filter(Boolean) };
+      if (n === path.length - 1) {
+        if (!js(copy(items[hit], "AXEnabled"))) return { ok: false, error: `"${names[hit]}" is greyed out right now` };
+        const code = $.AXUIElementPerformAction(items[hit], $("AXPress"));
+        return code === 0 || code === TIMEOUT ? { ok: true } : { ok: false };
+      }
+      at = list(copy(items[hit], "AXChildren"))[0];
+      if (!at) return { ok: false, error: `"${names[hit]}" has no menu under it` };
+    }
+  },
+  cursor() { const p = $.CGEventGetLocation($.CGEventCreate(null)); return { x: p.x, y: p.y }; },
+  move({ x, y }) { mouse(5, x, y); delay(0.05); },
+  click({ x, y, button, count }) {
+    const right = button === "right";
+    mouse(5, x, y); delay(0.04);
+    for (let n = 1; n <= count; n++) { mouse(right ? 3 : 1, x, y, right ? 1 : 0, n); delay(0.03); mouse(right ? 4 : 2, x, y, right ? 1 : 0, n); delay(0.05); }
+  },
+  scroll({ x, y, direction }) {
+    mouse(5, x, y); delay(0.04);
+    const v = { up: 60, down: -60 }[direction] || 0, h = { left: 60, right: -60 }[direction] || 0;
+    for (let n = 0; n < 8; n++) { $.CGEventPost(0, $.CGEventCreateScrollWheelEvent2(null, 0, 2, v, h, 0)); delay(0.015); }
+  },
+  drag({ x, y, toX, toY }) {
+    mouse(5, x, y); delay(0.05); mouse(1, x, y, 0, 1); delay(0.1);
+    for (let n = 1; n <= 12; n++) { mouse(6, x + (toX - x) * n / 12, y + (toY - y) * n / 12, 0, 1); delay(0.02); }
+    delay(0.08); mouse(2, toX, toY, 0, 1);
+  },
+  key(r) {
+    if (CODES[r.key] === undefined) throw new Error(`there is no key ${r.key}`);
+    key(CODES[r.key], r.mods.reduce((f, m) => f | FLAGS[m], 0));
+  },
+  type({ text }) {
+    for (const part of String(text).replace(/\r\n?/g, "\n").split(/(\n|\t)/)) {
+      if (part === "\n" || part === "\t") { key(part === "\n" ? CODES.enter : CODES.tab); continue; }
+      const chars = [...part];
+      while (chars.length) {
+        const s = chars.splice(0, 8).join(""), bytes = $(s).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+        for (const down of [true, false]) { const e = $.CGEventCreateKeyboardEvent(null, 0, down); $.CGEventSetFlags(e, 0); $.CGEventKeyboardSetUnicodeString(e, s.length, bytes.bytes); $.CGEventPost(0, e); delay(0.006); }
+      }
+    }
+  },
+
+  // Out of the Dock or out of hiding, but not to the front.
+  show({ pid }) {
+    const app = appOf(pid), win = mainWindow(element(pid));
+    if (app && js(app.hidden)) app.unhide;
+    if (win && js(copy(win, "AXMinimized"))) { set(win, "AXMinimized", false); delay(0.5); }
+    return { ok: true };
+  },
+  frontPid() { pump(); const a = $.NSWorkspace.sharedWorkspace.frontmostApplication; return a.isNil() ? 0 : Number(a.processIdentifier); },
+  giveBack({ pid }) { const app = appOf(pid); if (app) app.activateWithOptions(2); set($.AXUIElementCreateApplication(pid), "AXFrontmost", true); return { ok: true }; },
+  bgClick({ pid, x, y, button, count }) {
+    const win = windowAt(pid, x, y), side = button === "right" ? "right" : "left";
+    if (!win.layer) bgWake(pid, win); // a menu closes when its window loses the keys
+    bgMouse(pid, win, "move", x, y, 0, bgGesture); delay(0.03);
+    for (let n = 1; n <= (count || 1); n++) { const g = ++bgGesture; bgMouse(pid, win, `${side}Down`, x, y, n, g); delay(0.03); bgMouse(pid, win, `${side}Up`, x, y, n, g); delay(0.05); }
+  },
+  bgMove({ pid, x, y }) { bgMouse(pid, windowAt(pid, x, y), "move", x, y, 0, ++bgGesture); delay(0.05); },
+  bgScroll({ pid, x, y, direction }) {
+    const win = windowAt(pid, x, y), v = { up: 60, down: -60 }[direction] || 0, h = { left: 60, right: -60 }[direction] || 0;
+    for (let n = 0; n < 8; n++) {
+      const e = $.CGEventCreateScrollWheelEvent2(null, 0, 2, v, h, 0);
+      $.CGEventSetLocation(e, point(x, y)); $.SLEventSetWindowLocation(e, x - win.x, y - win.y);
+      bgSend(pid, win.id, e, []); delay(0.015);
+    }
+  },
+  bgDrag({ pid, x, y, toX, toY }) {
+    const win = windowAt(pid, x, y), g = ++bgGesture; bgWake(pid, win);
+    bgMouse(pid, win, "move", x, y, 0, g); delay(0.03); bgMouse(pid, win, "leftDown", x, y, 1, g); delay(0.08);
+    for (let n = 1; n <= 12; n++) { bgMouse(pid, win, "leftDrag", x + (toX - x) * n / 12, y + (toY - y) * n / 12, 1, g); delay(0.02); }
+    delay(0.06); bgMouse(pid, win, "leftUp", toX, toY, 1, g);
+  },
+  bgKey(r) {
+    if (CODES[r.key] === undefined) throw new Error(`there is no key ${r.key}`);
+    bgKeyTo(r.pid, CODES[r.key], r.mods.reduce((f, m) => f | FLAGS[m], 0));
+  },
+  bgType({ pid, text }) {
+    for (const part of String(text).replace(/\r\n?/g, "\n").split(/(\n|\t)/)) {
+      if (part === "\n" || part === "\t") { bgKeyTo(pid, part === "\n" ? CODES.enter : CODES.tab); continue; }
+      const chars = [...part];
+      while (chars.length) bgKeyTo(pid, 0, 0, chars.splice(0, 8).join(""));
+    }
+  },
+  bgFill: () => ({ ok: false }), // setting a field's value goes unnoticed by many apps: it is clicked and typed in
+  bgSecure({ pid }) { const f = copy(element(pid), "AXFocusedUIElement"); return { ok: Boolean(f && js(copy(f, "AXSubrole")) === "AXSecureTextField") }; },
+  rest() { bgRest(); },
+};
+
+function run() {
+  const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
+  let buffer = "";
+  for (;;) {
+    const data = input.availableData;
+    if (Number(data.length) === 0) { bgRest(); for (const el of woken) set(el, "AXEnhancedUserInterface", false); return; }
+    buffer += ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, at); buffer = buffer.slice(at + 1);
+      let answer;
+      try { const r = JSON.parse(line); answer = { id: r.id }; if (!ops[r.op]) throw new Error(`${r.op} isn't available on a Mac`); const v = ops[r.op](r); answer.result = v === undefined ? null : v; }
+      catch (e) { answer = { ...(answer || {}), error: String((e && e.message) || e) }; }
+      output.writeData($(`${JSON.stringify(answer)}\n`).dataUsingEncoding($.NSUTF8StringEncoding));
+    }
+  }
+}

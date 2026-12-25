@@ -1,0 +1,496 @@
+# Orbit Computer's Windows driver: PowerShell with a little C#, both part of Windows, so there is nothing to install.
+# Reads windows and presses buttons through UI Automation, and moves the mouse and types with SendInput. One JSON
+# request a line on stdin, one answer a line on stdout (process-driver.mjs).
+$ErrorActionPreference = 'Stop'
+$refs = 'UIAutomationClient', 'UIAutomationTypes', 'WindowsBase', 'System.Drawing', 'System.Windows.Forms', 'System.Web.Extensions'
+$refs | ForEach-Object { [void][Reflection.Assembly]::LoadWithPartialName($_) }
+Add-Type -ReferencedAssemblies $refs -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing; using System.Drawing.Imaging; using System.IO; using System.Linq;
+using System.Runtime.InteropServices; using System.Text; using System.Threading; using System.Web.Script.Serialization; using System.Windows.Automation;
+using D = System.Collections.Generic.Dictionary<string, object>;
+
+public static class OrbitComputer {
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Explicit)] struct UNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public UNION u; }
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr w, EnumProc p, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint c);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int n);
+  [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetInt(IntPtr h, int a, out int v, int n);
+  [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, string l, uint f, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] i, int size);
+  [DllImport("user32.dll")] static extern short VkKeyScan(char c);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint c, uint t);
+  [DllImport("user32.dll", EntryPoint = "PostMessageW")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint f);
+  [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] s);
+  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint f);
+  [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+
+  static List<AutomationElement> last = new List<AutomationElement>();
+  static string Text(IntPtr h) { var s = new StringBuilder(300); GetWindowText(h, s, 300); return s.ToString(); }
+  static string Class(IntPtr h) { var s = new StringBuilder(200); GetClassName(h, s, 200); return s.ToString(); }
+  static RECT Box(IntPtr h) { RECT r; if (DwmGetWindowAttribute(h, 9, out r, 16) != 0) GetWindowRect(h, out r); return r; }
+  static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+  // A Store app's window belongs to a shared frame program; its own is a window inside.
+  static uint RealPid(IntPtr h) {
+    uint pid = Pid(h), found = pid;
+    if (Class(h) == "ApplicationFrameWindow") EnumChildWindows(h, (c, l) => { uint p = Pid(c); if (p != pid) { found = p; return false; } return true; }, IntPtr.Zero);
+    return found;
+  }
+  static Dictionary<uint, string[]> names = new Dictionary<uint, string[]>();
+  static D About(uint pid) {
+    string[] n;
+    if (!names.TryGetValue(pid, out n)) {
+      string program = "", title = "";
+      try { var p = Process.GetProcessById((int)pid); program = p.ProcessName; try { title = p.MainModule.FileVersionInfo.FileDescription ?? ""; } catch { } } catch { }
+      names[pid] = n = new[] { string.IsNullOrWhiteSpace(title) || title.Length > 60 ? program : title.Trim(), program };
+    }
+    return new D { { "pid", pid }, { "name", n[0] }, { "id", n[1] }, { "program", n[1] } };
+  }
+  static List<IntPtr> Windows() {
+    var all = new List<IntPtr>();
+    EnumWindows((h, l) => {
+      int cloaked; if (!IsWindowVisible(h) || (DwmGetInt(h, 14, out cloaked, 4) == 0 && cloaked != 0)) return true;
+      var c = Class(h); if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return true;
+      var r = Box(h); if (!IsIconic(h) && (r.R - r.L < 40 || r.B - r.T < 30)) return true;
+      all.Add(h); return true;
+    }, IntPtr.Zero);
+    return all;
+  }
+  static IntPtr WindowOf(D q) {
+    object w; if (q.TryGetValue("window", out w) && w != null) { var h = new IntPtr(Convert.ToInt64(w)); if (IsWindowVisible(h)) return h; }
+    var pid = Convert.ToUInt32(q["pid"]);
+    foreach (var h in Windows()) if (RealPid(h) == pid) return h;
+    throw new Exception("this app has no window on the screen");
+  }
+  static bool Chromium(IntPtr h) { return Class(h).StartsWith("Chrome_WidgetWin_"); }
+  static double N(D q, string k) { return Convert.ToDouble(q[k]); }
+
+  static object Apps() {
+    var front = GetAncestor(GetForegroundWindow(), 3); var seen = new Dictionary<uint, D>();
+    foreach (var h in Windows()) {
+      if (string.IsNullOrWhiteSpace(Text(h))) continue;
+      var pid = RealPid(h); D a;
+      if (!seen.TryGetValue(pid, out a)) { a = About(pid); a["window"] = h.ToInt64(); a["windows"] = 0; a["front"] = false; seen[pid] = a; }
+      a["windows"] = (int)a["windows"] + 1; if (h == front) a["front"] = true;
+    }
+    return seen.Values.ToList();
+  }
+  static object Activate(D q) {
+    var h = WindowOf(q);
+    if (IsIconic(h)) ShowWindow(h, 9);
+    Rest();
+    if (GetAncestor(GetForegroundWindow(), 3) == h) return Ok(true);
+    // Windows lets only the program in front hand the front on: join its input for a moment.
+    uint mine = GetCurrentThreadId(), dummy, theirs = GetWindowThreadProcessId(GetForegroundWindow(), out dummy);
+    AttachThreadInput(mine, theirs, true);
+    try { BringWindowToTop(h); SetForegroundWindow(h); } finally { AttachThreadInput(mine, theirs, false); }
+    Thread.Sleep(80);
+    // An open notification doesn't let go for anything but a click: one on an empty part of the title bar.
+    if (GetAncestor(GetForegroundWindow(), 3) != h) {
+      SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, 0x13); // over the others, so the click can reach it
+      Thread.Sleep(60); TitleClick(h);
+    }
+    return Ok(GetAncestor(GetForegroundWindow(), 3) == h);
+  }
+  static void TitleClick(IntPtr h) {
+    // The drawn buttons at the right end are wider than Windows says: beside them it would minimize the window.
+    var r = Box(h); var right = r.R - (Chromium(h) ? 8 : 180);
+    for (var y = r.T + 6; y < r.T + 48; y += 7) for (var x = right; x > r.L + 8; x -= 16) {
+      if (GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2) != h) continue;
+      IntPtr hit; if (SendMessageTimeout(h, 0x84, IntPtr.Zero, new IntPtr((y << 16) | (x & 0xffff)), 2, 200, out hit) == IntPtr.Zero || hit.ToInt64() != 2) continue; // 2: the caption
+      POINT was; GetCursorPos(out was); Move(x, y); Send(M(2, 0)); Thread.Sleep(30); Send(M(4, 0)); Thread.Sleep(120); SetCursorPos(was.X, was.Y);
+      return;
+    }
+  }
+  static D Ok(bool ok) { return new D { { "ok", ok } }; }
+  static object Front() {
+    var h = GetForegroundWindow(); if (h == IntPtr.Zero) return null;
+    var a = About(RealPid(GetAncestor(h, 3)));
+    try { a["secure"] = AutomationElement.FocusedElement.Current.IsPassword; } catch { a["secure"] = false; }
+    return a;
+  }
+  static object At(D q) {
+    var h = WindowFromPoint(new POINT { X = (int)N(q, "x"), Y = (int)N(q, "y") }); if (h == IntPtr.Zero) return null;
+    var top = GetAncestor(h, 2); var a = About(RealPid(top)); a["window"] = top.ToInt64(); return a;
+  }
+
+  static readonly Dictionary<int, string> Roles = new Dictionary<int, string> {
+    { ControlType.Button.Id, "button" }, { ControlType.SplitButton.Id, "button" }, { ControlType.Hyperlink.Id, "link" }, { ControlType.Edit.Id, "textbox" }, { ControlType.Document.Id, "textbox" }, { ControlType.CheckBox.Id, "checkbox" }, { ControlType.RadioButton.Id, "radio" }, { ControlType.ComboBox.Id, "combobox" },
+    { ControlType.Slider.Id, "slider" }, { ControlType.Spinner.Id, "stepper" }, { ControlType.TabItem.Id, "tab" }, { ControlType.MenuItem.Id, "menuitem" }, { ControlType.ListItem.Id, "row" }, { ControlType.TreeItem.Id, "row" }, { ControlType.DataItem.Id, "row" }, { ControlType.HeaderItem.Id, "button" }, { ControlType.Text.Id, "text" }, { ControlType.Image.Id, "image" },
+    { ControlType.Window.Id, "window" }, { ControlType.ToolBar.Id, "toolbar" }, { ControlType.List.Id, "list" }, { ControlType.Table.Id, "table" }, { ControlType.DataGrid.Id, "table" }, { ControlType.Tree.Id, "tree" }, { ControlType.Menu.Id, "menu" }, { ControlType.MenuBar.Id, "menubar" }, { ControlType.Tab.Id, "tablist" } };
+  static object Tree(D q) {
+    var h = WindowOf(q); object web; if (q.TryGetValue("web", out web) && web is bool && (bool)web) Wake(h); // covered windows describe their page only while they think they are in use
+    var nodes = new List<D>(); var clock = Stopwatch.StartNew(); var cut = false;
+    last = new List<AutomationElement>();
+    var cache = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Children, TreeFilter = Automation.ControlViewCondition, AutomationElementMode = AutomationElementMode.Full };
+    foreach (var p in new AutomationProperty[] { AutomationElement.ControlTypeProperty, AutomationElement.NameProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.IsEnabledProperty, AutomationElement.HasKeyboardFocusProperty, AutomationElement.IsPasswordProperty, AutomationElement.IsOffscreenProperty,
+      ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty, TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty, ExpandCollapsePattern.ExpandCollapseStateProperty }) cache.Add(p);
+    Action<AutomationElement, int, int> walk = null;
+    walk = (e, parent, depth) => {
+      if (nodes.Count >= 1500 || clock.ElapsedMilliseconds > 8000 || depth > 60) { cut = true; return; }
+      try { e = e.GetUpdatedCache(cache); } catch { return; }
+      if (depth > 0 && e.Cached.IsOffscreen) return;
+      string role; if (!Roles.TryGetValue(e.Cached.ControlType.Id, out role)) role = "group";
+      var r = e.Cached.BoundingRectangle; var secure = e.Cached.IsPassword;
+      Func<AutomationProperty, object> get = p => { var v = e.GetCachedPropertyValue(p, true); return v == AutomationElement.NotSupported ? null : v; };
+      var value = secure ? null : get(ValuePattern.ValueProperty) as string; var toggle = get(TogglePattern.ToggleStateProperty); var sel = get(SelectionItemPattern.IsSelectedProperty); var exp = get(ExpandCollapsePattern.ExpandCollapseStateProperty);
+      if (toggle != null && role == "button") role = "switch";
+      if (e.Cached.ControlType == ControlType.Document && !(get(ValuePattern.IsReadOnlyProperty) is bool && !(bool)get(ValuePattern.IsReadOnlyProperty))) { role = "webarea"; value = null; }
+      var i = last.Count; last.Add(e);
+      var name = e.Cached.Name ?? "";
+      nodes.Add(new D { { "i", i }, { "parent", parent }, { "role", role }, { "name", name.Length > 600 ? name.Substring(0, 600) : name }, { "value", value != null && value.Length > 600 ? value.Substring(0, 600) : value },
+        { "x", r.IsEmpty ? 0 : r.X }, { "y", r.IsEmpty ? 0 : r.Y }, { "w", r.IsEmpty ? 0 : r.Width }, { "h", r.IsEmpty ? 0 : r.Height }, { "disabled", !e.Cached.IsEnabled }, { "focused", e.Cached.HasKeyboardFocus && role != "row" && role != "group" }, { "secure", secure }, { "can", role == "row" },
+        { "checked", toggle != null && (ToggleState)toggle == ToggleState.On || role == "radio" && sel != null && (bool)sel }, { "selected", role != "radio" && sel != null && (bool)sel }, { "expanded", exp != null && (ExpandCollapseState)exp == ExpandCollapseState.Expanded } });
+      foreach (AutomationElement c in e.CachedChildren) walk(c, i, depth + 1);
+    };
+    walk(AutomationElement.FromHandle(h), -1, 0);
+    // Open menus and drop-down lists are windows of their own.
+    var pid = Pid(h);
+    foreach (var w in Windows()) if (w != h && Pid(w) == pid && (Class(w) == "#32768" || string.IsNullOrEmpty(Text(w)))) try { walk(AutomationElement.FromHandle(w), -1, 0); } catch { }
+    return new D { { "title", Text(h) }, { "nodes", nodes }, { "cut", cut } };
+  }
+  static AutomationElement El(D q) { var i = Convert.ToInt32(q["i"]); return i < last.Count ? last[i] : null; }
+  static object Press(D q) {
+    var e = El(q); object p; if (e == null) return Ok(false);
+    // Chromium comes to the front when something in it is pressed this way: it gets a click instead.
+    if (e.Current.FrameworkId == "Chrome") return Ok(false);
+    try { var r = e.Current.BoundingRectangle; if (!r.IsEmpty) OrbitPointer.Go(r.X + r.Width / 2, r.Y + r.Height / 2, true); } catch { }
+    // So can a window of the older kind. Its buttons know a message for this.
+    var own = e.Current.NativeWindowHandle;
+    if (own != 0 && q.ContainsKey("behind") && e.Current.ClassName.IndexOf("button", StringComparison.OrdinalIgnoreCase) >= 0) return Ok(PostMessage(new IntPtr(own), 0xF5, IntPtr.Zero, IntPtr.Zero));
+    // Invoke can wait for the dialog it opens, so it isn't waited for.
+    Func<Action, object> soon = a => { Exception bad = null; var t = new Thread(() => { try { a(); } catch (Exception x) { bad = x; } }) { IsBackground = true }; t.Start(); t.Join(1500); return Ok(bad == null); };
+    if (e.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return soon(((InvokePattern)p).Invoke);
+    if (e.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return soon(((TogglePattern)p).Toggle);
+    if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return soon(((SelectionItemPattern)p).Select);
+    if (e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p)) { var x = (ExpandCollapsePattern)p; return soon(x.Current.ExpandCollapseState == ExpandCollapseState.Expanded ? (Action)x.Collapse : x.Expand); }
+    return Ok(false);
+  }
+  static object Focus(D q) { var e = El(q); try { e.SetFocus(); Thread.Sleep(80); } catch { } return Focused(q); }
+  static object Focused(D q) { try { return Ok(El(q).Current.HasKeyboardFocus); } catch { return Ok(false); } }
+
+  static void Send(params INPUT[] i) { if (SendInput((uint)i.Length, i, Marshal.SizeOf(typeof(INPUT))) == 0) throw new Exception("Windows didn't let Orbit do that. An app running as administrator can only be used by the person"); }
+  static INPUT M(uint flags, int data) { var i = new INPUT { type = 0 }; i.u.mi = new MOUSEINPUT { flags = flags, data = unchecked((uint)data) }; return i; }
+  static INPUT K(ushort vk, ushort scan, uint flags) { var i = new INPUT { type = 1 }; i.u.ki = new KEYBDINPUT { vk = vk, scan = scan, flags = flags }; return i; }
+  static object Cursor() { POINT p; GetCursorPos(out p); return new D { { "x", p.X }, { "y", p.Y } }; }
+  static void Move(double x, double y) { SetCursorPos((int)Math.Round(x), (int)Math.Round(y)); Send(M(1, 0)); Thread.Sleep(30); }
+  static void Click(D q) {
+    var right = (string)q["button"] == "right"; Move(N(q, "x"), N(q, "y"));
+    for (var n = 0; n < Convert.ToInt32(q["count"]); n++) { Send(M(right ? 8u : 2u, 0)); Thread.Sleep(30); Send(M(right ? 16u : 4u, 0)); Thread.Sleep(50); }
+  }
+  static void Scroll(D q) {
+    Move(N(q, "x"), N(q, "y")); var d = (string)q["direction"];
+    for (var n = 0; n < 5; n++) { Send(d == "up" || d == "down" ? M(0x800, d == "up" ? 120 : -120) : M(0x1000, d == "right" ? 120 : -120)); Thread.Sleep(20); }
+  }
+  static void Drag(D q) {
+    double x = N(q, "x"), y = N(q, "y"), tx = N(q, "toX"), ty = N(q, "toY"); Move(x, y); Send(M(2, 0)); Thread.Sleep(80);
+    try { for (var n = 1; n <= 12; n++) Move(x + (tx - x) * n / 12, y + (ty - y) * n / 12); Thread.Sleep(60); } finally { Send(M(4, 0)); }
+  }
+  static readonly Dictionary<string, ushort> Vk = new Dictionary<string, ushort> { { "enter", 13 }, { "esc", 27 }, { "tab", 9 }, { "space", 32 }, { "backspace", 8 }, { "delete", 46 }, { "up", 38 }, { "down", 40 }, { "left", 37 }, { "right", 39 }, { "home", 36 }, { "end", 35 }, { "pageup", 33 }, { "pagedown", 34 }, { "ctrl", 17 }, { "alt", 18 }, { "shift", 16 } };
+  static void Tap(ushort vk, IEnumerable<ushort> mods) {
+    var held = mods.ToList(); uint ext = (vk >= 33 && vk <= 40) || vk == 46 ? 1u : 0u;
+    try { foreach (var m in held) Send(K(m, 0, 0)); Send(K(vk, 0, ext)); Thread.Sleep(15); Send(K(vk, 0, ext | 2)); } finally { held.Reverse(); foreach (var m in held) Send(K(m, 0, 2)); }
+  }
+  static List<ushort> Mods(D q, out ushort vk) {
+    var key = (string)q["key"]; var mods = ((System.Collections.IEnumerable)q["mods"]).Cast<string>().Select(m => Vk[m]).ToList(); int f;
+    if (!Vk.TryGetValue(key, out vk)) {
+      if (key.Length > 1 && key[0] == 'f' && int.TryParse(key.Substring(1), out f)) vk = (ushort)(111 + f);
+      else { var s = VkKeyScan(key[0]); if (s == -1) throw new Exception("there is no key " + key); vk = (ushort)(s & 255); if ((s & 256) != 0 && !mods.Contains(16)) mods.Add(16); }
+    }
+    return mods;
+  }
+  static void Key(D q) { ushort vk; var mods = Mods(q, out vk); Tap(vk, mods); }
+  static void Type(string text) {
+    foreach (var c in text.Replace("\r\n", "\n")) {
+      if (c == '\n' || c == '\t') Tap((ushort)(c == '\n' ? 13 : 9), new ushort[0]); else Send(K(0, c, 4), K(0, c, 6));
+      Thread.Sleep(4);
+    }
+  }
+
+  // ---------- In the background: messages to one window, so the person's mouse, keyboard and front window stay theirs ----------
+  static readonly Dictionary<IntPtr, IntPtr> aim = new Dictionary<IntPtr, IntPtr>(); // window -> the control in it that was clicked last
+  static IntPtr awake; // the Chromium window that was told it is active, which it has to be to take keys
+  static IntPtr Tell(IntPtr h, uint m, long w, long l) { IntPtr r; SendMessageTimeout(h, m, new IntPtr(w), new IntPtr(l), 2, 2000, out r); return r; }
+  static long Pack(int x, int y) { return unchecked((int)(((uint)(y & 0xffff) << 16) | (uint)(x & 0xffff))); }
+  static void Wake(IntPtr h) {
+    if (!Chromium(h) || awake == h || GetForegroundWindow() == h) return;
+    Rest(); awake = h; OrbitPointer.Uncover(true); Tell(h, 0x86, 1, 0); Tell(h, 6, 1, 0); Tell(h, 7, 0, 0);
+  }
+  public static void Rest() {
+    var h = awake; awake = IntPtr.Zero; if (h == IntPtr.Zero) return;
+    OrbitPointer.Uncover(false); if (GetForegroundWindow() == h) return;
+    Tell(h, 8, 0, 0); Tell(h, 6, 0, 0); Tell(h, 0x86, 0, 0);
+  }
+  // The window of this app at a point: an open menu or list is a window of its own, in front of the others.
+  static IntPtr Under(D q, int x, int y) {
+    var h = WindowOf(q); var pid = RealPid(h);
+    foreach (var w in Windows()) if (RealPid(w) == pid) { var r = Box(w); if (x >= r.L && x < r.R && y >= r.T && y < r.B && (w == h || string.IsNullOrEmpty(Text(w)))) return w; }
+    return h;
+  }
+  static IntPtr Deep(IntPtr h, int x, int y) {
+    if (Chromium(h)) return h;
+    for (;;) { var p = new POINT { X = x, Y = y }; ScreenToClient(h, ref p); var c = ChildWindowFromPointEx(h, p, 5); if (c == IntPtr.Zero || c == h) return h; h = c; }
+  }
+  static long Local(IntPtr h, double x, double y) { var p = new POINT { X = (int)Math.Round(x), Y = (int)Math.Round(y) }; ScreenToClient(h, ref p); return Pack(p.X, p.Y); }
+  static void Put(IntPtr h, uint m, long w, long l) { if (Chromium(h)) Tell(h, m, w, l); else if (!PostMessage(h, m, new IntPtr(w), new IntPtr(l))) throw new Exception("Windows didn't let Orbit do that. An app running as administrator can only be used by the person"); }
+  static IntPtr Aim(D q, double x, double y) { var top = Under(q, (int)x, (int)y); if (IsIconic(top)) ShowWindow(top, 4); Wake(top); var h = Deep(top, (int)x, (int)y); aim[WindowOf(q)] = h; return h; }
+  static void BgClick(D q) {
+    double x = N(q, "x"), y = N(q, "y"); var right = (string)q["button"] == "right"; OrbitPointer.Go(x, y, true);
+    var h = Aim(q, x, y); var at = Local(h, x, y); Put(h, 0x200, 0, at); Thread.Sleep(20);
+    for (var n = 0; n < Convert.ToInt32(q["count"]); n++) {
+      Put(h, right ? 0x204u : n % 2 == 1 && !Chromium(h) ? 0x203u : 0x201u, right ? 2 : 1, at); Thread.Sleep(30);
+      Put(h, right ? 0x205u : 0x202u, 0, at); Thread.Sleep(50);
+    }
+  }
+  static void BgMove(D q) { double x = N(q, "x"), y = N(q, "y"); OrbitPointer.Go(x, y, false); var h = Deep(Under(q, (int)x, (int)y), (int)x, (int)y); Put(h, 0x200, 0, Local(h, x, y)); }
+  static void BgScroll(D q) {
+    double x = N(q, "x"), y = N(q, "y"); var d = (string)q["direction"]; OrbitPointer.Go(x, y, false);
+    var h = Deep(Under(q, (int)x, (int)y), (int)x, (int)y); Put(h, 0x200, 0, Local(h, x, y));
+    var side = d == "left" || d == "right"; var step = d == "up" || d == "right" ? 120 : -120;
+    for (var n = 0; n < 5; n++) { Put(h, side ? 0x20Eu : 0x20Au, unchecked((int)((uint)(step & 0xffff) << 16)), Pack((int)x, (int)y)); Thread.Sleep(20); }
+  }
+  static void BgDrag(D q) {
+    double x = N(q, "x"), y = N(q, "y"), tx = N(q, "toX"), ty = N(q, "toY"); OrbitPointer.Go(x, y, true);
+    var h = Aim(q, x, y); Put(h, 0x200, 0, Local(h, x, y)); Put(h, 0x201, 1, Local(h, x, y)); Thread.Sleep(80);
+    try { for (var n = 1; n <= 12; n++) { double a = x + (tx - x) * n / 12, b = y + (ty - y) * n / 12; OrbitPointer.Jump(a, b); Put(h, 0x200, 1, Local(h, a, b)); Thread.Sleep(25); } } finally { Put(h, 0x202, 0, Local(h, tx, ty)); }
+  }
+  static IntPtr KeysTo(D q) { var top = WindowOf(q); Wake(top); IntPtr h; if (Chromium(top)) return top; if (aim.TryGetValue(top, out h) && IsWindowVisible(h)) return h; return top; }
+  static long KeyInfo(ushort vk, bool up) { long scan = MapVirtualKey(vk, 0), ext = (vk >= 33 && vk <= 40) || vk == 46 ? 1 : 0, l = 1 | scan << 16 | ext << 24; return unchecked((int)(uint)(up ? l | 0xC0000000L : l)); }
+  // Apps ask Windows whether Ctrl is down: for the moment of the key, the app's own thread is told that it is.
+  static void BgTap(IntPtr h, ushort vk, List<ushort> mods) {
+    uint dummy, mine = GetCurrentThreadId(), theirs = GetWindowThreadProcessId(h, out dummy); var was = new byte[256]; var joined = mods.Count > 0 && AttachThreadInput(mine, theirs, true);
+    var alt = mods.Contains(18); long ctx = alt ? 1L << 29 : 0;
+    try {
+      if (joined) { GetKeyboardState(was); var now = (byte[])was.Clone(); foreach (var m in mods) { now[m] = 0x80; now[m == 16 ? 0xA0 : m == 17 ? 0xA2 : 0xA4] = 0x80; } SetKeyboardState(now); }
+      Put(h, alt ? 0x104u : 0x100u, vk, KeyInfo(vk, false) | ctx); Thread.Sleep(joined ? 60 : 15); Put(h, alt ? 0x105u : 0x101u, vk, KeyInfo(vk, true) | ctx); if (joined) Thread.Sleep(20);
+    } finally { if (joined) { SetKeyboardState(was); AttachThreadInput(mine, theirs, false); } }
+  }
+  static void BgKey(D q) { ushort vk; var mods = Mods(q, out vk); BgTap(KeysTo(q), vk, mods); }
+  static void BgType(D q) {
+    var h = KeysTo(q);
+    foreach (var c in ((string)q["text"]).Replace("\r\n", "\n")) {
+      if (c == '\n' || c == '\t') BgTap(h, (ushort)(c == '\n' ? 13 : 9), new List<ushort>());
+      else if (Chromium(h)) { Tell(h, 0x100, 0xE7, 1); Tell(h, 0x102, c, 1); Tell(h, 0x101, 0xE7, unchecked((int)0xC0000001)); }
+      else Put(h, 0x102, c, 1);
+      Thread.Sleep(3);
+    }
+  }
+  // A plain field takes its new text whole. A web page has to see it typed.
+  static object BgFill(D q) {
+    var e = El(q); object p; if (e == null || e.Current.FrameworkId == "Chrome" || !e.TryGetCurrentPattern(ValuePattern.Pattern, out p) || ((ValuePattern)p).Current.IsReadOnly) return Ok(false);
+    var r = e.Current.BoundingRectangle; if (!r.IsEmpty) OrbitPointer.Go(r.X + r.Width / 2, r.Y + r.Height / 2, true);
+    // Setting it through UI Automation can bring a window of the older kind to the front; its fields know messages for this.
+    var own = new IntPtr(e.Current.NativeWindowHandle); IntPtr done;
+    if (own != IntPtr.Zero && e.Current.ClassName.IndexOf("edit", StringComparison.OrdinalIgnoreCase) >= 0) { Tell(own, 0xB1, 0, -1); SendMessageTimeout(own, 0xC2, new IntPtr(1), (string)q["text"], 2, 2000, out done); }
+    else ((ValuePattern)p).SetValue((string)q["text"]);
+    if (own != IntPtr.Zero) aim[GetAncestor(own, 2)] = own; // what is typed next goes on from here
+    return Ok(true);
+  }
+  static object BgSecure(D q) {
+    var h = KeysTo(q);
+    if (!Chromium(h)) try { return Ok(AutomationElement.FromHandle(h).Current.IsPassword); } catch { return Ok(false); }
+    try { return Ok(AutomationElement.FromHandle(h).FindFirst(TreeScope.Descendants, new AndCondition(new PropertyCondition(AutomationElement.IsPasswordProperty, true), new PropertyCondition(AutomationElement.HasKeyboardFocusProperty, true))) != null); } catch { return Ok(false); }
+  }
+
+  static object Shot(D q) {
+    RECT r; IntPtr h = IntPtr.Zero; object v;
+    if (q.TryGetValue("pid", out v) && v != null) { h = WindowOf(q); if (IsIconic(h)) throw new Exception("the window is minimized; use action open first"); r = Box(h); }
+    else {
+      var n = q.TryGetValue("display", out v) && v != null ? Convert.ToInt32(v) : 1; var all = System.Windows.Forms.Screen.AllScreens.OrderByDescending(s => s.Primary).ToList();
+      if (n < 1 || n > all.Count) throw new Exception("there is no display " + n + "; there are " + all.Count);
+      var b = all[n - 1].Bounds; r = new RECT { L = b.Left, T = b.Top, R = b.Right, B = b.Bottom };
+    }
+    int w = r.R - r.L, t = r.B - r.T; var k = Math.Min(1.0, 1400.0 / Math.Max(w, t)); int pw = Math.Max(1, (int)Math.Round(w * k)), ph = Math.Max(1, (int)Math.Round(t * k));
+    using (var full = new Bitmap(w, t, PixelFormat.Format24bppRgb)) using (var small = new Bitmap(pw, ph, PixelFormat.Format24bppRgb)) using (var stream = new MemoryStream()) {
+      using (var g = Graphics.FromImage(full)) {
+        if (h == IntPtr.Zero || GetAncestor(GetForegroundWindow(), 3) == h) g.CopyFromScreen(r.L, r.T, 0, 0, new Size(w, t));
+        else { // behind other windows: the window draws itself, with its invisible border cut off
+          RECT o; GetWindowRect(h, out o);
+          using (var all = new Bitmap(o.R - o.L, o.B - o.T, PixelFormat.Format24bppRgb)) {
+            using (var a = Graphics.FromImage(all)) { var dc = a.GetHdc(); try { PrintWindow(h, dc, 2); } finally { a.ReleaseHdc(dc); } }
+            g.DrawImage(all, o.L - r.L, o.T - r.T, all.Width, all.Height);
+          }
+        }
+      }
+      using (var g = Graphics.FromImage(small)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(full, 0, 0, pw, ph); }
+      var enc = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg"); var ps = new EncoderParameters(1); ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 75L);
+      small.Save(stream, enc, ps);
+      return new D { { "x", r.L }, { "y", r.T }, { "w", w }, { "h", t }, { "pw", pw }, { "ph", ph }, { "data", Convert.ToBase64String(stream.ToArray()) } };
+    }
+  }
+
+  // Should an app come to the front all the same, the window that was there gets it back.
+  static object Behind(D q, Func<object> act) {
+    var was = GetForegroundWindow(); uint pid = 0; try { pid = RealPid(WindowOf(q)); } catch { }
+    var r = act(); var now = GetForegroundWindow();
+    if (pid != 0 && now != was && was != IntPtr.Zero && now != IntPtr.Zero && RealPid(GetAncestor(now, 3)) == pid && RealPid(GetAncestor(was, 3)) != pid) {
+      uint mine = GetCurrentThreadId(), dummy, theirs = GetWindowThreadProcessId(now, out dummy); AttachThreadInput(mine, theirs, true);
+      try { SetForegroundWindow(was); } finally { AttachThreadInput(mine, theirs, false); }
+    }
+    return r;
+  }
+  static object Do(string op, D q) { return q.ContainsKey("behind") || op.StartsWith("bg") ? Behind(q, () => Run(op, q)) : Run(op, q); }
+  static object Run(string op, D q) {
+    switch (op) {
+      case "permissions": return new D();
+      case "apps": return Apps();
+      case "activate": return Activate(q);
+      case "front": return Front();
+      case "at": return At(q);
+      case "tree": return Tree(q);
+      case "middle": { var r = Box(WindowOf(q)); return new D { { "x", (r.L + r.R) / 2 }, { "y", (r.T + r.B) / 2 } }; }
+      case "press": return Press(q);
+      case "focus": return Focus(q);
+      case "focused": return Focused(q);
+      case "menu": return new D { { "ok", false }, { "error", "on Windows, open menus with a click and pick from what appears" } };
+      case "cursor": return Cursor();
+      case "move": Move(N(q, "x"), N(q, "y")); return null;
+      case "click": Click(q); return null;
+      case "scroll": Scroll(q); return null;
+      case "drag": Drag(q); return null;
+      case "key": Key(q); return null;
+      case "type": Type((string)q["text"]); return null;
+      case "shot": return Shot(q);
+      case "bgClick": BgClick(q); return null;
+      case "bgMove": BgMove(q); return null;
+      case "bgScroll": BgScroll(q); return null;
+      case "bgDrag": BgDrag(q); return null;
+      case "bgKey": BgKey(q); return null;
+      case "bgType": BgType(q); return null;
+      case "bgFill": return BgFill(q);
+      case "bgSecure": return BgSecure(q);
+      case "show": { var w = WindowOf(q); if (IsIconic(w)) ShowWindow(w, 4); return Ok(true); }
+      case "rest": Rest(); OrbitPointer.Hide(); return null;
+      default: throw new Exception(op + " isn't available on Windows");
+    }
+  }
+  public static string Answer(string line) {
+    var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; var a = new D();
+    try { var q = json.Deserialize<D>(line); a["id"] = q["id"]; a["result"] = Do((string)q["op"], q); } catch (Exception e) { a["error"] = (e.InnerException ?? e).Message; }
+    return json.Serialize(a);
+  }
+  public static void Start() { try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); } catch { SetProcessDPIAware(); } }
+}
+
+// Orbit's own pointer: a small see-through window that nothing can click and that never takes the front.
+public static class OrbitPointer {
+  [StructLayout(LayoutKind.Sequential)] struct PT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+  [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref PT pos, ref PT size, IntPtr src, ref PT at, int key, ref BLEND b, int f);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint f);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+  class Skin : System.Windows.Forms.Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override System.Windows.Forms.CreateParams CreateParams { get { var c = base.CreateParams; c.Style = unchecked((int)0x80000000); c.ExStyle |= 0x80000 | 0x20 | 0x08000000 | 0x80 | 0x8; return c; } }
+  }
+  // Chromium puts pages to sleep while another window covers them whole, except while Windows shows its small pictures of
+  // all windows (Alt+Tab, the taskbar), which it knows by the name of their window. An empty, invisible window of that
+  // name wakes the pages for as long as Orbit works in one.
+  delegate IntPtr Proc(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct WNDCLASS { public uint style; public Proc proc; public int a, b; public IntPtr inst, icon, cursor, brush; public string menu, name; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WNDCLASS c);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(int ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr DefWindowProcW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, int key, byte alpha, uint f);
+  static readonly Proc plain = DefWindowProcW; static IntPtr waker;
+  public static void Uncover(bool on) { try { lock (one) { Begin(); if (waker != IntPtr.Zero) ShowWindow(waker, on ? 4 : 0); } if (on) Thread.Sleep(250); } catch { } }
+  static void MakeWaker() {
+    var c = new WNDCLASS { proc = plain, name = "TaskListThumbnailWnd" }; RegisterClassW(ref c);
+    waker = CreateWindowExW(0x80000 | 0x20 | 0x08000000 | 0x80, c.name, "", 0x80000000, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); SetLayeredWindowAttributes(waker, 0, 0, 2);
+  }
+  const int Hot = 12; // the arrow's tip is this far from the picture's corner, which leaves room for the ring
+  static Skin skin; static IntPtr handle; static double x = -1, y; static float k = 1; static System.Threading.Timer away;
+  static readonly ManualResetEvent up = new ManualResetEvent(false);
+  static void Begin() {
+    if (skin != null) return;
+    var t = new Thread(() => { skin = new Skin(); handle = skin.Handle; using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = Math.Max(1, g.DpiX / 96f); SetWindowDisplayAffinity(handle, 0x11); MakeWaker(); up.Set(); System.Windows.Forms.Application.Run(); }) { IsBackground = true };
+    t.SetApartmentState(ApartmentState.STA); t.Start(); up.WaitOne(3000);
+  }
+  static void Paint(double px, double py, bool ring) {
+    int w = (int)(84 * k), h = (int)(52 * k);
+    using (var b = new Bitmap(w, h, PixelFormat.Format32bppPArgb)) {
+      using (var g = Graphics.FromImage(b)) {
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; g.ScaleTransform(k, k);
+        var violet = Color.FromArgb(255, 124, 92, 255);
+        if (ring) using (var p = new Pen(Color.FromArgb(200, violet), 2.5f)) g.DrawEllipse(p, 2, 2, 2 * Hot - 4, 2 * Hot - 4);
+        var arrow = new[] { new PointF(Hot, Hot), new PointF(Hot + 1.5f, Hot + 18), new PointF(Hot + 6.5f, Hot + 13), new PointF(Hot + 13.5f, Hot + 12.5f) };
+        using (var br = new SolidBrush(violet)) using (var p = new Pen(Color.White, 2) { LineJoin = System.Drawing.Drawing2D.LineJoin.Round }) using (var f = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel)) {
+          g.FillPolygon(br, arrow); g.DrawPolygon(p, arrow);
+          using (var path = new System.Drawing.Drawing2D.GraphicsPath()) { path.AddArc(26, 28, 18, 18, 90, 180); path.AddArc(60, 28, 18, 18, 270, 180); path.CloseFigure(); g.FillPath(br, path); }
+          using (var white = new SolidBrush(Color.White)) g.DrawString("Orbit", f, white, 36, 29.5f);
+        }
+      }
+      IntPtr screen = GetDC(IntPtr.Zero), dc = CreateCompatibleDC(screen), bmp = b.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, bmp);
+      try { var pos = new PT { X = (int)(px - Hot * k), Y = (int)(py - Hot * k) }; var size = new PT { X = w, Y = h }; var zero = new PT(); var blend = new BLEND { Alpha = 255, Format = 1 }; UpdateLayeredWindow(handle, screen, ref pos, ref size, dc, ref zero, 0, ref blend, 2); }
+      finally { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(IntPtr.Zero, screen); }
+    }
+    SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40 | 0x4000);
+  }
+  static readonly object one = new object();
+  static void Show(double px, double py, bool glide, bool ring) {
+    try {
+      lock (one) {
+        Begin();
+        if (glide && x >= 0) for (var n = 1; n < 14; n++) { var t = n / 14.0; t = t * t * (3 - 2 * t); Paint(x + (px - x) * t, y + (py - y) * t, false); Thread.Sleep(14); }
+        x = px; y = py; Paint(x, y, ring);
+        if (away == null) away = new System.Threading.Timer(s => Hide()); away.Change(20000, Timeout.Infinite);
+      }
+    } catch { } // it is only there to be looked at
+  }
+  public static void Go(double px, double py, bool click) { Show(px, py, true, click); if (click) ThreadPool.QueueUserWorkItem(s => { Thread.Sleep(260); lock (one) if (x == px && y == py && handle != IntPtr.Zero) try { Paint(x, y, false); } catch { } }); }
+  public static void Jump(double px, double py) { Show(px, py, false, true); }
+  public static void Hide() { lock (one) { if (handle != IntPtr.Zero) ShowWindow(handle, 0); x = -1; } }
+}
+'@
+[OrbitComputer]::Start()
+$out = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object Text.UTF8Encoding $false)); $out.AutoFlush = $true
+$in = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))
+while ($null -ne ($line = $in.ReadLine())) {
+  if (-not $line.Trim()) { continue }
+  $request = $line | ConvertFrom-Json
+  if ($request.op -eq 'open') {
+    # By the name the Start menu shows, so only installed apps start this way.
+    try {
+      $app = Get-StartApps | Where-Object { $_.Name -eq $request.name } | Select-Object -First 1
+      if (-not $app) { throw "there is no app called $($request.name) in the Start menu" }
+      Start-Process "shell:AppsFolder\$($app.AppID)"
+      $out.WriteLine((@{ id = $request.id; result = @{ ok = $true } } | ConvertTo-Json -Compress))
+    } catch { $out.WriteLine((@{ id = $request.id; error = "$($_.Exception.Message)" } | ConvertTo-Json -Compress)) }
+  } else { $out.WriteLine([OrbitComputer]::Answer($line)) }
+}
+[OrbitComputer]::Rest()

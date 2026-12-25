@@ -1,0 +1,117 @@
+// The Mac and Windows drivers run as one small helper process each (mac-driver.js in osascript, windows-driver.ps1 in
+// PowerShell, both part of the system). They read one JSON request a line and answer with one line. Pictures on a Mac
+// come from the system's own screencapture.
+import { execFile, spawn } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const here = (name) => fileURLToPath(new URL(name, import.meta.url));
+const isMac = process.platform === "darwin";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX = 1400; // a picture's longest side
+const run = (cmd, args) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 20000 }, (e, out, err) => (e ? reject(new Error(String(err || e.message).trim().split("\n")[0])) : resolve(String(out)))));
+// Plain ASCII, so a letter is never split between two reads.
+const line = (value) => `${JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}\n`;
+
+export function createDriver({ command = null } = {}) {
+  const [cmd, args] = command ?? (isMac ? ["/usr/bin/osascript", ["-l", "JavaScript", here("./mac-driver.js")]]
+    : [join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", here("./windows-driver.ps1")]]);
+  let child = null, next = 1;
+  const pending = new Map();
+  const stop = () => { const c = child; child = null; try { c?.kill(); } catch { /* gone */ } };
+  function start() {
+    const c = child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    let buffer = "", errors = "";
+    c.stdout.setEncoding("utf8");
+    c.stdout.on("data", (d) => {
+      const lines = (buffer + d).split("\n"); buffer = lines.pop();
+      for (const l of lines) {
+        let m; try { m = JSON.parse(l); } catch { continue; }
+        const p = pending.get(m.id); if (!p) continue;
+        pending.delete(m.id); clearTimeout(p.timer);
+        m.error ? p.reject(new Error(m.error)) : p.resolve(m.result ?? null);
+      }
+    });
+    c.stderr.on("data", (d) => { errors = (errors + d).slice(-1500); });
+    c.stdin.on("error", () => { /* the exit below says it */ });
+    const gone = (why) => {
+      if (child === c) child = null;
+      for (const [id, p] of pending) if (p.child === c) { pending.delete(id); clearTimeout(p.timer); p.reject(new Error(`the part of Orbit that uses apps stopped${why ? `: ${why}` : ""}`)); }
+    };
+    c.on("error", (e) => gone(e.message));
+    c.on("exit", () => gone(errors.trim().split("\n")[0]?.slice(0, 200)));
+  }
+  const ask = (op, params = {}, ms = 25000) => {
+    if (!child) start();
+    const id = next++, c = child;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error("the app didn't answer in time")); if (child === c) stop(); }, ms);
+      pending.set(id, { resolve, reject, timer, child: c });
+      c.stdin.write(line({ id, op, ...params }));
+    });
+  };
+
+  // Some apps come to the front whatever they are told: whoever was there gets it back. Never when the person was in that
+  // app already, and only in the moment after the step, so it doesn't undo their own switching.
+  const keepFront = async (theirs, looks, act) => {
+    const before = await ask("frontPid"), r = await act();
+    for (let i = 0; before && !theirs(before) && i < looks; i++) {
+      const now = await ask("frontPid");
+      if (now !== before && theirs(now)) { await ask("giveBack", { pid: before }); break; }
+      if (i + 1 < looks) await sleep(looks > 3 ? 250 : 100);
+    }
+    return r;
+  };
+  const mac = {
+    async open({ name }) {
+      if (/[\\/]/.test(name)) throw new Error("that isn't an app's name");
+      const had = new Set((await ask("apps")).map((a) => a.pid));
+      await keepFront((pid) => !had.has(pid), 12, () => run("/usr/bin/open", ["-g", "-a", name]).catch(() => { throw new Error(`there is no app called ${name} here`); }));
+    },
+    async openPage({ pid, name, url }) { await keepFront((p) => p === pid, 6, () => run("/usr/bin/open", ["-g", "-a", name, url])); },
+    async shot({ pid, window, display }) {
+      const b = window || pid ? await ask("windowBox", { pid, window }) : await ask("displayBox", { display });
+      if (!b) throw new Error("this app has no window on the screen to picture");
+      const file = join(tmpdir(), `orbit-shot-${randomUUID()}.jpg`);
+      const k = Math.min(1, MAX / Math.max(b.w, b.h)), side = Math.round(Math.max(b.w, b.h) * k);
+      try {
+        await run("/usr/sbin/screencapture", ["-x", "-o", "-t", "jpg", ...(b.id ? ["-l", String(b.id)] : ["-D", String(display ?? 1)]), file]);
+        await run("/usr/bin/sips", ["-Z", String(side), "-s", "formatOptions", "75", file]);
+        return { x: b.x, y: b.y, w: b.w, h: b.h, pw: Math.round(b.w * k), ph: Math.round(b.h * k), data: readFileSync(file).toString("base64") };
+      } finally { rmSync(file, { force: true }); }
+    },
+  };
+  // Orbit's own pointer on a Mac is a small process that draws it. Without it the steps still work.
+  let pointer = null;
+  const point = async (at, click) => {
+    if (!isMac || command || !at) return;
+    if (!pointer) {
+      const p = pointer = spawn("/usr/bin/osascript", ["-l", "JavaScript", here("./mac-pointer.js")], { stdio: ["pipe", "ignore", "ignore"] });
+      const gone = () => { if (pointer === p) pointer = null; };
+      p.on("error", gone); p.on("exit", gone); p.stdin.on("error", gone);
+    }
+    pointer.stdin.write(line({ x: at.x, y: at.y, click }));
+    await sleep(260); // it glides there
+  };
+  return {
+    clicksPages: isMac,
+    handsPages: isMac,
+    background: true,
+    async call(op, params) {
+      if (isMac && !command && mac[op]) return mac[op](params ?? {});
+      if (/^bg(Click|Move|Scroll|Drag)$/.test(op)) await point(params, /Click|Drag/.test(op));
+      const quiet = isMac && !command && (/^bg(Click|Key|Drag)$/.test(op) || params?.behind);
+      const r = quiet ? await keepFront((pid) => pid === params.pid, 3, () => ask(op, params)) : await ask(op, params);
+      if (op === "bgDrag") await point({ x: params.toX, y: params.toY }, false);
+      if (op === "press" && r?.ok) await point(r.at, true);
+      // A yes in System Settings only reaches a helper started after it.
+      if (op === "permissions" && (r?.problem || r?.noPicture)) stop();
+      return r;
+    },
+    // Hanging up lets the Mac helper tell browsers that nobody needs their pages described any more.
+    close() { pointer?.stdin.end(); const c = child; child = null; try { c?.stdin.end(); } catch { /* gone */ } setTimeout(() => { try { c?.kill(); } catch { /* gone */ } }, 1500).unref(); },
+  };
+}

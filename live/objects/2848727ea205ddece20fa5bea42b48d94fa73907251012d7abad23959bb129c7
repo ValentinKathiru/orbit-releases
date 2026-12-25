@@ -1,0 +1,55 @@
+// What Orbit may do in the apps on this computer, in one place for the permission check (permissions.mjs, which sees the
+// name the model gave) and the tool server itself (computer-server.mjs, which sees the app that is really there).
+//
+//   blocked  never: Orbit's own window (it could press its own approval buttons) and password managers
+//   careful  asks before every action: a terminal runs anything that is typed into it, and system settings change the computer
+//   normal   asks once per app in each chat
+export const SCREEN = "screen"; // the whole screen instead of one app
+
+const BLOCKED = /^(orbit|ai\.quantarc\.orbit|1password.*|com\.1password.*|com\.agilebits.*|bitwarden|com\.bitwarden.*|dashlane|com\.dashlane.*|lastpass|com\.lastpass.*|keepass.*|org\.keepass.*|enpass|proton ?pass|passwords|com\.apple\.passwords|keychain access|com\.apple\.keychainaccess|securityagent|com\.apple\.securityagent|loginwindow|com\.apple\.loginwindow|universalaccessauthwarn|credentialuibroker|consent|lockapp|logonui)$/i;
+const CAREFUL = /^(terminal|com\.apple\.terminal|iterm2?|com\.googlecode\.iterm2|warp|dev\.warp.*|ghostty|com\.mitchellh\.ghostty|kitty|net\.kovidgoyal\.kitty|alacritty|org\.alacritty|wezterm.*|com\.github\.wez\.wezterm|hyper|tabby|windowsterminal|windows terminal|wt|cmd|command prompt|powershell.*|windows powershell.*|pwsh|conhost|openconsole|mintty|git bash|wsl|gnome-terminal.*|konsole|xterm|xfce4-terminal|tilix|script editor|com\.apple\.scripteditor2|automator|com\.apple\.automator|shortcuts|com\.apple\.shortcuts|system settings|system preferences|com\.apple\.systempreferences|systemsettings|settings|control panel|control|regedit|registry editor|taskmgr|task manager|mmc|activity monitor|com\.apple\.activitymonitor|disk utility|com\.apple\.diskutility)$/i;
+
+// Browsers, by every name they go by: the name computer_apps shows on a Mac and Windows, then the others.
+const BROWSERS = [["Google Chrome", "chrome", "google-chrome", "com.google.chrome", "chromehtml"], ["Microsoft Edge", "edge", "msedge", "microsoft-edge", "com.microsoft.edgemac", "msedgehtm"], ["Brave Browser", "brave", "brave-browser", "com.brave.browser", "bravehtml"],
+  ["Safari", "com.apple.safari"], ["Firefox", "mozilla firefox", "org.mozilla.firefox", "firefoxurl", "firefoxhtml"], ["Phi", "phi browser", "com.phibrowser.mac"], ["Vivaldi", "com.vivaldi.vivaldi", "vivaldihtm"], ["Chromium", "chromium-browser", "org.chromium.chromium", "chromiumhtm"],
+  ["Opera", "opera internet browser", "com.operasoftware.opera", "operastable"], ["Arc", "company.thebrowser.browser"], ["Dia", "company.thebrowser.dia"], ["Zen", "zen browser", "app.zen-browser.zen"], ["DuckDuckGo", "com.duckduckgo.macos.browser"], ["Orion", "com.kagi.kagimacos"], ["Comet", "ai.perplexity.comet"]];
+// "chrome" -> "Google Chrome"; null when it isn't a browser Orbit knows.
+export const browserApp = (name) => { const n = plainApp(name).toLowerCase(); return BROWSERS.find(([full, ...also]) => full.toLowerCase() === n || also.includes(n))?.[0] ?? null; };
+
+export const plainApp = (name) => String(name ?? "").trim().replace(/\.(app|exe)$/i, "").replace(/\s+/g, " ");
+// The strictest answer over every name an app goes by (its name, its id, its program).
+export function appClass(...names) {
+  const all = names.map(plainApp).filter(Boolean);
+  return all.some((n) => BLOCKED.test(n)) ? "blocked" : all.some((n) => CAREFUL.test(n)) ? "careful" : "normal";
+}
+
+// How the permission check treats a call: null when it isn't about the person's own apps or browser, else
+// { key, also, every, title, message, reason }. `key` is what a yes covers for the rest of the chat; a yes to the key in
+// `also` covers this too. A browser has one key, whether Orbit connects to it or uses its window like any other app.
+export function controlAsk(name, args = {}) {
+  const a = args ?? {};
+  if (name === "browser_use") {
+    if (a.browser === "orbit") return null;
+    const which = plainApp(a.browser === "mine" ? "" : a.browser);
+    return which ? browserAsk(browserApp(which) ?? which) : { ...browserAsk("your own browser"), key: MINE };
+  }
+  if (name !== "computer_look" && name !== "computer_act") return null;
+  const app = plainApp(a.app) || SCREEN;
+  if (app.toLowerCase() === SCREEN) return { key: `app:${SCREEN}`, every: false, title: "Let Orbit see and use your whole screen?",
+    message: "For the rest of this chat Orbit can take pictures of the screen and click and type in any app on it. What is on the screen goes to the model you're using. It works beside you, with its own pointer. Stop in the chat ends it.", reason: "it uses your screen" };
+  if (name === "computer_act" && a.front === true && appClass(app) !== "careful") return { key: `front:${app.toLowerCase()}`, every: false, title: `Let Orbit take your mouse and keyboard for ${app}?`,
+    message: `${app} doesn't seem to notice what Orbit does in the background. For the rest of this chat Orbit may bring it to the front and use your mouse and keyboard there, a few seconds at a time.`, reason: `it brings ${app} to the front and uses your mouse and keyboard` };
+  if (browserApp(app)) return browserAsk(browserApp(app));
+  const every = appClass(app) === "careful" && name === "computer_act";
+  return { key: `app:${app.toLowerCase()}`, every, title: `Let Orbit use ${app}?`,
+    message: every ? describe(a) : "For the rest of this chat Orbit can see this app's window and click and type in it. What the window shows goes to the model you're using. It works beside you, with its own pointer. Stop in the chat ends it.",
+    reason: every ? `${app} can change this computer, so each step needs a yes` : `it uses ${app} on this computer` };
+}
+
+const MINE = "browser:mine"; // a yes to "your own browser", asked before Orbit knew which one that is
+const browserAsk = (name) => ({ key: `app:${name.toLowerCase()}`, also: MINE, every: false, title: `Let Orbit use ${name}?`,
+  message: "For the rest of this chat Orbit can see your open tabs, open pages and click and type in them, with the sites you're signed in to. Anything a page shows goes to the model you're using. It works beside you, with its own pointer. Stop in the chat ends it.",
+  reason: "it uses your own browser, with your sign-ins" });
+export const isGranted = (control, granted) => !control.every && Boolean(granted?.has(control.key) || (control.also && granted?.has(control.also)));
+
+const describe = (a) => (Array.isArray(a.steps) && a.steps.length ? a.steps : [a]).map((s) => [s?.action, s?.ref ?? (s?.x != null ? `at ${s.x}, ${s.y}` : ""), s?.key, s?.menu, s?.text != null ? JSON.stringify(String(s.text).slice(0, 1000)) : ""].filter(Boolean).join(" ")).join("\n");
