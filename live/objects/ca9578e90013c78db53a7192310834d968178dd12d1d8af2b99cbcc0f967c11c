@@ -1,0 +1,144 @@
+// What the sidebar's usage rings and the Usage limits panel show: every connected account, grouped by provider.
+// Pure functions with no page access, so the unit tests can import them. meters.js draws the result.
+const PROVIDER_NAMES = { claude: "Claude", codex: "Codex", chatgpt: "ChatGPT", gemini: "Gemini", antigravity: "Antigravity", qwen: "Qwen", iflow: "iFlow", kimi: "Kimi", grok: "Grok", vertex: "Vertex", aistudio: "AI Studio", devin: "Devin", muse: "Muse", openrouter: "OpenRouter" };
+const SAME_PROVIDER = { anthropic: "claude", xai: "grok", meta: "muse" };
+const LOGO_NAMES = { claude: "anthropic", codex: "openai", chatgpt: "openai", gemini: "google", vertex: "google", aistudio: "google", antigravity: "google" };
+const providerKey = (p) => SAME_PROVIDER[p] ?? (p || "account");
+const providerName = (p) => { const k = providerKey(p); return PROVIDER_NAMES[k] ?? k[0].toUpperCase() + k.slice(1); };
+const level = (p) => (p == null ? "" : p >= 90 ? "hot" : p >= 70 ? "warm" : "");
+
+// Prepaid credits are not a limit that resets, so how full the ring is matters less than how long the rest
+// lasts: the colour comes from the days left at this week's pace (OpenRouter's week starts Monday, UTC).
+function creditRunway(o, now = Date.now()) {
+  const d = new Date(now), start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  const daysIn = Math.max(1, (now - start) / 86400000);
+  const perDay = o.week > 0 ? o.week / daysIn : null;
+  const days = o.balance <= 0 ? 0 : perDay ? o.balance / perDay : null;
+  const tone = o.balance <= 0 || (days != null && days < 2) ? "hot" : days != null && days < 7 ? "warm" : "";
+  return { days, perDay, tone };
+}
+
+// The window closest to its limit decides when an account stops answering, so that is the one an account is shown by.
+const tightest = (windows) => windows.filter((w) => w?.usedPercent != null).sort((a, b) => b.usedPercent - a.usedPercent)[0] ?? null;
+
+// One entry per account: { id, provider, kind, plan, name, pct, resetAt, tone, off, account?, runway? }
+function usageAccounts(u, now = Date.now()) {
+  if (!u) return [];
+  const out = [];
+  const signedIn = (kind, v, plan) => {
+    if (!v || v.error) return;
+    const w = tightest([v.weekly, v.short, v.opus]);
+    out.push({ id: kind, provider: kind, kind, plan, name: "Signed in to Orbit", pct: w?.usedPercent ?? null, resetAt: w?.resetAt ?? null, tone: level(w?.usedPercent), off: false });
+  };
+  signedIn("claude", u.claude, null);
+  signedIn("codex", u.codex, u.codex?.plan ? u.codex.plan[0].toUpperCase() + u.codex.plan.slice(1) : null);
+  // The ChatGPT plan Orbit signed in to. OpenAI rarely says how full it is; that its limit was hit is known for sure.
+  if (u.chatgpt) {
+    const { limit, windows } = u.chatgpt, w = tightest(windows ?? []), pct = limit ? 100 : w?.usedPercent ?? null;
+    out.push({ id: "chatgpt", provider: "chatgpt", kind: "chatgpt", plan: null, name: "Signed in to Orbit", pct, resetAt: limit ? limit.resetAt : w?.resetAt ?? null, tone: level(pct), off: false });
+  }
+  const or = u.openrouter;
+  if (or && !or.error && or.balance != null) {
+    const runway = creditRunway(or, now);
+    out.push({ id: "openrouter", provider: "openrouter", kind: "openrouter", plan: null, name: "Signed in to Orbit", pct: or.totalCredits ? (or.totalUsage / or.totalCredits) * 100 : null, resetAt: null, tone: runway.tone, off: false, runway });
+  }
+  (u.proxy?.accounts ?? []).forEach((a, i) => {
+    const w = a.disabled ? null : tightest(a.windows ?? []);
+    const pct = a.disabled ? null : w?.usedPercent ?? a.usedPercent ?? null;
+    out.push({ id: `proxy:${a.id || i}`, provider: providerKey(a.provider), kind: "proxy", plan: a.plan ?? null, name: a.label || `Account ${i + 1}`, pct, resetAt: w?.resetAt ?? null, tone: level(pct), off: Boolean(a.disabled), account: a });
+  });
+  return out;
+}
+
+// Providers connected with their own API key: { id, provider, kind: "key", pct, tone, runway, key }, most spent first.
+// They are billed by use, so there is no limit to be near; only a prepaid balance about to run out gets a colour.
+// OpenRouter keys report how much was ever bought, so theirs can fill a ring.
+function keyAccounts(u, now = Date.now()) {
+  const or = u?.openrouter;
+  return (u?.keys ?? []).filter((k) => !(k.kind === "openrouter" && or && !or.error && or.totalCredits === k.balance?.total)).map((k) => {
+    const b = k.balance, usd = b?.currency === "USD";
+    const days = !b ? null : b.left <= 0 ? 0 : usd && k.perDay > 0 ? b.left / k.perDay : null;
+    const tone = days == null ? "" : days < 2 ? "hot" : days < 7 ? "warm" : "";
+    const pct = b?.total > 0 ? Math.max(0, Math.min(100, ((b.total - b.left) / b.total) * 100)) : null;
+    return { id: `key:${k.slug}`, provider: `key:${k.kind === "custom" ? k.slug : k.kind}`, kind: "key", plan: null, name: k.label, pct, resetAt: null, tone, off: false, days, key: k };
+  }).sort((a, b) => b.key.month.usd - a.key.month.usd || b.key.month.tokens - a.key.month.tokens);
+}
+
+// What the person chose for the bottom of the sidebar (prefs.sidebar): parts of it turned off, accounts hidden or shown
+// by hand, and the order of the providers. Read through this, so anything malformed is left out.
+const SIDEBAR_PARTS = ["usage", "savings", "feedback", "admin"];
+function sidebarChoice(c) {
+  const ids = (list) => [...new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === "string" && x && x.length <= 300))].slice(0, 300);
+  const hide = ids(c?.hide);
+  return { off: ids(c?.off).filter((x) => SIDEBAR_PARTS.includes(x)), hide, show: ids(c?.show).filter((x) => !hide.includes(x)), order: ids(c?.order) };
+}
+// A key nothing was answered with (Hugging Face connected only to download models, say) has nothing to tell, so it
+// stays out until it is used, unless the person asks for it.
+const idle = (a) => a.kind === "key" && !a.key.month?.tokens && !a.key.week?.tokens && !a.key.balance;
+const isShown = (a, choice) => (choice?.hide?.includes(a.id) ? false : choice?.show?.includes(a.id) ? true : !idle(a));
+
+// Accounts by provider, providers in the order the person chose, then in the order they first appear. Plans and credits
+// come before keys, as in the panel. With `all`, hidden accounts are in it too. Inside one: fullest first, then those with no
+// reading, then those turned off.
+function usageGroups(u, now = Date.now(), choice = null, all = false) {
+  const groups = new Map(), wanted = (a) => all || isShown(a, choice);
+  for (const a of usageAccounts(u, now).filter(wanted)) {
+    if (!groups.has(a.provider)) groups.set(a.provider, { provider: a.provider, name: providerName(a.provider), logo: LOGO_NAMES[a.provider] ?? a.provider, accounts: [] });
+    groups.get(a.provider).accounts.push(a);
+  }
+  for (const a of keyAccounts(u, now).filter(wanted)) {
+    if (!groups.has(a.provider)) groups.set(a.provider, { provider: a.provider, name: a.key.provider, logo: a.key.kind, accounts: [], keys: true });
+    groups.get(a.provider).accounts.push(a);
+  }
+  const rank = (a) => (a.off ? 2 : a.pct == null ? 1 : 0);
+  for (const g of groups.values()) {
+    g.accounts.sort((a, b) => rank(a) - rank(b) || (b.pct ?? 0) - (a.pct ?? 0));
+    const on = g.accounts.filter((a) => !a.off);
+    g.on = on.length;
+    g.full = on.filter((a) => a.pct >= 100).length;
+    g.hot = on.filter((a) => a.tone === "hot").length;
+    g.warm = on.filter((a) => a.tone === "warm").length;
+    g.unread = on.filter((a) => a.pct == null).length;
+  }
+  const place = (g) => { const i = (choice?.order ?? []).indexOf(g.provider); return i < 0 ? Infinity : i; };
+  return [...groups.values()].sort((a, b) => Boolean(a.keys) - Boolean(b.keys) || (place(a) === place(b) ? 0 : place(a) - place(b)));
+}
+
+// The arcs of a provider's ring: one per account while each is still big enough to see. Beyond that a single arc
+// with the average, red only when no account has room left, amber when some are close.
+const ARCS_MAX = 6;
+function ringArcs(g) {
+  const on = g.accounts.filter((a) => !a.off);
+  // Keys with nothing to measure: one dotted ring, coloured only when a balance is running out.
+  if (g.keys && on.every((a) => a.pct == null)) return [{ pct: 0, tone: g.hot ? "hot" : g.warm ? "warm" : "", open: true }];
+  // A ChatGPT plan with no reading is dotted too: an empty ring would say nothing has been used.
+  if (on.length === 1 && on[0].kind === "chatgpt" && on[0].pct == null) return [{ pct: 0, tone: "", open: true }];
+  if (on.length <= ARCS_MAX) return on.length ? on.map((a) => ({ pct: a.pct ?? 0, tone: a.tone })) : [{ pct: 0, tone: "" }];
+  const read = on.filter((a) => a.pct != null);
+  const pct = read.length ? read.reduce((n, a) => n + Math.min(100, a.pct), 0) / read.length : 0;
+  return [{ pct, tone: g.hot === on.length ? "hot" : g.hot || g.warm ? "warm" : "" }];
+}
+
+// A provider in a few words: "6 accounts, 1 at its limit".
+function groupNote(g) {
+  const parts = [];
+  const near = g.hot - g.full;
+  if (g.full) parts.push(g.full === g.on ? "all at their limit" : `${g.full} at ${g.full === 1 ? "its" : "their"} limit`);
+  if (near > 0) parts.push(`${near} nearly full`);
+  if (g.unread) parts.push(`${g.unread} without a reading`);
+  if (g.on < g.accounts.length) parts.push(`${g.accounts.length - g.on} turned off`);
+  if (!parts.length) parts.push("room on all");
+  return `${g.accounts.length} accounts, ${parts.join(", ")}`;
+}
+
+// The footer has room for `max` rings. When there are more providers, the ones closest to a limit stay visible,
+// in their usual order, and the rest are counted.
+function footerGroups(groups, max = 5) {
+  if (groups.length <= max) return { shown: groups, more: 0 };
+  // Keys with nothing to measure give way to accounts with a limit, and among themselves to the most used.
+  const worst = (g) => g.keys && !g.hot && !g.warm ? -1 + Math.min(0.99, g.accounts.reduce((n, a) => n + a.key.month.usd, 0) / 1e5) : (g.hot ? 1000 : g.warm ? 500 : 0) + Math.max(0, ...g.accounts.map((a) => a.pct ?? 0));
+  const keep = new Set([...groups].sort((a, b) => worst(b) - worst(a)).slice(0, max - 1));
+  return { shown: groups.filter((g) => keep.has(g)), more: groups.length - keep.size };
+}
+
+export { creditRunway, footerGroups, groupNote, isShown, keyAccounts, level, providerName, ringArcs, sidebarChoice, usageGroups };

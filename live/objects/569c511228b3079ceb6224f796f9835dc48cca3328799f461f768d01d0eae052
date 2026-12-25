@@ -1,0 +1,96 @@
+// Orbit's Python kit: one private Python environment with the libraries everyday file and data work needs
+// (Excel, Word, PowerPoint, PDF, tables, charts), set up once in the background and used by Chat's python tool.
+// Without it every chat that made a spreadsheet or a document had the model create a virtual environment and
+// pip-install the same packages: several approval cards, a minute of waiting and thousands of tokens each time.
+// Model agnostic: any model just sees a python tool whose description lists what is installed.
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { findUv } from "./hermes-install.mjs";
+import { guard } from "./net-guard.mjs";
+
+// import name -> what it is for (shown to the model), package to install
+export const KIT = [
+  ["openpyxl", "Excel .xlsx with formulas and styles", "openpyxl"],
+  ["docx", "Word .docx (python-docx)", "python-docx"],
+  ["pptx", "PowerPoint .pptx (python-pptx)", "python-pptx"],
+  ["reportlab", "PDF creation", "reportlab"],
+  ["pypdf", "PDF reading and merging", "pypdf"],
+  ["pandas", "tables and CSV/Excel analysis", "pandas"],
+  ["numpy", "numerics", "numpy"],
+  ["matplotlib", "charts saved as images", "matplotlib"],
+];
+const VERSION = 1; // bump when KIT changes, so existing kits are rebuilt
+
+const python = (dir) => (process.platform === "win32" ? join(dir, "venv", "Scripts", "python.exe") : join(dir, "venv", "bin", "python"));
+
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = guard.watch(spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts }));
+    let out = ""; child.stdout.on("data", (d) => { out = (out + d).slice(-4000); }); child.stderr.on("data", (d) => { out = (out + d).slice(-4000); });
+    child.on("error", (e) => resolve({ ok: false, out: String(e) }));
+    child.on("close", (code) => resolve({ ok: code === 0, out }));
+  });
+}
+
+export class PythonKit {
+  constructor(dataDir, { env = process.env, systemPython = process.platform === "win32" ? "python" : "python3" } = {}) {
+    this.dir = join(dataDir, "python-kit");
+    this.marker = join(this.dir, `ready-v${VERSION}`);
+    this.env = env; this.systemPython = systemPython;
+    this.state = existsSync(this.marker) && existsSync(python(this.dir)) ? "ready" : "missing";
+    this.error = null; this.job = null;
+  }
+
+  // The interpreter to run, or null while the kit is not ready (callers then use the system Python).
+  get python() { return this.state === "ready" ? python(this.dir) : null; }
+
+  // Starts the one-time setup in the background; safe to call often. ORBIT_PYTHON_KIT=off turns it off.
+  ensure() {
+    if (this.state === "ready" || this.job || guard.offline || this.env.ORBIT_PYTHON_KIT === "off") return this.job;
+    this.state = "installing";
+    this.job = this.#install().then((ok) => { this.state = ok ? "ready" : "failed"; this.job = null; return ok; });
+    return this.job;
+  }
+
+  async #install() {
+    try {
+      rmSync(join(this.dir, "venv"), { recursive: true, force: true }); mkdirSync(this.dir, { recursive: true });
+      const venv = join(this.dir, "venv"); const pkgs = KIT.map((k) => k[2]);
+      const uv = findUv(this.env);
+      let r;
+      if (uv) {
+        r = await run(uv, ["venv", "--quiet", venv]);
+        if (r.ok) r = await run(uv, ["pip", "install", "--quiet", "--python", python(this.dir), ...pkgs]);
+      } else {
+        r = await run(this.systemPython, ["-m", "venv", venv]);
+        if (r.ok) r = await run(python(this.dir), ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", ...pkgs]);
+      }
+      if (r.ok) r = await run(python(this.dir), ["-c", `import ${KIT.map((k) => k[0]).join(", ")}`]);
+      if (!r.ok) { this.error = r.out.trim().split("\n").slice(-3).join(" ").slice(0, 400); return false; }
+      writeFileSync(this.marker, new Date().toISOString());
+      return true;
+    } catch (e) { this.error = String(e?.message ?? e); return false; }
+  }
+
+  // A package only some work needs (seeing scanned pages, video), added to the kit the first time and kept. Returns the
+  // kit's interpreter once `name` can be imported, else null. The kit itself is never rebuilt for it.
+  async extra(pkg, name) {
+    if (this.job) await this.job;
+    if (!this.python) return null;
+    const works = () => run(this.python, ["-I", "-c", `import ${name}`]).then((r) => r.ok);
+    return (this.extras ??= new Map()).get(pkg) ?? this.extras.set(pkg, (async () => {
+      if (await works()) return this.python;
+      if (guard.offline) return null;
+      const uv = findUv(this.env);
+      await (uv ? run(uv, ["pip", "install", "--quiet", "--python", this.python, pkg]) : run(this.python, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", pkg]));
+      return await works() ? this.python : null;
+    })().then((got) => { if (!got) this.extras.delete(pkg); return got; })).get(pkg);
+  }
+
+  // One line for the python tool's description: what the model can import without installing anything.
+  describe() {
+    if (this.state !== "ready") return "";
+    return ` Installed and ready to import (never pip-install these or make a virtual environment): ${KIT.map((k) => `${k[0]} (${k[1]})`).join(", ")}.`;
+  }
+}

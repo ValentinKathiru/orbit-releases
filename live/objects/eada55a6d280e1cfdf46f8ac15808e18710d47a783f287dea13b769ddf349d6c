@@ -1,0 +1,438 @@
+// Context ring, cost, account usage and cost-routing widgets.
+import { $, $$, agoText, api, debounce, esc, fail, fmt, money, short, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { logo } from "./logos.js";
+import { S, modelLabel, updateBadge } from "./state.js";
+import { paintThreadChrome } from "./timeline.js";
+import { modal } from "./overlays.js";
+import { customizeSidebar } from "./sidebar-choice.js";
+import { footerGroups, groupNote, level, providerName, ringArcs, usageGroups } from "./usage-groups.js";
+
+// ================= context ring, cost, usage, context menus =================
+const parseSize = (v) => { const m = String(v ?? "").match(/([\d.]+)\s*([KkMm])?/); if (!m) return null; return Math.round(Number(m[1]) * (m[2] ? (m[2].toLowerCase() === "m" ? 1e6 : 1e3) : 1)); };
+const isSubscription = (provider) => provider === "openai-codex";
+
+// Context in use: Pi's live measurement when the thread is running, otherwise the last reply's usage.
+function threadContext(t) {
+  if (!t) return null;
+  const live = t.stats?.contextUsage;
+  const modelId = t.state?.model?.id ?? t.model;
+  const provider = t.state?.model?.provider ?? t.provider;
+  if (t.engine === "hermes") {
+    const count = (values, positive = false) => {
+      const value = values.find((value) => value != null && value !== "" && Number.isFinite(Number(value)) && (positive ? Number(value) > 0 : Number(value) >= 0));
+      return value == null ? null : Number(value);
+    };
+    const tokens = count([live?.tokens, t.stats?.context?.tokens, t.stats?.contextTokens]);
+    const window = count([live?.contextWindow, t.stats?.context?.contextWindow, t.stats?.contextWindow, t.state?.model?.contextWindow], true);
+    return { tokens, window, percent: tokens != null && window != null ? tokens / window * 100 : null, totals: t.stats?.tokens || {}, provider, modelId, measured: tokens != null };
+  }
+  const catalog = S.models.find((m) => m.id === modelId && (!provider || m.provider === provider));
+  const window = live?.contextWindow ?? t.state?.model?.contextWindow ?? parseSize(catalog?.context);
+  // Context = what the latest reply sent and received. Use Pi's measurement unless a reply has landed since it
+  // was taken (Pi's stats trail the stream); after a compaction Pi's fresh measurement wins.
+  const last = [...t.messages].reverse().find((m) => m.role === "assistant" && m.usage?.totalTokens);
+  const fromReply = last ? (last.usage.input ?? 0) + (last.usage.cacheRead ?? 0) + (last.usage.cacheWrite ?? 0) + (last.usage.output ?? 0) : null;
+  const replyIsNewer = last?.receivedAt != null && (t.statsAt == null || last.receivedAt > t.statsAt);
+  let tokens = live?.tokens != null && !replyIsNewer ? live.tokens : fromReply ?? live?.tokens ?? null;
+  // Pi's stats can trail the stream by a reply; never show less than the replies on screen add up to.
+  const summed = t.messages.reduce((acc, m) => {
+    if (m.role !== "assistant" || !m.usage) return acc;
+    acc.input += m.usage.input ?? 0; acc.output += m.usage.output ?? 0; acc.cacheRead += m.usage.cacheRead ?? 0; acc.total += m.usage.totalTokens ?? 0;
+    return acc;
+  }, { input: 0, output: 0, cacheRead: 0, total: 0 });
+  const totals = t.stats?.tokens && t.stats.tokens.total >= summed.total ? t.stats.tokens : summed;
+  const percent = tokens != null && window ? Math.min(100, (tokens / window) * 100) : null;
+  return { tokens, window, percent, totals, provider, modelId, measured: Boolean(live?.tokens) || replyIsNewer };
+}
+
+// Billed cost of the thread, confirmed against OpenRouter; refreshed after each reply settles.
+const refreshCost = debounce(async (t) => {
+  if (!t?.file || S.thread !== t || t.engine === "hermes") return;
+  try {
+    const modelId = t.state?.model?.id ?? t.model;
+    if (modelId) api(`/api/router/pin?file=${encodeURIComponent(t.file)}&model=${encodeURIComponent(modelId)}`).then((r) => { t.host = r.host; }).catch(() => {});
+    let cost = await api(`/api/cost?file=${encodeURIComponent(t.file)}`);
+    t.cost = cost;
+    if (t.file.startsWith("local:")) loadSavings(t);
+    S.threadComposer?.paint();
+    // OpenRouter publishes generation stats a few seconds after a reply; fill in what was not ready yet.
+    for (let i = 0; i < 3 && !cost.complete && S.thread === t; i += 1) {
+      await new Promise((r) => setTimeout(r, 4000));
+      cost = await api(`/api/cost?file=${encodeURIComponent(t.file)}`);
+      t.cost = cost;
+      S.threadComposer?.paint();
+    }
+  } catch { /* cost is optional */ }
+}, 800);
+
+function ctxRing(percent, size = 22, tone) {
+  const r = (size - 4) / 2, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, percent ?? 0));
+  // A static gauge, not a spinner: neutral until it gets full, and no round-cap dot at 0%.
+  // `tone` lets a caller colour it by its own rule (usage limits use the same rule as their bars).
+  const cls = `${tone ?? (p >= 85 ? "hot" : p >= 65 ? "warm" : "")} ${p < 0.5 ? "empty" : ""}`.trim();
+  return `<svg class="ring ${cls}" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg"/>
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" stroke-dasharray="${((c * p) / 100).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/></svg>`;
+}
+function composerMeter(t) {
+  const ctx = threadContext(t);
+  if (t.engine === "hermes") {
+    if (!ctx || (ctx.tokens == null && t.stats?.cost == null)) return "";
+    return `<button class="ctx-meter" data-ctx-card aria-label="Context window and usage">${ctxRing(ctx.percent)}<span class="ctx-pct">${ctx.percent != null ? `${Math.round(ctx.percent)}%` : "Usage"}</span>${t.stats?.cost != null ? `<span class="ctx-cost">${money(t.stats.cost)}</span>` : ""}</button>`;
+  }
+  if (!ctx || (ctx.tokens == null && !t.cost)) return "";
+  const subscription = isSubscription(ctx.provider) || t.cost?.subscriptionOnly;
+  const dollars = !subscription && t.cost && t.cost.total > 0 ? `<span class="ctx-cost">${money(t.cost.total)}</span>` : "";
+  const saved = t.savings?.saved >= 0.01 ? `<span class="ctx-saved" title="Saved against running this chat's main model alone">${icon("spark", 11)}${money(t.savings.saved)} saved</span>` : "";
+  return `<button class="ctx-meter" data-ctx-card aria-label="Context window used: ${ctx.percent != null ? Math.round(ctx.percent) + "%" : "not measured yet"}">${ctxRing(ctx.percent)}<span class="ctx-pct">${ctx.percent != null ? `${Math.round(ctx.percent)}%` : "—"}</span>${dollars}${saved}</button>`;
+}
+function contextCardHtml(t) {
+  const ctx = threadContext(t);
+  if (t.engine === "hermes") return `<div class="cc-title">${ctxRing(ctx?.percent, 34)}<div><b>Agent usage</b><div class="muted">Reported by the active agent session</div></div></div>
+    <div class="cc-row"><span>Model</span><b>${esc(modelLabel(ctx?.modelId))}</b></div><div class="cc-row"><span>Context used</span><b>${fmt(ctx?.tokens)}${ctx?.window ? ` / ${fmt(ctx.window)}` : ""}</b></div>
+    <div class="cc-row"><span>Tokens in this chat</span><b>${fmt(ctx?.totals?.total)}</b></div><div class="cc-row"><span>Reported cost</span><b>${t.stats?.cost == null ? "Not reported" : money(t.stats.cost)}</b></div><div class="cc-note">Provider billing has not been independently verified. Compaction follows your agent profile settings.</div>
+    ${t.liveId && t.status !== "ended" ? `<div class="cc-actions"><button class="btn sm" data-compact-now ${t.status === "working" ? "disabled" : ""}>Compact now</button></div>` : ""}`;
+  const subscription = isSubscription(ctx?.provider) || t.cost?.subscriptionOnly;
+  const c = t.cost;
+  const reserve = 16384;
+  const compactAt = ctx?.window ? ctx.window - reserve : null;
+  const costRows = subscription
+    ? `<div class="cc-row"><span>Billing</span><b>ChatGPT ${esc(S.usage?.codex?.plan ? S.usage.codex.plan[0].toUpperCase() + S.usage.codex.plan.slice(1) : "")} subscription</b></div><div class="cc-note">No per-message charge — this model runs on your plan's usage limits.</div>`
+    : c ? `<div class="cc-row"><span>Billed so far</span><b>${money(c.total)}</b></div>
+        <div class="cc-note">${c.complete ? `Confirmed with OpenRouter for all ${c.openrouterCount} replies.` : `Confirmed with OpenRouter for ${c.confirmedCount} of ${c.openrouterCount} replies${c.estimate ? `; ${money(c.estimate)} is Orbit's estimate for the rest` : ""}.`}${c.subscriptionCount ? ` ${c.subscriptionCount} replies ran on your ChatGPT plan.` : ""}</div>`
+      : `<div class="cc-row"><span>Billed so far</span><b class="muted">checking…</b></div>`;
+  return `<div class="cc-title">${ctxRing(ctx?.percent, 34)}<div><b>${ctx?.tokens != null ? `${short(ctx.tokens)} of ${short(ctx.window)} tokens` : "Context"}</b><div class="muted">${ctx?.percent != null ? `${ctx.percent.toFixed(1)}% of the context window${ctx.measured ? "" : " (as of the last reply)"}` : "Measured after the next reply"}</div></div></div>
+    <div class="meter ${ctx?.percent >= 85 ? "hot" : ""}"><span style="width:${ctx?.percent ?? 0}%"></span></div>
+    <div class="cc-note">${icon("check", 13)} Auto-compact is on${compactAt ? `: near ${short(compactAt)} tokens Orbit summarizes older turns and keeps going` : ""}.</div>
+    <div class="cc-sep"></div>
+    <div class="cc-row"><span>Model</span><b>${esc(modelLabel(ctx?.modelId))}</b></div>
+    ${!subscription && t.host ? `<div class="cc-row"><span>Host</span><b>${esc(t.host)} · pinned</b></div>` : ""}
+    <div class="cc-row"><span>Tokens in this chat</span><b>${fmt(ctx?.totals?.total)}</b></div>
+    <div class="cc-row sub"><span>input · output · cache read</span><span>${short(ctx?.totals?.input)} · ${short(ctx?.totals?.output)} · ${short(ctx?.totals?.cacheRead)}</span></div>
+    <div class="cc-sep"></div>${costRows}${savedRows(t, subscription)}
+    ${t.liveId && t.status !== "ended" ? `<div class="cc-actions"><button class="btn sm" data-compact-now ${t.status === "working" ? "disabled" : ""}>Compact now</button></div>` : ""}`;
+}
+// Hover card: opens on hover or click, stays open while the pointer is over it.
+let ctxCard = null, ctxCardTimer = null;
+function openContextCard(anchor) {
+  const t = S.thread; if (!t) return;
+  clearTimeout(ctxCardTimer);
+  if (!ctxCard) {
+    ctxCard = document.createElement("div");
+    ctxCard.className = "ctx-card";
+    ctxCard.addEventListener("mouseenter", () => clearTimeout(ctxCardTimer));
+    ctxCard.addEventListener("mouseleave", closeContextCardSoon);
+    ctxCard.addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-compact-now]");
+      if (!b || !S.thread?.liveId) return;
+      b.disabled = true; b.textContent = "Compacting…";
+      try { await api("/api/live/compact", { id: S.thread.liveId }); toast("Context compacted."); } catch (error) { fail(error); }
+      closeContextCard();
+    });
+    document.body.append(ctxCard);
+  }
+  ctxCard.innerHTML = contextCardHtml(t);
+  const rect = anchor.getBoundingClientRect();
+  ctxCard.style.left = Math.max(8, Math.min(rect.left - 20, innerWidth - 340)) + "px";
+  ctxCard.style.bottom = innerHeight - rect.top + 8 + "px";
+}
+function closeContextCardSoon() { clearTimeout(ctxCardTimer); ctxCardTimer = setTimeout(closeContextCard, 180); }
+function closeContextCard() { ctxCard?.remove(); ctxCard = null; }
+document.addEventListener("mouseover", (e) => { const a = e.target.closest("[data-ctx-card]"); if (a) openContextCard(a); });
+document.addEventListener("mouseout", (e) => { const a = e.target.closest("[data-ctx-card]"); if (a && !a.contains(e.relatedTarget)) closeContextCardSoon(); });
+
+// ---------- savings: what Orbit saved, in the person's own numbers (savings.mjs) ----------
+const dollars = (n) => (n >= 100 ? `$${Math.round(n).toLocaleString()}` : money(n));
+function savedRows(t, subscription) {
+  const v = t.savings;
+  if (!v || !(v.saved > 0)) return "";
+  return `<div class="cc-row saved"><span>${subscription ? "API value saved" : "Saved by Orbit"}</span><b>${money(v.saved)}</b></div>
+    <div class="cc-note">Against running ${esc(modelLabel(threadContext(t)?.modelId))} on its own at list price, which would have been about ${money(v.baseline)}.</div>`;
+}
+async function loadSavings(t = null) {
+  try {
+    const r = await api(`/api/savings${t?.file ? `?thread=${encodeURIComponent(t.file)}` : ""}`);
+    S.savings = r;
+    if (!S.linkPlan) api("/api/link").then((l) => { S.linkPlan = l.plan; }).catch(() => {});
+    if (t) { t.savings = r.thread ?? null; S.threadComposer?.paint(); }
+  } catch { /* savings are optional */ }
+  renderSavings();
+}
+// The pill in the sidebar footer: this month's savings, once there are any worth showing.
+function renderSavings() {
+  const box = $("#savings-widget"); if (!box) return;
+  const v = S.savings;
+  const shown = v && v.total.saved >= 0.01 ? (v.month.saved >= 0.01 ? v.month.saved : v.total.saved) : 0;
+  if (!shown) { box.innerHTML = ""; return; }
+  box.innerHTML = `<button class="savings-pill" aria-haspopup="dialog" title="${v.month.saved >= 0.01 ? "Saved this month" : "Saved so far"}. Click for details">${icon("spark", 12)}<span>${dollars(shown)}</span><small>saved</small></button>`;
+  $("button", box).onclick = (e) => { e.stopPropagation(); openSavings(); };
+}
+function savingsShareText(v) { return `Orbit saved me ${dollars(v.month.saved >= 0.01 ? v.month.saved : v.total.saved)} on AI ${v.month.saved >= 0.01 ? "this month" : "so far"}, at the same models' list prices. orbitharness.ai`; }
+function openSavings() {
+  const v = S.savings; if (!v) return;
+  const pct = (x) => (x.baseline > 0 ? Math.round((x.saved / x.baseline) * 100) : 0);
+  const row = (label, x) => `<div class="cc-row"><span>${label}</span><b>${dollars(x.saved)}${x.baseline > 0 ? ` <span class="muted">· ${pct(x)}% less</span>` : ""}</b></div>`;
+  const plus = S.linkPlan === "plus";
+  const m = modal({ title: "What Orbit saved you",
+    body: `<div class="savings-big">${dollars(v.total.saved)}<small>saved since ${esc(v.since ? new Date(v.since).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "you started")}</small></div>
+      ${row("Last 7 days", v.week)}${row("This month", v.month)}${row("All time", v.total)}
+      <p class="muted">Each reply is compared with running that chat's main model on its own, at the model's public list price. On a Claude or ChatGPT plan this is the API value Orbit kept off your plan's limits. Only totals are kept, on this computer.</p>
+      <div class="acct-row"><button class="btn sm" id="savings-share">${icon("copy", 13)} Copy to share</button><button class="btn sm" id="savings-lab">See where usage goes</button>${plus ? "" : `<button class="btn sm primary" id="savings-plus">Orbit Plus · $8/mo yearly</button>`}</div>
+      ${plus ? "" : `<p class="muted">Orbit Plus links all your computers and phones: hand a running chat to another computer, run models on your desktop's GPU from your laptop.</p>`}` });
+  $("#savings-share", m.el).onclick = async () => { try { await navigator.clipboard.writeText(savingsShareText(v)); toast("Copied"); } catch (error) { fail(error); } };
+  $("#savings-lab", m.el).onclick = () => { m.close?.(); location.hash = "#/lab/usage"; };
+  const p = $("#savings-plus", m.el);
+  if (p) p.onclick = () => { m.close?.(); location.hash = "#/settings/profile"; };
+}
+
+// ---------- account usage (bottom left) ----------
+const until = (ms) => { if (!ms) return ""; const s = Math.max(0, (ms - Date.now()) / 1000); if (s < 3600) return `${Math.round(s / 60)}m`; if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`; };
+async function loadUsage() {
+  try { S.usage = await api("/api/usage"); } catch { S.usage = S.usage ?? null; }
+  renderUsage();
+}
+// One ring per provider in the sidebar footer, with its logo inside and one arc per account (usage-groups.js).
+// Clicking opens a panel with every account; a provider with several lists them in short rows that open for details.
+const windowName = (n) => ({ "5h": "5-hour window", "7d": "Weekly", "7d_opus": "Opus weekly", "7d_sonnet": "Sonnet weekly", primary: "Short window", secondary: "Weekly", overall: "Overall" }[n] ?? `${n} window`);
+const daysText = (n) => (n < 1 ? "Less than a day" : n < 1.5 ? "About a day" : n > 60 ? "More than two months" : `About ${Math.round(n)} days`);
+
+function usageRing(arcs, logoName, name, size) {
+  const r = (size - 3) / 2, c = 2 * Math.PI * r, n = arcs.length, gap = n > 1 ? 2.5 : 0, len = c / n - gap;
+  const circle = (cls, i, l) => `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="${cls}" stroke-dasharray="${l.toFixed(2)} ${(c - l).toFixed(2)}" transform="rotate(${(-90 + ((i + gap / 2 / (c / n)) * 360) / n).toFixed(2)} ${size / 2} ${size / 2})"/>`;
+  return `<span class="u-ring" style="width:${size}px;height:${size}px"><svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">${arcs.map((a, i) => {
+    const used = (Math.max(0, Math.min(100, a.pct)) / 100) * len;
+    if (a.open) return `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="u-open ${a.tone}"/>`;
+    return circle("u-track", i, len) + (used >= 0.3 ? circle(`u-used ${a.tone}`, i, used) : "");
+  }).join("")}</svg>${logo(logoName, Math.round(size * 0.46), name)}</span>`;
+}
+const usedText = (a) => (a.runway ? `${money(S.usage.openrouter.balance)} left` : a.off ? "turned off" : a.kind === "chatgpt" ? accountNote(a) : a.pct == null ? "no current reading" : `${Math.round(a.pct)}% used`);
+
+function renderUsage() {
+  const box = $("#usage-widget"); if (!box) return;
+  const groups = usageGroups(S.usage, Date.now(), S.sidebar);
+  if (!groups.length) { box.innerHTML = ""; box.onclick = null; paintUsagePanel(); return; }
+  const { shown, more } = footerGroups(groups);
+  const say = (g) => `${g.name}: ${g.keys ? g.accounts.map((a) => `${g.accounts.length > 1 ? `${a.name}, ` : ""}${keyNote(a, true)}`).join("; ") : g.accounts.length > 1 ? groupNote(g) : usedText(g.accounts[0])}`;
+  const ring = (g) => `<span class="ug-ring ${g.on ? "" : "off"}" title="${esc(say(g))}">${usageRing(ringArcs(g), g.logo, g.name, 28)}${g.on > 6 ? `<small>${g.on}</small>` : ""}</span>`;
+  const html = `<button class="usage-row" aria-haspopup="dialog" aria-label="${esc(`Usage limits. ${groups.map(say).join(". ")}`)}" aria-expanded="${usagePanel ? "true" : "false"}">
+    <span class="ug-label">Usage</span><span class="ug-rings">${shown.map(ring).join("")}${more ? `<span class="ug-more" title="${more} more providers">+${more}</span>` : ""}</span></button>`;
+  const focused = box.contains(document.activeElement);
+  box.innerHTML = html;
+  if (focused) $("button", box).focus({ preventScroll: true });
+  box.onclick = (e) => { e.stopPropagation(); usagePanel ? closeUsagePanel() : openUsagePanel(box); };
+  paintUsagePanel();
+}
+
+// Everything known about one account, without its heading.
+function usageDetails(a) {
+  const u = S.usage ?? {};
+  const row = (k, v) => `<div class="cc-row"><span>${k}</span><b>${v}</b></div>`;
+  const note = (text) => `<div class="cc-note">${text}</div>`;
+  // A window that reset after the last reading has no number: say when it reset instead of guessing 0%.
+  const bar = (label, w) => `<div class="up-win"><div class="cc-row"><span>${esc(label)}</span><b>${w.resetSinceReading
+      ? `<span class="muted">Reset ${w.resetWasAt ? agoText(w.resetWasAt) : "since the last reading"}</span>`
+      : `${w.usedPercent == null ? "—" : `${Math.round(w.usedPercent)}%`}${w.resetAt ? ` <span class="muted">· resets in ${until(w.resetAt)}</span>` : ""}`}</b></div>${usageBar(w.usedPercent, level(w.usedPercent))}</div>`;
+  if (a.kind === "codex" || a.kind === "claude") {
+    const c = u[a.kind];
+    return `${bar("Weekly", c.weekly ?? {})}${c.short ? bar("5-hour window", c.short) : ""}${c.opus ? bar("Opus weekly", c.opus) : ""}
+      ${c.resetsAvailable != null ? row("Usage resets available", c.resetsAvailable) : ""}${c.credits ? row("Credits", c.credits) : ""}
+      ${c.stale ? note(`Last reading from ${agoText(c.at)}. ${a.kind === "claude" ? "Anthropic" : "OpenAI"} didn't answer the latest check.`) : ""}`;
+  }
+  if (a.kind === "openrouter") {
+    const o = u.openrouter;
+    return `${row("Today (UTC)", money(o.today))}${row("This week", money(o.week))}${row("This month", money(o.month))}${o.keyTotal != null ? row("All time", money(o.keyTotal)) : ""}
+      ${note("Spending by the key Orbit signed in with. The credits above cover your whole OpenRouter account, including other keys.")}`;
+  }
+  if (a.kind === "chatgpt") {
+    const { limit, windows, spend: s, at } = u.chatgpt;
+    const tokens = (label, x) => row(label, `${short(x.tokens)} tokens`);
+    return `${limit ? note(`You reached a limit ${agoText(limit.at)}. It may be your plan's, or one set for Orbit in ChatGPT.${limit.resetAt ? ` It resets in ${until(limit.resetAt)}.` : ""}`) : ""}
+      ${windows.map((w) => bar(windowName(w.name), w)).join("")}
+      ${s ? `${tokens("Today (UTC)", s.today)}${tokens("Last 7 days", s.week)}${tokens("This month", s.month)}` : ""}
+      ${note(`What Orbit used on this computer. ${windows.length ? `The limits are from the last reply, ${agoText(at)}.` : "OpenAI doesn't tell other apps how much of your plan is left; ChatGPT shows it."}`)}
+      <a class="btn sm up-manage" href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener">Manage usage</a>`;
+  }
+  const p = a.account;
+  return `${p.windows.length ? p.windows.map((w) => bar(windowName(w.name), w)).join("") : note("No limit reading yet. It appears after the first request through this account.")}
+    ${p.observedAt ? note(readingNote(p)) : ""}`;
+}
+const usageBar = (pct, tone) => `<div class="meter ${tone}"><span style="width:${Math.max(0, Math.min(100, pct ?? 0))}%"></span></div>`;
+
+// What an account is and how it is doing, in one line.
+function accountNote(a) {
+  const u = S.usage ?? {};
+  if (a.kind === "codex") return `ChatGPT${a.plan ? ` ${a.plan}` : ""} plan${u.codex.limitReached ? " · limit reached" : ""}`;
+  if (a.kind === "claude") return "Anthropic subscription, signed in to Orbit";
+  if (a.kind === "chatgpt") return u.chatgpt.limit ? "Limit reached" : `${a.pct == null ? "Using your plan · " : ""}${short(u.chatgpt.spend?.week.tokens ?? 0)} tokens in 7 days`;
+  if (a.kind === "openrouter") return `${a.runway.days != null ? `${daysText(a.runway.days)} left at this week's pace · ` : ""}${money(u.openrouter.totalUsage)} of ${money(u.openrouter.totalCredits)} credits used`;
+  const p = a.account;
+  // Failures count only from the last hour, out of that hour's requests; the proxy's own total runs since it started.
+  return p.disabled ? "Turned off in your endpoint" : p.coolingDown ? "Cooling down after errors"
+    : p.recentFailed ? `${p.recentFailed} of ${p.recentRequests} requests failed in the last hour` : "Through your custom endpoint";
+}
+
+function readingNote(a) {
+  const age = Date.now() - a.observedAt;
+  const when = agoText(a.observedAt);
+  if (a.live) return `Checked with ${esc(providerName(a.provider))} ${when}.`;
+  if (age <= 30 * 60000) return `Read ${when}, from the last reply through this account.`;
+  return `Last reading ${when}, from the last reply through this account${a.liveError ? `. ${esc(providerName(a.provider))} didn't answer a direct check just now, so` : ", so"} use since then isn't counted.`;
+}
+
+const usageNumber = (a) => (a.off ? "Off" : a.pct == null ? "No reading" : `<b class="${a.tone}">${Math.round(a.pct)}%</b>${a.resetAt ? ` · ${until(a.resetAt)}` : ""}`);
+// One account of several: a line that opens for its details.
+function usageAccountRow(a) {
+  const open = usageOpen.has(a.id);
+  const trouble = a.account && !a.off && (a.account.coolingDown || a.account.recentFailed);
+  return `<div class="ua ${open ? "open" : ""} ${a.off ? "off" : ""}"><button class="ua-line" data-usage-open="${esc(a.id)}" aria-expanded="${open}">
+      <span class="ua-name">${a.plan ? `<b>${esc(a.plan)}</b> ` : ""}<span class="${a.plan ? "muted" : ""}">${esc(a.name)}</span></span>${trouble ? `<span class="ua-warn" title="${esc(accountNote(a))}">${icon("alert", 13)}</span>` : ""}
+      <span class="ua-num" ${a.resetAt ? `title="Resets in ${until(a.resetAt)}"` : ""}>${usageNumber(a)}</span>${icon("chevron", 13)}${usageBar(a.pct, a.tone)}</button>
+    ${open ? `<div class="ua-more">${a.account?.plan || trouble || a.off ? `<div class="cc-note">${esc(accountNote(a))}</div>` : ""}${usageDetails(a)}</div>` : ""}</div>`;
+}
+
+const DETAILS_MAX = 3; // up to this many accounts in all, a provider's only account shows its details without a click
+// Providers with their own API key: one row each, what Orbit spent through it this month on the right.
+const cash = (b) => (b.currency === "USD" ? money(b.left) : `${b.left.toFixed(2)} ${b.currency}`);
+const spentText = (x) => (x.usd > 0 || !x.unpriced ? money(x.usd) : `${short(x.tokens)} tokens`);
+function keyNote(a, full = false) {
+  const { balance: b, month } = a.key;
+  const left = b ? `${cash(b)} left${a.days > 0 && a.days <= 60 ? `, ${daysText(a.days).toLowerCase()} at this pace` : ""}` : "";
+  return full ? `${spentText(month)} this month${left ? `, ${left}` : ""}` : left || (month.tokens ? "Billed as you use it" : "Not used in Orbit yet");
+}
+function usageKeyRow(a) {
+  const k = a.key, open = usageOpen.has(a.id);
+  const row = (label, x) => `<div class="cc-row"><span>${label}</span><b>${spentText(x)}</b></div>`;
+  const since = new Date(k.since).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return `<div class="ua ${open ? "open" : ""}"><button class="ua-line ua-key" data-usage-open="${esc(a.id)}" aria-expanded="${open}">
+      ${usageRing(ringArcs({ keys: true, accounts: [a], hot: a.tone === "hot", warm: a.tone === "warm" }), k.kind, k.provider, 28)}
+      <span class="ua-name"><span>${esc(k.label)}</span><small class="${a.tone}">${esc(keyNote(a))}</small></span><span class="ua-num"><b>${spentText(k.month)}</b></span>${icon("chevron", 13)}</button>
+    ${open ? `<div class="ua-more">${row("Today (UTC)", k.today)}${row("Last 7 days", k.week)}${row("This month", k.month)}${k.month.usd > 0 || !k.month.unpriced ? `<div class="cc-row"><span>Tokens this month</span><b>${short(k.month.tokens)}</b></div>` : ""}
+      <div class="cc-note">What Orbit used through this key since ${esc(since)}, at list prices. Other apps using it aren't counted.${k.month.unpriced && k.month.usd > 0 ? " Some of its models have no known price and are left out." : ""}</div>
+      ${k.balance ? `<div class="cc-note">Balance read from ${esc(k.provider)} ${agoText(k.balance.at)}.</div>` : ""}</div>` : ""}</div>`;
+}
+function usageKeysHtml(keys) {
+  const all = usageOpen.has("all:keys") || keys.length <= KEYS_MAX;
+  const rows = all ? keys : keys.slice(0, KEYS_MAX - 1);
+  return `<section class="up-item"><div class="up-keys"><b>API keys</b><span class="muted">${money(keys.reduce((n, a) => n + a.key.month.usd, 0))} this month</span></div>
+    <div class="ua-list">${rows.map(usageKeyRow).join("")}</div>
+    ${keys.length > KEYS_MAX ? `<button class="ua-all" data-usage-open="all:keys" aria-expanded="${all}">${all ? "Show fewer" : `Show ${keys.length - rows.length} more`}</button>` : ""}</section>`;
+}
+
+const KEYS_MAX = 8;
+const ROWS_MAX = 6; // a provider with more accounts than this shows the fullest ones first and a "Show more"
+function usageGroupHtml(g, few) {
+  const head = (title, sub) => `<div class="cc-title">${usageRing(ringArcs(g), g.logo, g.name, 34)}<div><b>${title}</b><div class="muted">${sub}</div></div></div>`;
+  if (g.accounts.length === 1) {
+    const a = g.accounts[0];
+    const title = a.runway ? `${esc(g.name)} · ${usedText(a)}` : esc(g.name);
+    const who = a.kind === "proxy" ? `${esc(a.name)}${a.plan ? ` · ${esc(a.plan)} plan` : ""} · ` : "";
+    if (few) return `<section class="up-item">${head(title, who + esc(accountNote(a)))}${usageDetails(a)}</section>`;
+    const open = usageOpen.has(a.id);
+    return `<section class="up-item"><button class="ua-line ua-solo" data-usage-open="${esc(a.id)}" aria-expanded="${open}">${head(title, who + esc(accountNote(a)))}<span class="ua-num">${a.runway || (a.kind === "chatgpt" && a.pct == null) ? "" : usageNumber(a)}</span>${icon("chevron", 13)}</button>${open ? `<div class="ua-solo-more">${usageDetails(a)}</div>` : ""}</section>`;
+  }
+  const all = usageOpen.has(`all:${g.provider}`) || g.accounts.length <= ROWS_MAX;
+  const rows = all ? g.accounts : g.accounts.slice(0, ROWS_MAX - 1);
+  return `<section class="up-item">${head(esc(g.name), esc(groupNote(g)))}<div class="ua-list">${rows.map(usageAccountRow).join("")}</div>
+    ${g.accounts.length > ROWS_MAX ? `<button class="ua-all" data-usage-open="all:${esc(g.provider)}" aria-expanded="${all}">${all ? "Show fewer" : `Show ${g.accounts.length - rows.length} more`}</button>` : ""}</section>`;
+}
+
+let usagePanel = null;
+const usageOpen = new Set(); // rows the person opened, kept while the page is open
+// Redrawn every minute while open: keep the place in the list and the focused row.
+function paintUsagePanel() {
+  if (!usagePanel) return;
+  const shown = usageGroups(S.usage, Date.now(), S.sidebar);
+  const groups = shown.filter((g) => !g.keys), keys = shown.filter((g) => g.keys).flatMap((g) => g.accounts);
+  const hidden = usageGroups(S.usage, Date.now(), S.sidebar, true).reduce((n, g) => n + g.accounts.length, 0) - shown.reduce((n, g) => n + g.accounts.length, 0);
+  const count = groups.reduce((n, g) => n + g.accounts.length, 0) + keys.length;
+  const top = usagePanel.scrollTop, focused = usagePanel.contains(document.activeElement) ? document.activeElement.dataset.usageOpen : null;
+  usagePanel.innerHTML = `<div class="up-head"><b>${groups.length ? "Usage limits" : "Usage"}</b><span class="muted">${count} account${count === 1 ? "" : "s"}${hidden ? `, ${hidden} hidden` : ""}</span><button class="icon-btn" data-usage-choose title="Choose what shows" aria-label="Choose what shows">${icon("sliders", 15)}</button></div>
+    <div class="up-list">${groups.map((g) => usageGroupHtml(g, count <= DETAILS_MAX)).join("")}${keys.length ? usageKeysHtml(keys) : ""}${count ? "" : `<p class="muted">${hidden ? "Every account is hidden." : "Nothing to show yet."}</p>`}</div>
+    <a class="up-lab" href="#/lab/usage">${icon("lab", 14)}See where it goes${icon("chevron", 13)}</a>`;
+  usagePanel.scrollTop = top;
+  if (focused) $$("[data-usage-open]", usagePanel).find((b) => b.dataset.usageOpen === focused)?.focus({ preventScroll: true });
+}
+const usageOutside = (e) => { if (usagePanel && !usagePanel.contains(e.target) && !e.target.closest("#usage-widget")) closeUsagePanel(); };
+const usageEscape = (e) => { if (e.key === "Escape") closeUsagePanel(); };
+function openUsagePanel(anchor) {
+  usagePanel = document.createElement("div");
+  usagePanel.className = "ctx-card usage-panel";
+  usagePanel.setAttribute("role", "dialog");
+  usagePanel.setAttribute("aria-label", "Usage limits");
+  usagePanel.onclick = (e) => {
+    if (e.target.closest(".up-lab")) { closeUsagePanel(); return; }
+    if (e.target.closest("[data-usage-choose]")) { closeUsagePanel(); customizeSidebar(); return; }
+    const key = e.target.closest("[data-usage-open]")?.dataset.usageOpen; if (!key) return;
+    usageOpen.has(key) ? usageOpen.delete(key) : usageOpen.add(key);
+    paintUsagePanel();
+  };
+  document.body.append(usagePanel);
+  paintUsagePanel();
+  const rect = anchor.getBoundingClientRect();
+  usagePanel.style.left = Math.max(8, Math.min(rect.left, innerWidth - usagePanel.offsetWidth - 8)) + "px";
+  usagePanel.style.bottom = Math.max(8, Math.min(innerHeight - rect.top + 8, innerHeight - usagePanel.offsetHeight - 8)) + "px";
+  document.addEventListener("mousedown", usageOutside);
+  document.addEventListener("keydown", usageEscape);
+  $("#usage-widget .usage-row")?.setAttribute("aria-expanded", "true");
+  loadUsage();
+}
+// From Settings: over the usage row, or over the button that asked when that row is hidden.
+function showUsage(button) {
+  if (usagePanel) return;
+  const row = $("#usage-widget .usage-row");
+  openUsagePanel(row?.offsetParent ? $("#usage-widget") : button);
+}
+function closeUsagePanel() {
+  usagePanel?.remove(); usagePanel = null;
+  document.removeEventListener("mousedown", usageOutside);
+  document.removeEventListener("keydown", usageEscape);
+  $("#usage-widget .usage-row")?.setAttribute("aria-expanded", "false");
+}
+
+// ---------- cost routing (sticky cheapest host per session) ----------
+async function loadRouter() {
+  try { S.router = await api("/api/router"); } catch { S.router = S.router ?? null; }
+  updateBadge();
+  S.view?.update?.();
+  if (S.thread) paintThreadChrome();
+}
+const perM = (n) => (n == null ? "—" : `$${(n * 1e6).toFixed(n * 1e6 < 0.1 ? 4 : 3)}`);
+function routerAlertFor(file) { return (S.router?.alerts ?? []).find((a) => a.file === file); }
+function switchDialog(alert) {
+  const t = S.data.threads.find((x) => x.file === alert.file);
+  modal({
+    title: alert.reason === "cheaper host available" ? "Cheaper host available" : "Pinned host needs a change",
+    confirm: `Switch to ${alert.bestName ?? alert.best}`,
+    body: `<p style="margin:0 0 12px"><b>${esc(t?.title ?? "This chat")}</b> is pinned to <b>${esc(alert.pinned)}</b> for ${esc(modelLabel(alert.model))}. ${esc(alert.reason === "cheaper host available" ? "" : alert.reason + ".")}</p>
+      <div class="cc-row"><span>Now, per call</span><b>${alert.currentCall != null ? money(alert.currentCall) : "—"}</b></div>
+      <div class="cc-row"><span>On ${esc(alert.bestName ?? alert.best)}, per call</span><b>${money(alert.bestCall)}${alert.savingsPct ? ` (−${Math.round(alert.savingsPct)}%)` : ""}</b></div>
+      <div class="cc-row"><span>One-time cost of switching</span><b>${money(alert.switchCost)}</b></div>
+      <p class="muted" style="font-size:12.5px;margin:10px 0 0">Prompt caches live on each host, so the first call after switching re-bills the whole context once.${alert.breakEven ? ` It pays for itself after about ${alert.breakEven} calls.` : ""}</p>`,
+    onConfirm: async () => { await api("/api/router/switch", { file: alert.file, model: alert.model, host: alert.best }); toast(`Switched. The next call goes to ${alert.bestName ?? alert.best}`); loadRouter(); },
+  });
+  const f = $(".overlay .modal-f");
+  if (f) { const keep = document.createElement("button"); keep.className = "btn ghost"; keep.textContent = "Keep current host"; keep.onclick = async () => { await api("/api/router/dismiss", { id: alert.id }); $(".overlay")?.remove(); loadRouter(); }; f.prepend(keep); }
+}
+function routingSettingsHtml() {
+  const r = S.router;
+  if (!r) return '<p class="muted">Prices have not been checked yet.</p>';
+  const models = Object.entries(r.models ?? {});
+  return `<div class="row spread" style="margin:2px 0 8px"><span class="muted" style="font-size:12.5px">Some OpenRouter models are sold by several companies at different prices. Orbit starts new chats on the cheapest one for how <i>you</i> use it, and asks before moving an existing chat. Last checked ${r.scannedAt ? agoText(r.scannedAt) : "never"} · rechecks every 12h.</span><button class="btn sm" id="router-scan">${icon("search", 14)}Check prices now</button></div>
+    ${models.map(([id, m]) => `<div class="route-model"><div class="rm-head"><b>${esc(modelLabel(id))}</b><span class="muted">${m.profile?.measured ? `${fmt(m.profile.calls)} calls · ~${short(m.profile.cacheRead)} cached + ${short(m.profile.input)} fresh in, ${short(m.profile.output)} out` : "no recent calls — typical profile"}</span></div>
+      <table class="t rt"><thead><tr><th>#</th><th>Seller</th><th>Per call</th><th>In / cached / out per 1M</th><th></th></tr></thead><tbody>
+      ${(m.ranked ?? []).slice(0, 6).map((h, i) => `<tr class="${h.excluded.length ? "rt-x" : ""}"><td>${h.excluded.length ? "–" : i + 1}</td><td>${esc(h.name ?? h.host)}${h.quantization && h.quantization !== "unknown" ? ` <span class="faint">${esc(h.quantization)}</span>` : ""}</td><td class="num">${money(h.perCall)}</td><td class="num muted">${perM(h.prices.prompt)} / ${perM(h.prices.cacheRead)} / ${perM(h.prices.completion)}</td><td class="muted" style="font-size:11.5px">${h.excluded.length ? esc(h.excluded[0]) : i === 0 ? '<span class="pill ok">new chats</span>' : ""}</td></tr>`).join("")}
+      </tbody></table></div>`).join("") || '<p class="muted">Nothing to compare yet. This fills in after you use an OpenRouter model.</p>'}
+    <label class="toggle" style="margin-top:10px"><input type="checkbox" id="router-q" ${r.policy?.excludeQuantizations?.includes("fp4") ? "checked" : ""}><span>Skip cheaper sellers that run a lower-quality copy of the model</span></label>
+    <label class="field">Suggest a cheaper seller when it saves at least</label>
+    <span class="seg" id="router-min">${[0.1, 0.15, 0.25, 0.4].map((v) => `<button data-v="${v}" class="${Math.abs((r.policy?.minSavings ?? 0.15) - v) < 1e-9 ? "on" : ""}">${Math.round(v * 100)}%</button>`).join("")}</span>`;
+}
+function wireRoutingSettings(root) {
+  const scan = $("#router-scan", root);
+  if (scan) scan.onclick = async () => { scan.disabled = true; scan.textContent = "Checking…"; try { S.router = await api("/api/router/scan", {}); } catch (error) { fail(error); } $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); };
+  const q = $("#router-q", root);
+  if (q) q.onchange = async () => { S.router = await api("/api/router/policy", { policy: { excludeQuantizations: q.checked ? ["fp4", "int4"] : [] } }).catch(fail) ?? S.router; $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); };
+  $$("#router-min button", root).forEach((b) => (b.onclick = async () => { S.router = await api("/api/router/policy", { policy: { minSavings: Number(b.dataset.v) } }).catch(fail) ?? S.router; $("#routing-box").innerHTML = routingSettingsHtml(); wireRoutingSettings(root); }));
+}
+
+export { composerMeter, isSubscription, loadRouter, loadSavings, loadUsage, refreshCost, renderUsage, showUsage, routerAlertFor, routingSettingsHtml, switchDialog, threadContext, wireRoutingSettings };

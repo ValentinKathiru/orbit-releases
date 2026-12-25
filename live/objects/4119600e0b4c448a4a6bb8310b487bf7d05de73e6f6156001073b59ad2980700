@@ -1,0 +1,80 @@
+// "Customize the sidebar": which accounts show their usage, in what order, and which parts the bottom of the sidebar has.
+// Kept on the server in prefs.sidebar (sidebarChoice in usage-groups.js says what is in it).
+import { $, $$, api, esc, fail } from "./util.js";
+import { icon } from "./icons.js";
+import { logo } from "./logos.js";
+import { S } from "./state.js";
+import { modal } from "./overlays.js";
+import { renderUsage } from "./meters.js";
+import { isShown, sidebarChoice, usageGroups } from "./usage-groups.js";
+
+function setSidebarChoice(choice) {
+  S.sidebar = sidebarChoice(choice);
+  $(".side-foot").dataset.off = S.sidebar.off.join(" "); // polish.css hides those parts
+  renderUsage();
+}
+// One save after another, so quick clicks can't land out of order.
+let saving = Promise.resolve();
+function change(patch) {
+  setSidebarChoice({ ...S.sidebar, ...patch });
+  const sidebar = S.sidebar;
+  saving = saving.then(() => api("/api/prefs", { sidebar })).catch(fail);
+}
+
+const PARTS = [
+  ["usage", "Usage", "The rings for your plans, credits and keys", () => true],
+  ["savings", "Savings", "What Orbit saved you this month", () => true],
+  ["feedback", "Feedback", "Also in Settings > Beta and feedback", () => Boolean(S.beta?.feedback)],
+  ["admin", "Admin", "Also in Settings", () => Boolean(S.admin)],
+];
+
+function listHtml() {
+  const c = S.sidebar, groups = usageGroups(S.usage, Date.now(), c, true);
+  const toggle = (kind, id, name, on) => `<input type="checkbox" class="switch" data-${kind}="${esc(id)}" aria-label="Show ${esc(name)}" ${on ? "checked" : ""}>`;
+  const move = (g, dir, off) => `<button class="icon-btn" data-move="${dir}" data-provider="${esc(g.provider)}" aria-label="Move ${esc(g.name)} ${dir < 0 ? "up" : "down"}" title="Move ${dir < 0 ? "up" : "down"}" ${off ? "disabled" : ""}>${icon("chevron", 14)}</button>`;
+  const sub = (a) => [a.plan, a.name].filter(Boolean).join(" · ");
+  const provider = (g, i, list) => {
+    const one = g.accounts.length === 1 ? g.accounts[0] : null;
+    return `<div class="sc-row">${logo(g.logo, 18, g.name)}<span class="sc-name"><b>${esc(g.name)}</b><small>${esc(one ? (g.keys && !isShown(one, { ...c, hide: [] }) ? "Not used for answers yet" : sub(one)) : `${g.accounts.length} accounts`)}</small></span>
+      ${list.length > 1 ? `<span class="sc-move">${move(g, -1, i === 0)}${move(g, 1, i === list.length - 1)}</span>` : ""}${one ? toggle("account", one.id, g.name, isShown(one, c)) : ""}</div>
+      ${one ? "" : g.accounts.map((a) => `<div class="sc-row sc-sub"><span class="sc-name"><span>${esc(sub(a))}</span></span>${toggle("account", a.id, sub(a), isShown(a, c))}</div>`).join("")}`;
+  };
+  const section = (title, list) => (list.length ? `<h4>${title}</h4>${list.map(provider).join("")}` : "");
+  const changed = Object.values(c).some((list) => list.length);
+  return `<h4>Show at the bottom</h4>${PARTS.filter(([, , , has]) => has()).map(([id, name, note]) => `<div class="sc-row"><span class="sc-name"><b>${name}</b><small>${note}</small></span>${toggle("part", id, name, !c.off.includes(id))}</div>`).join("")}
+    ${section("Plans and credits", groups.filter((g) => !g.keys))}${section("API keys", groups.filter((g) => g.keys))}
+    <div class="sc-foot"><span class="muted">Hiding an account only takes it out of view. Orbit still uses it.</span>${changed ? '<button class="btn sm" data-reset>Reset</button>' : ""}</div>`;
+}
+
+function customizeSidebar() {
+  S.sidebar ??= sidebarChoice(null);
+  $("#side-scrim").click(); // in a narrow window the sidebar lies over the page, and would cover the dialog
+  const m = modal({ title: "Customize the sidebar", body: `<div class="sc-list">${listHtml()}</div>` });
+  const box = $(".sc-list", m.el);
+  // Redrawn after each change; the keyboard stays on the control that was used.
+  const redraw = (find) => { box.innerHTML = listHtml(); (find && $$("input,button", box).find(find))?.focus({ preventScroll: true }); };
+  const without = (list, id) => list.filter((x) => x !== id);
+  box.onchange = (e) => {
+    const { part, account } = e.target.dataset, on = e.target.checked, c = S.sidebar;
+    if (part) { change({ off: on ? without(c.off, part) : [...c.off, part] }); redraw((x) => x.dataset.part === part); }
+    if (account) {
+      change({ hide: on ? without(c.hide, account) : [...c.hide, account], show: on ? [...c.show, account] : without(c.show, account) });
+      redraw((x) => x.dataset.account === account);
+    }
+  };
+  box.onclick = (e) => {
+    if (e.target.closest("[data-reset]")) { change(sidebarChoice(null)); redraw((x) => x.dataset.part === "usage"); return; }
+    const b = e.target.closest("[data-move]"); if (!b) return;
+    const { provider } = b.dataset, dir = Number(b.dataset.move);
+    const groups = usageGroups(S.usage, Date.now(), S.sidebar, true), order = groups.map((g) => g.provider), i = order.indexOf(provider);
+    if (Boolean(groups[i]?.keys) !== Boolean(groups[i + dir]?.keys) || !groups[i + dir]) return;
+    [order[i], order[i + dir]] = [order[i + dir], order[i]];
+    // Providers not connected right now keep their place in the list for when they are back.
+    change({ order: [...order, ...S.sidebar.order.filter((p) => !order.includes(p))] });
+    const mine = (x) => x.dataset.provider === provider;
+    redraw((x) => mine(x) && x.dataset.move === String(dir) && !x.disabled);
+    if (!box.contains(document.activeElement)) $$("button", box).find((x) => mine(x) && !x.disabled)?.focus({ preventScroll: true });
+  };
+}
+
+export { customizeSidebar, setSidebarChoice };

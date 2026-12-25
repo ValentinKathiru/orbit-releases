@@ -1,0 +1,150 @@
+// Local transcription: reading an audio or video file gives the model a timestamped transcript, made on this computer
+// with whisper.cpp. Nothing is uploaded. Transcripts are cached by file size and modification time, so reading the
+// same recording again (or the next part of it) is free.
+//
+//   whisper.cpp  ORBIT_WHISPER_BIN, else whisper-cli (or whisper-cpp) on PATH or in Homebrew's folders. On a Mac with
+//                Homebrew and none installed, Orbit installs the whisper-cpp formula once.
+//   model        ORBIT_WHISPER_MODEL (a ggml file or a name like base.en); default large-v3-turbo-q5_0 (~550 MB),
+//                downloaded once into ~/.orbit/whisper from the whisper.cpp model repository.
+//   ffmpeg       turns anything (m4a, mp4, mov, webm...) into 16 kHz mono WAV first. Without it only WAV, MP3, FLAC
+//                and OGG work.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { availableParallelism, homedir } from "node:os";
+import { basename, extname, isAbsolute, join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { findExecutable } from "../mcp-install.mjs";
+
+export const MEDIA_EXTS = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aiff", ".aif", ".caf", ".amr",
+  ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp"]);
+const NATIVE = new Set([".wav", ".mp3", ".flac", ".ogg"]); // whisper-cli reads these itself
+const MODEL_URL = (name) => `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${name}.bin`;
+const DEFAULT_MODEL = "large-v3-turbo-q5_0";
+
+export const isMedia = (path) => MEDIA_EXTS.has(extname(String(path)).toLowerCase());
+
+const run = (cmd, args, { timeoutMs = 60 * 60 * 1000, onLine } = {}) => new Promise((resolve, reject) => {
+  const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => { out += d; });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (d) => { err += d; if (onLine) for (const l of String(d).split(/\r?\n/)) if (l.trim()) onLine(l); if (err.length > 200_000) err = err.slice(-100_000); });
+  child.on("error", (e) => { clearTimeout(timer); reject(e); });
+  child.on("close", (code) => { clearTimeout(timer); code === 0 ? resolve(out) : reject(new Error(err.trim().split("\n").slice(-3).join(" ").slice(0, 400) || `exit ${code}`)); });
+});
+
+// "[00:01:02.340 --> 00:01:05.100]  Hello there" -> "[01:02] Hello there", with lines merged into ~30 s paragraphs.
+export function formatTranscript(stdout) {
+  const segs = [];
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const m = line.match(/^\[(\d+):(\d+):(\d+)[.,](\d+)\s*-->\s*[\d:.,]+\]\s*(.*)$/);
+    if (!m) continue;
+    const text = m[5].trim();
+    if (!text || /^\[(BLANK_AUDIO|MUSIC|Music|NOISE)\]$|^\((music|silence)\)$/i.test(text)) continue;
+    segs.push({ t: Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]), text });
+  }
+  const stamp = (t) => { const h = Math.floor(t / 3600), mm = String(Math.floor((t % 3600) / 60)).padStart(2, "0"), ss = String(t % 60).padStart(2, "0"); return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`; };
+  const out = [];
+  let cur = null;
+  for (const s of segs) {
+    if (cur && s.t - cur.t < 30 && cur.text.length < 600) cur.text += ` ${s.text}`;
+    else { if (cur) out.push(cur); cur = { t: s.t, text: s.text }; }
+  }
+  if (cur) out.push(cur);
+  return out.map((p) => `[${stamp(p.t)}] ${p.text}`).join("\n");
+}
+
+export class Transcriber {
+  constructor({ dir = join(homedir(), ".orbit", "whisper"), cacheDir = join(dir, "transcripts"), env = process.env, find = findExecutable, fetchImpl = fetch, runImpl = run, ffmpeg = async () => find("ffmpeg") } = {}) {
+    Object.assign(this, { dir, cacheDir, env, find, ffmpeg, fetch: fetchImpl, run: runImpl });
+    this.jobs = new Map();
+  }
+
+  binary() {
+    if (this.env.ORBIT_WHISPER_BIN && existsSync(this.env.ORBIT_WHISPER_BIN)) return this.env.ORBIT_WHISPER_BIN;
+    return this.find("whisper-cli") ?? this.find("whisper-cpp") ?? null;
+  }
+
+  // Two recordings at once share one setup: a second download would write into the first one's file.
+  #ensure() { return this.setup ??= Promise.all([this.#ensureBinary(), this.#ensureModel()]).finally(() => { this.setup = null; }); }
+
+  async #ensureBinary() {
+    const have = this.binary();
+    if (have) return have;
+    const brew = process.platform === "darwin" ? this.find("brew") : null;
+    if (brew) {
+      await this.run(brew, ["install", "whisper-cpp"], { timeoutMs: 20 * 60 * 1000 });
+      const now = this.binary();
+      if (now) return now;
+    }
+    throw new Error(process.platform === "darwin"
+      ? "Transcription needs whisper.cpp. Install Homebrew (brew.sh), then run: brew install whisper-cpp"
+      : process.platform === "win32"
+        ? "Transcription needs whisper.cpp: download whisper-bin-x64.zip from github.com/ggml-org/whisper.cpp/releases and set ORBIT_WHISPER_BIN to its whisper-cli.exe"
+        : "Transcription needs whisper.cpp: install it from your package manager (whisper-cpp), or build it from github.com/ggml-org/whisper.cpp and set ORBIT_WHISPER_BIN");
+  }
+
+  async #ensureModel() {
+    const want = this.env.ORBIT_WHISPER_MODEL || DEFAULT_MODEL;
+    if (isAbsolute(want)) { if (!existsSync(want)) throw new Error(`No whisper model at ${want}`); return want; }
+    if (!/^[a-z0-9._-]+$/i.test(want)) throw new Error(`Unknown whisper model name: ${want}`);
+    const file = join(this.dir, `ggml-${want}.bin`);
+    if (existsSync(file)) return file;
+    mkdirSync(this.dir, { recursive: true });
+    const tmp = `${file}.download`;
+    const res = await this.fetch(MODEL_URL(want), { signal: AbortSignal.timeout(30 * 60 * 1000) });
+    if (!res.ok || !res.body) throw new Error(`Couldn't download the speech model (HTTP ${res.status}).`);
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp));
+    const size = statSync(tmp).size;
+    const expected = Number(res.headers.get("content-length") || 0);
+    if (size < 10 * 1024 * 1024 || (expected && size !== expected)) { rmSync(tmp, { force: true }); throw new Error("The speech model download was cut off. Try again."); }
+    renameSync(tmp, file);
+    return file;
+  }
+
+  #cacheFile(file) {
+    const st = statSync(file);
+    const key = createHash("sha256").update(`${file}\0${st.size}\0${st.mtimeMs}\0${this.env.ORBIT_WHISPER_MODEL || DEFAULT_MODEL}`).digest("hex").slice(0, 24);
+    return join(this.cacheDir, `${key}.txt`);
+  }
+
+  cached(file) { const c = this.#cacheFile(file); return existsSync(c) ? readFileSync(c, "utf8") : null; }
+  transcriptPath(file) { return this.#cacheFile(file); }
+
+  // The transcript of one file (cached): { text, cached, file } where file is the transcript's own text file. One job per
+  // recording at a time.
+  transcribe(file, { language = "auto" } = {}) {
+    const hit = this.cached(file);
+    const key = this.#cacheFile(file);
+    if (hit != null) return Promise.resolve({ text: hit, cached: true, file: key });
+    if (this.jobs.has(key)) return this.jobs.get(key);
+    const job = this.#transcribe(file, key, language).finally(() => this.jobs.delete(key));
+    this.jobs.set(key, job);
+    return job;
+  }
+
+  async #transcribe(file, cacheFile, language) {
+    const [bin, model] = await this.#ensure();
+    const ext = extname(file).toLowerCase();
+    mkdirSync(this.cacheDir, { recursive: true });
+    let input = file, tmp = null;
+    const ffmpeg = this.find("ffmpeg") ?? (NATIVE.has(ext) ? null : await this.ffmpeg());
+    try {
+      if (ffmpeg) {
+        tmp = join(this.cacheDir, `${basename(cacheFile, ".txt")}.wav`);
+        await this.run(ffmpeg, ["-nostdin", "-y", "-loglevel", "error", "-i", file, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", tmp], { timeoutMs: 30 * 60 * 1000 });
+        input = tmp;
+      } else if (!NATIVE.has(ext)) {
+        throw new Error(`Orbit needs ffmpeg to transcribe ${ext} files (WAV, MP3, FLAC and OGG work without it), and couldn't fetch it. On a Mac: brew install ffmpeg`);
+      }
+      const out = await this.run(bin, ["-m", model, "-f", input, "-l", language, "-np", "-t", String(Math.max(2, Math.min(8, availableParallelism())))]);
+      const text = formatTranscript(out);
+      writeFileSync(cacheFile, text);
+      return { text, cached: false, file: cacheFile };
+    } finally { if (tmp) rmSync(tmp, { force: true }); }
+  }
+}
