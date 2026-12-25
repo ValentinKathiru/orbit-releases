@@ -1,0 +1,178 @@
+// App updates on a Mac for Orbit apps up to 0.11.6, whose own restart often leaves the old version in place
+// (mac-update/install.mjs says why). Newer apps do it themselves and set ORBIT_SHELL_RESTARTS, and then this is off.
+//
+// The app still finds and downloads updates. This gets the update ready while Orbit runs: the same signature check the
+// app does (its own updates.cjs and key), then unpacked and its Apple signature checked against the running app's. Then
+// a restart, from Orbit's page or from the app's menu, only has to move the new app into place.
+import { execFile, spawn } from "node:child_process";
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { appVersion, lockFile, resultFile } from "./mac-update/install.mjs";
+
+const run = promisify(execFile);
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RELEASES = "https://github.com/ValentinKathiru/orbit-releases/releases";
+const EVERY = 30 * 60 * 1000;
+const appOf = (execPath) => execPath.match(/^(.*\.app)\/Contents\/MacOS\/[^/]+$/)?.[1] ?? null;
+
+// Unpacks `zip` into `to` and returns the app in it, if it is `version` and signed by whoever signed the running app.
+async function unpack({ zip, to, version, app }) {
+  const { stdout, stderr } = await run("/usr/bin/codesign", ["-d", "-r-", app]);
+  const requirement = `${stdout}\n${stderr}`.match(/designated => (.*)/)?.[1];
+  if (!requirement || !/anchor apple generic/.test(requirement)) throw new Error("this Orbit isn't signed by Apple's rules");
+  const check = async (folder) => {
+    const name = readdirSync(folder).find((n) => n.endsWith(".app"));
+    if (!name) throw new Error("the update has no app in it");
+    await run("/usr/bin/nice", ["-n", "10", "/usr/bin/codesign", "--verify", "--deep", "--strict", `-R=${requirement}`, join(folder, name)], { maxBuffer: 16e6 });
+    if (await appVersion(join(folder, name)) !== version) throw new Error(`the update isn't ${version}`);
+    return name;
+  };
+  // Unpacked the last time Orbit was open: checked again, not unpacked again.
+  if (existsSync(to)) try { return join(to, await check(to)); } catch { /* unpacked afresh */ }
+  const partial = `${to}.partial`;
+  rmSync(partial, { recursive: true, force: true }); mkdirSync(partial, { recursive: true });
+  await run("/usr/bin/nice", ["-n", "10", "/usr/bin/ditto", "-xk", zip, partial]);
+  const name = await check(partial);
+  rmSync(to, { recursive: true, force: true });
+  renameSync(partial, to);
+  return join(to, name);
+}
+
+// Never stops Orbit from starting: without it, the app's own way of updating is still there.
+export function createMacUpdater(options) {
+  try { return create(options); }
+  catch (error) { options.log?.(`the update helper is off: ${error.message}`); return create({ ...options, platform: "none" }); }
+}
+
+const writable = (path) => { try { accessSync(path, constants.W_OK); return true; } catch { return false; } };
+function create({
+  env = process.env, platform = process.platform, arch = process.arch, execPath = process.execPath, ppid = process.ppid,
+  dataDir, busy = () => true, offline = () => false, log = () => {}, releases = RELEASES, home = homedir(),
+  updates = null, publicKey = null, unpackUpdate = unpack, start = null, closeApp = (pid) => process.kill(pid, "SIGTERM"), fetchImpl = fetch,
+}) {
+  const app = appOf(execPath), current = env.ORBIT_SHELL_VERSION ?? null;
+  const active = platform === "darwin" && env.ORBIT_DESKTOP === "electron" && !env.ORBIT_SHELL_RESTARTS && Boolean(app && current) && writable(app) && writable(dirname(app)); // else macOS has to ask for an administrator
+  if (!active) return { active, state: () => ({ supported: false }), begin() {}, closing() {} };
+
+  const shellFiles = join(app, "Contents", "Resources", "app.asar");
+  updates ??= createRequire(import.meta.url)(join(shellFiles, "updates.cjs"));
+  publicKey ??= readFileSync(join(shellFiles, "update-key.pub"), "utf8");
+  const userData = dirname(dataDir), dir = join(userData, "update-window"), stagedRoot = join(userData, "update-ready");
+  const settings = () => { try { return JSON.parse(readFileSync(join(userData, "desktop.json"), "utf8")); } catch { return {}; } };
+  // Early versions (beta, dev) stay with the app: this only knows what is released to everyone.
+  const stable = () => { const s = settings(); return (s.updateChannel ?? s.accountChannel ?? "stable") === "stable"; };
+  let phase = "idle", next = null, ready = null, important = false, error = null, checkedAt = null, whenIdle = false, quiet = 0, working = null, handed = false;
+
+  // What the last restart came to, said once.
+  try {
+    const last = JSON.parse(readFileSync(resultFile(dir), "utf8"));
+    rmSync(resultFile(dir), { force: true });
+    if (!last.ok) error = `Orbit ${last.version} couldn't be installed this time. Nothing was lost. Try again in a little while.`;
+  } catch { /* nothing to say */ }
+
+  const state = () => ({ supported: stable(), phase, version: current, next: ready?.version ?? next, percent: 0, auto: settings().checkUpdates !== false,
+    channel: "stable", channels: ["stable"], onQuit: true, important, whenIdle, problem: error, checkedAt }); // `problem`: the page takes an `error` in an answer for a failed request
+  const bytes = async (url) => { const r = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) }); if (!r.ok) throw new Error(`${r.status} for ${basename(url)}`); return Buffer.from(await r.arrayBuffer()); };
+
+  async function prepare() {
+    const file = updates.channelFile("darwin", arch), latest = `${releases}/latest/download/${file}`;
+    const [channel, signature] = await Promise.all([bytes(latest), bytes(`${latest}.sig`).then((b) => b.toString("utf8"))]);
+    if (!updates.signatureValid(channel, signature, publicKey)) throw new Error("the release's signature doesn't match Orbit's update key");
+    const info = updates.parseChannel(channel.toString("utf8"));
+    checkedAt = Date.now();
+    if (!updates.newer(info.version, current)) { next = null; return; }
+    if (ready?.version === info.version && existsSync(ready.app)) return;
+    next = info.version; ready = null; phase = "downloading";
+    important = Boolean(info.importantSince && updates.newer(info.importantSince, current));
+    const zipName = `Orbit-mac-${arch === "arm64" ? "arm64" : "x64"}.zip`;
+    const check = (at) => updates.checkUpdate({ channel, signature, publicKey, version: info.version, file: at });
+    // The app's own download if it has it, else a fresh one.
+    let zip = join(home, "Library", "Caches", "orbit-desktop-updater", "pending", zipName);
+    const own = join(stagedRoot, zipName);
+    if (!existsSync(zip) || !(await check(zip).then(() => true, () => false))) {
+      zip = own; mkdirSync(stagedRoot, { recursive: true });
+      const r = await fetchImpl(`${releases}/download/v${info.version}/${zipName}`);
+      if (!r.ok) throw new Error(`${r.status} for ${zipName}`);
+      await pipeline(Readable.fromWeb(r.body), createWriteStream(zip));
+      await check(zip);
+    }
+    for (const old of existsSync(stagedRoot) ? readdirSync(stagedRoot) : []) if (old !== zipName && old !== info.version) rmSync(join(stagedRoot, old), { recursive: true, force: true });
+    ready = { version: info.version, app: await unpackUpdate({ zip, to: join(stagedRoot, info.version), version: info.version, app }) };
+    rmSync(own, { force: true });
+    log(`Orbit ${info.version} is unpacked and checked, ready for a restart`);
+  }
+  function check() {
+    if (!stable()) return Promise.resolve(state());
+    if (offline()) { error = "Offline mode is on. Turn it off in Privacy and data to check for updates."; return Promise.resolve(state()); }
+    working ??= (async () => {
+      if (!ready) phase = "checking";
+      try { await prepare(); error = null; }
+      catch (e) { log(`app update not ready: ${e.message}`); error = "Orbit couldn't get the update. Check your internet connection, then try again in a little while."; }
+      phase = ready ? "ready" : "idle"; working = null;
+      return state();
+    })();
+    return working;
+  }
+
+  start ??= (job) => {
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "job.json");
+    writeFileSync(file, JSON.stringify(job), { mode: 0o600 });
+    spawn(execPath, [join(HERE, "mac-update", "install.mjs"), file], { detached: true, stdio: "ignore", env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, cwd: "/" }).unref();
+  };
+  function hand(mode, bounds = {}) {
+    if (!ready || handed || !stable()) return false;
+    handed = true;
+    const page = readFileSync(join(shellFiles, "loading.html"), "utf8");
+    const log = join(home, "Library", "Logs", "Orbit", "desktop.log");
+    let logFrom = 0;
+    try { logFrom = statSync(log).size; } catch { /* no log yet */ }
+    start({ mode, dir, app, pid: ppid, staged: ready.app, version: ready.version, log, logFrom, page, script: join(HERE, "mac-update", "window.js"), bounds });
+    return true;
+  }
+  const size = (b) => { const n = [b?.x, b?.y, b?.width, b?.height].map(Number); return n.every(Number.isFinite) && n[2] >= 300 && n[3] >= 200 ? { x: n[0], y: n[1], width: n[2], height: n[3] } : {}; };
+  function restart(bounds) {
+    if (!ready) throw Object.assign(new Error("The update isn't ready yet."), { status: 409 });
+    hand("restart", size(bounds));
+    return state();
+  }
+  // Nothing running for two looks in a row, and nobody at the computer for a minute.
+  async function look() {
+    if (!whenIdle || !ready || handed) return;
+    if (busy()) { quiet = 0; return; }
+    if ((quiet += 1) < 2) return;
+    const { stdout } = await run("/usr/sbin/ioreg", ["-c", "IOHIDSystem", "-d", "4"]).catch(() => ({ stdout: "" }));
+    if (Number(stdout.match(/"HIDIdleTime" = (\d+)/)?.[1] ?? 0) / 1e9 < 60) return;
+    hand("restart");
+  }
+
+  // The app takes a server that stops while it is still starting for a failure and says so in a box, so not at once.
+  function leave() {
+    try { closeApp(ppid); } catch { /* it is gone */ }
+    setTimeout(() => process.exit(0), 15_000).unref();
+  }
+
+  return {
+    active, state, check, restart, look,
+    whenIdle(on) { whenIdle = Boolean(on && ready); quiet = 0; return state(); },
+    // Orbit was opened while its update is going in: close it again, the helper opens the new one.
+    begin() {
+      try {
+        const lock = JSON.parse(readFileSync(lockFile(dir), "utf8"));
+        process.kill(lock.pid, 0);
+        if (Date.now() - lock.at < 5 * 60_000) { log("an update is going in: closing until it is done"); handed = true; setTimeout(leave, 3000); return; }
+      } catch { /* none is */ }
+      const now = () => { if (settings().checkUpdates !== false && !offline() && !handed) check(); };
+      setTimeout(now, 20_000).unref();
+      setInterval(now, EVERY).unref();
+      setInterval(() => look().catch((e) => log(e.message)), 15_000).unref();
+    },
+    closing() { try { hand("closing"); } catch (e) { log(`update helper not started: ${e.message}`); } },
+  };
+}

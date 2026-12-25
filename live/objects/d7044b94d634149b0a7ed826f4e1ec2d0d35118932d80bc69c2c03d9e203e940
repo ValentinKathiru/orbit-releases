@@ -1,0 +1,65 @@
+// The window that stays up while a Mac update goes in. macOS only swaps the app once every copy of it is closed, so Orbit
+// itself can't show anything then, and with nothing on screen people open Orbit again, which cancels the update. This
+// runs in the system's own script runner (osascript -l JavaScript), so it doesn't count as Orbit running. It shows
+// loading.html where Orbit's window was, goes away once the new Orbit has its window up (Orbit removes `flag`), and
+// opens Orbit itself if macOS stopped without doing so. Started with one JSON argument by the app
+// (desktop/electron/mac-update.cjs) or, for older apps, by install.mjs, which it leaves the opening to (`owner`).
+/* global $, ObjC, Application, Ref */
+ObjC.import("Cocoa");
+ObjC.import("WebKit");
+
+function run(argv) {
+  const options = JSON.parse(argv[0]), { page, flag, app, bundleId, owner = null, limit = 300 } = options;
+  const files = $.NSFileManager.defaultManager, self = Application.currentApplication();
+  self.includeStandardAdditions = true;
+  const nsApp = $.NSApplication.sharedApplication;
+  nsApp.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+
+  // Electron counts from the top of the main screen, macOS from its bottom.
+  const screen = $.NSScreen.screens.objectAtIndex(0).frame.size, top = screen.height;
+  const width = options.width ?? Math.min(1440, screen.width * 0.9), height = options.height ?? Math.min(920, screen.height * 0.85);
+  const x = options.x ?? (screen.width - width) / 2, y = options.y ?? (screen.height - height) / 2;
+  const style = $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskFullSizeContentView;
+  const window = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(x, top - y - height, width, height), style, $.NSBackingStoreBuffered, false);
+  window.titlebarAppearsTransparent = true;
+  window.titleVisibility = $.NSWindowTitleHidden;
+  window.title = "Updating Orbit";
+  window.backgroundColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(4 / 255, 5 / 255, 10 / 255, 1);
+  window.setFrameDisplay($.NSMakeRect(x, top - y - height, width, height), true);
+  // The page changes its own words. Asking the web view to run them later needs a callback, which crashes this runner.
+  const words = [[1, "Installing the new Orbit. It opens by itself."], [20, "Still installing. This can take a minute or two."], [90, "Almost there. No need to open Orbit yourself."]];
+  const settings = $.WKWebViewConfiguration.alloc.init;
+  settings.userContentController.addUserScript($.WKUserScript.alloc.initWithSourceInjectionTimeForMainFrameOnly(
+    `for (const [s, text] of ${JSON.stringify(words)}) setTimeout(() => window.orbitNote?.(text), s * 1000);`, $.WKUserScriptInjectionTimeAtDocumentEnd, true));
+  const web = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, width, height), settings);
+  web.autoresizingMask = $.NSViewWidthSizable | $.NSViewHeightSizable;
+  const file = $.NSURL.fileURLWithPath(page);
+  web.loadFileURLAllowingReadAccessToURL(file, file.URLByDeletingLastPathComponent);
+  window.contentView.addSubview(web);
+  window.makeKeyAndOrderFront(null);
+  nsApp.activateIgnoringOtherApps(true);
+
+  const wait = (seconds) => {
+    const until = $.NSDate.dateWithTimeIntervalSinceNow(seconds);
+    for (;;) {
+      const event = nsApp.nextEventMatchingMaskUntilDateInModeDequeue($.NSEventMaskAny, until, $.NSDefaultRunLoopMode, true);
+      if (event.isNil()) return;
+      nsApp.sendEvent(event);
+    }
+  };
+  const shown = () => files.fileExistsAtPath(flag);
+  const installing = () => { try { if (owner) { self.doShellScript(`/bin/kill -0 ${Number(owner)}`); return true; } } catch { /* it ended */ } try { self.doShellScript(`/usr/bin/pgrep -f '[S]hipIt ${bundleId}'`); return true; } catch { return false; } };
+  const orbitOpen = () => $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundleId).count > 0;
+
+  wait(0.5);
+  $("up").writeToFileAtomicallyEncodingError(`${flag}.up`, true, $.NSUTF8StringEncoding, null); // Orbit may close now
+  const started = Date.now();
+  let quiet = 0, opened = false;
+  while (shown() && Date.now() - started < limit * 1000) {
+    wait(1);
+    // Nothing installing and no Orbit for a while: macOS gave up, or didn't open it again.
+    quiet = installing() || orbitOpen() ? 0 : quiet + 1;
+    if (quiet >= 6 && !opened && app) { opened = true; try { self.doShellScript(`/usr/bin/open ${JSON.stringify(app).replace(/[$`]/g, "\\$&")}`); } catch { /* the person can still open it */ } }
+  }
+  window.close; // no brackets: this runner calls a method without arguments when it is read
+}

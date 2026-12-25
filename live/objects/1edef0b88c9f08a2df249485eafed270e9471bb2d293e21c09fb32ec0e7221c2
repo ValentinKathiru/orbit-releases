@@ -1,0 +1,119 @@
+// Puts a Mac update in place for Orbit apps up to 0.11.6. Those close themselves 30 seconds after "Restart", also when
+// macOS is still unpacking the update, and show nothing meanwhile. This runs beside Orbit, not in it (the app's own
+// program as plain Node, started by mac-updater.mjs with one JSON argument), so it outlives the restart: it shows the
+// update window, waits for Orbit to be closed, moves the new app into place and opens it. The new app was unpacked and
+// checked before any of that (prepare in mac-updater.mjs). Whatever goes wrong, the old app is put back and opened.
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+const OPENER = process.env.ORBIT_UPDATE_OPEN || null; // for testing with a copy: what opens the app, instead of macOS (which would open it on the real data)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const lockFile = (dir) => join(dir, "installing");
+export const resultFile = (dir) => join(dir, "result.json");
+const flagFile = (dir) => join(dir, "showing");
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+export const appVersion = async (app) => (await run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", join(app, "Contents", "Info.plist")])).stdout.trim();
+const macInstaller = () => run("/usr/bin/pgrep", ["-f", "[S]hipIt ai.quantarc.orbit"]).then(() => true, () => false);
+// Orbit's window process for this copy of the app. Its server and tools run the same program, with a script after it.
+async function openCopies(app) {
+  const program = join(app, "Contents", "MacOS", "Orbit");
+  const { stdout } = await run("/bin/ps", ["-axww", "-o", "pid=,args="], { maxBuffer: 64e6 });
+  return stdout.split("\n").map((l) => l.trim().match(/^(\d+) (.*)$/)).filter((m) => m && (m[2] === program || m[2].startsWith(`${program} --`))).map((m) => Number(m[1]));
+}
+
+function showWindow({ dir, page, script, app, bounds }) {
+  writeFileSync(join(dir, "loading.html"), page);
+  writeFileSync(join(dir, "window.js"), readFileSync(script)); // copies: the app's own files are about to move
+  writeFileSync(flagFile(dir), String(Date.now()));
+  const options = { page: join(dir, "loading.html"), flag: flagFile(dir), app: OPENER ? null : app, bundleId: "ai.quantarc.orbit", owner: process.pid, ...bounds };
+  const child = spawn("/usr/bin/osascript", ["-l", "JavaScript", join(dir, "window.js"), JSON.stringify(options)], { detached: true, stdio: "ignore" });
+  child.on("error", () => { /* the update goes on without it */ });
+  child.unref();
+}
+const hideWindow = (dir) => { for (const f of [flagFile(dir), `${flagFile(dir)}.up`]) rmSync(f, { force: true }); };
+
+// The new app in, the old one kept until it is there. Both renames are on one disk, so Orbit is never half replaced.
+export function swap({ app, staged, aside }) {
+  rmSync(aside, { recursive: true, force: true });
+  renameSync(app, aside);
+  try { renameSync(staged, app); } catch (error) { renameSync(aside, app); throw error; }
+}
+
+// One at a time: a helper still watching a reload when Orbit is quit must not install beside the next one.
+function takeLock(dir, at, alive) {
+  for (let i = 0; i < 2; i += 1) {
+    try { writeFileSync(lockFile(dir), JSON.stringify({ pid: process.pid, at }), { flag: "wx" }); return true; }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let pid = 0;
+      try { pid = JSON.parse(readFileSync(lockFile(dir), "utf8")).pid; } catch { /* half written: left behind */ }
+      if (pid && pid !== process.pid && alive(pid)) return false;
+      rmSync(lockFile(dir), { force: true });
+    }
+  }
+  return false;
+}
+
+// `mode`: "restart" was asked for on Orbit's page, so this closes Orbit. "closing" means Orbit's server was told to
+// stop, which can be Orbit's own restart, a quit, or only a reload; desktop.log says which.
+export async function install({ mode, dir, app, pid, staged, version, log: logPath, logFrom = 0, page, script, bounds, now = Date.now, steps = {} }) {
+  const s = { alive, macInstaller, openCopies, appVersion, showWindow, hideWindow, swap, sleep, kill: (p, signal) => { try { process.kill(p, signal); } catch { /* gone */ } }, open: (a) => run(OPENER ?? "/usr/bin/open", [a]), ...steps };
+  const say = (text) => { try { writeFileSync(logPath, `${new Date().toISOString()} update helper: ${text}\n`, { flag: "a" }); } catch { /* best effort */ } };
+  // Only what was logged since Orbit was told to stop counts. This may start seconds later on a busy Mac.
+  const since = () => { try { return readFileSync(logPath).subarray(logFrom).toString("utf8"); } catch { return ""; } };
+  mkdirSync(dir, { recursive: true });
+  let reopen = mode === "restart", error = null, mine = false;
+  try {
+    if (mode === "restart") { s.showWindow({ dir, page, script, app, bounds }); await s.sleep(1200); s.kill(pid, "SIGTERM"); }
+    // Orbit writes this line once its server has stopped and everything is saved, which can take a while on a busy Mac.
+    let closing = false;
+    for (let i = 0; i < 160 && !closing && s.alive(pid); i += 1) { closing = /installing update \S+ (and restarting|on quit)/.test(since()); if (!closing) await s.sleep(250); }
+    if (!closing && s.alive(pid)) { if (mode === "restart") throw new Error("Orbit didn't close"); say("Orbit only reloaded"); return "not closing"; }
+    if (!takeLock(dir, now(), s.alive)) { say("another one is already putting an update in place"); return "taken"; }
+    mine = true; // only now: a reload must not look like an update
+    if (mode === "closing" && /installing update \S+ and restarting/.test(since())) { reopen = true; s.showWindow({ dir, page, script, app, bounds }); }
+    say(`putting ${version} in place${reopen ? " and opening it" : ""}`);
+    // Then only its own hand-over to macOS is left, which this takes over from.
+    await s.sleep(2500);
+    if (s.alive(pid) && !(await s.macInstaller())) s.kill(pid, "SIGKILL");
+    for (let i = 0; i < 120 && (s.alive(pid) || await s.macInstaller()); i += 1) await s.sleep(1000);
+    // Opened again meanwhile: that Orbit closes itself when it sees the lock (mac-updater.mjs). One that can't, stuck on
+    // a box for example, is closed: it was only just opened, so nothing in it is lost.
+    for (let i = 0, open; i < 40 && (open = await s.openCopies(app)).length; i += 1) {
+      // Whoever opened it wants Orbit: show what is going on, and open the new one after.
+      if (!reopen) { reopen = true; s.showWindow({ dir, page, script, app, bounds }); }
+      if (i === 15) { say("closing an Orbit that was opened too early"); for (const p of open) s.kill(p, "SIGTERM"); }
+      if (i === 25) for (const p of open) s.kill(p, "SIGKILL");
+      await s.sleep(1000);
+    }
+    if (await s.appVersion(app) !== version) {
+      if ((await s.openCopies(app)).length) throw new Error("Orbit was opened again");
+      s.swap({ app, staged, aside: join(dir, "previous.app") });
+      if (await s.appVersion(app) !== version) throw new Error("the new Orbit isn't in place");
+    }
+    say(`${version} is in place`);
+  } catch (e) { error = e; say(`${version} not installed: ${e.message}`); }
+  finally {
+    if (mine) rmSync(lockFile(dir), { force: true });
+    if (mine || error) try { writeFileSync(resultFile(dir), JSON.stringify({ version, ok: !error, error: error?.message ?? null, at: now() })); } catch { /* the log has it */ }
+  }
+  if (reopen) {
+    if (!(await s.openCopies(app)).length) await s.open(app).catch((e) => say(`Orbit didn't open: ${e.message}`));
+    for (let i = 0; i < 30 && !(await s.openCopies(app)).length; i += 1) await s.sleep(500);
+    await s.sleep(2000); // its window is up
+  }
+  s.hideWindow(dir);
+  if (!error && existsSync(join(dir, "previous.app"))) rmSync(join(dir, "previous.app"), { recursive: true, force: true });
+  return error ? "failed" : "installed";
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const job = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  rmSync(process.argv[2], { force: true });
+  install(job).then(() => process.exit(0), () => process.exit(1));
+}
