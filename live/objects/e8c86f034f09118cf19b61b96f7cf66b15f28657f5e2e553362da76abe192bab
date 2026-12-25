@@ -1,0 +1,119 @@
+// The pull request a chat opens or follows (engine/pull-watch.mjs): the line above the message box that says where it
+// stands, the part of the Changes tab, and the dialog that opens one.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { modal } from "./overlays.js";
+import { showMenu } from "./menus.js";
+
+const EVERY = 5000, HIDDEN_EVERY = 20_000;
+let list = [], timer = null, heard = null;
+
+const chatId = (t) => (t?.file?.startsWith("local:") ? t.file.slice(6) : t?.engine === "local" ? t.liveId : null);
+const pullOf = (t) => { const id = chatId(t); return id ? list.find((p) => p.chat === id) ?? null : null; };
+const nounOf = (p) => (p.noun === "merge request" ? "Merge request" : "Pull request");
+const WORKING = new Set(["checking", "fixing"]);
+const TONE = { ready: "ok", merged: "ok", failing: "bad", stuck: "warn", conflicts: "warn", behind: "warn" };
+const ACT = { merge: "Merge", push: "Push it", fix: "Fix it" };
+
+const act = async (path, body) => { const r = await api(`/api/pulls/${path}`, body); await lookPulls(); return r; };
+function mergeDialog(p) {
+  modal({ title: `Merge #${p.number}?`, body: `<p>${esc(p.title)}</p><p class="muted">This puts ${esc(p.branch)} into ${esc(p.base)} of ${esc(p.repo)} on ${esc(p.host)}, for everyone who uses it.</p>`, confirm: "Merge",
+    onConfirm: async () => { await act("merge", { chat: p.chat }); toast(`Merged #${p.number}`); } });
+}
+function run(what, p) {
+  if (what === "merge") return mergeDialog(p);
+  return act(what === "push" ? "push" : "fix", { chat: p.chat }).catch(fail);
+}
+function menu(button, p) {
+  const r = button.getBoundingClientRect(), over = ["merged", "closed"].includes(p.status);
+  showMenu(r.left, r.bottom + 4, [
+    { icon: "globe", label: `Open on ${p.host}`, run: () => window.open(p.url, "_blank", "noopener") },
+    ...(over || p.fork ? [] : [{ icon: p.fix ? "check" : "branch", label: p.fix ? "Fixes failures by itself: on" : "Fixes failures by itself: off", run: () => act("fix", { chat: p.chat, on: !p.fix }).then(() => toast(p.fix ? "Orbit only watches this one now" : "Orbit fixes what fails, and pushes the fixes")).catch(fail) }]),
+    { icon: "x", label: over ? "Remove from this chat" : "Stop following", run: () => act("stop", { chat: p.chat }).catch(fail) }]);
+}
+const safeUrl = (url) => (/^https?:\/\//i.test(url ?? "") ? esc(url) : "#");
+const lineHtml = (p) => `${WORKING.has(p.status) ? '<span class="spin"></span>' : icon(["ready", "merged"].includes(p.status) ? "check" : "branch", 16)}
+  <span class="pull-text ${TONE[p.status] ?? ""}"><a href="${safeUrl(p.url)}" target="_blank" rel="noopener noreferrer" title="${esc(p.title)}">${nounOf(p)} #${p.number}</a> · <span>${esc(p.text)}.</span></span>
+  ${p.can ? `<button class="btn sm ${p.can === "merge" ? "primary" : ""}" type="button" data-pull-act="${p.can}">${p.can === "fix" && p.status === "stuck" ? "Try again" : ACT[p.can]}</button>` : ""}
+  <button class="icon-btn" type="button" data-pull-menu title="More" aria-label="${nounOf(p)} options">${icon("more", 16)}</button>`;
+function wire(box, p) {
+  const go = $("[data-pull-act]", box), more = $("[data-pull-menu]", box);
+  if (go) go.onclick = () => { if (go.dataset.pullAct !== "merge") go.disabled = true; run(go.dataset.pullAct, p); };
+  if (more) more.onclick = () => menu(more, p);
+}
+
+// ---------- the line above the message box ----------
+function paintBar() {
+  const box = $("#pull-bar"), p = pullOf(S.thread);
+  if (!box) return;
+  const html = p ? `<div class="sync-bar pull-bar" role="status">${lineHtml(p)}</div>` : "";
+  if (box._html === html && box._chat === p?.chat) return;
+  box.innerHTML = box._html = html; box._chat = p?.chat;
+  if (p) wire(box, p);
+  for (const f of document.querySelectorAll("#pull-part")) paintPart(f, S.thread);
+}
+
+// ---------- the Changes tab ----------
+const partHtml = '<div id="pull-part"></div>';
+function paintPart(box, t) {
+  if (!box || t?.engine !== "local" || !chatId(t)) return;
+  const p = pullOf(t);
+  if (!p) {
+    box.innerHTML = `<button class="btn sm" type="button" data-pull-open>${icon("branch", 14)}Open a pull request</button>`;
+    $("button", box).onclick = (e) => openPullDialog(t, e.currentTarget);
+    return;
+  }
+  const c = p.checks, failing = c?.failing ?? [];
+  box.innerHTML = `<div class="pull-part"><b>${esc(p.title)}</b><span class="muted">${esc(p.branch)} into ${esc(p.base)} · ${esc(p.repo)}</span>
+    ${c?.total ? `<span class="muted">${c.passed} passed${c.pending ? ` · ${c.pending} running` : ""}${c.failed ? ` · ${c.failed} failed` : ""}</span>` : ""}
+    ${failing.map((f) => `<span class="pull-check">${icon("x", 13)}${f.url ? `<a href="${safeUrl(f.url)}" target="_blank" rel="noopener noreferrer">${esc(f.name)}</a>` : esc(f.name)}</span>`).join("")}</div>`;
+}
+
+// ---------- opening one ----------
+async function openPullDialog(t, button) {
+  const chat = chatId(t), cwd = t.cwd;
+  button.disabled = true;
+  let plan;
+  try { plan = await api(`/api/pulls/plan?cwd=${encodeURIComponent(cwd)}`); }
+  catch (error) {
+    if (!/Settings > Repositories/.test(error.message)) return fail(error);
+    return modal({ title: "Link your code host first", body: `<p>${esc(error.message)}</p>`, confirm: "Open Repositories", onConfirm: () => { location.hash = "#/settings/repos"; } });
+  } finally { button.disabled = false; }
+  const fixRow = `<label class="pull-fix"><input type="checkbox" class="switch" id="pull-fix" checked><span><b>Fix failures by itself</b><span class="muted">When a check fails or there are conflicts, this chat fixes it and Orbit pushes the fix to this branch. You merge.</span></span></label>`;
+  if (plan.existing) {
+    return modal({ title: `Follow #${plan.existing.number}?`, body: `<p>${esc(plan.existing.title)}</p><p class="muted">This branch already has an open ${esc(plan.noun)}. Orbit can watch its checks and tell you when it can merge.</p>${fixRow}`, confirm: "Follow",
+      onConfirm: async () => { await act("follow", { chat, cwd, number: plan.existing.number, fix: $("#pull-fix").checked }); } });
+  }
+  if (!plan.files.length && !plan.commits.length) return toast(`Nothing to open: there are no changes here that aren't in ${plan.base}.`);
+  const title = plan.title || (t.title && t.title !== "New chat" ? t.title : "");
+  modal({ title: `Open a ${plan.noun}`, wide: true, confirm: `Open ${plan.noun}`,
+    body: `<p class="muted pull-where">${esc(plan.repo)} on ${esc(plan.host)} · from ${plan.onBase ? "a new branch" : esc(plan.branch)} into ${esc(plan.base)}</p>
+      <label class="field" for="pull-title">Title</label><input id="pull-title" maxlength="200" value="${esc(title)}">
+      <label class="field" for="pull-body">Description</label><textarea id="pull-body" rows="6" placeholder="What changed, and why">${esc(plan.body)}</textarea>
+      ${plan.files.length ? `<details class="pull-files" ${plan.files.length <= 8 ? "open" : ""}><summary>${plan.files.length} file${plan.files.length === 1 ? "" : "s"} not committed yet. Orbit commits ${plan.files.length === 1 ? "it" : "them"} first.</summary><ul>${plan.files.slice(0, 200).map((f) => `<li>${esc(f)}</li>`).join("")}${plan.files.length > 200 ? `<li>and ${plan.files.length - 200} more</li>` : ""}</ul></details>` : ""}
+      <label class="pull-fix"><input type="checkbox" class="switch" id="pull-draft"><span><b>Draft</b><span class="muted">Not ready for review yet.</span></span></label>${fixRow}`,
+    onConfirm: async () => {
+      const r = await act("open", { chat, cwd, title: $("#pull-title").value, body: $("#pull-body").value, draft: $("#pull-draft").checked, fix: $("#pull-fix").checked });
+      t.git = null;
+      toast(r.already ? `Following #${r.number}` : `Opened #${r.number}`);
+    } });
+}
+
+// ---------- keeping up ----------
+function tellNews() {
+  const newest = Math.max(0, ...list.map((p) => p.news?.at ?? 0));
+  if (heard !== null && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    for (const p of list) if (p.news?.at > heard) { const n = new Notification(p.news.title, { body: p.news.body, tag: `orbit-pull-${p.chat}` }); n.onclick = () => { window.focus(); location.hash = `#/t/${encodeURIComponent(`local:${p.chat}`)}`; n.close(); }; }
+  }
+  heard = Math.max(heard ?? 0, newest);
+}
+async function lookPulls() {
+  clearTimeout(timer);
+  timer = setTimeout(lookPulls, document.hidden ? HIDDEN_EVERY : EVERY);
+  try { list = (await api("/api/pulls")).pulls ?? []; } catch { return; /* Orbit is restarting: at the next look */ }
+  tellNews(); paintBar();
+}
+function startPulls() { lookPulls(); document.addEventListener("visibilitychange", () => { if (!document.hidden) lookPulls(); }); }
+
+export { lookPulls, paintBar, paintPart, partHtml, startPulls };

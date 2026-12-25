@@ -1,0 +1,69 @@
+// Orbit's own pointer on a Mac: a picture just over the window Orbit works in ("on", its window number), so whatever covers
+// that window covers the pointer too. It lets clicks through and never takes the keyboard.
+// Run by osascript. One JSON line on stdin per step: {"x":..,"y":..} glides there, "click":true adds a ring, {"hide":true}.
+// Points are from the top left. Hides after 8 s without news and ends when its input does.
+ObjC.import("AppKit");
+ObjC.bindFunction("poll", ["int", ["void*", "unsigned int", "int"]]);
+const TIP = 40, W = 130, H = 90; // where the arrow's tip is in the panel, from its top left, and the panel's size
+const color = (r, g, b, a) => $.NSColor.colorWithSRGBRedGreenBlueAlpha(r, g, b, a);
+function picture(ring) {
+  const img = $.NSImage.alloc.initWithSize($.NSMakeSize(W, H)); img.lockFocus;
+  if (ring) {
+    const o = $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(TIP - 16, H - TIP - 16, 32, 32)); o.lineWidth = 3; color(0.49, 0.23, 0.93, 0.9).setStroke; o.stroke;
+  } else {
+    const p = $.NSBezierPath.bezierPath, at = (x, y) => $.NSMakePoint(TIP + x, H - TIP - y);
+    p.moveToPoint(at(0, 0)); for (const [x, y] of [[0, 21], [5.5, 16.5], [9, 24.5], [13, 22.8], [9.6, 15], [16.5, 14.5]]) p.lineToPoint(at(x, y)); p.closePath;
+    p.lineJoinStyle = 1; p.lineWidth = 4; color(1, 1, 1, 1).setStroke; p.stroke; color(0.49, 0.23, 0.93, 1).setFill; p.fill;
+    const pill = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(TIP + 16, H - TIP - 43, 46, 19), 9.5, 9.5); pill.fill;
+    const look = $.NSMutableDictionary.alloc.init; look.setObjectForKey($.NSFont.boldSystemFontOfSize(11), $("NSFont")); look.setObjectForKey(color(1, 1, 1, 1), $("NSColor"));
+    $("Orbit").drawAtPointWithAttributes($.NSMakePoint(TIP + 24, H - TIP - 40.5), look);
+  }
+  img.unlockFocus; return img;
+}
+function run() {
+  const app = $.NSApplication.sharedApplication; app.setActivationPolicy(1); // accessory: no Dock icon
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, W, H), 128, 2, false); // 128: non-activating
+  panel.opaque = false; panel.backgroundColor = $.NSColor.clearColor; panel.hasShadow = false; panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false;
+  panel.animationBehavior = 2; panel.level = 0; panel.collectionBehavior = 2 | 64 | 256; panel.sharingType = 0; // on the Space in use, also beside full-screen apps; asks not to be in pictures
+  const views = [false, true].map((ring) => { const v = $.NSImageView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H)); v.image = picture(ring); panel.contentView.addSubview(v); return v; });
+  views[1].alphaValue = 0;
+  const input = $.NSFileHandle.fileHandleWithStandardInput, waiting = $.NSMutableData.alloc.initWithBase64EncodedStringOptions($("AAAAAAEAAAA="), 0); // struct pollfd for stdin
+  const now = () => Number($.NSProcessInfo.processInfo.systemUptime);
+  let buffer = "", at = null, from = null, to = null, began = 0, ringAt = 0, heard = now(), shown = false, over = 0, checked = 0;
+  const place = (p) => { at = p; panel.setFrameOrigin($.NSMakePoint(p.x - TIP, $.NSScreen.screens.objectAtIndex(0).frame.size.height - p.y - H + TIP)); };
+  const hide = () => { panel.orderOut(null); shown = false; to = null; ringAt = 0; views[1].alphaValue = 0; };
+  // Just above its window. A click can put that window over the pointer, so this is looked at again while it shows; it hides
+  // when the window is gone or on another desktop.
+  const stay = () => {
+    checked = now();
+    const info = over ? ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(8, over))) : null; // 8: this one window
+    if (info && info[0] && info[0].kCGWindowIsOnscreen) panel.orderWindowRelativeTo(1, over); else hide();
+  };
+  const steps = [];
+  for (;;) {
+    const busy = to || ringAt || steps.length;
+    $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(busy ? 0.012 : 0.02));
+    if ($.poll(waiting.mutableBytes, 1, busy ? 0 : shown ? 30 : 200) > 0) {
+      const data = input.availableData; if (Number(data.length) === 0) { hide(); return; }
+      buffer += ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4)) || "";
+      let end; while ((end = buffer.indexOf("\n")) >= 0) { try { steps.push(JSON.parse(buffer.slice(0, end))); } catch (e) { /* not a step */ } buffer = buffer.slice(end + 1); }
+      heard = now();
+    }
+    if (!to && !ringAt && steps.length) {
+      const s = steps.shift();
+      if (s.hide) hide();
+      else if (Number.isFinite(s.x) && Number.isFinite(s.y)) {
+        to = { x: s.x, y: s.y, click: Boolean(s.click) }; over = Number(s.on) || 0; from = shown ? at : to; began = now();
+        if (!shown) { place(to); shown = true; } stay();
+      }
+    }
+    if (to) {
+      const t = from === to ? 1 : Math.min(1, (now() - began) / 0.25), k = t * t * (3 - 2 * t);
+      place({ x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k });
+      if (t === 1) { if (to.click) ringAt = now(); to = null; }
+    }
+    if (ringAt) { const t = (now() - ringAt) / 0.35; views[1].alphaValue = Math.max(0, 1 - t); if (t >= 1) ringAt = 0; }
+    if (shown && now() - checked > 0.2) stay();
+    if (shown && now() - heard > 8) hide();
+  }
+}

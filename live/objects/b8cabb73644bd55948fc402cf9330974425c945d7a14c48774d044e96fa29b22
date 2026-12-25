@@ -1,0 +1,271 @@
+// Thread transcript rendering: turns, steps, thinking, user bubbles, inline edits.
+import { planBarHtml, planTag } from "./plan-review.js";
+import { ratingHtml } from "./rating.js";
+import { $, api, elapsed, elapsedLive, errorFooterHtml, esc, fail, reportShown, toast } from "./util.js";
+import { workingWord } from "./working-words.js";
+import { classifyError, stableRef } from "./error-codes.js";
+import { icon } from "./icons.js";
+import { md } from "./markdown.js";
+import { S } from "./state.js";
+import { ensureLive } from "./thread.js";
+import { buildBlocks, stepDetail, toolInfo } from "./tool-steps.js";
+import { stepOutcome } from "./tool-words.js";
+import { renderThread } from "./timeline.js";
+import { renderArtifactCards, threadArtifacts } from "./preview.js";
+import { renderToolCards } from "./tool-cards.js";
+import { modal } from "./overlays.js";
+import { fileCard, joinAttachments, splitAttachments } from "./attachments.js";
+
+// ================= thread =================
+// A turn is: your message, the work in between, and the lead — the newest block (normally the final
+// reply; mid-turn, whatever Pi is doing right now). The lead never collapses. Everything between your
+// message and the lead sits in one work box that collapses as a unit, even while Pi is still working.
+function groupTurns(blocks) {
+  const turns = [];
+  let current = null;
+  blocks.forEach((b, i) => {
+    if (b.type === "user" || !current) {
+      current = { key: `t${i}`, user: b.type === "user" ? b : null, inner: [] };
+      turns.push(current);
+      if (b.type === "user") return;
+    }
+    current.inner.push(b);
+  });
+  for (const turn of turns) {
+    const inner = turn.inner;
+    let end = inner.length;
+    while (end > 0 && (inner[end - 1].type === "notice" || inner[end - 1].type === "error")) end -= 1;
+    turn.lead = end > 0 ? inner[end - 1] : null;
+    turn.work = end > 0 ? inner.slice(0, end - 1) : [];
+    turn.tail = inner.slice(end);
+    const times = [turn.user?.at, ...inner.flatMap((b) => [b.at, ...(b.steps || []).flatMap((s) => [s.at, s.result?.at])])].filter(Boolean);
+    turn.startedAt = turn.user?.at ?? (times.length ? Math.min(...times) : null);
+    turn.endedAt = times.length ? Math.max(...times) : null;
+  }
+  return turns;
+}
+
+const TOOL_ALIASES = { terminal: "bash", read_file: "read", write_file: "write", patch: "edit", search_files: "grep", list_directory: "ls" };
+const toolName = (name) => TOOL_ALIASES[String(name || "").toLowerCase()] || String(name || "").toLowerCase();
+const TOOL_ICONS = { bash: "terminal", read: "file", edit: "edit", write: "filePlus", grep: "search", find: "search", ls: "list" };
+function renderStep(s, { cwd, working }) {
+  const running = !s.result || s.result.status === "running";
+  const phase = s.preparing ? "preparing" : running ? "running" : "done";
+  const info = toolInfo(s.name, s.input, cwd, phase);
+  const outcome = stepOutcome(s.result);
+  const status = running ? (working ? '<span class="spin"></span>' : '<span class="st">—</span>')
+    : ["declined", "stopped", "held"].includes(outcome) ? `<span class="st said">${{ declined: "You said no", stopped: "You stopped it", held: "Waits for the plan" }[outcome]}</span>`
+    : outcome === "failed" ? `<span class="st err">${icon("x", 14)}</span>` : `<span class="st ok">${icon("check", 14)}</span>`;
+  // Running steps tick live; finished steps show how long they took.
+  const start = s.result?.startedAt ?? s.at;
+  const time = start && s.result?.at && !running ? `<span class="took">${elapsed(s.result.at - start)}</span>`
+    : start && running && working ? `<span class="took live" data-from="${start}" title="Running for">${elapsedLive(start)}</span>` : "";
+  const key = `s-${s.id}`;
+  // While the model is still writing a long tool call (code, a document), keep it open so you can watch it.
+  const open = S.openGroups.has(key) || (phase === "preparing" && working && String(s.input?.code || s.input?.content || "").length > 0 && !S.closedGroups.has(key));
+  return `<details class="wi step ${outcome === "failed" ? "failed" : ""} ${phase}" data-g="${esc(key)}" ${open ? "open" : ""}>
+    <summary><span class="wi-ico tool">${icon(info.icon || TOOL_ICONS[toolName(s.name)] || "tool", 15)}</span><span class="verb">${esc(info.verb)}</span><span class="target" title="${esc(info.target)}">${esc(info.target)}</span>${info.meta ? `<span class="meta">${esc(info.meta)}</span>` : ""}${time}${status}</summary>
+    <div class="detail">${stepDetail(s, cwd)}</div></details>`;
+}
+function renderThinking(b, { open = false, live = false } = {}) {
+  const label = live ? "Thinking…" : b.elapsed > 900 ? `Thought for ${elapsed(b.elapsed)}` : "Thought";
+  // data-tk identifies this box across re-renders (its opening words never change while it streams), so its scroll
+  // position survives even when the box is rebuilt.
+  return `<details class="wi think" ${open ? "open" : ""}><summary><span class="wi-ico">${live ? '<span class="spin"></span>' : icon("bulb", 15)}</span><span class="verb">${esc(label)}</span></summary><div class="think-body" data-tk="${esc(String(b.text || "").slice(0, 60))}">${esc(b.text)}</div></details>`;
+}
+function renderMisc(b) {
+  if (b.type === "image") return `<div class="wi"><img class="thumb" src="data:${esc(b.p.mimeType)};base64,${b.p.data}"></div>`;
+  if (b.type === "error") return renderTurnError(b);
+  if (b.type === "notice" && relayOf(b.m)) return renderRelayCredit(relayOf(b.m));
+  if (b.type === "notice") {
+    const acts = (b.m.actions ?? []).filter((a) => a?.id && a?.label).map((a) => `<button class="btn sm" data-notice-act="${esc(a.id)}">${esc(a.label)}</button>`).join("");
+    return `<div class="notice ${esc(b.m.level || "")}"><span>${esc(b.m.text)}</span>${acts ? `<div class="notice-acts">${acts}</div>` : ""}${b.m.errorCode ? `<div class="err-details">${errorFooterHtml({ code: b.m.errorCode, ref: b.m.ref })}</div>` : ""}</div>`;
+  }
+  if (b.type === "divider") return `<div class="divider">${esc(b.text)}</div>`;
+  return "";
+}
+// Items inside the work box: intermediate replies, thoughts, and tool steps as one tidy list.
+function renderWorkItem(b, ctx) {
+  if (b.type === "text") return `<div class="wi note"><span class="wi-ico">${icon("message", 15)}</span><div class="md wi-body">${md(b.text, { files: ctx.files })}</div></div>`;
+  if (b.type === "thinking") return renderThinking(b);
+  if (b.type === "group") return b.steps.map((s) => renderStep(s, ctx)).join("");
+  return renderMisc(b);
+}
+// Relay's note at the end of a turn it carried. It names no models: only that Relay did it, and whether the answer
+// was verified. Older events carry the models and an outcome, or only the sentence; those show the same way.
+function relayOf(m) {
+  if (m.relay?.outcome) return { ok: !["unchecked", "unverified"].includes(m.relay.outcome) };
+  const t = String(m.text || "");
+  if (/^Done with Relay\./.test(t)) return { ok: !/could not be verified/.test(t) };
+  if (/^Relay: \S+ (did this turn|answered this)/.test(t)) return { ok: !/could not review/.test(t) };
+  return null;
+}
+function renderRelayCredit(r) {
+  return `<div class="relay-credit" title="${r.ok ? "Done with Relay." : "Done with Relay. This answer could not be verified."}"><span class="rc-mark">${icon("relay", 12)}Relay</span>${r.ok ? `<span class="rc-part rc-ok">${icon("check", 12)}</span>` : `<span class="rc-dot"></span><span class="rc-part rc-warn">${icon("alert", 12)}Not verified</span>`}</div>`;
+}
+function renderUser(b) {
+  const m = b.m;
+  const raw = (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+  const { text, files } = splitAttachments(raw);
+  const imgs = (m.parts || []).filter((p) => p.kind === "image").map((p) => `<img src="data:${esc(p.mimeType)};base64,${p.data}">`).join("");
+  const local = S.thread?.engine === "local" && m.uid && !m.pending;
+  const v = m.versions;
+  const actions = local ? `<div class="u-actions">
+      ${v && v.count > 1 ? `<span class="u-ver"><button class="icon-btn" data-ver="${esc(m.uid)}:${v.index - 1}" ${v.index <= 0 ? "disabled" : ""} title="Previous version">${icon("chevron", 13)}</button><span>${v.index + 1}/${v.count}</span><button class="icon-btn" data-ver="${esc(m.uid)}:${v.index + 1}" ${v.index >= v.count - 1 ? "disabled" : ""} title="Next version">${icon("chevron", 13)}</button></span>` : ""}
+      <button class="icon-btn" data-edit-local="${esc(m.uid)}" title="Edit">${icon("edit", 13)}</button>
+      <button class="icon-btn" data-copy="${esc(text)}" data-label="" title="Copy">${icon("copy", 13)}</button></div>` : "";
+  return `<div class="u-msg ${m.pending ? "pending" : ""} ${m.steer ? "steer" : ""}" ${local ? `data-uid="${esc(m.uid)}"` : ""}>${m.steer && m.pending ? '<span class="tag">queued</span>' : ""}${m.mode === "research" ? `<span class="tag research-tag">${icon("globe", 11)} Research</span>` : ""}${planTag(m)}${m.byOrbit ? `<span class="tag research-tag orbit-tag">${icon("branch", 11)} Sent by Orbit</span>` : ""}<div class="u-stack">${files.length ? `<div class="u-files">${files.map((f) => fileCard(f)).join("")}</div>` : ""}${text || imgs ? `<div class="u-bubble">${esc(text)}${imgs}</div>` : ""}</div>${actions}${S.thread?.engine === "hermes" && m.rowId != null && !m.pending ? `<button class="btn sm ghost edit-user" data-edit-user="${esc(m.rowId)}">${icon("edit", 12)}Edit and rewind</button>` : ""}</div>`;
+}
+// Edit a Chat message in place, Claude-style: the bubble becomes a text box; saving sends the edit as a new
+// version of that turn (the old answer stays reachable with the version arrows).
+function startInlineEdit(uid) {
+  const t = S.thread;
+  const row = $(`.u-msg[data-uid="${CSS.escape(uid)}"]`);
+  const message = t?.messages.find((m) => m.role === "user" && m.uid === uid);
+  if (!row || !message || row.classList.contains("editing")) return;
+  const { text: original, files } = splitAttachments((message.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n"));
+  row.classList.add("editing");
+  row.innerHTML = `<div class="u-edit">${files.length ? `<div class="u-files">${files.map((f) => fileCard(f, { open: false })).join("")}</div>` : ""}<textarea rows="3">${esc(original)}</textarea><div class="row"><span class="muted small grow">The current answer is kept as an earlier version.</span><button class="btn sm ghost" data-cancel>Cancel</button><button class="btn sm primary" data-save>Send</button></div></div>`;
+  const ta = $("textarea", row);
+  ta.style.height = Math.min(400, ta.scrollHeight + 4) + "px"; ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  const cancel = () => { row.classList.remove("editing"); t._settledHtml = null; t._liveHtml = null; renderThread(); };
+  const save = async () => {
+    const typed = ta.value.trim();
+    if ((!typed && !files.length) || typed === original.trim()) return cancel();
+    const text = joinAttachments(typed, files);
+    $("[data-save]", row).disabled = true;
+    try {
+      await ensureLive(); await api("/api/live/edit", { id: S.thread.liveId, uid, message: text });
+      // The edit is sent: let the next render replace the text box with the new version of the turn.
+      row.classList.remove("editing"); t._settledHtml = null; t._liveHtml = null;
+    } catch (error) { fail(error); cancel(); }
+  };
+  $("[data-cancel]", row).onclick = (e) => { e.stopPropagation(); cancel(); };
+  $("[data-save]", row).onclick = (e) => { e.stopPropagation(); save(); };
+  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); save(); } if (e.key === "Escape") { e.preventDefault(); cancel(); } });
+  ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(400, ta.scrollHeight + 4) + "px"; });
+}
+function editHermesMessage(rowId) {
+  const t = S.thread;
+  if (!t || t.engine !== "hermes") return;
+  const message = t.messages.find((m) => m.role === "user" && String(m.rowId) === String(rowId));
+  if (!message) return;
+  const original = (message.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n") || message.text || "";
+  const first = t.messages.find((m) => m.role === "user" && m.rowId != null) === message;
+  let dialog;
+  dialog = modal({ title: "Edit and rewind conversation", body: `<p>The turns after this message will be archived. The agent will continue from your edited message.</p><label class="hermes-field"><span>Edited message</span><textarea id="hermes-edit-message" rows="6" required>${esc(original)}</textarea></label>${first ? '<label class="hermes-scope"><input type="checkbox" id="hermes-edit-first">I agree to rewind from the first message and archive the entire current conversation history.</label>' : ""}`, confirm: "Archive later turns and send edit", onConfirm: async () => {
+    const edited = $("#hermes-edit-message", dialog.el).value.trim();
+    if (!edited) throw new Error("Enter the edited message.");
+    if (first && !$("#hermes-edit-first", dialog.el).checked) throw new Error("Confirm the first-message rewind before continuing.");
+    await ensureLive(); await api("/api/live/edit", { id: t.liveId, rowId: message.rowId, message: edited, confirm: true, ...(first ? { confirmEmpty: true } : {}) });
+    toast("Conversation rewound. The agent is reading the edit.");
+  } });
+}
+// The lead: shown in full and never collapsible.
+function renderLead(b, ctx, context = []) {
+  if (!b) return "";
+  const why = context.map((c) => (c.type === "thinking" ? renderThinking(c, { open: true }) : renderWorkItem(c, ctx))).join("");
+  if (b.type === "group") return `<div class="lead-card ${why ? "with-why" : ""}">${why}${b.steps.map((s) => renderStep(s, ctx)).join("")}</div>`;
+  if (b.type === "text") return `<div class="answer md">${md(b.text, { live: b.live, files: ctx.files })}${b.live ? '<span class="caret"></span>' : ""}</div>`;
+  if (b.type === "thinking") return `<div class="lead-card">${renderThinking(b, { open: b.live, live: b.live })}</div>`;
+  if (b.type === "group") return `<div class="lead-card">${b.steps.map((s) => renderStep(s, ctx)).join("")}</div>`;
+  return renderMisc(b);
+}
+function workSummary(work) {
+  let steps = 0, notes = 0, thoughts = 0, failed = 0;
+  for (const b of work) {
+    if (b.type === "group") { steps += b.steps.length; failed += b.steps.filter((s) => stepOutcome(s.result) === "failed").length; }
+    if (b.type === "text") notes += 1;
+    if (b.type === "thinking") thoughts += 1;
+  }
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  return { text: [steps && plural(steps, "step", "steps"), notes && plural(notes, "update", "updates"), thoughts && plural(thoughts, "thought", "thoughts")].filter(Boolean).join(" · "), failed };
+}
+function renderTurn(turn, { cwd, working = false, isLast = false } = {}) {
+  const live = working && isLast;
+  // Hermes chats have their own way to show files (artifactHtml).
+  const files = S.thread?.engine === "hermes" ? null : { cwd: cwd ?? "", made: () => (S.thread ? threadArtifacts(S.thread).map((a) => a.path) : []), v: `${turn.startedAt ?? turn.key}.${turn.user?.m.versions?.index ?? 0}` };
+  const ctx = { cwd, working: live, files };
+  let html = turn.user ? renderUser(turn.user) : "";
+  if (live) return `<section class="turn">${html}${renderLiveTurn(turn, ctx)}</section>`;
+  // While Pi works, the thought/update right before the current step stays next to it; when the next
+  // step starts, it moves back into the collapsed work box.
+  let work = turn.work, context = [];
+  if (live && turn.lead?.type === "group") {
+    let k = work.length;
+    while (k > 0 && work.length - k < 2 && (work[k - 1].type === "thinking" || work[k - 1].type === "text")) k -= 1;
+    context = work.slice(k); work = work.slice(0, k);
+  }
+  turn = { ...turn, work };
+  if (turn.work.length) {
+    const open = S.openTurns.has(turn.key) || (live && !S.closedTurns.has(turn.key));
+    const sum = workSummary(turn.work);
+    const took = live ? `<span class="took live" data-from="${turn.startedAt || Date.now()}">${elapsedLive(turn.startedAt)}</span>`
+      : turn.startedAt && turn.endedAt > turn.startedAt ? `<span class="took">${elapsed(turn.endedAt - turn.startedAt)}</span>` : "";
+    html += `<div class="work ${open ? "open" : ""}" data-turn="${esc(turn.key)}">
+      <button class="work-head" data-turn-toggle="${esc(turn.key)}" aria-expanded="${open}">
+        <span class="wh-ico">${live ? '<span class="pulse"></span>' : icon("check", 15)}</span>
+        <span class="wh-title">${live ? "Working" : "Worked"}</span><span class="wh-meta">${esc(sum.text)}</span>
+        ${sum.failed ? `<span class="pill warn" title="Orbit saw the error and carried on. Open this to see what happened.">${sum.failed} ${sum.failed === 1 ? "step" : "steps"} didn't work</span>` : ""}<span class="spacer"></span>${took}
+        <span class="wh-chev">${icon("chevron", 16)}</span></button>
+      <div class="work-items">${turn.work.map((b) => renderWorkItem(b, ctx)).join("")}</div></div>`;
+  }
+  const planBar = live ? "" : planBarHtml(turn);
+  html += planBar ? `<div class="plan-doc" data-plan="${esc(turn.user.m.uid)}">${renderLead(turn.lead, ctx, context)}</div>${planBar}` : renderLead(turn.lead, ctx, context);
+  if (!live) html += renderToolCards(turn);
+  if (!live && turn.lead?.type === "text" && !turn.lead.live) {
+    const took = turn.startedAt && turn.endedAt > turn.startedAt ? `<span>${icon("clock", 13)}${elapsed(turn.endedAt - turn.startedAt)}</span>` : "";
+    const uid = S.thread?.engine === "local" ? turn.user?.m?.uid : null;
+    html += renderArtifactCards(turn, cwd, { files, answer: html });
+    html += `<div class="answer-foot">${took}<button class="copy" data-copy="${esc(turn.lead.text)}" data-label="Copy">${icon("copy", 13)}Copy</button>${uid ? `<button class="copy" data-retry="${esc(uid)}" title="Generate a new answer (the current one is kept as a version)">${icon("refresh", 13)}Retry</button>${S.thread?.temporary ? "" : `<button class="copy" data-branch="${esc(uid)}" title="Start a new chat that continues from here">${icon("branch", 13)}Branch</button>`}` : ""}${ratingHtml(turn)}</div>`;
+  }
+  html += turn.tail.map(renderMisc).join("");
+  return `<section class="turn">${html}</section>`;
+}
+// While a reply runs, its steps sit behind one line: a playful space word that changes every few seconds, how long
+// it has been going, and an arrow. The line always starts closed; clicking it shows the steps (thinking, tools,
+// updates) inline. The streaming answer and notes show below it as usual, and questions or permission asks are
+// drawn outside the turn (#thread-approvals), so nothing that needs the person is ever hidden.
+function renderLiveTurn(turn, ctx) {
+  const items = [...turn.work];
+  const answering = turn.lead?.type === "text";
+  if (turn.lead && !answering) items.push(turn.lead);
+  const open = S.openTurns.has(turn.key) && items.length > 0;
+  const from = turn.startedAt || 0, seed = turn.key ?? from;
+  // Before the first token arrives the local model is still reading the prompt; say so instead of a space word.
+  const reading = !items.length && !turn.lead && S.thread?.engine === "local";
+  const word = reading ? "Reading your message"
+    : `<span class="working-word" data-seed="${esc(String(seed))}" data-from="${from}">${esc(workingWord(seed, from))}</span>`;
+  const took = from ? `<span class="took live" data-from="${from}">${elapsedLive(from)}</span>` : "";
+  const renderItem = (b) => b.type === "thinking" ? renderThinking(b, { open: b.live, live: b.live })
+    : b.type === "group" ? b.steps.map((s) => renderStep(s, ctx)).join("") : renderWorkItem(b, ctx);
+  let html = `<div class="work live-work ${open ? "open" : ""}" data-turn="${esc(turn.key)}">
+    <button class="work-head live-head" ${items.length ? `data-turn-toggle="${esc(turn.key)}" aria-expanded="${open}"` : "disabled"}>
+      <span class="pulse"></span><span class="wh-title">${word}</span>${took}<span class="faint">· Esc to stop</span>
+      ${items.length ? `<span class="wh-chev">${icon("chevron", 15)}</span>` : ""}</button>
+    <div class="work-items">${items.map(renderItem).join("")}</div></div>`;
+  if (answering) html += renderLead(turn.lead, ctx);
+  html += turn.tail.map(renderMisc).join("");
+  return html;
+}
+// Read-only transcript (task and run views).
+function renderTranscript(messages, cwd) {
+  return groupTurns(buildBlocks(messages, new Map())).map((turn) => renderTurn(turn, { cwd })).join("");
+}
+
+export { editHermesMessage, groupTurns, renderTranscript, renderTurn, startInlineEdit, toolName };
+
+// A turn that ended in an error: plain words, the code and a ref that stays the same across reloads, the support
+// line, and the raw message under Details when it says more. Reported once, when it is new (error-codes.js).
+const reportedTurnErrors = new Set();
+function renderTurnError(b) {
+  const raw = String(b.text ?? "");
+  const { code, message } = classifyError({ message: raw });
+  const ref = stableRef(String(b.at ?? ""), raw);
+  if (!reportedTurnErrors.has(ref) && (!b.at || Date.now() - b.at < 10 * 60_000)) {
+    reportedTurnErrors.add(ref);
+    reportShown({ message: raw, name: "TurnError", errorCode: code, ref });
+  }
+  const details = message !== raw ? `<details class="err-raw"><summary>Details</summary><pre class="wrap">${esc(raw.slice(0, 2000))}</pre></details>` : "";
+  return `<div class="a-err">${icon("alert", 15)}<div class="a-err-body"><span>${esc(message)}</span>${details}<div class="err-details">${errorFooterHtml({ code, ref })}</div></div></div>`;
+}
