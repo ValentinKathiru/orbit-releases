@@ -1,0 +1,173 @@
+// Detect Pi processes started outside the UI (e.g. in a terminal) and map them to their session files,
+// so the workbench can show externally-running threads as running and stream their activity.
+//
+// Pi closes its session file between writes, so we cannot lsof for a lock. Instead we:
+//   1. find live `pi` processes and their working directories + start times,
+//   2. find the session file in that directory whose mtime is advancing,
+//   3. treat a file written within ACTIVE_WINDOW_MS as "running".
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const ACTIVE_WINDOW_MS = 20_000; // output is "flowing" if the file changed this recently
+
+let cache = { at: 0, value: { processes: [], activeFiles: new Map(), byPid: [] } };
+const CACHE_MS = 1500, QUIET_MS = 15_000; // with no Pi running outside Orbit, look for one less often: listing processes isn't free
+
+function listPiProcesses() {
+  let out = "";
+  // No ps/lsof on Windows; Orbit-owned Pi runs are tracked directly, so external-terminal detection is skipped.
+  if (process.platform === "win32") return [];
+  try {
+    out = execFileSync("ps", ["-axww", "-o", "pid=,ppid=,etime=,command="], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  } catch {
+    return [];
+  }
+  const processes = [];
+  for (const line of out.split("\n")) {
+    const match = line.match(/^\s*(\d+)\s+(\d+)\s+([\d:-]+)\s+(.*)$/);
+    if (!match) continue;
+    const [, pid, ppidText, etime, command] = match;
+    const ppid = Number(ppidText);
+    // Match a `pi` invocation (not our own UI server, not editors, not helpers).
+    if (!/(^|\/)pi(\s|$)/.test(command) && !command.includes("pi-coding-agent")) continue;
+    if (command.includes("ui/server.mjs")) continue;
+    // A dashboard-owned RPC child is tracked by the dashboard itself; only orphans (parent gone, ppid 1) count.
+    if (command.includes("--mode rpc") && ppid !== 1) continue;
+    const session = command.match(/--session\s+(\S+\.jsonl)/)?.[1] ?? null;
+    processes.push({ pid: Number(pid), etime, command: command.slice(0, 160), session, orphan: command.includes("--mode rpc") });
+  }
+  return processes;
+}
+
+function workingDirectory(pid) {
+  try {
+    const out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], { encoding: "utf8" });
+    const line = out.split("\n").find((l) => l.startsWith("n"));
+    return line ? line.slice(1) : null;
+  } catch {
+    return null;
+  }
+}
+
+function recentFilesIn(roots) {
+  const files = [];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    for (const group of readdirSync(root, { withFileTypes: true })) {
+      if (!group.isDirectory()) continue;
+      for (const entry of readdirSync(join(root, group.name), { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        const path = join(root, group.name, entry.name);
+        try { files.push({ path, mtime: statSync(path).mtimeMs }); } catch { /* ignore */ }
+      }
+    }
+  }
+  return files;
+}
+
+// Read the trailing event of a session file to describe what the agent is doing right now.
+function tailActivity(path) {
+  try {
+    const text = readFileSync(path, "utf8");
+    const lines = text.split("\n").filter(Boolean).slice(-40);
+    let lastMessage = null;
+    let lastTool = null;
+    let waitsForInput = false;
+    let midTurn = false;
+    for (const line of lines) {
+      let record;
+      try { record = JSON.parse(line); } catch { continue; }
+      if (record.type !== "message") continue;
+      const message = record.message ?? {};
+      // Mid-turn when the newest message is yours, a tool result the model has not answered, or an
+      // assistant tool call still executing. An assistant reply that ended its turn means Pi is waiting.
+      if (message.role === "user" || message.role === "toolResult") midTurn = true;
+      else if (message.role === "assistant") {
+        const calls = Array.isArray(message.content) && message.content.some((b) => b.type === "toolCall");
+        midTurn = calls && !["error", "aborted"].includes(message.stopReason);
+      }
+      if (message.role === "assistant") {
+        const content = Array.isArray(message.content) ? message.content : [];
+        const textPart = content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+        const toolCall = content.find((b) => b.type === "toolCall");
+        if (toolCall) lastTool = { name: toolCall.name, input: summarizeInput(toolCall.arguments ?? toolCall.input) };
+        if (textPart) lastMessage = textPart;
+        // An assistant turn that ended with no text and no tool call is typically a blocked/awaiting state.
+        waitsForInput = !textPart && !toolCall;
+      }
+    }
+    return { lastMessage: lastMessage?.slice(0, 400) ?? null, lastTool, waitsForInput, midTurn };
+  } catch {
+    return { lastMessage: null, lastTool: null, waitsForInput: false, midTurn: false };
+  }
+}
+
+function summarizeInput(input) {
+  if (!input || typeof input !== "object") return null;
+  const candidate = input.command ?? input.cmd ?? input.path ?? input.file ?? input.query;
+  if (typeof candidate === "string") return candidate.slice(0, 160);
+  const first = Object.values(input).find((v) => typeof v === "string");
+  return typeof first === "string" ? first.slice(0, 160) : null;
+}
+
+// Map running Pi processes to session files by matching their working directory to the session's cwd,
+// choosing the most recently written candidate.
+export function detectExternalActivity(sessionRootsList) {
+  const now = Date.now();
+  if (now - cache.at < (cache.value.processes.length ? CACHE_MS : QUIET_MS)) return cache.value;
+
+  const processes = listPiProcesses();
+  const files = processes.length ? recentFilesIn(sessionRootsList) : [];
+  const activeFiles = new Map();
+  const byPid = [];
+
+  for (const proc of processes) {
+    const cwd = workingDirectory(proc.pid);
+    if (!cwd) continue;
+    // An explicit --session path identifies the file exactly (resumed and orphaned runs).
+    if (proc.session && existsSync(proc.session)) {
+      let mtime = 0; try { mtime = statSync(proc.session).mtimeMs; } catch { /* ignore */ }
+      const activity = tailActivity(proc.session);
+      const streaming = now - mtime < ACTIVE_WINDOW_MS;
+      const running = streaming || activity.midTurn;
+      activeFiles.set(proc.session, { pid: proc.pid, running, streaming, mtime, cwd, orphan: proc.orphan, ...activity });
+      byPid.push({ pid: proc.pid, etime: proc.etime, cwd, file: proc.session, running, streaming, orphan: proc.orphan, ...activity });
+      continue;
+    }
+    // Candidate files whose recorded cwd matches this process, newest first.
+    const candidates = files
+      .map((file) => ({ ...file, cwd: readCwd(file.path) }))
+      .filter((file) => file.cwd === cwd)
+      .sort((a, b) => b.mtime - a.mtime);
+    // Prefer the file that is actively being written; otherwise the most recent one for this directory.
+    const active = candidates.find((file) => now - file.mtime < ACTIVE_WINDOW_MS) ?? candidates[0];
+    if (!active) continue;
+    // A live process only means the session is OPEN. It is RUNNING when the file says Pi is mid-turn (and
+    // wrote within the last two hours, so a crashed run does not look busy forever). `streaming` means output
+    // is flowing right now rather than a long command being silent.
+    const streaming = now - active.mtime < ACTIVE_WINDOW_MS;
+    const activity = tailActivity(active.path);
+    const running = streaming || (activity.midTurn && now - active.mtime < 2 * 60 * 60 * 1000);
+    activeFiles.set(active.path, { pid: proc.pid, running, streaming, mtime: active.mtime, cwd, ...activity });
+    byPid.push({ pid: proc.pid, etime: proc.etime, cwd, file: active.path, running, streaming, ...activity });
+  }
+
+  cache = { at: now, value: { processes, activeFiles, byPid } };
+  return cache.value;
+}
+
+// The folder is in a session file's first line, which never changes once written.
+const cwds = new Map();
+function readCwd(path) {
+  if (cwds.has(path)) return cwds.get(path);
+  try {
+    const firstLine = readFileSync(path, "utf8").split("\n")[0];
+    const cwd = JSON.parse(firstLine).cwd ?? null;
+    cwds.set(path, cwd);
+    return cwd;
+  } catch {
+    return null;
+  }
+}
+

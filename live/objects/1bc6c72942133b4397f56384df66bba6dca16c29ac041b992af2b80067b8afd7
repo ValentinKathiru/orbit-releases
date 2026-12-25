@@ -1,0 +1,119 @@
+// What folder sync (link/folders.mjs) keeps beside the folders themselves, inside Orbit's data folder:
+//
+//   blobs/   file contents by hash: the last versions of text files both computers had (what a three-way merge starts
+//            from), and files that arrived before their folder could take them
+//   kept/    every file sync replaced or removed, for 30 days, with a list saying what each one was. Nothing sync does
+//            to a file on this computer happens before the old one is here.
+//   parts/   files still arriving
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, constants, copyFileSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { extname, join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+export const KEEP_MS = 30 * 864e5;
+const UPDATED_MAX = 2 * 1024 ** 3;
+export const HASH = /^[A-Za-z0-9_-]{43}$/;
+export const hashOf = (buf) => createHash("sha256").update(buf).digest("base64url");
+export function hashFileSync(file) {
+  const h = createHash("sha256"), fd = openSync(file, "r"), buf = Buffer.allocUnsafe(1 << 20);
+  try { for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n)); } finally { closeSync(fd); }
+  return h.digest("base64url");
+}
+export async function hashFile(file) {
+  const h = createHash("sha256");
+  for await (const chunk of createReadStream(file)) h.update(chunk);
+  return h.digest("base64url");
+}
+const flush = (file) => { const fd = openSync(file, "r+"); try { fsyncSync(fd); } catch { /* some network folders have no fsync */ } finally { closeSync(fd); } };
+
+export class FolderStore {
+  constructor(dir, { now = () => Date.now() } = {}) {
+    this.dir = dir; this.now = now;
+    this.list = join(dir, "kept.json");
+    this.kept = readJsonFile(this.list, []);
+    this.parts = new Map(); // hash -> { file, fd, size, got: Set of offsets, bytes }
+    rmSync(join(dir, "parts"), { recursive: true, force: true }); // half a file from before a restart is asked for again
+  }
+  #in(sub) { const d = join(this.dir, sub); mkdirSync(d, { recursive: true, mode: 0o700 }); return d; }
+
+  // ---------- contents ----------
+  blob(h) { return join(this.dir, "blobs", h); }
+  put(h, data) {
+    if (existsSync(this.blob(h))) return;
+    const tmp = join(this.#in("blobs"), `.${h}.${randomBytes(4).toString("hex")}`);
+    writeFileSync(tmp, data, { mode: 0o600 }); renameSync(tmp, this.blob(h)); // checked against its hash before it is used
+  }
+  // A file here with these contents, or null.
+  find(h) {
+    if (!HASH.test(String(h))) return null;
+    if (existsSync(this.blob(h))) return this.blob(h);
+    const k = this.kept.find((x) => x.h === h);
+    return k && existsSync(this.#keptFile(k)) ? this.#keptFile(k) : null;
+  }
+  read(h) { const f = this.find(h); if (!f) return null; const data = readFileSync(f); return hashOf(data) === h ? data : null; }
+
+  // ---------- files arriving in pieces ----------
+  // true once the file is whole and its contents are what they should be.
+  async part(h, size, off, data) {
+    if (this.find(h)) return true;
+    let p = this.parts.get(h);
+    if (!p) { const file = join(this.#in("parts"), `${h}.${randomBytes(4).toString("hex")}`); this.parts.set(h, p = { file, fd: openSync(file, "wx", 0o600), size, got: new Set(), bytes: 0, at: 0 }); }
+    if (p.size !== size || off + data.length > size) return false;
+    p.at = this.now();
+    if (!p.got.has(off)) { writeSync(p.fd, data, 0, data.length, off); p.got.add(off); p.bytes += data.length; }
+    if (p.bytes < size) return false;
+    this.parts.delete(h);
+    try { fsyncSync(p.fd); } catch { /* as above */ } finally { closeSync(p.fd); }
+    if (await hashFile(p.file) !== h) { rmSync(p.file, { force: true }); return false; }
+    this.#in("blobs"); renameSync(p.file, this.blob(h));
+    return true;
+  }
+  drop(h) { rmSync(this.blob(h), { force: true }); }
+  dropPart(h) { const p = this.parts.get(h); if (!p) return; this.parts.delete(h); try { closeSync(p.fd); } catch { /* closed */ } rmSync(p.file, { force: true }); }
+
+  // ---------- replaced and removed files ----------
+  #keptFile(k) { return join(this.dir, "kept", k.id + k.ext); }
+  #record(entry) { this.kept.push(entry); writeFileSafe(this.list, JSON.stringify(this.kept), { mode: 0o600 }); return entry; }
+  #entry(full, info) { return { id: `${this.now().toString(36)}-${randomBytes(5).toString("hex")}`, ext: extname(full).slice(0, 12).replace(/[^.\w]/g, ""), at: this.now(), size: statSync(full).size, ...info }; }
+  // What the kept files take on this disk.
+  bytes() { return this.kept.reduce((n, k) => n + (k.size ?? 0), 0); }
+  // A copy of a file about to be replaced. It is on the disk, and in the list, when this returns.
+  keepCopy(full, info) {
+    const e = this.#entry(full, info), to = join(this.#in("kept"), e.id + e.ext);
+    try { copyFileSync(full, to, constants.COPYFILE_FICLONE); flush(to); return this.#record(e); }
+    catch (error) { rmSync(to, { force: true }); throw error; }
+  }
+  // Moves a file here instead of deleting it. The list is written first, so a crash in between can't orphan it.
+  keepMoved(full, info) {
+    const e = this.#entry(full, info), to = join(this.#in("kept"), e.id + e.ext);
+    this.#record(e);
+    try { renameSync(full, to); }
+    catch (error) {
+      if (error.code !== "EXDEV") { this.forget(e.id); throw error; }
+      try { copyFileSync(full, to); flush(to); } catch (e2) { rmSync(to, { force: true }); this.forget(e.id); throw e2; }
+      rmSync(full);
+    }
+    return e;
+  }
+  keepData(data, info) {
+    const e = { id: `${this.now().toString(36)}-${randomBytes(5).toString("hex")}`, ext: extname(info.path ?? "").slice(0, 12).replace(/[^.\w]/g, ""), at: this.now(), size: data.length, ...info };
+    this.#in("kept"); writeFileSync(this.#keptFile(e), data, { mode: 0o600, flush: true });
+    return this.#record(e);
+  }
+  keptOf(unit) { return this.kept.filter((k) => k.unit === unit && existsSync(this.#keptFile(k))).sort((a, b) => b.at - a.at); }
+  keptPath(id) { const k = this.kept.find((x) => x.id === id); return k && existsSync(this.#keptFile(k)) ? { ...k, file: this.#keptFile(k) } : null; }
+  forget(id) { this.kept = this.kept.filter((k) => k.id !== id); writeFileSafe(this.list, JSON.stringify(this.kept), { mode: 0o600 }); }
+
+  // Old kept files go after 30 days; contents nothing refers to any more (`used`: hashes) go after an hour.
+  // Plain older versions (the file went on to a newer one; nobody removed it or had to choose) also go early when they
+  // take more than UPDATED_MAX together, oldest first.
+  sweep(used) {
+    const t = this.now(), old = this.kept.filter((k) => t - k.at > KEEP_MS);
+    let room = UPDATED_MAX;
+    for (const k of this.kept.filter((x) => x.why === "updated" && !old.includes(x)).sort((a, b) => b.at - a.at)) if ((room -= k.size) < 0) old.push(k);
+    if (old.length) { for (const k of old) rmSync(this.#keptFile(k), { force: true }); const ids = new Set(old.map((k) => k.id)); this.kept = this.kept.filter((k) => !ids.has(k.id)); writeFileSafe(this.list, JSON.stringify(this.kept), { mode: 0o600 }); }
+    let names = []; try { names = readdirSync(join(this.dir, "blobs")); } catch { /* none yet */ }
+    for (const name of names) if (!used.has(name)) { const f = join(this.dir, "blobs", name); try { if (t - statSync(f).mtimeMs > 3600_000) rmSync(f, { force: true }); } catch { /* gone */ } }
+    for (const [h, p] of [...this.parts]) if (t - p.at > 600_000) this.dropPart(h);
+  }
+}

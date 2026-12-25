@@ -1,0 +1,70 @@
+// "While you were away": a card when the person is back at a computer that shut down, slept or lost its connection in the
+// middle of a chat. It says which computer went on with each chat and how far it is (link/away.mjs). Nothing moves back
+// by itself; "Continue here" brings a chat back. Chats sent to this computer on purpose (link/send-to.mjs) are listed too.
+import { $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+
+const EVERY = 10_000, MOST = 4;
+let box = null, shown = "";
+
+const WHY = { "shut down": "Orbit closed", stopped: "Orbit stopped", sleep: "this computer went to sleep", cut: "this computer lost its connection" };
+const why = (chats) => { const all = new Set(chats.map((c) => WHY[c.why] ?? "you left")); return all.size === 1 ? [...all][0] : "you left"; };
+const STATE = {
+  working: (c) => `${c.on ?? "Your other computer"} is working on it now`,
+  finished: (c) => `Finished on ${c.on}`,
+  sent: (c) => `${c.running ? "Working here now" : "Ready to open"}${c.from ? `, sent from ${c.from}` : ""}`,
+  stopped: (c) => c.on ? `Stopped on ${c.on} before it was finished` : "Not finished yet",
+};
+
+function close() { box?.remove(); box = null; shown = ""; }
+function paint({ chats: away = [], sent = [] }) {
+  const chats = [...sent, ...away.filter((c) => !sent.some((x) => x.id === c.id))];
+  if (!chats.length) return close();
+  const key = JSON.stringify(chats);
+  if (key === shown) return;
+  shown = key;
+  if (!box) { box = document.createElement("section"); box.className = "away"; box.setAttribute("aria-live", "polite"); document.body.append(box); }
+  const more = chats.length - MOST, title = away.length ? "While you were away" : "Sent to this computer";
+  box.setAttribute("aria-label", title);
+  box.innerHTML = `<header><b>${title}</b><button class="icon-btn" type="button" data-close aria-label="Close" title="Close">${icon("x", 15)}</button></header>
+    ${away.length ? `<p>${away.length === 1 ? "This chat was" : "These chats were"} in progress when ${why(away)}.</p>` : ""}
+    <ul>${chats.slice(0, MOST).map((c) => `<li data-id="${esc(c.id)}"><div><a href="#/t/${encodeURIComponent(`local:${c.id}`)}">${esc(c.title)}</a><span class="${c.state}">${esc(STATE[c.state](c))}</span></div>
+      <button class="btn sm" type="button" data-act="${["finished", "sent"].includes(c.state) ? "open" : "here"}">${["finished", "sent"].includes(c.state) ? "Open" : "Continue here"}</button></li>`).join("")}</ul>
+    ${more > 0 ? `<p>And ${more} more in your chats.</p>` : ""}`;
+  $("[data-close]", box).onclick = () => done(null);
+  $$("li", box).forEach((li) => {
+    const id = li.dataset.id;
+    $("a", li).onclick = () => { done([id]); };
+    $("button", li).onclick = () => { location.hash = $("a", li).getAttribute("href"); if ($("button", li).dataset.act === "here") here(id); else done([id]); };
+  });
+}
+// Taken off the list for good (null: all of them).
+async function done(ids) {
+  if (!ids) close(); else $$("li", box ?? document.createElement("i")).filter((li) => ids.includes(li.dataset.id)).forEach((li) => li.remove());
+  try { paint(await api("/api/link/away/dismiss", { ids })); } catch (error) { fail(error); }
+}
+// Brought back from the other computer, which stops after its current step; the chat itself says how that goes.
+async function here(id) {
+  const button = $(`li[data-id="${CSS.escape(id)}"] button`, box ?? document.body);
+  if (button) { button.disabled = true; button.textContent = "Moving…"; }
+  try {
+    const live = await api("/api/threads", { resumeFile: `local:${id}` });
+    const r = await api("/api/live/continue", { id: live.id, here: true, attended: true });
+    if (r.reason === "finished") toast("It was finished in the meantime.");
+    if (r.ok || r.reason !== "elsewhere") return await done([id]);
+    toast("The other computer couldn't hand it over. Try again in a moment.");
+  } catch (error) { fail(error); }
+  shown = ""; check();
+}
+
+async function check() {
+  if (document.hidden) return;
+  try { paint(await api("/api/link/away")); } catch { /* Orbit is restarting: at the next look */ }
+}
+function startAway() {
+  check();
+  setInterval(check, EVERY);
+  document.addEventListener("visibilitychange", check);
+}
+
+export { startAway };

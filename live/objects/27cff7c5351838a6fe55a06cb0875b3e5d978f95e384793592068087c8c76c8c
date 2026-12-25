@@ -1,0 +1,435 @@
+// Minimal, dependency-free MCP client: stdio servers (newline-delimited JSON-RPC 2.0) and remote servers over
+// Streamable HTTP (a URL, optional headers such as a token).
+//
+// Reads an LM Studio-format mcp.json (Orbit's own, or LM Studio's; see config.mjs), so tools configured once work in both.
+// Orbit's default servers (web search, memory) are added from its own install folder (see mcp-install.mjs) unless
+// mcp.json defines a server with the same name. Servers start lazily, restart after a crash, and tool calls time out
+// instead of hanging a turn. Which servers and tools each mode (Chat, Code, Agents) sees is decided by the caller.
+import { existsSync, readFileSync } from "node:fs";
+import { MCP_CONFIG } from "./config.mjs";
+import { spawnCommand } from "./engine/spawn.mjs";
+import { cardsOf, changeVerb, withoutTicks } from "./tool-cards.mjs";
+import { defaultServers, findExecutable, installedLaunch, presetById } from "./mcp-install.mjs";
+
+export { defaultServers, findExecutable };
+
+export const DEFAULT_MCP_CONFIG = MCP_CONFIG;
+const PROTOCOL = "2025-06-18";
+
+class McpServer {
+  constructor(name, config) {
+    this.name = name;
+    this.config = config;
+    this.child = null;
+    this.ready = null;
+    this.pending = new Map();
+    this.nextId = 1;
+    this.stderr = "";
+    this.tools = [];
+    this.error = null;
+    this.asleep = false; // stopped because nobody used it; its tools are still known and the next call starts it again
+    this.usedAt = 0; // the last call, or the start
+    this.used = false;
+  }
+
+  get running() { return Boolean(this.child) || this.asleep; }
+
+  start() {
+    if (this.ready) return this.ready;
+    this.asleep = false;
+    let child = null;
+    const ready = (async () => {
+      const { command, args = [], env = {} } = this.config;
+      if (!command) throw new Error(`MCP server "${this.name}" has no command (remote servers are not supported here)`);
+      child = spawnCommand(command, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      this.child = child;
+      this.stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", this.#reader(child));
+      // A server that has already quit breaks its pipe. Its "close" event reports that; without a listener here the
+      // broken pipe would be an uncaught error and take all of Orbit down.
+      child.stdin.on("error", () => {});
+      child.stderr.on("data", (chunk) => { this.stderr = (this.stderr + chunk).slice(-8000); });
+      const fail = (error) => {
+        // Only this process's requests: a newer one may already be running.
+        for (const [id, p] of this.pending) if (p.child === child) { clearTimeout(p.timer); this.pending.delete(id); p.reject(error); }
+        if (this.child === child) { this.child = null; this.ready = null; }
+      };
+      child.on("error", (error) => fail(new Error(error.code === "ENOENT" ? `This computer has no program called "${command}". Check the command, or install it first.` : `${this.name}: ${error.message}`)));
+      child.on("close", (code) => fail(new Error(`${this.name} exited (${code}). ${this.stderr.trim().split("\n").slice(-2).join(" ")}`)));
+      await this.#request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "orbit", version: "1.0" } }, 120000);
+      this.#notify("notifications/initialized", {});
+      const tools = [];
+      let cursor;
+      do {
+        const page = await this.#request("tools/list", cursor ? { cursor } : {}, 60000);
+        tools.push(...(page.tools ?? []));
+        cursor = page.nextCursor;
+      } while (cursor);
+      this.tools = tools;
+      this.error = null;
+      this.usedAt = Date.now();
+      return this;
+    })();
+    this.ready = ready;
+    ready.catch((e) => {
+      this.error = e.message;
+      if (this.ready === ready) this.ready = null;
+      // Started but never answered properly: don't leave it running beside the next attempt.
+      if (this.child === child) this.child = null;
+      try { child?.kill(); } catch { /* already gone */ }
+    });
+    return ready;
+  }
+
+  // Splits one process's output into messages. Each process has its own buffer, so half a line from one that crashed
+  // is never glued to the first answer of its replacement.
+  #reader(child) {
+    let buffer = "";
+    return (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) if (line.trim()) this.#ingest(line, child);
+    };
+  }
+
+  #ingest(line, child) {
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    if (!message || typeof message !== "object" || message.id == null) return;
+    if (message.method) {
+      // A request from the server, numbered by the server: it can carry the same id as one of ours. Pings are
+      // answered; the rest (sampling, roots...) is not supported and says so, so the server never waits.
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...(message.method === "ping" ? { result: {} } : { error: { code: -32601, message: "not supported" } }) }) + "\n");
+      return;
+    }
+    const p = this.pending.get(message.id);
+    if (!p) return;
+    this.pending.delete(message.id);
+    clearTimeout(p.timer);
+    if (message.error) p.reject(new Error(message.error.message ?? "MCP error"));
+    else p.resolve(message.result ?? {});
+  }
+
+  #notify(method, params) { this.child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n"); }
+
+  #request(method, params, timeoutMs) {
+    if (!this.child) return Promise.reject(new Error(`${this.name} is not running`));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${this.name}: ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, child: this.child });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+
+  async call(tool, args, timeoutMs = 600000) {
+    this.used = true;
+    await this.start();
+    try { return await this.#request("tools/call", { name: tool, arguments: args ?? {} }, timeoutMs); } finally { this.usedAt = Date.now(); }
+  }
+
+  // Frees its memory after `idleMs` without a call. Never while it starts or works.
+  rest(idleMs) {
+    if (!this.child || !this.usedAt || this.pending.size || Date.now() - this.usedAt < idleMs) return;
+    this.close();
+    this.asleep = true;
+  }
+
+  close() { this.asleep = false; this.usedAt = 0; this.used = false; try { this.child?.stdin.end(); this.child?.kill(); } catch { /* already gone */ } this.child = null; this.ready = null; }
+}
+
+// Reads a server's event stream until the message that answers request `id`. A server may keep the stream open after
+// its answer, so this never waits for the end of it.
+async function answerFrom(res, id) {
+  const reader = res.body.getReader(), decoder = new TextDecoder();
+  let text = "";
+  const find = (last) => {
+    const blocks = text.split(/\r?\n\r?\n/);
+    text = last ? "" : blocks.pop();
+    for (const block of blocks) {
+      const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+      if (!data) continue;
+      try { const m = JSON.parse(data); if (m.id === id && !m.method) return m; } catch { /* keep-alive or partial */ }
+    }
+    return null;
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      text += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const found = find(done);
+      if (found || done) return found;
+    }
+  } finally { reader.cancel().catch(() => {}); }
+}
+
+// A remote server over Streamable HTTP (MCP 2025-06-18): each request is a POST; the answer comes back as JSON or as
+// a short event stream. The server may hand out a session id on initialize, which is sent back on every request.
+class McpHttpServer {
+  // auth: optional async ({ force }) -> headers, for servers signed in with OAuth (tokens stay out of mcp.json).
+  constructor(name, config, fetchImpl = fetch, auth = null) {
+    this.name = name;
+    this.config = config;
+    this.fetch = fetchImpl;
+    this.auth = auth;
+    this.ready = null;
+    this.session = null;
+    this.nextId = 1;
+    this.tools = [];
+    this.error = null;
+    this.ok = false;
+  }
+
+  get running() { return this.ok; }
+
+  start() {
+    if (this.ready) return this.ready;
+    this.ready = (async () => {
+      this.session = null;
+      await this.#request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "orbit", version: "1.0" } }, 60000);
+      await this.#post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }, 30000).catch(() => {});
+      const tools = [];
+      let cursor;
+      do {
+        const page = await this.#request("tools/list", cursor ? { cursor } : {}, 60000);
+        tools.push(...(page.tools ?? []));
+        cursor = page.nextCursor;
+      } while (cursor);
+      this.tools = tools; this.ok = true; this.error = null;
+      return this;
+    })();
+    this.ready.catch((e) => { this.ready = null; this.ok = false; this.error = e.message; });
+    return this.ready;
+  }
+
+  async #post(message, timeoutMs, retried = false) {
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": PROTOCOL, ...(this.config.headers ?? {}), ...(this.auth ? await this.auth({ force: retried }) : {}) };
+    const session = this.session;
+    if (session) headers["mcp-session-id"] = session;
+    const res = await this.fetch(this.config.url, { method: "POST", headers, body: JSON.stringify(message), signal: AbortSignal.timeout(timeoutMs) })
+      .catch((error) => { throw unreachable(this.config.url, error, timeoutMs); });
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.session = sid;
+    // A signed-in server's token may have run out early: refresh it once and try again.
+    if (res.status === 401 && this.auth && !retried) return this.#post(message, timeoutMs, true);
+    if (res.status === 401 || res.status === 403) throw new Error(this.auth ? `${this.name}: the sign-in has run out or was revoked (HTTP ${res.status}). Sign in again in Settings > Tools.` : `${this.name}: the server refused the sign-in (HTTP ${res.status}). Check the token.`);
+    // The server forgot this session (it restarted, or the session was idle too long). It did not run the request, so
+    // call() starts a new session and sends it again.
+    if (res.status === 404 && session && message.method !== "initialize") {
+      if (this.session === session) { this.session = null; this.ready = null; }
+      throw Object.assign(new Error(`${this.name}: the server ended the session`), { sessionEnded: true });
+    }
+    if (!res.ok && res.status !== 202) throw new Error(`${this.name}: HTTP ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
+    return res;
+  }
+
+  async #request(method, params, timeoutMs) {
+    const id = this.nextId++;
+    const res = await this.#post({ jsonrpc: "2.0", id, method, params }, timeoutMs);
+    const type = res.headers.get("content-type") ?? "";
+    let message = null;
+    if (type.includes("text/event-stream")) {
+      message = await answerFrom(res, id);
+    } else {
+      const body = await res.json().catch(() => null);
+      message = Array.isArray(body) ? body.find((m) => m.id === id) : body;
+    }
+    if (!message) throw new Error(`${this.name}: no answer to ${method}`);
+    if (message.error) throw new Error(message.error.message ?? "MCP error");
+    return message.result ?? {};
+  }
+
+  async call(tool, args, timeoutMs = 600000) {
+    await this.start();
+    const send = () => this.#request("tools/call", { name: tool, arguments: args ?? {} }, timeoutMs);
+    try { return await send(); } catch (error) {
+      if (!error.sessionEnded) throw error;
+      await this.start();
+      return send();
+    }
+  }
+
+  close() {
+    const session = this.session;
+    if (session) Promise.resolve(this.auth?.({ force: false })).then((auth) => this.fetch(this.config.url, { method: "DELETE", headers: { "mcp-session-id": session, ...(this.config.headers ?? {}), ...(auth ?? {}) } })).catch(() => {});
+    this.session = null; this.ready = null; this.ok = false;
+  }
+}
+
+// Node says only "fetch failed" when an address can't be reached. Say which one, and what to look at.
+export function unreachable(url, error, timeoutMs = 0) {
+  let host = String(url); try { host = new URL(url).host; } catch { /* shown as it is */ }
+  const code = error.cause?.code ?? error.code ?? "";
+  const why = error.name === "TimeoutError" ? `${host} didn't answer within ${Math.round(timeoutMs / 1000)} seconds. Try again in a moment.`
+    : code === "ENOTFOUND" ? `Orbit couldn't find ${host}. Check the address for typos, and your internet connection.`
+    : code === "ECONNREFUSED" ? `Nothing is running at ${host}. Start that server, or check the address.`
+    : /CERT|SSL|TLS|SELF_SIGNED/i.test(code) ? `${host} has a security certificate this computer doesn't trust.`
+    : `Orbit couldn't reach ${host}. Check your internet connection and the address.`;
+  return Object.assign(new Error(why), { cause: error });
+}
+
+const makeServer = (name, entry, fetchImpl, auth) => (entry.url ? new McpHttpServer(name, entry, fetchImpl, entry.oauth && auth ? (o) => auth(name, o) : null) : new McpServer(name, entry));
+// Orbit's own bookkeeping fields in an mcp.json entry; not part of how a server starts.
+const launchConfig = ({ orbitPreset, orbitRegistry, disabled, ...rest }) => rest;
+
+// Model providers refuse a request whose tool names repeat or use other characters than these.
+const callName = (s) => s.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+
+// Which servers and tools a caller sees. `serverOn(name)` and `toolOn(server, tool)` default to everything.
+const ALL = { serverOn: () => true, toolOn: () => true };
+// How long a message waits for a tool server to start. One that takes longer carries on starting and its tools join
+// the next message; until it has answered, later messages only look in on it briefly.
+const START_WAIT_MS = 15_000, LATE_WAIT_MS = 500;
+// Orbit's own tool servers start with the first chat and take some 40 MB each. One that no chat calls for this long is
+// stopped until a call needs it. Servers a person added are left alone: they may hold something between calls.
+const IDLE_MS = 5 * 60_000;
+
+export class McpHub {
+  constructor({ configPath = DEFAULT_MCP_CONFIG, defaults = null, fetchImpl = fetch, startWaitMs = START_WAIT_MS, idleMs = IDLE_MS } = {}) {
+    this.startWaitMs = startWaitMs;
+    this.configPath = configPath;
+    // Orbit's default servers only for the normal install location; an explicit config path (tests, sandboxes)
+    // stays exact.
+    this.defaults = defaults ?? (() => (configPath === DEFAULT_MCP_CONFIG && !process.env.ORBIT_MCP_CONFIG ? defaultServers() : {}));
+    this.fetch = fetchImpl;
+    // Set by the app: async (serverName, { force }) -> headers for entries saved with `oauth: true`.
+    this.auth = null;
+    this.servers = new Map();
+    this.index = new Map(); // a tool's own name -> the first server that has it
+    this.names = new Map(); // "<server>\0<name the model sees>" -> the tool's own name, where the two differ
+    // (server, tool) -> true when Orbit has a tool of its own by that name; set by the app.
+    this.reserved = () => false;
+    this.own = new Set(); // Orbit's own servers, as of the last look at the config
+    setInterval(() => this.#rest(idleMs), Math.min(idleMs, 60_000)).unref();
+    process.once("exit", () => this.close());
+  }
+
+  // Every configured server: the user's mcp.json first, then Orbit's defaults that it does not override.
+  config() {
+    let user = {};
+    if (existsSync(this.configPath)) { try { user = JSON.parse(readFileSync(this.configPath, "utf8")).mcpServers ?? {}; } catch { user = {}; } }
+    const out = {};
+    for (const [name, entry] of Object.entries(this.defaults())) if (!(name in user)) out[name] = { ...entry, orbitDefault: true };
+    for (const [name, entry] of Object.entries(user)) {
+      if (!entry || typeof entry !== "object") continue;
+      // A server that ships inside Orbit always starts from this copy of Orbit: the path saved when it was added
+      // may be an older app's, or the package a gallery entry used before it became native.
+      const preset = entry.orbitPreset ? presetById(entry.orbitPreset) : null;
+      const native = preset?.kind === "native" ? installedLaunch(preset.id) : null;
+      out[name] = native ? { ...entry, command: native.command, args: native.args, env: { ...(entry.env ?? {}), ...native.env } } : entry;
+    }
+    return out;
+  }
+
+  // The browser server holds the browser window it opened, so it rests only if nobody has used it.
+  #rest(idleMs) { for (const s of this.servers.values()) if (this.own.has(s.name) && !(s.name === "browser" && s.used)) s.rest?.(idleMs); }
+
+  #sync(config) {
+    this.own = new Set(Object.keys(config).filter((name) => config[name].orbitDefault));
+    for (const [name, entry] of Object.entries(config)) {
+      const launch = launchConfig(entry);
+      delete launch.orbitDefault;
+      const existing = this.servers.get(name);
+      if (!existing || JSON.stringify(existing.config) !== JSON.stringify(launch)) { existing?.close(); this.servers.set(name, makeServer(name, launch, this.fetch, this.auth)); }
+    }
+    for (const name of [...this.servers.keys()]) if (!config[name]) { this.servers.get(name).close(); this.servers.delete(name); }
+  }
+
+  #startSoon(server) {
+    if (server.asleep) return Promise.resolve(); // its tools are known; a call starts it
+    let timer;
+    const started = server.start().then(() => { server.late = false; });
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => { server.late = true; reject(new Error("it hasn't answered yet. Orbit carries on without it, and its tools join once it does.")); },
+        server.late ? Math.min(LATE_WAIT_MS, this.startWaitMs) : this.startWaitMs);
+    });
+    return Promise.race([started, late]).finally(() => clearTimeout(timer));
+  }
+
+  // Start the servers the caller wants (in parallel) and return their tools as OpenAI-style definitions.
+  async tools({ serverOn, toolOn } = ALL) {
+    serverOn ??= ALL.serverOn; toolOn ??= ALL.toolOn;
+    const config = this.config();
+    this.#sync(config);
+    const wanted = [...this.servers.values()].filter((s) => !config[s.name].disabled && serverOn(s.name));
+    const results = await Promise.allSettled(wanted.map((s) => this.#startSoon(s)));
+    const errors = results.map((r, i) => (r.status === "rejected" ? `${wanted[i].name}: ${r.reason.message}` : null)).filter(Boolean);
+    const defs = [];
+    const seen = new Set();
+    for (const server of wanted) {
+      for (const tool of server.tools) {
+        const own = this.reserved(server.name, tool.name);
+        if (!own && !this.index.get(tool.name)?.running) this.index.set(tool.name, server);
+        if (!toolOn(server.name, tool.name)) continue;
+        // Two servers can both have a "create_issue" or a "search": the first keeps the plain name and the others
+        // get their server's name in front.
+        let name = callName(tool.name);
+        if (own || seen.has(name)) name = callName(`${server.name}_${tool.name}`);
+        for (let i = 2; seen.has(name); i += 1) name = `${callName(`${server.name}_${tool.name}`).slice(0, 60)}_${i}`;
+        seen.add(name);
+        const key = `${server.name}\0${name}`;
+        if (name === tool.name) this.names.delete(key); else this.names.set(key, tool.name);
+        defs.push({ type: "function", function: { name, description: (tool.description ?? "").slice(0, 2000), parameters: { type: "object", properties: {}, ...(tool.inputSchema ?? {}) } }, server: server.name, annotations: tool.annotations ?? null });
+      }
+    }
+    return { tools: defs, errors };
+  }
+
+  serverFor(toolName) { return this.index.get(toolName)?.name ?? null; }
+
+  async call(toolName, args, { timeoutMs, server: serverName } = {}) {
+    let server = serverName ? this.servers.get(serverName) : this.index.get(toolName);
+    // Orbit features (export, project indexing) may call a tool before any chat has listed the tools.
+    if (!server) { await this.tools().catch(() => {}); server = serverName ? this.servers.get(serverName) : this.index.get(toolName); }
+    if (!server) throw new Error(`unknown tool: ${toolName}`);
+    const ownName = this.names.get(`${server.name}\0${toolName}`) ?? toolName;
+    const result = await server.call(ownName, args, timeoutMs);
+    // Pictures go to the model as pictures (a browser screenshot is useless as "[image]").
+    const images = (result.content ?? []).filter((b) => b.type === "image" && b.data).map((b) => ({ data: b.data, mimeType: b.mimeType ?? "image/png" }));
+    const text = (result.content ?? []).map((block) => {
+      if (block.type === "text") return block.text;
+      if (block.type === "image") return "";
+      if (block.type === "resource") return block.resource?.text ?? `[resource ${block.resource?.uri}]`;
+      return `[${block.type}]`;
+    }).filter(Boolean).join("\n");
+    return { text: text || (result.structuredContent ? JSON.stringify(result.structuredContent) : ""), isError: Boolean(result.isError), ...(images.length ? { images } : {}), ...this.#shown(server, ownName, result) };
+  }
+
+  // What the window shows of a result, apart from the text the model reads (tool-cards.mjs): `cards`, and `changed` (the
+  // server's name) when the tool changed something there, so a list read before it isn't shown as current.
+  #shown(server, tool, result) {
+    try {
+      const entry = this.config()[server.name] ?? {};
+      const preset = entry.orbitPreset ? presetById(entry.orbitPreset) : null;
+      const auto = !entry.orbitDefault && preset?.kind !== "native";
+      const annotations = server.tools.find((t) => t.name === tool)?.annotations ?? null;
+      const source = preset?.name ?? server.name;
+      const cards = cardsOf(result, { tool, source, annotations, auto });
+      // Ticking off calls this same server, so its tools must be there and not be marked as destroying anything.
+      for (const card of cards) if (card.tick) { if (this.#canTick(server, card.tick)) card.server = server.name; else withoutTicks(card); }
+      const changed = auto && !result.isError && (changeVerb(tool, annotations) || cards.some((c) => c.kind === "change"));
+      return { ...(cards.length ? { cards } : {}), ...(changed ? { changed: source } : {}) };
+    } catch { return {}; } // a card never costs the answer
+  }
+
+  #canTick(server, tick) {
+    return [tick.done, tick.undo].every((a) => { const tool = server.tools.find((t) => t.name === a.tool); return tool && tool.annotations?.destructiveHint !== true; });
+  }
+
+  // One server, started now: its tools, or the reason it did not start. For the "Test" button.
+  async check(name) {
+    const config = this.config();
+    if (!config[name]) throw Object.assign(new Error(`no tool server named ${name}`), { status: 404 });
+    this.#sync(config);
+    const server = this.servers.get(name);
+    try { await server.start(); return { ok: true, tools: server.tools.map((t) => ({ name: t.name, description: (t.description ?? "").split("\n")[0].slice(0, 200) })) }; }
+    catch (error) { return { ok: false, error: error.message, tools: [] }; }
+  }
+
+  restart(name) { const s = this.servers.get(name); if (s) { s.close(); this.servers.delete(name); } }
+
+  status() { return [...this.servers.values()].map((s) => ({ name: s.name, running: s.running, tools: s.tools.length, toolNames: s.tools.map((t) => t.name), error: s.error })); }
+  close() { for (const s of this.servers.values()) s.close(); }
+}

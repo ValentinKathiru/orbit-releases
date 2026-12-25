@@ -1,0 +1,118 @@
+// Orbit Link placement: which computer a chat's work runs on, when the person chose one ("Keep on a computer").
+//
+// Without a choice the work follows the person: a message runs on the computer it is typed on. A chat or a project can be
+// kept on one computer instead. Messages typed anywhere then run there (send-to.mjs), and no other computer takes its work
+// over when that one is off: it waits, unless the person says otherwise.
+//
+// A project is known by what it is, not by its path here: a repository by its address, any other folder by its place
+// (General, the workspace, home). Only a hash of that leaves this computer, end-to-end encrypted like every message.
+// The choices are the same on every linked computer: each change goes to all of them, a computer that comes online gets
+// the whole list, and for each chat or project the newest choice wins.
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const hash = (text) => createHash("sha256").update(text).digest("base64url").slice(0, 22);
+const CHAT = /^[A-Za-z0-9_-]{1,64}$/, KEY = /^[cp]:[A-Za-z0-9_-]{1,64}$/, DEVICE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export class Placement {
+  // relay: RelayClient; workspaces: Workspaces (describe, placeOf); stays(path): the folder never leaves this computer.
+  constructor({ relay, workspaces, dir, stays = () => false, now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { relay, workspaces, stays, now, log, file: join(dir, "placement.json") });
+    this.pins = {}; // "c:<chat>" or "p:<project hash>" -> { device (null: no choice any more), at }
+    this.#take(readJsonFile(this.file).pins);
+    this.met = new Set(); // computers seen online since this one connected
+    relay.on("status", (st) => { if (!st?.connected) this.met.clear(); });
+    relay.on("presence", (list) => {
+      const online = new Set(list.filter((p) => p.online).map((p) => p.id));
+      for (const id of this.met) if (!online.has(id)) this.met.delete(id);
+      const fresh = [...online].filter((id) => !this.met.has(id));
+      for (const id of fresh) this.met.add(id);
+      if (fresh.length && Object.keys(this.pins).length) this.#send(this.pins, fresh, true);
+    });
+    relay.on("message", (m) => { if (m.kind === "place.pins" && this.#take(m.data?.pins)) this.#save(); });
+  }
+  #save() { try { writeFileSafe(this.file, JSON.stringify({ pins: this.pins })); } catch (error) { this.log(`link: chosen computers not saved: ${error.message}`); } }
+  #send(pins, to, live = false) { return Promise.resolve().then(() => this.relay.send("place.pins", { pins }, { to, live })).catch((error) => this.log(`link: chosen computers not sent: ${error.message}`)); }
+  #take(pins) {
+    let changed = false;
+    for (const [key, p] of Object.entries(pins && typeof pins === "object" ? pins : {})) {
+      if (!KEY.test(key) || !Number.isFinite(p?.at) || (p.device !== null && !DEVICE.test(String(p.device)))) continue;
+      const mine = this.pins[key];
+      if (mine && (mine.at > p.at || (mine.at === p.at && String(mine.device) >= String(p.device)))) continue;
+      this.pins[key] = { device: p.device, at: p.at }; changed = true;
+    }
+    return changed;
+  }
+
+  // ---------- the computers ----------
+  // [{ id, name, online, me }], this one first. Phones and browsers are left out: they run nothing. Empty when this
+  // computer isn't linked to another one.
+  computers() {
+    const access = this.relay.running ? this.relay.accessOf() : null;
+    if (!access) return [];
+    const viewers = new Set(access.viewers ?? []), seen = new Map(this.relay.presence().map((p) => [p.id, p]));
+    const others = Object.entries(access.names ?? {}).filter(([id]) => id !== access.device && !viewers.has(id))
+      .map(([id, name]) => ({ id, name: name ?? "Your other computer", online: Boolean(this.relay.connected && seen.get(id)?.online), me: false }));
+    if (!others.length) return [];
+    return [{ id: access.device, name: access.names?.[access.device] ?? "This computer", online: true, me: true }, ...others.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))];
+  }
+  computer(id) { return this.computers().find((c) => c.id === id) ?? null; }
+
+  // ---------- which project a folder belongs to ----------
+  // What a project is called in the list: the folder's own key first, then the folders around it. Empty for the places that
+  // aren't a project (General, the workspace itself, home).
+  async #projectKeys({ cwd = null, chat = null }) {
+    // A chat whose folder isn't on this computer (yet) works in a stand-in here; its own place came with it.
+    const there = chat ? this.workspaces.placeOf(chat) : null;
+    const place = there ?? (cwd ? await this.workspaces.describe(cwd) : null);
+    if (place?.kind === "repo") return [`repo\0${place.key}`];
+    if (place?.kind !== "dir" || place.root === "general" || !place.rel) return [];
+    const parts = place.rel.split("/").filter(Boolean);
+    return parts.map((_, i) => `dir\0${place.root}\0${parts.slice(0, parts.length - i).join("/")}`);
+  }
+
+  // The computer the person chose for this chat or folder: { device, name, online, me, scope } or null when there is no
+  // choice, or the chosen computer isn't theirs any more.
+  async computerFor({ cwd = null, chat = null } = {}) {
+    const computers = this.computers();
+    if (!computers.length) return null;
+    const found = (key, scope) => {
+      const pin = this.pins[key];
+      const c = pin?.device ? computers.find((x) => x.id === pin.device) : null;
+      return c ? { device: c.id, name: c.name, online: c.online, me: c.me, scope } : null;
+    };
+    if (chat) { const own = found(`c:${chat}`, "chat"); if (own) return own; }
+    if (!Object.entries(this.pins).some(([k, p]) => k.startsWith("p:") && p.device)) return null; // no need to ask Git
+    for (const key of await this.#projectKeys({ cwd, chat })) { const p = found(`p:${hash(key)}`, "project"); if (p) return p; }
+    return null;
+  }
+
+  // Keeps a chat, or the project a folder belongs to, on a computer. device null: no choice, the work follows the person.
+  async pin({ cwd = null, chat = null, device = null }) {
+    if (device !== null && !this.computer(device)) throw fail(404, "That computer isn't linked any more.");
+    if (cwd && this.stays(cwd)) throw fail(409, "This project stays on this computer only (Settings, Privacy), so it can't be kept on another one.");
+    let key = null;
+    if (chat) { if (!CHAT.test(chat)) throw fail(400, "Unknown chat."); key = `c:${chat}`; }
+    else {
+      const [own] = await this.#projectKeys({ cwd });
+      if (!own) throw fail(409, `${cwd ? basename(cwd) || "This folder" : "This folder"} isn't a project folder, so it can't be kept on one computer. A single chat can.`);
+      key = `p:${hash(own)}`;
+    }
+    if (device === null && !this.pins[key]) return null;
+    this.pins[key] = { device, at: Math.max(this.now(), (this.pins[key]?.at ?? 0) + 1) };
+    this.#save();
+    await this.#send({ [key]: this.pins[key] }, "all");
+    return this.computerFor({ cwd, chat });
+  }
+  // Whether a folder is a project that can be kept on a computer.
+  async pinnable(cwd) { return Boolean(this.computers().length && cwd && existsSync(cwd) && !this.stays(cwd) && (await this.#projectKeys({ cwd })).length); }
+  // Chats deleted for good.
+  forget(ids) {
+    const gone = ids.filter((id) => this.pins[`c:${id}`]?.device);
+    for (const id of ids) delete this.pins[`c:${id}`];
+    if (gone.length) this.#save();
+  }
+}

@@ -1,0 +1,147 @@
+// Global UI state (S), polling the server, models and engines, model names.
+import { $, IS_MAC, THIS_COMPUTER, api, store } from "./util.js";
+import { icon } from "./icons.js";
+import { renderSidebar } from "./sidebar.js";
+import { paintOfflineSign } from "./privacy-controls.js";
+import { buildCatalog, endpointPools, claudeInfo, fmtCtx, isCloudModel, modelShort, parseCtx } from "./model-names.js";
+
+// ================= state =================
+const S = {
+  data: { projects: [], threads: [], tasks: [] }, home: "", general: "", defaultModel: null,
+  computers: [], models: [], starred: [], skills: [], providers: [], engines: [{ id: "local", name: "Local", available: true }, { id: "pi", name: "Pi", available: true }], engineError: null, hermes: null, hermesEventSeq: 0,
+  section: store.get("section", "chat"), localDefault: null, chatProjects: [],
+  route: null, view: null, thread: null,
+  expanded: new Set(store.get("expanded", [])),
+  inspectorOpen: store.get("inspector", true), inspectorTab: store.get("inspectorTab", "session"),
+  openGroups: new Set(), closedGroups: new Set(), openTurns: new Set(), closedTurns: new Set(),
+  draft: { project: store.get("draftProject", null), model: store.get("model", null), thinking: store.get("thinking", null),
+    engine: store.get("engine", "pi"), hermes: store.get("hermesModel", { provider: "", model: "", thinking: null }), mode: "chat",
+    localModel: store.get("localModel", null), localThinking: store.get("localThinking", null), localContext: store.get("localContext", null), chatProject: null },
+  settings: { storage: store.get("storage", "lab") },
+  lastData: "",
+};
+
+function showUpdateBar() {
+  if ($("#update-bar")) return;
+  const bar = document.createElement("div");
+  bar.id = "update-bar"; bar.className = "update-bar"; bar.setAttribute("role", "status");
+  bar.innerHTML = `${icon("refresh", 15)}<span>Orbit was updated.</span><button class="btn sm primary" id="update-reload">Reload</button><button class="icon-btn" id="update-later" title="Later">${icon("x", 14)}</button>`;
+  document.body.append(bar);
+  $("#update-reload", bar).onclick = () => location.reload();
+  $("#update-later", bar).onclick = () => bar.remove();
+}
+// The server is older than Orbit's code on disk (or predates this check): new features need a restart.
+function showRestartBar() {
+  if ($("#restart-bar") || S.restartDismissed) return;
+  const bar = document.createElement("div");
+  bar.id = "restart-bar"; bar.className = "update-bar"; bar.setAttribute("role", "status");
+  bar.innerHTML = `${icon("refresh", 15)}<span>Orbit was updated. Quit Orbit${IS_MAC ? " (⌘Q)" : ""} and open it again to finish.</span><button class="icon-btn" id="restart-later" title="Later">${icon("x", 14)}</button>`;
+  document.body.append(bar);
+  $("#restart-later", bar).onclick = () => { S.restartDismissed = true; bar.remove(); };
+}
+async function refresh() {
+  try {
+    const data = await api("/api/overview");
+    const signature = JSON.stringify(data);
+    S.home = data.home; S.general = data.generalWorkspace; S.chatWorkspace = data.chatWorkspace; S.defaultModel = data.defaultModel;
+    // Orbit's files changed since this window loaded: offer a reload so the window isn't running old code.
+    if (data.build) { S.build ??= data.build; if (data.build !== S.build) showUpdateBar(); }
+    if (data.restartNeeded !== false) showRestartBar(); else $("#restart-bar")?.remove();
+    if (signature === S.lastData) return;
+    S.lastData = signature;
+    S.data = data;
+    renderSidebar(); paintOfflineSign();
+    S.view?.update?.(); S.view?.composer?.paint?.(); // the line under it follows offline mode and other settings
+    updateBadge();
+  } catch (error) { /* server restarting; next tick retries */ }
+}
+function updateBadge() {
+  const approvals = S.data.threads.reduce((n, t) => n + (t.pendingApprovals || 0), 0);
+  const review = S.data.tasks.filter((t) => t.status === "review" && !t.archived).length;
+  const runningTasks = S.data.tasks.filter((t) => t.status === "running").length;
+  // Threads running outside this page (terminal sessions) count too, so the indicator reflects real work.
+  const runningThreads = S.data.threads.filter((t) => threadStatus(t) === "working").length;
+  const running = runningTasks + runningThreads;
+  const n = approvals + review + (S.router?.alerts?.length ?? 0);
+  document.title = n ? `(${n}) Orbit` : running ? `● Orbit` : "Orbit";
+  const el = $("#nav-tasks");
+  // The Tasks badge counts background tasks only; running chats/threads show their own dot in the list.
+  el.textContent = review ? review : runningTasks ? `${runningTasks} running` : "";
+  el.className = `count ${review ? "hot" : ""}`;
+  el.title = review ? `${review} task${review === 1 ? "" : "s"} waiting for your review` : runningTasks ? "Sessions running" : "";
+}
+// The folders of the Code section (see chatOnly in server.mjs buildProjects).
+const codeProjects = () => S.data.projects.filter((p) => !p.chatOnly);
+const projectOf = (path) => S.data.projects.find((p) => p.path === path);
+const projectName = (path) => (path === S.general ? "No folder" : projectOf(path)?.name ?? (path ? path.split(/[\\/]/).filter(Boolean).pop() : "No folder"));
+const kindOf = (p) => (p?.kind === "business" || p?.kind === "workspace" ? "business" : "engineering");
+const kindIcon = (p, size = 16) => icon(kindOf(p) === "business" ? "briefcase" : "code", size);
+function threadStatus(t) {
+  if (t.pendingApprovals) return "attention";
+  if (t.status === "working" || t.status === "starting" || t.status === "running") return "working";
+  // A process that is alive but waiting for you (UI "ready", or an idle terminal session) is open, not running.
+  if (t.status === "ready" || t.status === "idle") return "idle";
+  return "saved";
+}
+const threadHref = (t) => (t.file ? `#/t/${encodeURIComponent(t.file)}` : `#/l/${t.liveId}`);
+
+async function loadModels() {
+  try {
+    const { models, defaultModel, localDefault } = await api("/api/models");
+    S.models = models; S.defaultModel = defaultModel; S.localDefault = localDefault ?? null;
+    S.view?.composer?.paint?.();
+  } catch { /* models are optional */ }
+  try { S.skills = await api("/api/skills"); } catch { /* optional */ }
+  // Connecting or removing a model changes which engines can run, so read both again.
+  await Promise.all([loadProviders(), loadEngines()]);
+}
+// Connected accounts and endpoints (Settings > Online models), for naming model groups.
+async function loadProviders() {
+  try { const r = await api("/api/providers"); S.providers = r.providers ?? []; S.providerStatus = r; } catch { /* older server */ }
+  return S.providerStatus ?? null;
+}
+const PROVIDER_FALLBACK = { openrouter: "OpenRouter", anthropic: "Anthropic", openai: "OpenAI", google: "Google", "openai-codex": "ChatGPT", "github-copilot": "GitHub Copilot", groq: "Groq", xai: "xAI" };
+const providerLabel = (slug) => S.providers.find((p) => p.slug === slug)?.label ?? PROVIDER_FALLBACK[slug] ?? slug;
+
+async function loadEngines() {
+  try {
+    const { engines } = await api("/api/engines");
+    if (!Array.isArray(engines)) throw new Error("Engine availability could not be read.");
+    S.engines = engines; S.engineError = null;
+  } catch (error) { S.engineError = error.message; }
+  S.view?.composer?.paint?.();
+}
+// What each engine is called in the app. The internal names (Local, Pi, the agent) stay out of sight.
+const ENGINE_NAMES = { local: "Chat assistant", pi: "Coding agent", hermes: "Agent" };
+const engineName = (engine) => ENGINE_NAMES[engine] || S.engines.find((e) => e.id === engine)?.name || engine;
+const engineAvailability = (engine) => S.engines.find((e) => e.id === engine) || { id: engine, available: false, reason: S.engineError || "Engine is not configured." };
+function modelCatalog(scope) {
+  return buildCatalog({ models: S.models, scope, label: providerLabel, here: THIS_COMPUTER, pooled: S.providers.filter((p) => p.kind === "custom").map((p) => p.slug), poolLabels: Object.fromEntries(S.providers.filter((p) => p.pools).map((p) => [p.slug, p.pools])) });
+}
+
+
+
+function home(path) { return S.home && path && path.startsWith(S.home) ? "~" + path.slice(S.home.length) : path || ""; }
+function relPath(path, cwd) {
+  if (!path) return "";
+  if (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\"))) return path.slice(cwd.length + 1);
+  return home(path);
+}
+// A model from a custom endpoint that serves several pools also names its pool, so "Opus 4.5 · team" and
+// "Opus 4.5 · max" are never shown as the same thing.
+function poolOf(id) {
+  const split = endpointPools(S.models.filter((m) => m.engine === "pi"), S.providers.filter((p) => p.kind === "custom").map((p) => p.slug));
+  for (const slug of split.keys()) {
+    if (!id.startsWith(`${slug}:`) && !id.startsWith(`${slug}/`)) continue;
+    const m = id.slice(slug.length + 1).match(/^([^/]+)\/(.+)$/);
+    return m ? { prefix: S.providers.find((p) => p.slug === slug)?.pools?.[m[1]]?.label ?? m[1], rest: m[2] } : null;
+  }
+  return null;
+}
+const modelLabel = (id) => {
+  if (!id) return "Default model";
+  const s = String(id).replace(/^lmstudio\//, "").replace(/^~/, ""), pool = poolOf(s);
+  return pool ? `${modelShort(pool.rest)} · ${pool.prefix}` : modelShort(s);
+};
+
+export { S, codeProjects, loadProviders, providerLabel, engineAvailability, engineName, home, modelCatalog, kindIcon, kindOf, loadEngines, loadModels, modelLabel, projectName, projectOf, refresh, relPath, threadHref, threadStatus, updateBadge };
