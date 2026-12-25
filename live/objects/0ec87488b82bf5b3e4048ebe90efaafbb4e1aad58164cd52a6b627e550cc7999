@@ -1,0 +1,101 @@
+// Engine router: Pi (coding agent), Hermes (autonomous agent) and Local (Orbit's own loop on llama.cpp + MCP tools).
+// Every engine exposes the same session surface and event stream, so the UI treats them alike.
+import { SessionManager } from "./sessions.mjs";
+import { HermesSessionManager } from "./hermes-sessions.mjs";
+import { LocalSessionManager, blockFileName, writeFileTool } from "./local-sessions.mjs";
+import { existsSync, readFileSync } from "node:fs";
+import { writtenPaths } from "./artifact-versions.mjs";
+import { Permissions } from "./permissions.mjs";
+import { extname, join } from "node:path";
+
+export class EngineSessionManager {
+  constructor(options) {
+    this.pi = new SessionManager(options);
+    this.hermes = new HermesSessionManager(options);
+    this.local = new LocalSessionManager(options);
+    this.pi.relaySetting = () => this.local.settings().relay;
+    this.pi.relayModels = () => this.local.settings().relayModels ?? [];
+    // When Orbit asks before acting: one store for both engines (Hermes keeps its own approval rules).
+    this.permissions = new Permissions(join(options.runtimeRoot ?? ".", "permissions.json"));
+    this.pi.permissions = this.local.permissions = this.permissions;
+    this.permissions.listeners.add(() => { this.pi.permissionsChanged(); this.local.permissionsChanged(); });
+    this.pi.onToolEnd = (session, name, input, text) => { for (const path of writtenPaths(name, input, text, session.cwd)) this.local.versions.snapshot(path); };
+    process.once("exit", () => { this.hermes.gateway.close(); this.local.hub.close(); this.local.endAllTemporary(); });
+  }
+  async engines() {
+    // New Code threads run on the same loop and models as Chat, so they need a model just the same.
+    const local = await this.local.status();
+    const ready = local.available || process.env.ORBIT_CODE_ENGINE === "pi";
+    return { engines: [local, { id: "pi", name: "Pi", available: ready, ...(ready ? {} : { reason: local.reason }) }, this.hermes.gateway.status()] };
+  }
+  owner(id) { return this.local.get(id) ? this.local : this.hermes.get(id) ? this.hermes : this.pi; }
+  get(id) { return this.owner(id).get(id); }
+  // A thread that stopped at a usage limit and goes on by itself when it resets.
+  waitingForLimit(id) { return Boolean(this.local.limitWaits.get(id)); }
+  stopWaiting(id) { return this.local.stopWaiting(id).ok; }
+  summary(s) {
+    if (s.engine === "local") return this.local.summary(s);
+    return s.engine === "hermes" ? this.hermes.summary(s) : { ...this.pi.summary(s), engine: "pi" };
+  }
+  list() { return [...this.local.list(), ...this.pi.list().map(s => ({ ...s, engine: "pi" })), ...this.hermes.list()]; }
+  // scope "chat" sets (or with mode null clears) this thread's own mode; "project" its folder's; "default" everyone's.
+  setPermission(id, { scope = "chat", mode = null } = {}) {
+    const owner = this.owner(id);
+    if (owner === this.hermes) throw Object.assign(new Error("Agents keep their own approval rules."), { status: 400 });
+    const s = owner.get(id);
+    if (!s) throw Object.assign(new Error("unknown session"), { status: 404 });
+    if (scope === "project" && owner === this.local && s.kind !== "code" && !owner.summary(s).chatProject) throw Object.assign(new Error("This chat is not in a project."), { status: 400 });
+    if (scope === "chat" && owner === this.pi) { this.pi.setThreadPermission(id, mode); this.pi.permissionsChanged(); }
+    else if (scope === "chat") this.permissions.set({ scope, chat: `local:${s.id}`, mode });
+    else this.permissions.set({ scope, mode, project: s.cwd });
+    return owner.permissionOf(s);
+  }
+  start(options) {
+    const local = options.engine === "local" || options.resumeFile?.startsWith("local:");
+    // Agents and the older coding agent connect by themselves, so a folder that stays on this computer is not theirs to work in.
+    if (!local && this.local.privacy.localOnly(options.cwd)) throw Object.assign(new Error("This folder stays on this computer, and agents can use online models and the web. Use Chat or Code here."), { status: 409 });
+    if (options.engine === "local" || options.resumeFile?.startsWith("local:")) return this.local.start(options);
+    return options.engine === "hermes" || options.resumeFile?.startsWith("hermes:") ? this.hermes.start(options) : this.pi.start(options);
+  }
+}
+// Pi talks to the local model server directly, so make sure its model is the one loaded before each prompt
+// (see LocalSessionManager.makeRoomFor).
+EngineSessionManager.prototype.prompt = async function(id, ...args) {
+  const owner = this.owner(id);
+  const s = owner.get(id);
+  if (owner === this.pi && s?.provider === "lmstudio" && s.model) await this.local.makeRoomFor(s.model).catch(() => {});
+  return owner.prompt(id, ...args);
+};
+for (const method of ["retry", "retryWithMoreRoom", "switchVersion", "fork", "setContextLimit"]) {
+  EngineSessionManager.prototype[method] = function(id, ...args) {
+    const owner = this.owner(id);
+    if (owner !== this.local) throw Object.assign(new Error("Available for Chat (local) threads."), { status: 400 });
+    return owner[method](id, ...args);
+  };
+}
+for (const method of ["subscribe", "edit", "abort", "compact", "clearQueue", "commands", "rename", "setModel", "setThinking", "setRelay", "respondUi", "stop", "forget"]) {
+  EngineSessionManager.prototype[method] = function(id, ...args) { return this.owner(id)[method](id, ...args); };
+}
+
+// Save a block of an answer (a whole HTML page, SVG, CSV, Markdown, code) as a file in the thread's folder, so any
+// answer can be previewed and kept, whatever the model did with it and in every mode. The same block saved twice
+// is one file; a different block with the same name gets a numbered name.
+EngineSessionManager.prototype.saveBlock = function(id, { code, lang, name } = {}) {
+  const owner = this.owner(id);
+  const s = owner.get(id);
+  if (!s?.cwd) throw Object.assign(new Error("This thread has no folder to save into."), { status: 400 });
+  const text = String(code ?? "");
+  if (!text.trim()) throw Object.assign(new Error("Nothing to save."), { status: 400 });
+  const wanted = String(name || blockFileName(text, lang)).replace(/[\\/:*?"<>|]+/g, "-");
+  const ext = extname(wanted), stem = wanted.slice(0, wanted.length - ext.length);
+  let file = wanted;
+  for (let n = 2; existsSync(join(s.cwd, file)); n += 1) {
+    if (readFileSync(join(s.cwd, file), "utf8") === text) return { path: join(s.cwd, file), existed: true };
+    file = `${stem}-${n}${ext}`;
+  }
+  const out = writeFileTool(file, text, s.cwd);
+  if (out.isError) throw Object.assign(new Error(out.text), { status: 400 });
+  const path = join(s.cwd, file);
+  if (owner === this.local) owner.recordSavedFile(id, path);
+  return { path, existed: false };
+};

@@ -1,0 +1,61 @@
+// Document reader: `read` on a PDF, Word, Excel or PowerPoint file returns the document's text, not its bytes.
+//
+// Pi's read tool treats these files as text, so the agent gets thousands of tokens of compressed binary that it
+// cannot use, which then ride along in every later turn. This extension replaces that result with extracted text
+// (page, slide or sheet markers included). Office files are read by lib/office-text.mjs;
+// PDFs use the pdf-tools skill's own isolated environment (pypdf). If extraction fails, the result
+// says so in one line and points at the pdf-tools / office skills instead of passing the bytes through.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+// @ts-ignore plain JS helper shared with Orbit's own engine
+import { docxText, pptxText, xlsxText } from "./lib/office-text.mjs";
+
+export const MAX_CHARS = 40_000;
+const KINDS = new Set([".pdf", ".docx", ".xlsx", ".pptx"]);
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PDF_TOOLS = join(HERE, "..", "skills", "pdf-tools");
+
+export function pdfText(path: string): string {
+  const python = join(PDF_TOOLS, ".venv", "bin", "python");
+  if (!existsSync(python)) execFileSync("bash", [join(PDF_TOOLS, "scripts", "ensure_env.sh")], { stdio: "ignore", timeout: 120_000 });
+  const script = "import sys\nfrom pypdf import PdfReader\nr=PdfReader(sys.argv[1])\n" +
+    "for i,p in enumerate(r.pages,1):\n  print(f'--- page {i} of {len(r.pages)} ---')\n  print((p.extract_text() or '').strip())";
+  return execFileSync(python, ["-I", "-c", script, path], { encoding: "utf8", timeout: 60_000, maxBuffer: 64 << 20 }).trim();
+}
+
+export function documentText(path: string): string {
+  const ext = extname(path).toLowerCase();
+  if (ext === ".pdf") return pdfText(path);
+  const buf = readFileSync(path);
+  return ext === ".docx" ? docxText(buf) : ext === ".pptx" ? pptxText(buf) : xlsxText(buf);
+}
+
+export function render(path: string, raw: string): string {
+  const text = raw.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n");
+  const kib = Math.max(1, Math.round(statSync(path).size / 1024));
+  const head = `[document text extracted from ${extname(path).slice(1).toUpperCase()} (${kib} KiB)]`;
+  if (!text.trim()) return `${head}\n(no text layer found: the content is likely images; see the pdf-tools skill for page rendering)`;
+  if (text.length <= MAX_CHARS) return `${head}\n${text}`;
+  return `${head}\n${text.slice(0, MAX_CHARS)}\n[truncated: showed ${MAX_CHARS} of ${text.length} characters. ` +
+    `Search or slice it with a script instead of reading it whole.]`;
+}
+
+export default function docReader(pi: ExtensionAPI): void {
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolName !== "read" || event.isError) return;
+    const input = event.input as { path?: string };
+    if (typeof input.path !== "string" || !KINDS.has(extname(input.path).toLowerCase())) return;
+    const path = isAbsolute(input.path) ? input.path : resolve(ctx.cwd, input.path);
+    let text: string;
+    try {
+      text = render(path, documentText(path));
+    } catch (error) {
+      text = `[could not extract text from ${path}: ${(error as Error).message.split("\n")[0]}. ` +
+        "Its raw bytes are not readable; use the pdf-tools or doc-writer skill instead.]";
+    }
+    return { content: [{ type: "text", text }] };
+  });
+}

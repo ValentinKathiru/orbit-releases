@@ -1,0 +1,85 @@
+// Text out of Word, Excel and PowerPoint files: zip archives of XML, read with no dependencies. One reader for both
+// engines: Orbit's own (ui/engine/documents.mjs) and Pi's (../doc-reader.ts).
+import { posix } from "node:path";
+import { inflateRawSync } from "node:zlib";
+
+// The entries of a zip archive that `want` accepts, as { name: Buffer }.
+export function unzip(buf, want) {
+  const out = new Map();
+  let end = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) if (buf.readUInt32LE(i) === 0x06054b50) { end = i; break; }
+  if (end < 0) throw new Error("not a zip archive");
+  let p = buf.readUInt32LE(end + 16);
+  for (let n = buf.readUInt16LE(end + 10); n > 0; n -= 1) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(p + 10), size = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28), extraLen = buf.readUInt16LE(p + 30), commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.toString("utf8", p + 46, p + 46 + nameLen);
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!want(name)) continue;
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    out.set(name, method === 0 ? data : inflateRawSync(data));
+  }
+  return out;
+}
+
+const ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const decode = (s) => s.replace(/&(#x?[0-9a-f]+|amp|lt|gt|quot|apos);/gi, (_, e) => (e[0] === "#" ? String.fromCodePoint(/^#x/i.test(e) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : ENTITY[e.toLowerCase()]));
+const strip = (xml) => decode(xml.replace(/<[^>]+>/g, ""));
+const byNumber = (a, b) => Number(a.match(/(\d+)\.xml$/)?.[1] ?? 0) - Number(b.match(/(\d+)\.xml$/)?.[1] ?? 0);
+const paragraphs = (xml, tag) => strip(xml.replace(/<[wa]:tab\/>/g, "\t").replace(/<[wa]:br\/>/g, "\n").replace(new RegExp(`</${tag}>`, "g"), "\n")).replace(/\n{3,}/g, "\n\n").trim();
+
+// Tracked changes: text that was deleted or moved away is still in the file, and would read as part of the sentence.
+const current = (xml) => xml.replace(/<w:delText(?:\s[^>]*)?>[^<]*<\/w:delText>/g, "").replace(/<w:moveFrom(?:\s[^>]*)?>[\s\S]*?<\/w:moveFrom>/g, "");
+
+export function docxText(buf) {
+  const files = unzip(buf, (n) => /^word\/(document|footnotes|endnotes)\.xml$/.test(n));
+  return ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"].filter((n) => files.has(n)).map((n) => paragraphs(current(files.get(n).toString("utf8")), "w:p")).filter(Boolean).join("\n\n");
+}
+
+// Which part of an Office file another part points to, by id: { rId2: "ppt/slides/slide1.xml" }, or null when it has no
+// such list. The numbers in part names say nothing: they follow neither the order shown nor each other.
+function linksOf(files, part) {
+  const at = part.lastIndexOf("/"), list = files.get(`${part.slice(0, at)}/_rels${part.slice(at)}.rels`)?.toString("utf8");
+  if (list === undefined) return null;
+  const attr = (tag, name) => decode(tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1] ?? "");
+  return Object.fromEntries([...list.matchAll(/<Relationship\s[^>]*>/g)].map(([tag]) => [attr(tag, "Id"), posix.resolve("/", part.slice(0, at), attr(tag, "Target")).slice(1)]));
+}
+
+export function pptxText(buf) {
+  const files = unzip(buf, (n) => /^ppt\/((slides|notesSlides)\/(slide|notesSlide)\d+\.xml|slides\/_rels\/slide\d+\.xml\.rels|presentation\.xml|_rels\/presentation\.xml\.rels)$/.test(n));
+  const deck = linksOf(files, "ppt/presentation.xml");
+  const shown = deck ? [...(files.get("ppt/presentation.xml")?.toString("utf8") ?? "").matchAll(/<p:sldId\s[^>]*r:id="([^"]*)"/g)].map((m) => deck[m[1]]).filter((n) => files.has(n)) : [];
+  return (shown.length ? shown : [...files.keys()].filter((n) => /^ppt\/slides\/slide/.test(n)).sort(byNumber)).map((name, i) => {
+    const links = linksOf(files, name);
+    const notes = files.get(links ? Object.values(links).find((n) => n.startsWith("ppt/notesSlides/")) : name.replace("slides/slide", "notesSlides/notesSlide"));
+    const note = notes ? paragraphs(notes.toString("utf8"), "a:p") : "";
+    return `--- slide ${i + 1} ---\n${paragraphs(files.get(name).toString("utf8"), "a:p")}${note ? `\n[notes] ${note}` : ""}`;
+  }).join("\n\n");
+}
+
+export function xlsxText(buf) {
+  const files = unzip(buf, (n) => n === "xl/sharedStrings.xml" || n === "xl/workbook.xml" || n === "xl/_rels/workbook.xml.rels" || /^xl\/worksheets\/[^/]+\.xml$/.test(n));
+  const shared = [...(files.get("xl/sharedStrings.xml")?.toString("utf8") ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) => strip(m[1]));
+  const tabs = [...(files.get("xl/workbook.xml")?.toString("utf8") ?? "").matchAll(/<sheet\s[^>]*>/g)].map(([tag]) => ({ name: decode(tag.match(/\sname="([^"]*)"/)?.[1] ?? ""), id: tag.match(/\sr:id="([^"]*)"/)?.[1] }));
+  const links = linksOf(files, "xl/workbook.xml");
+  const linked = links ? tabs.map((t) => ({ ...t, part: links[t.id] })).filter((t) => files.has(t.part) && t.part.startsWith("xl/worksheets/")) : []; // a chart's own tab has no rows
+  const sheets = linked.length ? linked : [...files.keys()].filter((n) => n.startsWith("xl/worksheets/")).sort(byNumber).map((part, i) => ({ part, name: tabs[i]?.name }));
+  return sheets.map(({ part, name }, i) => {
+    const rows = [...files.get(part).toString("utf8").matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)].map((row) => {
+      const cells = [];
+      for (const c of row[1].matchAll(/<c ([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+        const ref = c[1].match(/r="([A-Z]+)\d+"/)?.[1] ?? "";
+        const col = [...ref].reduce((acc, ch) => acc * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+        const type = c[1].match(/t="(\w+)"/)?.[1];
+        const v = (c[2] ?? "").match(/<v>([\s\S]*?)<\/v>/)?.[1];
+        const value = type === "s" ? shared[Number(v)] ?? "" : type === "inlineStr" ? strip(c[2] ?? "") : decode(v ?? "");
+        if (col >= 0) cells[col] = value; else cells.push(value);
+      }
+      return Array.from(cells, (x) => x ?? "").join("\t");
+    });
+    return `--- sheet ${i + 1}${name ? `: ${name}` : ""} (${rows.length} rows) ---\n${rows.join("\n")}`;
+  }).join("\n\n");
+}

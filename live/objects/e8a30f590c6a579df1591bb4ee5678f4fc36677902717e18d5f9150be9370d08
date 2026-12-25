@@ -1,0 +1,40 @@
+// Text out of documents, for the read tool: Word, Excel and PowerPoint files are read by a reader shared with
+// the older engine (office-text.mjs); PDFs use the system's text layer reader (PDFKit on macOS, pdftotext elsewhere), or Orbit's own
+// Python kit where there is none, as on most Windows computers. A model that
+// reads a binary file gets thousands of useless tokens that then ride along in every later turn, so every engine read
+// goes through here.
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import { docxText, pptxText, xlsxText } from "../../harness-package/extensions/lib/office-text.mjs";
+
+export { docxText, pptxText, xlsxText };
+
+export const DOCUMENT_KINDS = new Set([".pdf", ".docx", ".xlsx", ".pptx"]);
+
+// Where Orbit's Python kit is (python-kit.mjs), once it is ready. Set by the app.
+let kitPython = () => null;
+export const useKitPython = (find) => { kitPython = find; };
+const PYPDF = "import sys; from pypdf import PdfReader; sys.stdout.reconfigure(encoding='utf-8', errors='replace'); print('\\n\\f'.join((p.extract_text() or '') for p in PdfReader(sys.argv[1]).pages))";
+
+export function pdfText(path) {
+  if (process.platform === "darwin") {
+    return execFileSync("osascript", ["-l", "JavaScript", "-e", `ObjC.import("PDFKit"); const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(${JSON.stringify(path)})); d ? ObjC.unwrap(d.string) : ""`], { encoding: "utf8", timeout: 30000, maxBuffer: 1 << 26 });
+  }
+  try { return execFileSync("pdftotext", ["-layout", path, "-"], { encoding: "utf8", timeout: 30000, maxBuffer: 1 << 26, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    const python = kitPython();
+    if (!python) throw new Error("this computer has no PDF reader yet; Orbit is still setting up its own, or install Poppler");
+    return execFileSync(python, ["-I", "-c", PYPDF, path], { encoding: "utf8", timeout: 60000, maxBuffer: 1 << 26, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  }
+}
+
+// The text of a document file, or throws.
+export function documentText(path) {
+  const ext = extname(path).toLowerCase();
+  if (ext === ".pdf") return pdfText(path);
+  const buf = readFileSync(path);
+  const text = ext === ".docx" ? docxText(buf) : ext === ".pptx" ? pptxText(buf) : xlsxText(buf);
+  return text.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n");
+}
