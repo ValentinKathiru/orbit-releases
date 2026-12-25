@@ -1,0 +1,70 @@
+// Questions before the work: when a request can be read in ways that lead to different results, the model may ask the
+// person up to three questions, once per turn, each with a suggested answer. Pure logic; local-sessions.mjs waits.
+//
+// It is offered only in a turn a person sent from a window that can show the card (`attended`, set by Orbit's own window
+// and phone app), and not in one with a time limit. Scripts, benchmarks, scheduled jobs, helpers and messaging apps never say so, so they never see the tool.
+export const MAX_QUESTIONS = 3;
+const MAX_OPTIONS = 4;
+// How long a card waits. After that the turn goes on with the suggestions: a person who walked away finds work done.
+export const QUESTION_WAIT_MS = Number(process.env.ORBIT_QUESTION_WAIT_MS) || 10 * 60_000;
+
+export const ASK_TOOL = { type: "function", function: { name: "ask_user",
+  description: "Ask the person up to 3 short questions and wait for the answers. Only for a request that can be read in ways that lead to clearly different results, where a wrong guess would waste their time. Look first: never ask what the files, the conversation or a search can tell you. Ask before changing anything, everything in one call, once per request. Most requests need no questions: when a sensible default exists, take it and say so. Never ask for permission, to confirm a plan, or to check finished work.",
+  parameters: { type: "object", properties: {
+    questions: { type: "array", minItems: 1, maxItems: MAX_QUESTIONS, items: { type: "object", properties: {
+      question: { type: "string", description: "One decision, in plain words." },
+      options: { type: "array", maxItems: MAX_OPTIONS, items: { type: "string" }, description: "2 to 4 short answers to pick from. The person can also write their own." },
+      suggested: { type: "string", description: "The answer you would go with: one of the options." } },
+      required: ["question", "suggested"] } } },
+    required: ["questions"] } } };
+
+export const askOffered = (s, { on = true, mode = "auto" } = {}) =>
+  Boolean(on && s.attended && !s.parentId && !s.leg && s.origin !== "job" && s.origin !== "helper" && mode !== "bypass" && !s.budget);
+
+const line = (v, max) => { const t = String(v ?? "").replace(/\s+/g, " ").trim(); return t.length > max ? `${t.slice(0, max - 1)}…` : t; };
+
+// The model's call as a card can show it: at most three questions, the suggestion first among its options.
+export function readQuestions(input) {
+  const list = Array.isArray(input?.questions) ? input.questions : input?.question ? [input] : [];
+  const out = [];
+  for (const q of list) {
+    const question = line(typeof q === "string" ? q : q?.question, 300);
+    if (!question) continue;
+    const given = (Array.isArray(q?.options) ? q.options : []).map((o) => line(typeof o === "object" ? o?.label ?? o?.value : o, 160)).filter(Boolean);
+    const suggested = line(q?.suggested, 160) || given[0] || "";
+    let same = given.find((o) => o.toLowerCase() === suggested.toLowerCase());
+    // Some models give the option's place in the list instead of its words.
+    if (!same && /^\d$/.test(suggested)) same = given[Number(suggested)];
+    const options = [...new Set([same ?? suggested, ...given].filter(Boolean))].slice(0, MAX_OPTIONS);
+    out.push({ question, options, suggested: options[0] ?? "" });
+    if (out.length === MAX_QUESTIONS) break;
+  }
+  return out;
+}
+
+export const askTitle = (questions) => (questions.length === 1 ? "A question before Orbit goes on" : `${questions.length} questions before Orbit goes on`);
+// The same card in plain text, for phones and messaging apps that only know Allow and Don't allow.
+export const askText = (questions) => questions.map((q, i) => `${questions.length > 1 ? `${i + 1}. ` : ""}${q.question}${q.suggested ? `\nSuggested: ${q.suggested}` : ""}`).join("\n\n");
+export const ASK_PLAIN_REASON = "Allow goes ahead with the suggested answers. Otherwise Orbit decides by itself.";
+
+// What came back, as { how, answers }: "answered", "skipped", "timeout", "message" (they wrote one instead) or "gone".
+export function readAnswer(questions, answer = {}) {
+  if (answer.how) return { how: answer.how, answers: [] };
+  if (Array.isArray(answer.answers)) {
+    const answers = questions.map((q, i) => String(answer.answers[i] ?? "").trim().slice(0, 2000));
+    return answers.some(Boolean) ? { how: "answered", answers } : { how: "skipped", answers: [] };
+  }
+  if (answer.confirmed && !answer.cancelled) return { how: "answered", answers: questions.map((q) => q.suggested) };
+  return { how: "skipped", answers: [] };
+}
+
+const GO_ON = "Go ahead with your suggested answers, ask nothing more, and say in your final answer what you assumed.";
+export function answerForModel(questions, { how, answers }) {
+  if (how === "answered") return `The person answered. Treat this as part of the request:\n${questions.map((q, i) => `${i + 1}. ${q.question}\n   ${answers[i] || (q.suggested ? `(left open: go with "${q.suggested}")` : "(left open: use your judgement)")}`).join("\n")}`;
+  if (how === "message") return "The person wrote a message instead of picking answers. It follows: take it as the answer, and use your suggestions for anything it leaves open. Ask nothing more.";
+  if (how === "moved") return "Not answered: the chat moved to another of the person's computers. If a message of theirs follows, take it as the answer. If not, and the answer still matters, ask again.";
+  if (how === "timeout") return `Nobody answered in time. ${GO_ON}`;
+  return `The person skipped the questions. ${GO_ON}`;
+}
+// What the window is told, for the line that stays in the conversation.
+export const answerForWindow = ({ how, answers }) => (how === "answered" ? answers.filter(Boolean).join(" · ") : how);

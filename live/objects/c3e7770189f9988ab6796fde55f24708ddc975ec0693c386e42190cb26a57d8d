@@ -1,0 +1,102 @@
+// Switches, all off by default: ORBIT_LEAD_PACK (scout first), ORBIT_LEAD_DECIDES (1 or all; scout, then the lead settles the change
+// and the worker applies it), ORBIT_LEAD_LEGWORK (a tool for the lead), ORBIT_RELAY_DIFF, ORBIT_LEAD_EFFORT.
+// Legs: short, bounded pieces of a turn the lead keeps, done by the worker model in a thread of its own.
+import { spawnSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import { isTestCommand } from "../outcomes.mjs";
+
+const on = (name) => process.env[name] === "1";
+export const packOn = () => on("ORBIT_LEAD_PACK");
+export const legworkOn = () => on("ORBIT_LEAD_LEGWORK");
+export const decidesOn = () => on("ORBIT_LEAD_DECIDES") || decidesAll();
+// "all": every coding change is settled this way, with no routing first. The routing reads only the request, and tasks
+// that sounded routine but weren't are where the worker, and then the review, went wrong most often.
+// Not for building pages yet: the routing also says when a request is one (relay.mjs, page), and that is skipped here.
+export const decidesAll = () => process.env.ORBIT_LEAD_DECIDES === "all";
+const ASKS = /^\s*(how|what|why|when|where|which|who|can you (?:explain|tell|show)|is|are|does|do|did|explain|describe|summari[sz]e|show me)\b/i;
+export const settleRouted = (request, cwd) => decidesAll() && !ASKS.test(String(request ?? "")) && git(cwd, "rev-parse", "--verify", "HEAD") !== "";
+export const diffOn = () => on("ORBIT_RELAY_DIFF"); // reviews read the turn's real diff, not only the clipped edits
+// ORBIT_LEAD_EFFORT caps how hard the lead thinks in its own work, to measure it. Never above the person's own level.
+// How hard the lead thinks when it settles a change from code it was handed; ORBIT_LEAD_DECIDE_EFFORT, else its own level.
+export const decideLevel = (level) => leadLevel(leadLevel(level), process.env.ORBIT_LEAD_DECIDE_EFFORT);
+const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const leadLevel = (level, cap = process.env.ORBIT_LEAD_EFFORT) => (LEVELS.includes(cap) && LEVELS.indexOf(level) > LEVELS.indexOf(cap) ? cap : level);
+export const LEG = { scout: { steps: 14, deny: ["write", "edit"] }, legwork: { steps: 25, deny: [] } };
+
+export const scoutTask = (request) => `Another, stronger model will make the change asked for below. Prepare what it needs; do not make the change, and leave the project's files as they are (your own scripts go in /tmp).
+1. Reproduce the reported behaviour with the request's own example, through the same entry point, in the project's own environment.
+2. Find the code that decides it, by following the reproduction, not by names alone. Then find its siblings: other callers, subclasses, backends, formats or copies of the same pattern.
+3. Find the existing tests nearest to it and run them once, so failures that were there before are known.
+Reply in exactly this form, facts only, no fix and no guess at one:
+REPRODUCTION: the command, and the lines of its output that matter
+FILES: one per line as path:first-last, at most 8 ranges of at most 120 lines, the deciding code first
+SIBLINGS: one per line as path:line, and what it has in common
+TESTS: the exact command, and its result now
+UNKNOWN: what you looked for and did not find
+
+The request:
+${request}`;
+
+// The scout names ranges; Orbit quotes them from disk, so the code the lead reads is the file's own, not a retelling.
+// A range is widened a little each way (a scout tends to name the deciding lines and cut their function), ranges that meet
+// become one, and a path given from inside the project ("frames/itrs.py") is found by its ending when only one file has it.
+function projectFile(root, path) {
+  const within = (full) => { const rel = relative(root, full); return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : null; };
+  try { const rel = within(realpathSync(resolve(root, path))); if (rel) return rel; } catch { /* not there: look by its ending */ }
+  if (isAbsolute(path)) return null;
+  const found = git(root, "ls-files", "--", `:(glob)**/${path.replace(/^(?:\.\.?\/)+/, "")}`).split("\n").filter(Boolean);
+  try { return found.length === 1 ? within(realpathSync(resolve(root, found[0]))) : null; } catch { return null; }
+}
+export function quoteLines(cwd, named, { ranges = 8, lines = 160, pad = 20, chars = 30000 } = {}) {
+  const root = realpathSync(cwd), wanted = [];
+  for (const [, path, a, b] of String(named).matchAll(/([\w@.+/-]+\.\w+):(\d+)(?:\s*[-–]\s*(\d+))?/g)) {
+    if (wanted.length >= ranges) break;
+    const rel = projectFile(root, path); if (!rel) continue;
+    const from = Math.max(1, Number(a) - pad), to = Math.min(Math.max(Number(b ?? 0), Number(a)) + pad, from + lines - 1);
+    const near = wanted.find((w) => w.rel === rel && from <= w.to + 1 && to >= w.from - 1);
+    if (near) { near.from = Math.min(near.from, from); near.to = Math.max(near.to, to); } else wanted.push({ rel, from, to });
+  }
+  const out = []; let room = chars;
+  for (const { rel, from, to } of wanted) {
+    if (room <= 0) break;
+    try {
+      const all = readFileSync(resolve(root, rel), "utf8").replace(/\n$/, "").split("\n"), text = all.slice(from - 1, to).map((l, i) => `${from + i}\t${l}`).join("\n").slice(0, room);
+      if (text) { out.push(`--- ${rel}:${from}-${Math.min(to, all.length)} ---\n${text}`); room -= text.length; }
+    } catch { /* gone or unreadable: left out */ }
+  }
+  return out.join("\n");
+}
+export const quoteRanges = (cwd, report, opts) => quoteLines(cwd, /^\W*FILES\W*:?([\s\S]*?)(?=^\W*(?:SIBLINGS|TESTS|UNKNOWN)\b|$(?![\s\S]))/m.exec(String(report))?.[1] ?? "", opts);
+// What the lead asks to see before it decides (relay.mjs decide): ranges, and searches of the tracked files.
+export function fetchCode(cwd, asked) {
+  const found = [];
+  for (const [, text] of String(asked).matchAll(/^\W*search:\s*(.+?)\s*$/gim)) {
+    if (found.length >= 5) break;
+    const plain = text.replace(/^([`"'])(.*)\1$/, "$2"), hits = git(cwd, "grep", "-n", "-I", "-F", "-e", plain).split("\n").filter(Boolean);
+    found.push(`search "${plain}": ${hits.length ? `${hits.length} line${hits.length === 1 ? "" : "s"}\n${hits.slice(0, 40).map((h) => h.slice(0, 200)).join("\n")}` : "nothing"}`);
+  }
+  const code = quoteLines(cwd, String(asked).replace(/^\W*search:.*$/gim, ""), { ranges: 12, lines: 400, pad: 3, chars: 40000 });
+  return [...found, code].filter(Boolean).join("\n\n");
+}
+export const packNote = (report, code) => `[Orbit] A faster model looked around first. Its notes can be wrong; the code below them is quoted from the files as they are now, so there is no need to read those lines again. Search further only for what is missing here.
+${report}${code ? `\n\nCODE:\n${code}` : ""}`;
+
+// What a leg really did, taken from its steps rather than its words: each test command with how it ended.
+export const legFacts = (steps) => steps.filter((x) => x.tool === "bash" && isTestCommand(x.input?.command)).slice(-3)
+  .map((x) => `$ ${String(x.input.command).slice(0, 300)}\n${String(x.output).slice(-900)}`).join("\n\n");
+
+const git = (cwd, ...args) => { const r = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 10_000, maxBuffer: 1 << 24 }); return r.status === 0 ? r.stdout : ""; };
+// The tree as it stands, without touching it: what a later diff is measured from (a person's own unsaved changes stay out of it).
+// A clean tree has no stash commit: the mark is the commit itself, so a commit made in the turn doesn't move it.
+export const treeMark = (cwd) => ({ base: git(cwd, "stash", "create").trim() || git(cwd, "rev-parse", "HEAD").trim() || "HEAD", fresh: new Set(git(cwd, "ls-files", "-o", "--exclude-standard").split("\n").filter(Boolean)) });
+export function treeDiff(cwd, mark, max = 12000) {
+  const added = git(cwd, "ls-files", "-o", "--exclude-standard").split("\n").filter((f) => f && !mark.fresh.has(f));
+  const news = added.slice(0, 10).map((f) => { try { return `new file ${f}\n${readFileSync(resolve(cwd, f), "utf8").slice(0, 3000)}`; } catch { return `new file ${f}`; } });
+  const all = [git(cwd, "diff", "--no-color", mark.base), ...news].filter(Boolean).join("\n");
+  return all.length > max ? `${all.slice(0, max)}\n… (${all.length - max} more characters)` : all;
+}
+
+export const LEGWORK_TOOL = { type: "function", function: { name: "legwork",
+  description: "Have a fast model carry out one precise piece of work in this folder and get back a short report, with the test commands it ran, how they ended, and the diff. Its steps cost about a fortieth of yours, so use it, instead of doing it yourself, for: running tests and saying what fails and why; finding every place that matches a pattern; making the same decided edit in many places; checking a finished change. Say exactly what to do and what to report. It has not read this conversation, and it decides nothing: you do.",
+  parameters: { type: "object", properties: { task: { type: "string", description: "What to do, with paths, names and commands, and what to report back" } }, required: ["task"] } } };
