@@ -1,0 +1,371 @@
+// Scheduled and background jobs on Orbit's own loop (replaces the Hermes cron gateway).
+// A job is a saved prompt plus where and how to run it. Each run opens a normal Chat or Code thread,
+// so its work, approvals and result show up like any other thread; a run that needs an approval waits
+// there ("needs you") instead of acting on its own.
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, renameSync } from "node:fs";
+import { writeFileSafe } from "../safe-files.mjs";
+
+const DAYS = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+const MIN = 60_000;
+const RUN_HISTORY = 20;
+
+// ---------- schedules ----------
+
+function field(text, lo, hi, names = null) {
+  const set = new Set();
+  for (const part of String(text).toLowerCase().split(",")) {
+    const [range, stepText] = part.split("/");
+    const step = stepText ? Number(stepText) : 1;
+    const value = (v) => (names && v in names ? names[v] : Number(v));
+    let [a, b] = range === "*" ? [lo, hi] : range.split("-").map(value);
+    if (b === undefined) b = stepText ? hi : a;
+    if (![a, b, step].every(Number.isInteger) || a < lo || b > hi || a > b || step < 1) throw new Error(`"${text}" is not a valid schedule field`);
+    for (let v = a; v <= b; v += step) set.add(v);
+  }
+  return set;
+}
+
+export function parseCron(expr) {
+  const parts = String(expr).trim().split(/\s+/);
+  if (parts.length !== 5) throw new Error("A cron schedule has five fields: minute hour day month weekday");
+  const [m, h, dom, mon, dow] = parts;
+  const days = field(dow, 0, 7, DAYS);
+  if (days.has(7)) { days.delete(7); days.add(0); }
+  const hour = field(h, 0, 23);
+  return { minute: field(m, 0, 59), hour, hourly: h.startsWith("*") || hour.size === 24, dom: field(dom, 1, 31), month: field(mon, 1, 12), dow: days,
+    // Cron's rule: with both a day of month and a weekday given, either one is enough; a field that starts with * is
+    // not "given" ("*/2" still narrows it).
+    either: !dom.startsWith("*") && !dow.startsWith("*") };
+}
+const dayMatches = (c, d) => { const dom = c.dom.has(d.getDate()), dow = c.dow.has(d.getDay()); return c.either ? dom || dow : dom && dow; };
+
+const clock = (text) => {
+  const m = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i.exec(String(text).trim());
+  if (!m) throw new Error(`"${text}" is not a time of day`);
+  let h = Number(m[1]); const min = Number(m[2] ?? 0);
+  if (m[3]) h = (h % 12) + (/pm/i.test(m[3]) ? 12 : 0);
+  if (h > 23 || min > 59) throw new Error(`"${text}" is not a time of day`);
+  return { h, min };
+};
+
+// One date and time on this computer's clock: "2026-12-20 9am", "2026-12-20t09:00", or a date alone (9:00 that day; Date
+// itself would read that as midnight in London).
+function moment(text) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:(?:t| at | )([\d:]+ ?(?:am|pm)?))?$/.exec(text);
+  let at = null;
+  if (m && !(m[4]?.split(":").length > 2)) {
+    const { h, min } = m[4] ? clock(m[4]) : { h: 9, min: 0 };
+    at = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), h, min);
+    if (at.getDate() !== Number(m[3]) || at.getMonth() !== Number(m[2]) - 1) at = null; // 31 February, or a month 25
+  } else at = new Date(text.toUpperCase().replace(/^(\S+) (?=\d+:)/, "$1T"));
+  if (!at || !Number.isFinite(at.getTime())) throw new Error(`"${text}" is not a date`);
+  return at;
+}
+
+const DAY = "(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?";
+const DAYS_PHRASE = new RegExp(`^(day|daily|weekdays?|weekends?|${DAY}(?:(?:, ?and |, ?| and )${DAY})*)(?: at)?(?: (.+))?$`);
+const HOW = "Orbit didn't understand that time. Try \"every Monday at 9:00\", \"weekdays at 8:30\", \"every 2 hours\", \"monthly on the 1st\" or \"tomorrow at 5pm\".";
+
+// Accepts plain phrases ("every 30m", "every day at 9:00", "every Monday at 9am", "weekdays at 8:30", "monthly on the
+// 1st", "tomorrow at 5pm", "once at 2026-12-20T09:00"), shortcuts (@hourly, @daily, @weekly) and five-field cron. A day
+// without a time means 9:00. What it can't read is the person's to fix, so it answers 400 with examples.
+export function parseSchedule(text, now = new Date()) {
+  try { return { ...readSchedule(text, now), text: String(text ?? "").trim() }; } // shown as it was typed
+  catch (error) { throw Object.assign(error, { status: 400 }); }
+}
+function readSchedule(text, now) {
+  const t = String(text ?? "").trim().toLowerCase().replace(/\s+/g, " ").replace(/[.!]$/, "");
+  if (!t) throw new Error("Give a schedule, like \"every day at 9:00\"");
+  const short = { "@hourly": "0 * * * *", "@daily": "0 9 * * *", "@weekly": "0 9 * * 1", "@monthly": "0 9 1 * *", hourly: "0 * * * *", weekly: "0 9 * * 1", monthly: "0 9 1 * *",
+    "every hour": "0 * * * *", "every week": "0 9 * * 1", "every month": "0 9 1 * *" };
+  if (short[t]) return { cron: short[t], text: t };
+  // "9:00", "5pm", "noon", or words before it: "in the morning at 9".
+  const time = (x) => { const c = String(x ?? "9:00").replace(/^at /, ""); return c === "noon" ? { h: 12, min: 0 } : c === "midnight" ? { h: 0, min: 0 } : clock(c); };
+  let m = /^every (\d+) ?(m|min|mins|minutes?|h|hr|hrs|hours?)$/.exec(t);
+  if (m) {
+    const every = Number(m[1]) * (m[2].startsWith("h") ? 60 : 1);
+    if (every < 5) throw new Error("The shortest interval is 5 minutes");
+    return { every, text: t };
+  }
+  m = /^once (?:at|on) (.+)$/.exec(t);
+  if (m) return { at: moment(m[1]).toISOString(), text: t };
+  m = /^(?:once )?(today|tomorrow)(?: (.+))?$/.exec(t);
+  if (m) {
+    const { h, min } = time(m[2]);
+    return { at: new Date(now.getFullYear(), now.getMonth(), now.getDate() + (m[1] === "tomorrow" ? 1 : 0), h, min).toISOString(), text: t };
+  }
+  m = /^(?:monthly|every month) on (?:the )?(0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?(?: (.+))?$/.exec(t);
+  if (m) {
+    const { h, min } = time(m[2]);
+    return { cron: `${min} ${h} ${Number(m[1])} * *`, text: t };
+  }
+  m = DAYS_PHRASE.exec(t.replace(/^(every|each|on) /, ""));
+  if (m) {
+    const { h, min } = time(m[2]);
+    let dow = "*";
+    if (/^weekdays?$/.test(m[1])) dow = "1-5";
+    else if (/^weekends?$/.test(m[1])) dow = "0,6";
+    else if (!/^(day|daily)$/.test(m[1])) dow = [...m[1].matchAll(/(mon|tue|wed|thu|fri|sat|sun)/g)].map((d) => DAYS[d[1]]).join(",");
+    return { cron: `${min} ${h} * * ${dow}`, text: t };
+  }
+  if (!/^[\d*]\S*( \S+){4}$/.test(t)) throw new Error(HOW);
+  parseCron(t); // throws a readable error if a field is wrong
+  return { cron: t, text: t };
+}
+
+// Next run strictly after `after` (local time), or null when the schedule has none left. Hours and minutes are counted in
+// real time, so the night the clock changes can't send it backwards. That night a job set for certain hours still runs
+// once: right after the change when its time is skipped, the first time round when its time comes twice. One that runs
+// every hour just goes on.
+export function nextRun(schedule, after = new Date()) {
+  const from = new Date(after);
+  if (schedule.at) { const at = new Date(schedule.at); return at > from ? at : null; }
+  if (schedule.every) return new Date(from.getTime() + schedule.every * MIN);
+  const c = parseCron(schedule.cron);
+  const d = new Date((Math.floor(from.getTime() / MIN) + 1) * MIN);
+  const limit = from.getTime() + 9 * 366 * 24 * 60 * MIN; // far enough for 29 February
+  while (d.getTime() < limit) {
+    if (!c.month.has(d.getMonth() + 1)) { d.setMonth(d.getMonth() + 1, 1); d.setHours(0, 0, 0, 0); continue; }
+    if (!dayMatches(c, d)) { d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); continue; }
+    if (!c.hourly && skippedRun(c, d)) return d;
+    if (!c.hour.has(d.getHours())) { d.setTime(d.getTime() + (60 - d.getMinutes()) * MIN); continue; }
+    if (c.minute.has(d.getMinutes()) && (c.hourly || !secondTime(d))) return d;
+    d.setTime(d.getTime() + MIN);
+  }
+  return null;
+}
+// The clock just jumped forward to `d`, past a time this schedule has.
+function skippedRun(c, d) {
+  const jump = new Date(d.getTime() - MIN).getTimezoneOffset() - d.getTimezoneOffset();
+  for (let t = d.getHours() * 60 + d.getMinutes() - jump; jump > 0 && t < d.getHours() * 60 + d.getMinutes(); t += 1) {
+    if (t >= 0 && c.hour.has(Math.floor(t / 60)) && c.minute.has(t % 60)) return true;
+  }
+  return false;
+}
+// The clock went back and shows this time again. (A Date made from a clock time is the first of the two.)
+const secondTime = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()) < d;
+
+// ---------- the job store and ticker ----------
+
+// Not known yet how the run ends: it goes on, waits, or was cut off and may still be carried on, here or elsewhere.
+const open = (run) => ["running", "waiting"].includes(run.status) || Boolean(run.cut);
+
+export class Jobs {
+  // `engine` needs start(options) -> session with id and ready, prompt(id, {message}), get(id), stop(id).
+  constructor({ file, engine, defaults = () => ({}), now = () => new Date(), log = () => {} }) {
+    this.file = file; this.engine = engine; this.defaults = defaults; this.now = now; this.log = log;
+    this.gone = {};     // deleted jobs, id -> when, so another computer's older copy doesn't bring one back
+    this.share = null;  // the person's other computers (link/job-sync.mjs), when there are any
+    this.jobs = this.#load();
+    this.claiming = new Set();
+    this.active = new Map(); // job id -> { threadId, startedAt }
+    this.timer = null;
+  }
+
+  #load() {
+    if (!existsSync(this.file)) return [];
+    let jobs;
+    try { const data = JSON.parse(readFileSync(this.file, "utf8")); jobs = data.jobs ?? []; this.gone = data.gone ?? {}; }
+    catch (error) { // Orbit must still start; the unreadable list is kept beside it
+      try { renameSync(this.file, `${this.file}.unreadable`); } catch { /* kept where it is */ }
+      this.log(`the job list could not be read: ${error.message}`);
+      return [];
+    }
+    // A run that Orbit's own end cut short is over, not still running.
+    for (const job of jobs) for (const run of job.runs ?? []) if (run.status === "running" && !run.on) Object.assign(run, { status: "failed", error: "Orbit closed before this run finished.", cut: true });
+    return jobs;
+  }
+
+  #next(schedule) {
+    const next = nextRun(schedule, this.now());
+    if (!next) throw Object.assign(new Error(schedule.at ? "That time has already passed" : "That schedule never comes up"), { status: 400 });
+    return next.toISOString();
+  }
+
+  save() {
+    writeFileSafe(this.file, JSON.stringify({ version: 1, jobs: this.jobs, ...(Object.keys(this.gone).length ? { gone: this.gone } : {}) }, null, 2));
+  }
+  // A change the other computers take over: the newest one wins, whatever the clocks say about two made here.
+  touch(job) { job.updatedAt = Math.max(this.now().getTime(), (job.updatedAt ?? 0) + 1); }
+  #changed(job) { this.touch(job); this.save(); this.share?.changed(job); }
+  nextFor(job) { return job.enabled && job.schedule ? nextRun(job.schedule, this.now())?.toISOString() ?? null : null; }
+
+  #find(id) { const job = this.jobs.find((j) => j.id === id); if (!job) throw Object.assign(new Error("No such job"), { status: 404 }); return job; }
+
+  // A run belongs to the computer it started on (`on`; none: this one) until its thread goes on somewhere else (`by`).
+  #here(run) { return run.by ? run.by === this.share?.me() : !run.on; }
+  // A run that stopped at a usage limit and goes on here when it resets (engine/limit-waits.mjs).
+  #waits(run) { return run?.status === "waiting" && this.#here(run); }
+
+  view(job) {
+    this.#endWaits(job);
+    const live = this.active.get(job.id), there = this.share?.view(job) ?? {}, last = job.runs?.[0];
+    let status = job.enabled ? "scheduled" : "paused";
+    const carried = !live && last && open(last) && this.engine.get(last.threadId)?.status === "working"; // started elsewhere, or cut off, and going on here
+    if (live || carried) {
+      const s = this.engine.get((live ?? last).threadId);
+      status = s?.uiRequests?.size ? "waiting_for_approval" : "running";
+    } else if (last?.status === "waiting") status = "waiting_for_limit";
+    else if (last?.status === "running" && there.runningThere) status = "running";
+    else if (!job.schedule || (job.schedule.at && !job.nextRun)) status = job.runs?.[0]?.status === "failed" ? "failed" : job.runs?.length ? "done" : "scheduled";
+    return { ...job, ...there, status, threadId: live?.threadId ?? job.runs?.[0]?.threadId ?? null };
+  }
+
+  list() { return this.jobs.map((j) => this.view(j)); }
+
+  create(input = {}) {
+    const prompt = String(input.prompt ?? "").trim();
+    if (!prompt) throw Object.assign(new Error("A job needs something to do"), { status: 400 });
+    const schedule = input.schedule ? parseSchedule(input.schedule) : null; // no schedule: a one-off background run
+    const d = this.defaults();
+    const job = { id: randomUUID().slice(0, 8), name: String(input.name ?? "").trim().slice(0, 120) || prompt.split("\n")[0].slice(0, 60),
+      prompt, kind: input.kind === "code" || (input.kind !== "chat" && input.cwd) ? "code" : "chat", cwd: input.cwd || d.cwd || null,
+      model: input.model || d.model || null, thinking: input.thinking || "medium", schedule, enabled: true,
+      createdAt: this.now().toISOString(), nextRun: null, runs: [], home: this.#homeFor(input.home, input.cwd || d.cwd) };
+    if (schedule) job.nextRun = this.#next(schedule);
+    this.jobs.push(job); this.#changed(job);
+    if (!schedule) this.run(job.id).catch((e) => this.log(`job ${job.id}: ${e.message}`));
+    return this.view(job);
+  }
+
+  // The computer that runs a job. One that works in a folder runs where the folder is: here, where it was chosen.
+  #homeFor(home, cwd) {
+    const list = this.share?.computers() ?? [], me = list.find((c) => c.here)?.id ?? this.share?.me() ?? null;
+    if (!home || home === me) return me;
+    if (!list.some((c) => c.id === home)) throw Object.assign(new Error("That computer isn't linked to this one."), { status: 400 });
+    if (cwd) throw Object.assign(new Error("A job that works in a folder runs on the computer that has the folder."), { status: 400 });
+    return home;
+  }
+
+  update(id, patch = {}) {
+    const job = this.#find(id);
+    // Checked first, so a bad schedule changes nothing; and only a new schedule or switching the job on starts its
+    // clock again (renaming an "every 12 hours" job must not push it back).
+    const schedule = patch.schedule === undefined ? job.schedule : patch.schedule ? parseSchedule(patch.schedule) : null;
+    const enabled = patch.enabled === undefined ? job.enabled : Boolean(patch.enabled);
+    const reset = (patch.schedule !== undefined && schedule?.text !== job.schedule?.text) || enabled !== job.enabled;
+    const next = !enabled || !schedule ? null : !reset ? job.nextRun : this.#next(schedule);
+    const home = patch.home === undefined || patch.home === job.home ? job.home : this.#homeFor(patch.home, patch.cwd === undefined ? job.cwd : patch.cwd);
+    if (patch.name !== undefined) job.name = String(patch.name).trim().slice(0, 120) || job.name;
+    if (patch.prompt !== undefined) { const p = String(patch.prompt).trim(); if (p) job.prompt = p; }
+    for (const k of ["model", "thinking", "cwd", "kind"]) if (patch[k] !== undefined) job[k] = patch[k] || null;
+    Object.assign(job, { schedule, enabled, nextRun: next, home, elsewhere: Boolean(this.share && home && home !== this.share.me()) });
+    this.#changed(job);
+    return this.view(job);
+  }
+
+  remove(id) {
+    const at = Math.max(this.now().getTime(), this.#find(id).updatedAt ?? 0);
+    this.forget(id, at); this.share?.removed(id, at);
+    return { ok: true };
+  }
+  forget(id, at) {
+    this.jobs = this.jobs.filter((j) => j.id !== id);
+    this.gone = Object.fromEntries([...Object.entries(this.gone), [id, at]].slice(-200));
+    this.save();
+  }
+
+  async run(id) {
+    const job = this.#find(id);
+    if (this.active.has(id)) throw Object.assign(new Error("This job is already running"), { status: 409 });
+    if (this.share?.startAtHome(job)) return null;
+    const startedAt = this.now().toISOString();
+    const s = this.engine.start({ engine: "local", origin: "job", kind: job.kind, cwd: job.cwd ?? undefined, model: job.model ?? undefined, thinking: job.thinking,
+      name: `${job.name} · ${new Date(startedAt).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` });
+    const record = { threadId: s.id, startedAt, status: "running" };
+    this.active.set(id, record);
+    job.runs = [record, ...(job.runs ?? [])].slice(0, RUN_HISTORY);
+    this.save(); this.share?.ran(job, record);
+    const finish = (status, error) => { this.active.delete(id); this.#ended(job, record, status, error); };
+    try {
+      await s.ready;
+      await this.engine.prompt(s.id, { message: job.prompt, attended: false });
+      await this.engine.get(s.id)?.running;
+      // Handed to another computer in the middle: that one says how it ends.
+      if (this.#left(s.id)) this.active.delete(id);
+      else finish(...(this.engine.waitingForLimit?.(s.id) ? ["waiting"] : this.#outcome(s.id)));
+    } catch (error) { finish("failed", error.message); }
+    return record;
+  }
+
+  #left(threadId) { const t = this.engine.get(threadId); return t?.lastStatus === "moved" || t?.turnOpen === "quit"; }
+  #outcome(threadId) {
+    const thread = this.engine.get(threadId), last = thread?.display?.at(-1);
+    const failed = last?.stopReason === "error" || ["error", "refused", "aborted"].includes(thread?.lastStatus);
+    return [failed ? "failed" : "done", !failed ? null : thread?.lastStatus === "aborted" ? "Stopped before it finished." : last?.errorMessage ?? last?.text];
+  }
+  #ended(job, record, status, error = null, cut = false) {
+    delete record.error; delete record.cut; delete record.endedAt;
+    if (cut) record.cut = true;
+    if (record.on) record.by = this.share?.me() ?? null; else delete record.by;
+    Object.assign(record, { status, ...(status === "waiting" ? {} : { endedAt: this.now().toISOString() }), ...(error ? { error: String(error).slice(0, 300) } : {}) });
+    this.save(); this.share?.ran(job, record);
+  }
+  // A thread's turn ended here. If it is a job's run that wasn't over (it waited for a usage limit, was cut off, or came
+  // from another computer that went away), this is how the run ended, or it waits (again).
+  turnEnded(threadId) {
+    for (const job of this.jobs) {
+      const run = job.runs?.find((r) => r.threadId === threadId);
+      if (!run || !open(run) || this.active.get(job.id)?.threadId === threadId || this.#left(threadId)) continue;
+      if (this.engine.waitingForLimit?.(threadId)) { if (!this.#waits(run)) this.#ended(job, run, "waiting"); } else this.#ended(job, run, ...this.#outcome(threadId));
+    }
+  }
+  // Another computer says how a run goes. News of a run cut off or under way never replaces how it ended.
+  heard(job, run, from) {
+    const known = job.runs?.find((x) => x.threadId === run.threadId);
+    if (!known) job.runs = [...(job.runs ?? []), { ...run, on: run.on ?? from }].sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1)).slice(0, RUN_HISTORY);
+    else {
+      if (this.active.get(job.id)?.threadId === run.threadId || (!open(known) && open(run))) return;
+      const { on } = known, by = run.by ?? from; // the one that tells is the one that works on it
+      for (const k of Object.keys(known)) delete known[k];
+      Object.assign(known, run, { on, by });
+      if (!on) delete known.on;
+      if (by === on) delete known.by;
+    }
+    this.save();
+  }
+  // Waits that ended without a turn: "Don't wait", a deleted thread, a computer that was off for days.
+  #endWaits(job) {
+    for (const run of job.runs ?? []) if (this.#waits(run) && !this.engine.waitingForLimit?.(run.threadId) && !this.engine.get(run.threadId)?.running) this.#ended(job, run, "failed", "Stopped at a usage limit.", true);
+  }
+
+  // "Every day at 9:00" means 9:00 where the computer is now. A stored time that no longer fits its schedule was worked
+  // out in another time zone. One already due still runs first. The job's own computer decides.
+  #newZone() {
+    if (process.env.TZ === undefined) delete process.env.TZ; // a running Node keeps its first time zone until TZ is touched
+    for (const job of this.jobs) {
+      if (!job.enabled || !job.nextRun || !job.schedule?.cron || new Date(job.nextRun) <= this.now()) continue;
+      if (this.share ? !this.share.isHome(job) : job.elsewhere) continue;
+      if (nextRun(job.schedule, new Date(Date.parse(job.nextRun) - MIN))?.toISOString() === job.nextRun) continue; // still one of its times
+      job.nextRun = this.nextFor(job);
+      this.#changed(job);
+    }
+  }
+
+  // Runs every job that is due. A job missed while Orbit was closed runs once on the next tick, not once per miss.
+  // With other computers linked, one of them does each run (link/job-sync.mjs claim).
+  tick() {
+    this.#newZone();
+    const now = this.now();
+    for (const job of this.jobs) {
+      if (!job.enabled || !job.schedule || !job.nextRun || this.active.has(job.id)) continue;
+      if (new Date(job.nextRun) > now || this.claiming.has(job.id)) continue;
+      this.#endWaits(job);
+      if (job.runs?.[0]?.status === "waiting") continue; // the last run isn't over: no second one on top of it
+      const slot = job.nextRun, next = this.nextFor(job);
+      if (!this.share) { this.#due(job, slot, next); continue; }
+      this.claiming.add(job.id);
+      this.share.claim(job, next).then((mine) => { if (mine && job.nextRun === slot && this.jobs.includes(job)) this.#due(job, slot, next); })
+        .catch((e) => this.log(`job ${job.id}: ${e.message}`)).finally(() => this.claiming.delete(job.id));
+    }
+  }
+  #due(job, slot, next) {
+    Object.assign(job, { nextRun: next, lastSlot: slot });
+    this.save();
+    this.run(job.id).catch((e) => this.log(`job ${job.id}: ${e.message}`));
+  }
+
+  startTicker(ms = 30_000) { this.stopTicker(); this.timer = setInterval(() => this.tick(), ms); this.timer.unref?.(); this.tick(); }
+  stopTicker() { if (this.timer) clearInterval(this.timer); this.timer = null; }
+}

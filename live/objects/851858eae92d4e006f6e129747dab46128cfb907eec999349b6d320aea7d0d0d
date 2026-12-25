@@ -1,0 +1,250 @@
+// Primary sources as structured records, for research and finance: papers (OpenAlex, arXiv, Crossref) and US company
+// filings (SEC EDGAR). Free, official APIs with no key. Each result is a compact record with exact links, so a
+// citation points at a real paper or filing, and figures come from the filer's own XBRL data, not a blog's copy.
+// Pure functions turn API answers into text (tested with fixtures); the fetches are thin.
+import { decodeEntities } from "./web-core.mjs";
+
+const clip = (s, n) => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+
+// ---------- papers ----------
+
+export function abstractFromIndex(inv) {
+  if (!inv || typeof inv !== "object") return "";
+  const words = [];
+  for (const [w, positions] of Object.entries(inv)) for (const p of positions) words[p] = w;
+  return words.filter(Boolean).join(" ");
+}
+
+export function formatOpenAlex(json, { abstractChars = 300 } = {}) {
+  const rows = (json?.results ?? (json?.id ? [json] : [])).map((w, i) => {
+    const authors = (w.authorships ?? []).map((a) => a.author?.display_name).filter(Boolean);
+    const venue = w.primary_location?.source?.display_name ?? w.host_venue?.display_name ?? "";
+    const doi = w.doi ? w.doi.replace(/^https?:\/\/doi\.org\//, "") : "";
+    const open = w.open_access?.oa_url ?? w.best_oa_location?.pdf_url ?? w.primary_location?.pdf_url ?? "";
+    const abs = abstractFromIndex(w.abstract_inverted_index);
+    return [`[${i + 1}] ${clip(w.display_name ?? w.title, 200)} (${w.publication_year ?? "n.d."})`,
+      `    ${authors.slice(0, 4).join(", ")}${authors.length > 4 ? ` +${authors.length - 4}` : ""}${venue ? `. ${clip(venue, 80)}` : ""}${w.type && w.type !== "article" ? ` [${w.type}]` : ""}. Cited by ${w.cited_by_count ?? 0}.`,
+      `    ${doi ? `DOI: https://doi.org/${doi}` : `OpenAlex: ${w.id}`}${open ? `  Open copy: ${open}` : ""}`,
+      ...(abs && abstractChars ? [`    ${clip(abs, abstractChars)}`] : [])].join("\n");
+  });
+  return rows.join("\n");
+}
+
+const tag = (s, t) => decodeEntities((s.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)) ?? [])[1] ?? "");
+
+// arXiv reports an error as a feed with one entry, which would otherwise read as a paper called "Error".
+export const isArxivError = (xml) => /<id>[^<]*\/api\/errors/.test(String(xml));
+
+export function formatArxiv(xml, { abstractChars = 300 } = {}) {
+  const entries = String(xml).split("<entry>").slice(1);
+  return entries.map((e, i) => {
+    const authors = [...e.matchAll(/<name>([^<]+)<\/name>/g)].map((m) => decodeEntities(m[1]).trim());
+    const id = tag(e, "id").trim();
+    const pdf = (e.match(/<link[^>]*title="pdf"[^>]*href="([^"]+)"/) ?? e.match(/<link[^>]*href="([^"]+)"[^>]*title="pdf"/) ?? [])[1] ?? "";
+    const doi = tag(e, "arxiv:doi").trim();
+    return [`[${i + 1}] ${clip(tag(e, "title"), 200)} (${tag(e, "published").slice(0, 10)})`,
+      `    ${authors.slice(0, 4).join(", ")}${authors.length > 4 ? ` +${authors.length - 4}` : ""}. arXiv preprint${doi ? `, published as DOI ${doi}` : ""}.`,
+      `    ${id}${pdf ? `  PDF: ${pdf}` : ""}`,
+      ...(abstractChars ? [`    ${clip(tag(e, "summary"), abstractChars)}`] : [])].join("\n");
+  }).join("\n");
+}
+
+export function formatCrossref(json) {
+  const m = json?.message;
+  if (!m) return "";
+  const authors = (m.author ?? []).map((a) => [a.given, a.family].filter(Boolean).join(" ")).filter(Boolean);
+  const year = m.issued?.["date-parts"]?.[0]?.[0] ?? m.published?.["date-parts"]?.[0]?.[0] ?? "n.d.";
+  return [`${clip((m.title ?? [])[0], 220)} (${year})`, `${authors.slice(0, 6).join(", ")}${authors.length > 6 ? ` +${authors.length - 6}` : ""}`,
+    `${clip((m["container-title"] ?? [])[0] ?? m.publisher ?? "", 120)}${m.volume ? `, vol. ${m.volume}` : ""}${m.issue ? `(${m.issue})` : ""}${m.page ? `, pp. ${m.page}` : ""}. ${m.type ?? ""}`,
+    `DOI: https://doi.org/${m.DOI}  Cited by ${m["is-referenced-by-count"] ?? 0} (Crossref)${m.URL ? `` : ""}`,
+    ...(m.abstract ? [clip(m.abstract.replace(/<[^>]+>/g, " "), 500)] : [])].join("\n");
+}
+
+// ---------- SEC EDGAR ----------
+
+export const pad10 = (cik) => String(cik).replace(/\D/g, "").padStart(10, "0");
+
+// company_tickers.json: { "0": { cik_str, ticker, title }, ... } -> best match for a ticker, CIK or name.
+export function matchCompany(tickers, query) {
+  const q = String(query ?? "").trim();
+  const rows = Object.values(tickers ?? {});
+  if (/^\d{1,10}$/.test(q)) return rows.find((r) => String(r.cik_str) === String(Number(q))) ?? { cik_str: Number(q), ticker: "", title: `CIK ${q}` };
+  const up = q.toUpperCase();
+  const byTicker = rows.find((r) => r.ticker === up || r.ticker === up.replace(".", "-"));
+  if (byTicker) return byTicker;
+  const words = q.toLowerCase().replace(/[.,]/g, "").split(/\s+/).filter((w) => !["inc", "corp", "corporation", "co", "ltd", "plc", "the", "company"].includes(w));
+  const scored = rows.map((r) => { const t = r.title.toLowerCase().replace(/[.,]/g, ""); return { r, s: words.filter((w) => t.split(/\s+/).includes(w)).length / Math.max(words.length, 1) - t.length / 1000 }; });
+  scored.sort((a, b) => b.s - a.s);
+  return scored[0]?.s > 0.5 ? scored[0].r : null;
+}
+
+export function formatFilings(sub, { form = "", limit = 12 } = {}) {
+  const r = sub?.filings?.recent;
+  if (!r) return "";
+  const cik = Number(sub.cik);
+  const want = String(form || "").toUpperCase().split(/[,\s]+/).filter(Boolean);
+  const rows = [];
+  for (let i = 0; i < (r.form ?? []).length && rows.length < limit; i += 1) {
+    if (want.length && !want.includes(String(r.form[i]).toUpperCase())) continue;
+    const acc = r.accessionNumber[i];
+    const url = `https://www.sec.gov/Archives/edgar/data/${cik}/${acc.replace(/-/g, "")}/${r.primaryDocument[i]}`;
+    rows.push(`${r.filingDate[i]}  ${String(r.form[i]).padEnd(7)} ${r.reportDate?.[i] ? `period ${r.reportDate[i]}  ` : ""}${clip(r.primaryDocDescription?.[i] || "", 60)}\n    ${url}`);
+  }
+  return `${sub.name} (CIK ${cik}${sub.tickers?.length ? `, ${sub.tickers.join("/")}` : ""}${sub.fiscalYearEnd ? `, fiscal year ends ${sub.fiscalYearEnd.slice(0, 2)}-${sub.fiscalYearEnd.slice(2)}` : ""})\n${rows.join("\n") || "No filings of that form in the recent list."}\nRead one with fetch_content (add focus to get only the part you need).`;
+}
+
+// Common concepts for a plain word: US GAAP names first, then the IFRS names foreign filers use. The one with the
+// newest figures is shown (companies change concept over the years); the earlier name wins a tie.
+export const CONCEPTS = {
+  revenue: ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenue", "RevenueFromContractsWithCustomers"],
+  "net income": ["NetIncomeLoss", "ProfitLoss"], "operating income": ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"], "gross profit": ["GrossProfit"],
+  eps: ["EarningsPerShareDiluted", "EarningsPerShareBasic", "DilutedEarningsLossPerShare", "BasicEarningsLossPerShare"], assets: ["Assets"], liabilities: ["Liabilities"], equity: ["StockholdersEquity", "EquityAttributableToOwnersOfParent", "Equity"],
+  cash: ["CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents"], "operating cash flow": ["NetCashProvidedByUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivities"], capex: ["PaymentsToAcquirePropertyPlantAndEquipment", "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+  "r&d": ["ResearchAndDevelopmentExpense"], debt: ["LongTermDebt", "LongTermDebtNoncurrent"], shares: ["WeightedAverageNumberOfDilutedSharesOutstanding", "CommonStockSharesOutstanding", "AdjustedWeightedAverageShares", "WeightedAverageShares"],
+};
+
+// One concept from companyfacts as a table of reported values: annual (10-K, 20-F or 40-F, FY) by default, or quarterly.
+export function formatFacts(facts, concepts, { period = "annual", limit = 10 } = {}) {
+  const annual = period === "annual";
+  const days = (v) => (v.start && v.end ? (Date.parse(v.end) - Date.parse(v.start)) / 864e5 : null);
+  const longer = (v) => !annual && days(v) > 120; // a year-to-date total in a 10-Q, not one quarter
+  let out = "", newest = "";
+  for (const c of concepts) for (const taxonomy of ["us-gaap", "ifrs-full", "dei"]) {
+    const f = facts?.facts?.[taxonomy]?.[c];
+    for (const [unit, values] of Object.entries(f?.units ?? {})) {
+      const keep = values.filter((v) => (annual ? v.fp === "FY" && /^(10-K|20-F|40-F)/.test(v.form) && !(days(v) != null && days(v) < 300) : /^10-Q/.test(v.form) || v.fp?.startsWith("Q")));
+      // One value per period end: the quarter itself before a year-to-date total, then the latest filing's
+      // (restated numbers win). Cash flows are often filed only as year-to-date totals; those rows say so.
+      const byEnd = new Map();
+      for (const v of keep) {
+        const prior = byEnd.get(v.end);
+        if (!prior || (longer(v) === longer(prior) ? v.filed > prior.filed : longer(prior))) byEnd.set(v.end, v);
+      }
+      const rows = [...byEnd.values()].sort((a, b) => b.end.localeCompare(a.end)).slice(0, limit);
+      if (!rows.length || rows[0].end <= newest) continue;
+      newest = rows[0].end;
+      // No fiscal year label: the data's fy is the filing's year, wrong for the earlier years a filing repeats.
+      out = `${c} (${f.label ?? c}), ${unit}:\n${rows.map((v) => `  ${v.start ? `${v.start} to ` : ""}${v.end}  ${Number(v.val).toLocaleString("en-US")}  (${longer(v) ? `total for ${Math.round(days(v) / 30.4)} months, not one quarter; ` : ""}${v.form} filed ${v.filed}, accession ${v.accn})`).join("\n")}`;
+    }
+  }
+  return out;
+}
+
+export function formatFullText(json, { limit = 10 } = {}) {
+  const hits = json?.hits?.hits ?? [];
+  return hits.slice(0, limit).map((h, i) => {
+    const s = h._source ?? {};
+    const [acc, doc] = String(h._id ?? "").split(":");
+    const cik = String((s.ciks ?? [])[0] ?? "").replace(/^0+/, "");
+    const url = cik && acc && doc ? `https://www.sec.gov/Archives/edgar/data/${cik}/${acc.replace(/-/g, "")}/${doc}` : "";
+    return `[${i + 1}] ${(s.display_names ?? [])[0] ?? "?"}  ${s.form ?? s.root_form ?? ""} filed ${s.file_date ?? "?"}${s.period_ending ? ` (period ${s.period_ending})` : ""}\n    ${url}`;
+  }).join("\n");
+}
+
+// ---------- tool definitions ----------
+
+export const SOURCE_TOOLS = [
+  { name: "papers", description: "Find scholarly papers as exact records (title, year, authors, venue, citation count, DOI link, open-access copy, start of the abstract). Searches OpenAlex (all fields, peer-reviewed and preprints) or arXiv; with doi, returns that one paper's record from Crossref. Use it to cite real papers; read one in full with fetch_content on its DOI or open copy.",
+    inputSchema: { type: "object", properties: {
+      query: { type: "string", description: "Topic, title words or author" },
+      doi: { type: "string", description: "Optional: look up one paper by DOI instead" },
+      source: { type: "string", enum: ["openalex", "arxiv"], description: "Optional: openalex (default) or arxiv" },
+      from_year: { type: "integer", description: "Optional: only papers from this year on" },
+      sort: { type: "string", enum: ["relevance", "cited", "newest"], description: "Optional (default relevance)" },
+      limit: { type: "integer", description: "Optional: 1 to 15 (default 6)" } } } },
+  { name: "sec_filings", description: "Official SEC data for companies listed in the US, foreign ones included (EDGAR). action filings: the company's recent filings (10-K, 10-Q, 8-K, 20-F, S-1, DEF 14A, 13F ...) with links to read. action facts: reported figures from its XBRL financial data, annual or quarterly, with the filing each came from (concept: a us-gaap or ifrs-full name like NetIncomeLoss, or a plain word: revenue, net income, operating income, gross profit, eps, assets, liabilities, equity, cash, operating cash flow, capex, r&d, debt, shares). action search: full-text search across all filings since 2001.",
+    inputSchema: { type: "object", properties: {
+      action: { type: "string", enum: ["filings", "facts", "search"] },
+      company: { type: "string", description: "Ticker (AAPL), name or CIK; not needed for search" },
+      form: { type: "string", description: "Optional: filings/search filter, e.g. 10-K or 10-K,10-Q" },
+      concept: { type: "string", description: "facts: what to get" },
+      period: { type: "string", enum: ["annual", "quarterly"], description: "facts: default annual" },
+      query: { type: "string", description: "search: words or a \"quoted phrase\"" },
+      limit: { type: "integer", description: "Optional: how many rows (default 10)" } }, required: ["action"] } },
+];
+
+// ---------- calls (getJson(url, headers) -> parsed JSON; getRaw(url) -> text) ----------
+
+// Automated requests say who they are, with Orbit's public support address. The SEC asks for it.
+export const ORBIT_UA = "Orbit research tool (support@orbitharness.ai)";
+export const isSec = (url) => { try { return /(^|\.)sec\.gov$/i.test(new URL(url).hostname); } catch { return false; } };
+const SEC_UA = { "user-agent": ORBIT_UA, accept: "application/json" };
+
+// Why a source refused, in plain words. 429 means too many requests.
+export function refusal(url, status) {
+  const host = new URL(url).hostname;
+  if (status !== 429) return `${host} answered HTTP ${status}`;
+  if (host !== "api.openalex.org") return `${host} is limiting requests right now (HTTP 429). Wait a minute and try again`;
+  return process.env.OPENALEX_API_KEY ? "OpenAlex is limiting requests (HTTP 429). The daily allowance of your OpenAlex key may be used up. Try again later, or search with source arxiv"
+    : "OpenAlex is limiting requests (HTTP 429). Its free daily allowance may be used up. Try again later, search with source arxiv, or get a free OpenAlex key and set it as OPENALEX_API_KEY before starting Orbit";
+}
+
+// arXiv asks for one request at a time and three seconds between them. The first call goes at once; the queue covers
+// this process only.
+let arxivQueue = Promise.resolve(), arxivLast = 0;
+const viaArxiv = (go, gapMs) => (arxivQueue = arxivQueue.catch(() => {}).then(async () => {
+  const wait = Math.min(gapMs, arxivLast + gapMs - Date.now());
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  try { return await go(); } finally { arxivLast = Date.now(); }
+}));
+
+export async function papers(args, { getJson, getRaw, arxivGapMs = 3000 }) {
+  const n = Math.max(1, Math.min(15, Number(args.limit) || 6));
+  if (args.doi) {
+    const doi = String(args.doi).trim().replace(/^((https?:\/\/)?(dx\.)?doi\.org\/|doi:\s*)/i, "");
+    const j = await getJson(`https://api.crossref.org/works/${encodeURIComponent(doi)}?mailto=support@orbitharness.ai`, { "user-agent": "Orbit research tool (mailto:support@orbitharness.ai)" });
+    const text = formatCrossref(j);
+    return text ? { text, isError: false } : { text: `No record for DOI ${doi}.`, isError: true };
+  }
+  const q = String(args.query ?? "").trim();
+  if (!q) return { text: "papers needs a query or a doi.", isError: true };
+  const fromYear = Number(args.from_year) || 0;
+  if (args.source === "arxiv") {
+    const sortBy = args.sort === "newest" ? "submittedDate" : "relevance";
+    // A field name counts only for the word right after it, so each word (or "quoted phrase") gets its own; a query that
+    // already uses arXiv's fields or AND/OR is sent as it is.
+    const terms = /\b(all|ti|au|abs|cat|co|jr|id|rn):|\b(AND|OR|ANDNOT)\b/.test(q) ? q : (q.match(/"[^"]+"|[^\s"]+/g) ?? [q]).map((w) => `all:${w}`).join(" AND ");
+    const search = fromYear ? `(${terms}) AND submittedDate:[${fromYear}01010000 TO ${Math.max(fromYear, new Date().getUTCFullYear())}12312359]` : terms;
+    const xml = await viaArxiv(() => getRaw(`https://export.arxiv.org/api/query?search_query=${encodeURIComponent(search)}&start=0&max_results=${n}&sortBy=${sortBy}&sortOrder=descending`), arxivGapMs);
+    if (isArxivError(xml)) return { text: `arXiv refused the search: ${clip(tag(xml, "summary"), 300) || "it gave no reason"}`, isError: true };
+    const text = formatArxiv(xml);
+    const note = args.sort === "cited" ? "\n(arXiv has no citation counts, so these are sorted by relevance. For the most cited, use source openalex.)" : "";
+    return text ? { text: `arXiv results for "${q}"${fromYear ? ` from ${fromYear} on` : ""}:${note}\n${text}`, isError: false } : { text: `No arXiv results for "${q}"${fromYear ? ` from ${fromYear} on` : ""}.`, isError: false };
+  }
+  const filters = [fromYear ? `from_publication_date:${fromYear}-01-01` : null].filter(Boolean).join(",");
+  const sort = args.sort === "cited" ? "&sort=cited_by_count:desc" : args.sort === "newest" ? "&sort=publication_date:desc" : "";
+  const key = process.env.OPENALEX_API_KEY; // optional, for a larger daily allowance
+  const j = await getJson(`https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=${n}${filters ? `&filter=${filters}` : ""}${sort}&select=id,doi,display_name,publication_year,type,authorships,cited_by_count,primary_location,open_access,best_oa_location,abstract_inverted_index${key ? `&api_key=${encodeURIComponent(key)}` : ""}`);
+  const text = formatOpenAlex(j);
+  return text ? { text: `OpenAlex results for "${q}" (${j.meta?.count ?? "?"} matches):\n${text}`, isError: false } : { text: `No papers found for "${q}".`, isError: false };
+}
+
+let tickerCache = null;
+export async function secFilings(args, { getJson }) {
+  const action = String(args.action ?? "filings");
+  const limit = Math.max(1, Math.min(40, Number(args.limit) || 10));
+  if (action === "search") {
+    const q = String(args.query ?? "").trim();
+    if (!q) return { text: "search needs a query.", isError: true };
+    const j = await getJson(`https://efts.sec.gov/LATEST/search-index?q=${encodeURIComponent(q)}${args.form ? `&forms=${encodeURIComponent(String(args.form).toUpperCase())}` : ""}`, SEC_UA);
+    const text = formatFullText(j, { limit });
+    return { text: text ? `EDGAR full-text results for ${q} (${j?.hits?.total?.value ?? "?"} filings):\n${text}` : `No filings contain ${q}.`, isError: false };
+  }
+  tickerCache ??= await getJson("https://www.sec.gov/files/company_tickers.json", SEC_UA);
+  const co = matchCompany(tickerCache, args.company);
+  if (!co) return { text: `No SEC filer matches "${args.company}". Try its ticker or CIK.`, isError: true };
+  const cik = pad10(co.cik_str);
+  if (action === "facts") {
+    const want = String(args.concept ?? "revenue").trim();
+    const concepts = CONCEPTS[want.toLowerCase()] ?? [want.replace(/^(us-gaap|ifrs-full|dei):/i, "")];
+    const facts = await getJson(`https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`, SEC_UA);
+    const period = args.period === "quarterly" ? "quarterly" : "annual";
+    const text = formatFacts(facts, concepts, { period, limit });
+    if (text) return { text: `${facts.entityName} (CIK ${Number(cik)}), as reported to the SEC:\n${text}\nSource: https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`, isError: false };
+    const name = facts?.entityName ?? co.title;
+    return { text: period === "quarterly" && formatFacts(facts, concepts, { limit: 1 }) ? `${name} has only annual ${want} in its XBRL data (usual for foreign companies). Ask again with period annual.`
+      : `${name} has no ${want} in its XBRL data. Try another concept name (e.g. ${concepts[0]}), or read the filing.`, isError: true };
+  }
+  const sub = await getJson(`https://data.sec.gov/submissions/CIK${cik}.json`, SEC_UA);
+  return { text: formatFilings(sub, { form: args.form, limit }), isError: false };
+}

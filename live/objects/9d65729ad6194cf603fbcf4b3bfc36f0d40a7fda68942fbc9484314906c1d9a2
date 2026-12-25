@@ -1,0 +1,218 @@
+// The connector catalog: online services and local tools Orbit can plug in, in the same shape as the gallery in
+// mcp-install.mjs (which appends this list). Only servers the service itself runs or publishes, or widely used
+// open-source servers pinned to one version. Everything else is one search away in the official MCP registry
+// (see registry.mjs).
+//
+// Online servers (`kind: "remote"`) say how they sign in:
+//   auth: "oauth"  one click: Orbit registers itself with the service and opens its sign-in page (see engine/mcp-oauth.mjs)
+//   auth: "open"   nothing to sign in to
+//   ask: [...]     a key the person pastes, sent as a header (or put in the address, `query`)
+// `oauth` on a preset gives fixed endpoints and scopes for services without discovery (Google), and `client: true`
+// asks for the person's own OAuth client id and secret where the service lets no app register itself.
+//
+// `client` services show the redirect address to put in that app. `scopes: []` asks for none, where the app itself
+// settles what Orbit may do. `waiting` keeps a preset out of the gallery, and says why: the service lets in only apps it
+// has approved, and hasn't approved Orbit. Ones people added earlier keep working.
+//
+// `privateData` (Google): every change goes through an approval, even in Auto mode, and turns that touch it are
+// left out of Orbit's outcome log and learning (Google API Services User Data Policy, Limited Use).
+//
+// Each line: C(id, name, category, url-or-package, blurb, extra). Default modes: on in Chat and Agents, and in Code
+// too for developer categories.
+
+const DEV = new Set(["Developer tools", "Cloud and DevOps", "Databases", "Observability", "Docs and references"]);
+const C = (id, name, category, url, blurb, extra = {}) => ({
+  id, name, category, blurb, icon: extra.icon ?? ICONS[category] ?? "tool",
+  ...(extra.kind && extra.kind !== "remote" ? {} : { kind: "remote", url, auth: extra.ask ? "key" : "oauth" }),
+  modes: { chat: true, code: DEV.has(category), agents: true },
+  ...extra,
+});
+const ICONS = { "Developer tools": "branch", "Cloud and DevOps": "cloud", Databases: "stack", Observability: "cpu", "Docs and references": "file",
+  "Project management": "check", Communication: "message", "Email, calendar and files": "mail", Meetings: "message", Design: "palette", "CRM and sales": "user",
+  "Customer support": "message", "Finance and payments": "briefcase", "Websites and marketing": "globe", "Search and research": "search", Productivity: "check",
+  Automation: "tool", Data: "table" };
+
+const key = (label, help, header = "Authorization", prefix = "Bearer ") => ({ ask: [{ key: "token", label, type: "secret", header, prefix, help }] });
+const open = { auth: "open" };
+
+// Google Workspace's own MCP servers: no self-registration, so Orbit uses its own OAuth client (a Desktop app client
+// in Google Cloud project orbit-518113, "Use this client for an AI-powered agent" on). It is not in the code: the
+// account service hands it to signed-in Orbits (GET /v1/connector-client/google, `shipped: "google"` below).
+// ORBIT_GOOGLE_CLIENT_ID/_SECRET set it locally instead (development, or no account).
+const G = "https://www.googleapis.com/auth/";
+export const GOOGLE_CLIENT = {
+  id: process.env.ORBIT_GOOGLE_CLIENT_ID || null,
+  secret: process.env.ORBIT_GOOGLE_CLIENT_SECRET || null,
+};
+const google = (id, name, host, blurb, scopes) => C(id, name, "Email, calendar and files", `https://${host}.googleapis.com/mcp/v1`, blurb, {
+  icon: "mail", privateData: true,
+  oauth: { authorize: "https://accounts.google.com/o/oauth2/v2/auth", token: "https://oauth2.googleapis.com/token", revoke: "https://oauth2.googleapis.com/revoke", scopes: scopes.map((s) => G + s), resource: false,
+    clientId: GOOGLE_CLIENT.id, clientSecret: GOOGLE_CLIENT.secret, shipped: "google", extra: { access_type: "offline", prompt: "consent" } } });
+
+export const CONNECTORS = [
+  // ---------- developer tools ----------
+  C("linear", "Linear", "Project management", "https://mcp.linear.app/mcp", "Find, create and update Linear issues, projects and cycles."),
+  C("sentry", "Sentry", "Observability", "https://mcp.sentry.dev/mcp", "Errors, stack traces, releases and Seer fixes from Sentry."),
+  C("vercel", "Vercel", "Cloud and DevOps", "https://mcp.vercel.com/", "Projects, deployments and build logs on Vercel."),
+  C("netlify", "Netlify", "Cloud and DevOps", "https://mcp.netlify.com/mcp", "Create, deploy and manage Netlify sites."),
+  C("cloudflare", "Cloudflare Workers", "Cloud and DevOps", "https://bindings.mcp.cloudflare.com/mcp", "Workers, KV, R2 and D1 on your Cloudflare account."),
+  C("cloudflare-obs", "Cloudflare Observability", "Observability", "https://observability.mcp.cloudflare.com/mcp", "Logs and analytics for your Cloudflare Workers."),
+  C("cloudflare-docs", "Cloudflare Docs", "Docs and references", "https://docs.mcp.cloudflare.com/mcp", "Search Cloudflare's documentation.", open),
+  C("supabase", "Supabase", "Databases", "https://mcp.supabase.com/mcp", "Tables, SQL, migrations, edge functions and logs on Supabase."),
+  C("neon", "Neon", "Databases", "https://mcp.neon.tech/mcp", "Serverless Postgres on Neon: branches, SQL and migrations."),
+  C("prisma", "Prisma Postgres", "Databases", "https://mcp.prisma.io/mcp", "Create and manage Prisma Postgres databases."),
+  C("buildkite", "Buildkite", "Cloud and DevOps", "https://mcp.buildkite.com/mcp", "Pipelines, builds and job logs on Buildkite."),
+  C("jam", "Jam", "Developer tools", "https://mcp.jam.dev/mcp", "Bug reports with console logs, network requests and video from Jam."),
+  C("semgrep", "Semgrep", "Developer tools", "https://mcp.semgrep.ai/mcp", "Scan code for security bugs with Semgrep."),
+  C("stackoverflow", "Stack Overflow", "Developer tools", "https://mcp.stackoverflow.com", "Search Stack Overflow questions and answers."),
+  C("port", "Port", "Developer tools", "https://mcp.port.io/v1", "Your internal developer portal on Port: services, owners, scorecards. For accounts at app.port.io."),
+  C("port-us", "Port (US)", "Developer tools", "https://mcp.us.port.io/v1", "Your internal developer portal on Port, for accounts at app.us.port.io."),
+  C("globalping", "Globalping", "Cloud and DevOps", "https://mcp.globalping.dev/mcp", "Ping, traceroute, DNS and HTTP checks from probes around the world."),
+  C("instantdb", "InstantDB", "Databases", "https://mcp.instantdb.com/mcp", "Apps, schemas and permissions on InstantDB. The service closes on August 31, 2027."),
+  C("posthog", "PostHog", "Observability", "https://mcp.posthog.com/mcp", "Product analytics, feature flags, experiments and errors on PostHog.",
+    key("PostHog personal API key", "Make one at app.posthog.com/settings/user-api-keys?preset=mcp_server (the MCP Server preset)")),
+  C("deepwiki", "DeepWiki", "Docs and references", "https://mcp.deepwiki.com/mcp", "Ask questions about any public GitHub repository.", open),
+  C("context7", "Context7", "Docs and references", "https://mcp.context7.com/mcp", "Up-to-date docs and code examples for thousands of libraries.", open),
+  C("gitmcp", "GitMCP", "Docs and references", "https://gitmcp.io/docs", "Docs and code of any GitHub project.", open),
+  C("ms-learn", "Microsoft Learn", "Docs and references", "https://learn.microsoft.com/api/mcp", "Search Microsoft and Azure documentation.", open),
+  C("aws-knowledge", "AWS Knowledge", "Docs and references", "https://knowledge-mcp.global.api.aws", "AWS documentation, API references and regional availability.", open),
+  C("astro-docs", "Astro Docs", "Docs and references", "https://mcp.docs.astro.build/mcp", "Search the Astro documentation.", open),
+  C("javadocs", "Javadocs", "Docs and references", "https://www.javadocs.dev/mcp", "Javadocs for any Maven library.", open),
+  C("huggingface", "Hugging Face", "Developer tools", "https://huggingface.co/mcp", "Search models, datasets, Spaces and papers on Hugging Face.", open),
+  C("openzeppelin", "OpenZeppelin Solidity", "Developer tools", "https://mcp.openzeppelin.com/contracts/solidity/mcp", "Secure Solidity contracts from OpenZeppelin's library.", open),
+  C("google-maps", "Google Maps", "Search and research", "https://mapstools.googleapis.com/mcp", "Places, weather and routes from Google Maps.",
+    key("Google Maps API key", "console.cloud.google.com: turn on billing, enable Maps Grounding Lite, then make a key under APIs & Services > Credentials that allows it", "X-Goog-Api-Key", "")),
+  C("polar-signals", "Polar Signals", "Observability", "https://api.polarsignals.com/api/mcp/", "Continuous profiling data from Polar Signals."),
+
+  // ---------- project management and docs ----------
+  C("notion-remote", "Notion", "Project management", "https://mcp.notion.com/mcp", "Search, read and edit your Notion pages and databases."),
+  C("atlassian", "Jira and Confluence", "Project management", "https://mcp.atlassian.com/v2/mcp", "Jira issues and Confluence pages on Atlassian Cloud."),
+  C("asana", "Asana", "Project management", "https://mcp.asana.com/v2/mcp", "Tasks, projects and goals in Asana.",
+    { client: true, scopes: [], clientHelp: "Asana needs your own app: app.asana.com/0/my-apps > Create new app > MCP app. Add the redirect address above, choose your workspace under Manage distribution, then paste its client id and secret." }),
+  C("monday", "monday.com", "Project management", "https://mcp.monday.com/mcp", "Boards, items and updates on monday.com. Your account's admin may have to approve Orbit first."),
+  C("clickup", "ClickUp", "Project management", "https://mcp.clickup.com/mcp", "Tasks, docs and spaces in ClickUp."),
+  C("todoist", "Todoist", "Productivity", "https://ai.todoist.net/mcp", "Your Todoist tasks and projects."),
+  C("airtable", "Airtable", "Databases", "https://mcp.airtable.com/mcp", "Read and change records in your Airtable bases."),
+  C("box", "Box", "Email, calendar and files", "https://mcp.box.com", "Search and read files in Box.",
+    { client: true, scopes: [], clientHelp: "A Box admin sets this up: Admin Console > Integrations > Box MCP server. Enable it, add the redirect address above, then paste the client id and secret it gives." }),
+  C("egnyte", "Egnyte", "Email, calendar and files", "https://mcp-server.egnyte.com/mcp", "Files and folders in Egnyte."),
+
+  // ---------- communication, mail, meetings ----------
+  C("slack", "Slack", "Communication", "https://mcp.slack.com/mcp", "Search and post in Slack channels and threads.",
+    { client: true, clientHelp: "Slack needs your own app, made in your own workspace: api.slack.com/apps > Create app. Add the redirect address above and the user token scopes you want (for example search:read.public, channels:history, chat:write), then paste its client id and secret. A workspace admin may have to approve it." }),
+  C("zoom", "Zoom", "Meetings", "https://mcp.zoom.us/mcp/zoom/streamable", "Meetings, recordings and summaries from Zoom.",
+    { client: true, scopes: [], clientHelp: "Zoom needs your own app: marketplace.zoom.us > Develop > Build app > General app. Add the redirect address above and the scopes for the tools you want, then paste its client id and secret. You need admin or developer rights in Zoom." }),
+  C("intercom", "Intercom", "Customer support", "https://mcp.intercom.com/mcp", "Conversations, contacts and help articles in Intercom. For workspaces hosted in the US."),
+  C("intercom-eu", "Intercom (EU)", "Customer support", "https://mcp.eu.intercom.com/mcp", "Conversations, contacts and help articles in Intercom, for workspaces hosted in the EU."),
+  C("granola", "Granola", "Meetings", "https://mcp.granola.ai/mcp", "Your meeting notes from Granola."),
+  C("fathom", "Fathom", "Meetings", "https://api.fathom.ai/mcp", "Meeting recordings, transcripts and summaries from Fathom."),
+  C("fireflies", "Fireflies.ai", "Meetings", "https://api.fireflies.ai/mcp", "Meeting transcripts and action items from Fireflies."),
+  C("otter", "Otter.ai", "Meetings", "https://mcp.otter.ai/mcp", "Meeting transcripts from Otter."),
+  C("read-ai", "Read AI", "Meetings", "https://api.read.ai/mcp", "Meeting reports and transcripts from Read AI."),
+  C("tldv", "tl;dv", "Meetings", "https://mcp.tldv.io/mcp", "Meeting recordings and notes from tl;dv."),
+  C("circleback", "Circleback", "Meetings", "https://circleback.ai/api/mcp", "Meeting notes and action items from Circleback."),
+  C("calendly", "Calendly", "Email, calendar and files", "https://mcp.calendly.com", "Event types, bookings and availability on Calendly."),
+  google("gmail", "Gmail", "gmailmcp", "Search, read, label and draft email in Gmail.", ["gmail.readonly", "gmail.compose", "gmail.modify"]),
+  google("google-calendar", "Google Calendar", "calendarmcp", "Your Google Calendar events and free time.", ["calendar.calendarlist.readonly", "calendar.events.freebusy", "calendar.events.readonly", "calendar.events"]),
+  google("google-drive", "Google Drive", "drivemcp", "Search and read files in Google Drive.", ["drive.readonly", "drive.file"]),
+  google("google-docs", "Google Docs", "docsmcp", "Read and edit Google Docs.", ["drive.readonly", "drive.file", "documents.readonly", "documents"]),
+  google("google-sheets", "Google Sheets", "sheetsmcp", "Read and edit Google Sheets.", ["drive.readonly", "drive.file", "spreadsheets.readonly", "spreadsheets"]),
+  google("google-slides", "Google Slides", "slidesmcp", "Read and edit Google Slides.", ["drive.readonly", "drive.file", "presentations.readonly", "presentations"]),
+  google("google-tasks", "Google Tasks", "tasksmcp", "Your Google Tasks lists.", ["tasks.readonly", "tasks"]),
+  { id: "ms365", name: "Outlook and OneDrive", category: "Email, calendar and files", blurb: "Mail, calendar, contacts and OneDrive files in Microsoft 365. Sign in from the first tool call.",
+    icon: "mail", kind: "npm", pkg: "@softeria/ms-365-mcp-server", version: "0.207.1", args: ["--preset", "mail,calendar,contacts,files"], modes: { chat: true, code: false, agents: true } },
+
+  // ---------- design ----------
+  C("figma", "Figma (desktop app)", "Design", "http://127.0.0.1:3845/mcp", "Frames, components and variables from the Figma desktop app. First open a design file in Dev Mode and click Enable desktop MCP server in the right sidebar. Needs a Dev or Full seat on a paid plan.", open),
+  C("canva", "Canva", "Design", "https://mcp.canva.com/mcp", "Search, make and export Canva designs."),
+  C("miro", "Miro", "Design", "https://mcp.miro.com/", "Read and add to your Miro boards."),
+  C("gamma", "Gamma", "Design", "https://mcp.gamma.app/mcp", "Make presentations, documents and pages with Gamma.",
+    { waiting: "Gamma registers only redirect addresses it has allowed: developers.gamma.app/mcp/gamma-mcp-server, Request MCP Access" }),
+  C("cloudinary", "Cloudinary", "Design", "https://asset-management.mcp.cloudinary.com/mcp", "Upload, find and transform images and video in Cloudinary."),
+  C("webflow", "Webflow", "Websites and marketing", "https://mcp.webflow.com/mcp", "Pages, CMS collections and publishing on Webflow."),
+  C("webflow-eu", "Webflow (EU)", "Websites and marketing", "https://mcp.eu.webflow.com/mcp", "Pages, CMS collections and publishing on Webflow, for workspaces hosted in the EU."),
+  C("wix", "Wix", "Websites and marketing", "https://mcp.wix.com/mcp", "Sites, stores and bookings on Wix."),
+
+  // ---------- CRM, sales, finance ----------
+  C("hubspot", "HubSpot", "CRM and sales", "https://mcp.hubspot.com", "Contacts, companies, deals and tickets in HubSpot.",
+    { client: true, scopes: [], clientHelp: "HubSpot needs your own connector: Development > MCP Connectors > Create MCP connector. Add the redirect address above, then paste its client id and secret." }),
+  C("attio", "Attio", "CRM and sales", "https://mcp.attio.com/mcp", "Records, lists and notes in Attio."),
+  C("close", "Close", "CRM and sales", "https://mcp.close.com/mcp", "Leads, calls and emails in Close."),
+  C("stripe", "Stripe", "Finance and payments", "https://mcp.stripe.com/", "Customers, payments, invoices and subscriptions on Stripe."),
+  C("paypal", "PayPal", "Finance and payments", "https://mcp.paypal.com/mcp", "Invoices, orders and transactions on PayPal."),
+  C("square", "Square", "Finance and payments", "https://mcp.squareup.com/mcp", "Payments, orders, catalog and customers on Square."),
+  C("ramp", "Ramp", "Finance and payments", "https://mcp.ramp.com/mcp", "Spend, cards and bills on Ramp.",
+    { waiting: "Ramp lets in only redirect addresses it has allowed: docs.ramp.com/developer-api/v1/mcp-redirect-whitelist-request" }),
+  C("plaid", "Plaid", "Finance and payments", "https://api.dashboard.plaid.com/mcp/", "Your Plaid integration's usage and item health. Needs Production access at Plaid."),
+  C("morningstar", "Morningstar", "Finance and payments", "https://mcp.morningstar.com/mcp", "Fund and stock research data from Morningstar."),
+  C("octagon", "Octagon", "Finance and payments", "https://mcp.octagonagents.com/mcp", "Public and private market research: filings, transcripts, funding."),
+  C("thoughtspot", "ThoughtSpot", "Data", "https://agent.thoughtspot.app/mcp", "Ask questions of your ThoughtSpot data."),
+  C("manifold", "Manifold Markets", "Search and research", "https://api.manifold.markets/v0/mcp", "Prediction market questions and odds.", open),
+  C("mercadopago", "Mercado Pago", "Finance and payments", "https://mcp.mercadopago.com/mcp", "Payments and docs on Mercado Pago.", key("Mercado Pago access token", "Mercado Pago > Your integrations > your app > Production credentials (or Test credentials)")),
+  C("dodo", "Dodo Payments", "Finance and payments", "https://mcp.dodopayments.com/mcp", "Payments, subscriptions and customers on Dodo Payments.", key("Dodo Payments API key", "Dodo dashboard > Developer > API keys")),
+
+  // ---------- search, research, web data ----------
+  C("exa", "Exa", "Search and research", "https://mcp.exa.ai/mcp", "Web and code search from Exa.", open),
+  C("parallel-search", "Parallel Search", "Search and research", "https://mcp.parallel.ai/mcp?login", "Web search built for agents, from Parallel."),
+  C("parallel-task", "Parallel Deep Research", "Search and research", "https://task-mcp.parallel.ai/mcp", "Long research tasks with cited reports, from Parallel."),
+  C("firecrawl", "Firecrawl", "Search and research", "https://mcp.firecrawl.dev/v2/mcp-oauth", "Scrape, crawl and extract structured data from websites."),
+  C("apify", "Apify", "Search and research", "https://mcp.apify.com", "Thousands of ready-made scrapers (Actors) on Apify.", key("Apify API token", "console.apify.com > Settings > Integrations")),
+  C("tavily", "Tavily", "Search and research", "https://mcp.tavily.com/mcp/", "Web search, extract and crawl from Tavily.",
+    { ask: [{ key: "token", label: "Tavily API key", type: "secret", query: "tavilyApiKey", help: "app.tavily.com > API keys" }] }),
+  C("searchapi", "SearchAPI", "Search and research", "https://www.searchapi.io/mcp", "Google, Bing, YouTube and Scholar results from SearchAPI."),
+  C("wolfram", "Wolfram", "Search and research", "https://agenttools.wolfram.com/mcp", "Exact math, science and data answers from Wolfram.", open),
+  C("bgpt", "BGPT", "Search and research", "https://bgpt.pro/mcp/mcp", "Search scientific papers with structured findings.", open),
+  C("zapier", "Zapier", "Automation", "https://mcp.zapier.com/api/v1/connect", "Run actions in 8,000+ apps through your Zapier account.", key("Zapier MCP token", "mcp.zapier.com > Add MCP server > Other > Settings > Generate token (shown once)")),
+  C("indeed", "Indeed", "Search and research", "https://mcp.indeed.com/claude/mcp", "Search jobs on Indeed.", { waiting: "Indeed offers this server only to Claude: docs.indeed.com/mcp" }),
+  C("audioscrape", "Audioscrape", "Search and research", "https://mcp.audioscrape.com", "Search what was said in podcasts and talks."),
+
+  // ---------- local tools (installed once, pinned) ----------
+  { id: "postgres", name: "PostgreSQL", category: "Databases", blurb: "Query a Postgres database, explain plans and check its health. Read-only.", icon: "stack",
+    kind: "pypi", pkg: "postgres-mcp", version: "0.3.0", bin: "postgres-mcp", python: "3.12",
+    // Its own list wants pglast 7.2.0, which PyPI no longer has.
+    deps: ["pglast==7.25", "mcp[cli]==1.30.0", "attrs>=25.3.0", "humanize>=4.8.0", "instructor>=1.7.9", "psycopg-pool>=3.2.6", "psycopg[binary]>=3.2.6"], args: ["--access-mode=restricted"],
+    ask: [{ key: "uri", label: "Connection string", type: "secret", env: "DATABASE_URI", help: "postgresql://user:password@host:5432/db" }], modes: { chat: true, code: true, agents: true } },
+  { id: "sqlite", name: "SQLite", category: "Databases", blurb: "Query and change a SQLite database file.", icon: "stack",
+    kind: "pypi", pkg: "mcp-server-sqlite", version: "2025.4.25", bin: "mcp-server-sqlite", deps: ["mcp==1.30.0"], // it can't use mcp 2
+    ask: [{ key: "file", label: "Database file", type: "text", flag: "--db-path", help: "Full path to the .db or .sqlite file" }], modes: { chat: true, code: true, agents: true } },
+  { id: "duckdb", name: "DuckDB and MotherDuck", category: "Data", blurb: "SQL over local CSV, Parquet and DuckDB files, or MotherDuck.", icon: "table",
+    kind: "pypi", pkg: "mcp-server-motherduck", version: "1.1.1", bin: "mcp-server-motherduck",
+    ask: [{ key: "file", label: "DuckDB file (or :memory:)", type: "text", flag: "--db-path", also: { ":memory:": ["--read-write"] }, help: "Use :memory: to query CSV or Parquet files by path" }], modes: { chat: true, code: true, agents: true } },
+  { id: "mongodb", name: "MongoDB", category: "Databases", blurb: "Query MongoDB collections and Atlas clusters.", icon: "stack",
+    kind: "npm", pkg: "mongodb-mcp-server", version: "3.6.0", args: ["--readOnly"],
+    ask: [{ key: "uri", label: "Connection string", type: "secret", env: "MDB_MCP_CONNECTION_STRING", help: "mongodb+srv://user:password@cluster/..." }], modes: { chat: true, code: true, agents: true } },
+  { id: "clickhouse", name: "ClickHouse", category: "Databases", blurb: "Read-only SQL on a ClickHouse server.", icon: "stack",
+    kind: "pypi", pkg: "mcp-clickhouse", version: "0.10.0", bin: "mcp-clickhouse",
+    ask: [{ key: "host", label: "Host", type: "text", env: "CLICKHOUSE_HOST" }, { key: "user", label: "User", type: "text", env: "CLICKHOUSE_USER" },
+      { key: "password", label: "Password", type: "secret", env: "CLICKHOUSE_PASSWORD" }], modes: { chat: true, code: true, agents: true } },
+  { id: "kubernetes", name: "Kubernetes", category: "Cloud and DevOps", blurb: "Pods, deployments, logs and Helm on the clusters in your kubeconfig.", icon: "cloud",
+    kind: "npm", pkg: "mcp-server-kubernetes", version: "4.2.5", modes: { chat: false, code: true, agents: true } },
+  { id: "aws", name: "AWS", category: "Cloud and DevOps", blurb: "Run AWS CLI commands with the credentials on this computer. Asks before changing anything.", icon: "cloud",
+    kind: "pypi", pkg: "awslabs.aws-api-mcp-server", version: "1.6.2", bin: "awslabs.aws-api-mcp-server",
+    ask: [{ key: "region", label: "AWS region", type: "text", env: "AWS_REGION", help: "For example us-east-1" }], modes: { chat: false, code: true, agents: true } },
+  { id: "aws-cloudwatch", name: "AWS CloudWatch", category: "Observability", blurb: "CloudWatch logs, metrics and alarms with your local AWS credentials.", icon: "cpu",
+    kind: "pypi", pkg: "awslabs.cloudwatch-mcp-server", version: "0.3.2", bin: "awslabs.cloudwatch-mcp-server",
+    ask: [{ key: "region", label: "AWS region", type: "text", env: "AWS_REGION", help: "For example us-east-1" }], modes: { chat: false, code: true, agents: true } },
+  { id: "jira-server", name: "Jira and Confluence (token)", category: "Project management", blurb: "Jira and Confluence with an API token, including self-hosted Data Center.", icon: "check",
+    kind: "pypi", pkg: "mcp-atlassian", version: "0.24.10", bin: "mcp-atlassian",
+    ask: [{ key: "site", label: "Jira address", type: "text", env: "JIRA_URL", help: "https://your-team.atlassian.net" },
+      { key: "user", label: "Your Atlassian email", type: "text", env: ["JIRA_USERNAME", "CONFLUENCE_USERNAME"] },
+      { key: "token", label: "API token", type: "secret", env: ["JIRA_API_TOKEN", "CONFLUENCE_API_TOKEN"], help: "id.atlassian.com/manage-profile/security/api-tokens" },
+      { key: "wiki", label: "Confluence address (optional)", type: "text", env: "CONFLUENCE_URL", optional: true, help: "https://your-team.atlassian.net/wiki" }], modes: { chat: true, code: true, agents: true } },
+  { id: "brave-search", name: "Brave Search", category: "Search and research", blurb: "Web, news, image and local search from Brave's own index.", icon: "search",
+    kind: "npm", pkg: "@brave/brave-search-mcp-server", version: "2.2.0",
+    ask: [{ key: "token", label: "Brave Search API key", type: "secret", env: "BRAVE_API_KEY", help: "api-dashboard.search.brave.com" }], modes: { chat: true, code: true, agents: true } },
+  { id: "perplexity", name: "Perplexity", category: "Search and research", blurb: "Answers with sources from Perplexity's Sonar models.", icon: "search",
+    kind: "npm", pkg: "@perplexity-ai/mcp-server", version: "1.5.0",
+    ask: [{ key: "token", label: "Perplexity API key", type: "secret", env: "PERPLEXITY_API_KEY", help: "perplexity.ai/account/api" }], modes: { chat: true, code: false, agents: true } },
+  { id: "shopify-dev", name: "Shopify developer docs", category: "Docs and references", blurb: "Shopify API docs and GraphQL schema for building Shopify apps.", icon: "file",
+    kind: "npm", pkg: "@shopify/dev-mcp", version: "1.19.8", modes: { chat: true, code: true, agents: true } },
+  { id: "obsidian", name: "Obsidian", category: "Productivity", blurb: "Search and edit notes in your Obsidian vault (needs the Local REST API plugin).", icon: "file",
+    kind: "pypi", pkg: "mcp-obsidian", version: "0.2.3", bin: "mcp-obsidian",
+    ask: [{ key: "token", label: "Local REST API key", type: "secret", env: "OBSIDIAN_API_KEY", help: "Obsidian > Settings > Local REST API" }], modes: { chat: true, code: false, agents: true } },
+  { id: "git", name: "Git", category: "Developer tools", blurb: "Read history, diffs and blame of a git repository, and commit.", icon: "branch",
+    kind: "pypi", pkg: "mcp-server-git", version: "2026.12.18", bin: "mcp-server-git",
+    ask: [{ key: "folder", label: "Which repository?", type: "folder", flag: "--repository" }], modes: { chat: true, code: false, agents: true } },
+];
+
+export const CATEGORIES = [...new Set(CONNECTORS.map((c) => c.category))];

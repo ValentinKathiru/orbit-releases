@@ -1,0 +1,218 @@
+// The privacy controls: their cards in Settings > Privacy and data, the line under the message box that says where a
+// chat's messages go, and temporary chats. The server side is privacy.mjs and net-guard.mjs; docs/privacy.md says what
+// each control covers. The words here must never promise more than that.
+import { placesChanged } from "./computers.js";
+import { $, $$, THIS_COMPUTER, ago, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, refresh } from "./state.js";
+import { modal } from "./overlays.js";
+
+const count = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const list = (names) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+const onOff = (id, label, on, disabled = false) => `<input type="checkbox" class="switch" id="${id}" aria-label="${esc(label)}" ${on ? "checked" : ""} ${disabled ? "disabled" : ""}>`;
+const setRow = (title, notes, control) => `<div class="set-row"><div class="set-text"><b>${title}</b>${notes.filter(Boolean).map((n) => `<span${n.muted ? ' class="muted"' : ""}>${n.muted ?? n}</span>`).join("")}</div><div class="set-control">${control}</div></div>`;
+
+// ================= Settings > Privacy and data =================
+const CARDS = [["offline", "Offline mode"], ["online", "When you use online models"], ["old", "Old chats"], ["log", "What Orbit connected to"]];
+const privacyCardsHtml = (card) => CARDS.map(([id, title]) => card(title, "", `<div id="priv-${id}"><p class="muted">Checking…</p></div>`)).join("");
+
+async function paintPrivacy(root, given = null) {
+  if (!$("#priv-offline", root)) return;
+  let p = given;
+  if (!p) try { p = await api("/api/privacy"); } catch { for (const [id] of CARDS) { const box = $(`#priv-${id}`, root); if (box) box.innerHTML = '<p class="muted">Couldn’t load this.</p>'; } return; }
+  if (!root.isConnected) return;
+  const save = async (patch, said) => {
+    try { const now = await api("/api/privacy", patch); if (said) toast(said); await refresh(); paintPrivacy(root, now); } catch (error) { fail(error); paintPrivacy(root); }
+  };
+  const commands = p.enforcement.commands === "blocked"
+    ? "Commands and code the AI runs are cut off from the network too."
+    : "On this computer, commands the AI runs are told to stay offline, but Orbit can’t force them to.";
+  $("#priv-offline", root).innerHTML = setRow("Stay offline", [
+    `Only models on ${THIS_COMPUTER} answer. Orbit makes no other connections: no online models, web search, connected apps, sync, phone or agents.`,
+    { muted: `${commands}${p.enforcement.shell ? "" : " The app itself still checks for updates until its next full update."} Other programs on ${THIS_COMPUTER} aren’t affected.` },
+  ], onOff("priv-set-offline", "Stay offline", p.offline))
+    + p.programs.map((x) => setRow(`${esc(x.name)} runs its models on ${THIS_COMPUTER}`, [
+      `${esc(x.name)} is another program here that Orbit sends messages to. Orbit can’t see whether it passes them on. Turn this on only if its models run on ${THIS_COMPUTER}, and it can be used offline and in private projects.`,
+    ], `<input type="checkbox" class="switch" data-program="${esc(x.slug)}" aria-label="${esc(`${x.name} runs its models here`)}" ${x.here ? "checked" : ""}>`)).join("");
+  $("#priv-set-offline", root).onchange = (e) => {
+    const on = e.target.checked;
+    if (!on || !p.atWork) { save({ offline: on }, on ? "Orbit is offline" : "Orbit is back online"); return; }
+    e.target.checked = false;
+    modal({ title: "Go offline now?", confirm: "Stop them and go offline", danger: true, body: `<p style="margin:0">${count(p.atWork, "agent or command", "agents or commands")} still working will be stopped.</p>`, onConfirm: () => save({ offline: true }, "Orbit is offline") });
+  };
+  $$("[data-program]", root).forEach((b) => (b.onchange = () => save({ localEndpoints: b.checked ? [...p.localEndpoints, b.dataset.program] : p.localEndpoints.filter((x) => x !== b.dataset.program) })));
+
+  $("#priv-online", root).innerHTML = setRow("Ask for no retention", [
+    "Through OpenRouter, Orbit only uses sellers that say they don’t keep your messages or train on them. Some models then cost more or aren’t available.",
+    { muted: `Some sellers may still keep messages they flag for abuse, unless you also turn on zero data retention in <a href="https://openrouter.ai/settings/privacy" target="_blank" rel="noopener">your OpenRouter privacy settings</a>. With an OpenAI API key, Orbit asks OpenAI not to store the chat. Other providers follow the terms of your account with them. Web searches aren’t covered.${p.openRouter ? "" : " You haven’t connected OpenRouter."}` },
+  ], onOff("priv-set-retention", "Ask for no retention", p.noRetention))
+    + setRow("Hide private details", [
+      "Email addresses, phone numbers, card and bank numbers, ID numbers and keys are swapped for placeholders before a message goes to an online model, and put back in the answer.",
+      { muted: "It works by pattern, so it misses names, addresses and anything unusual unless you add them below. Pictures are sent as they are." },
+    ], onOff("priv-set-hide", "Hide private details", p.hideDetails))
+    + setRow("Search the web without private details", [
+      "Takes the same details, and your words below, out of what Orbit searches for. A model already running here also takes out what says who you are.",
+      { muted: p.hideDetails ? "On, because private details are hidden." : "The search service still sees the rest of the search." },
+    ], onOff("priv-set-search", "Search without private details", p.privateSearch || p.hideDetails, p.hideDetails))
+    + `<div class="set-row priv-words"><div class="set-text"><b><label for="priv-words">Words to always hide</label></b><span>Names, companies, places, project names. One per line. Used by the two settings above.</span>
+      <textarea id="priv-words" rows="3" spellcheck="false" placeholder="Jane Doe&#10;Acme Ltd">${esc(p.words.join("\n"))}</textarea></div></div>
+      <p class="muted priv-note">These cover Chat, Code and jobs. They don’t cover Agents, or Code history from Orbit’s older coding agent.</p>`;
+  $("#priv-set-retention", root).onchange = (e) => save({ noRetention: e.target.checked });
+  $("#priv-set-hide", root).onchange = (e) => save({ hideDetails: e.target.checked });
+  $("#priv-set-search", root).onchange = (e) => save({ privateSearch: e.target.checked });
+  $("#priv-words", root).onchange = (e) => save({ words: e.target.value }, "Saved");
+
+  const span = { 0: "Never", 7: "7 days", 30: "30 days", 90: "90 days", 365: "1 year" };
+  $("#priv-old", root).innerHTML = setRow("Delete chats nobody used for", [
+    `They’re deleted for good from ${THIS_COMPUTER} and your linked computers. Pinned chats stay, and so do files the chats made and what Orbit remembers about you.`,
+  ], `<span class="seg" role="group" aria-label="Delete chats nobody used for">${p.keepDays.map((d) => `<button data-days="${d}" class="${p.deleteAfter === d ? "on" : ""}" aria-pressed="${p.deleteAfter === d}">${span[d]}</button>`).join("")}</span>`)
+    + (p.folders.length ? setRow("Projects that stay here", [esc(list(p.folders.map((f) => f.split(/[\\/]/).pop()))), { muted: "Change this on the project’s own page." }], "") : "");
+  $$("[data-days]", root).forEach((b) => (b.onclick = async () => {
+    const days = Number(b.dataset.days);
+    if (days === p.deleteAfter) return;
+    if (!days) { save({ deleteAfter: 0 }, "Orbit won’t delete old chats"); return; }
+    let old;
+    try { old = await api(`/api/privacy/old-chats?days=${days}`); } catch (error) { fail(error); return; }
+    if (!old.count) { save({ deleteAfter: days }, `Chats are deleted after ${span[days]} without use`); return; }
+    modal({ title: `Delete ${count(old.count, "chat")} now?`, danger: true, confirm: `Delete ${count(old.count, "chat")}`,
+      body: `<p style="margin:0 0 8px">Nobody used ${old.count === 1 ? "it" : "them"} for ${span[days]}: ${esc(old.titles.join(", "))}${old.count > old.titles.length ? ` and ${old.count - old.titles.length} more` : ""}.</p><p style="margin:0">This can’t be undone. From now on, Orbit deletes chats that reach that age without asking again. Pin a chat to keep it.</p>`,
+      onConfirm: () => save({ deleteAfter: days }, `Deleted ${count(old.count, "chat")}`) });
+  }));
+
+  const rows = p.network.rows;
+  $("#priv-log", root).innerHTML = `<div class="set-row"><div class="set-text"><b>${rows.length ? count(rows.length, "address", "addresses") : "Nothing yet"}</b><span>Every address outside ${THIS_COMPUTER} that Orbit’s own code connected to${p.network.since ? `, since ${esc(new Date(p.network.since).toLocaleDateString())}` : ""}. The list is kept only here and holds no messages.</span>
+      <span class="muted">Not in it: programs with connections of their own, like tool servers, agents, commands the AI runs, and the app’s update check.</span></div>
+      <div class="set-control"><button class="btn sm" id="priv-log-clear" ${rows.length ? "" : "disabled"}>Clear</button></div></div>
+    ${rows.length ? `<div class="priv-log" tabindex="0" aria-label="Addresses">${rows.map((r) => `<div><span class="priv-host"><b>${esc(r.label ?? r.host)}</b>${r.label ? `<small>${esc(r.host)}</small>` : ""}</span><span>${count(r.count, "connection")}${r.blocked ? ` · <em>${r.blocked.toLocaleString()} blocked</em>` : ""}</span><time>${ago(r.last)}</time></div>`).join("")}</div>` : ""}`;
+  $("#priv-log-clear", root).onclick = async () => { try { paintPrivacy(root, await api("/api/privacy/network/clear", {})); } catch (error) { fail(error); } };
+}
+
+// ================= where a chat's messages go =================
+// The line under the message box. `w` is the server's answer (GET /api/privacy/where).
+function whereText(w) {
+  if (w.offline && w.place !== "here") return ["alert", "Offline mode is on. Pick a model on this computer."];
+  if (w.stays && w.place !== "here") return ["alert", "This project stays on this computer. Pick a model that runs here."];
+  const kept = w.temporary ? "Not saved" : `Saved on ${THIS_COMPUTER}`;
+  const also = w.also.length ? `, and maybe ${list(w.also)}` : "";
+  const extras = w.place === "here" ? (w.earlier.length ? ` · earlier messages went to ${list(w.earlier)}` : w.web || w.apps.length ? " · tools may go online" : "") : `${w.openRouter && w.noRetention ? " · no retention asked" : ""}${w.hides ? " · details hidden" : ""}`;
+  return [w.temporary ? "clock" : "laptop", `${kept} · answered ${w.place === "here" ? "here" : `by ${w.name}`}${w.place === "device" ? ", your own computer" : also}${extras}`];
+}
+function whereDetails(w) {
+  const rows = [];
+  const add = (ic, title, text, more = "") => rows.push(`<li>${icon(ic, 15)}<div><b>${esc(title)}</b>${esc(text)}${more}</div></li>`);
+  // First where the chat is kept, then what is sent out of Orbit and what for.
+  if (w.temporary) add("clock", "Not saved", "This is a temporary chat. It’s gone when you end it or close Orbit.");
+  else add("laptop", "Kept in Orbit", `This chat is saved in Orbit on ${THIS_COMPUTER}.${w.copies ? " Your linked computers and phone get encrypted copies that Orbit’s server can’t read." : ""}`);
+  if (w.stays) add("lock", "Stays here", "This project’s chats aren’t sent to online models, search, connected apps, or your other computers and phone.");
+  const sent = "your messages, and the files and results it reads in this chat";
+  if (w.place === "here") add("message", "Answers", `Come from a model on ${THIS_COMPUTER}. Your messages aren’t sent to an online model.`);
+  if (w.place === "device") add("monitor", "Answers", `Come from a model on ${w.name}, one of your linked computers. It gets ${sent}, encrypted on the way.`);
+  if (w.place === "program") add("message", "Answers", `Come from ${w.name}, which was added to Orbit and runs on ${THIS_COMPUTER}. It gets ${sent}. It may use a service online to answer; Orbit can’t tell.`);
+  if (w.place === "online") add("message", "Answers", `Come from ${w.name}, through the account you connected. To answer, it gets ${sent}. ${w.openRouter ? "OpenRouter passes them to the company that runs the model. " : ""}What it keeps depends on your account there.`);
+  if (w.also.length) add("relay", "Relay", `May also use ${list(w.also)}, from the models you chose for it.`);
+  if (w.openRouter) add("clock", "Retention", w.noRetention ? "Orbit asks for sellers that don’t keep or train on your messages. Sellers may still keep what they flag for abuse." : "The seller’s own rules apply. You can ask for no retention in settings.");
+  if (w.hides || w.hidden) add("eye", "Private details", w.hides ? `Swapped for placeholders before they’re sent${w.hidden ? `: ${w.hidden} so far in this chat` : ""}. Names and unusual details can be missed.` : `${w.hidden} hidden so far in this chat.`);
+  if (w.earlier.length) add("clock", "Earlier in this chat", `Answers also came from ${list(w.earlier)}, which got the messages up to then.`);
+  if (w.web) add("globe", "Web search", `Only when a question needs it. The search words go to ${w.search ?? "a search service"}${w.searchElse ? ", or to another search service if it can’t search" : ""}. Websites can see when Orbit opens their pages.${w.privateSearch ? " Known private details are taken out of searches." : ""}`);
+  if (w.apps.length) {
+    const shown = w.apps.slice(0, 5), rest = w.apps.length - shown.length, where = w.mode === "code" ? "Code" : "Chat";
+    add("tool", "Apps you connected", `Optional. ${w.apps.length === 1 ? "This app gets" : "An app gets"} something from this chat only if the model uses it.`,
+      `<div class="where-apps">${shown.map((a) => `<label><span>${esc(a.title)}</span><input type="checkbox" class="switch" data-app="${esc(a.name)}" aria-label="${esc(`Use ${a.title} in ${where}`)}" checked></label>`).join("")}${rest ? `<a class="linkish" href="#/settings/tools">${rest} more</a>` : ""}</div>`);
+  }
+  if (w.team) add("bell", "Orbit’s team", "Your account type also shares this chat’s text with Orbit’s team. See Team telemetry in settings.");
+  return rows.join("");
+}
+let openWhere = null;
+function closeWhere() { openWhere?.remove(); openWhere = null; document.removeEventListener("mousedown", outsideWhere, true); document.removeEventListener("keydown", escWhere, true); }
+const outsideWhere = (e) => { if (!openWhere.contains(e.target) && !e.target.closest(".c-where")) closeWhere(); };
+const escWhere = (e) => { if (e.key === "Escape") { e.stopPropagation(); const from = openWhere.from; closeWhere(); from?.focus(); } };
+function showWhere(anchor, w) {
+  if (openWhere) { closeWhere(); return; }
+  const el = openWhere = document.createElement("div");
+  el.className = "popover where-pop"; el.from = anchor;
+  el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "Where this chat is kept and what is sent"); el.tabIndex = -1;
+  el.innerHTML = `<h4>Where this chat is kept and what is sent</h4><ul>${whereDetails(w)}</ul><a class="linkish" href="#/settings/privacy">Privacy settings</a>`;
+  document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - el.offsetWidth - 8))}px`;
+  if (r.top > innerHeight - r.bottom) { el.style.bottom = `${innerHeight - r.top + 6}px`; el.style.maxHeight = `${r.top - 14}px`; } else { el.style.top = `${r.bottom + 6}px`; el.style.maxHeight = `${innerHeight - r.bottom - 14}px`; }
+  $$("a", el).forEach((a) => (a.onclick = closeWhere));
+  // Off for every chat of this kind, like the switch in Settings > Skills and tools. The app stays connected.
+  $$("[data-app]", el).forEach((c) => (c.onchange = async () => {
+    const on = c.checked, title = w.apps.find((a) => a.name === c.dataset.app)?.title ?? "App";
+    try { await api("/api/capabilities/server/modes", { name: c.dataset.app, modes: { [w.mode]: on } }); toast(`${title} is ${on ? "on" : "off"} in ${w.mode === "code" ? "Code" : "Chat"}`); anchor.again?.(); }
+    catch (error) { c.checked = !on; fail(error); }
+  }));
+  document.addEventListener("mousedown", outsideWhere, true); document.addEventListener("keydown", escWhere, true);
+  el.focus({ preventScroll: true });
+}
+// One line for one message box. `about()` returns the question to ask the server, or null when there is nothing to say
+// (Agents and threads of the older coding agent, which connect on their own). A late answer to an old question is dropped,
+// and while a new one is on its way nothing is claimed.
+function whereLine(about) {
+  const el = document.createElement("button");
+  el.type = "button"; el.className = "c-where hidden"; el.title = "Where this chat is kept and what is sent";
+  let asked = null, about0 = null, w = null; // about0: what the line on show was asked about
+  el.onclick = () => { if (w) showWhere(el, w); };
+  el.again = () => { asked = null; el.check(); };
+  el.check = async () => {
+    const q = about(), key = q && `${new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== "" && v !== false))}`;
+    const full = key && `${key}|${S.data.privacyRev ?? ""}`;
+    if (full === asked) return;
+    // Another model, chat or setting: the old line could be wrong. One more message in the same chat: it stays meanwhile.
+    const what = key && JSON.stringify([q.chat, q.model, q.project, q.cwd, q.temporary, q.relay, S.data.privacyRev]);
+    if (what !== about0) { w = null; el.classList.add("hidden"); }
+    asked = full; about0 = what;
+    if (!key) return;
+    let got = null;
+    try { got = await api(`/api/privacy/where?${key}`); } catch { asked = null; return; }
+    if (asked !== full) return;
+    w = got?.place ? got : null;
+    el.classList.toggle("hidden", !w);
+    if (!w) return;
+    const [ic, text] = whereText(w);
+    el.classList.toggle("warn", ic === "alert");
+    el.innerHTML = `${icon(ic, 13)}<span>${esc(text)}</span>`;
+  };
+  return el;
+}
+
+// ================= temporary chats =================
+const TEMPORARY = `Orbit doesn’t save this chat, learn from it or copy it anywhere. It’s gone when you end it, close Orbit, or leave it unused for a day, with any files it made. An online model’s company still gets your messages.`;
+function endTemporary(t) {
+  modal({ title: "End this temporary chat?", danger: true, confirm: "End chat", body: '<p style="margin:0">Its messages and the files it made are deleted. This can’t be undone.</p>',
+    onConfirm: async () => {
+      await api("/api/chat/delete", { file: t.file });
+      if (S.thread?.file === t.file || S.thread?.liveId === t.liveId) { S.draft.temporary = false; location.hash = "#/"; }
+      await refresh();
+    } });
+}
+
+// ================= a project that stays on this computer =================
+function staysRow(on) { return `<label class="cp-stays"><input type="checkbox" class="switch" id="cp-stays" ${on ? "checked" : ""}><span>Keep on ${THIS_COMPUTER}</span></label><p class="faint">${on ? `Only models on ${THIS_COMPUTER} answer here. No web search, connected apps, sync or phone.` : "Turn on for sensitive work: its chats then use only models that run here."}</p>`; }
+function changeStays(project, on, done) {
+  const go = async () => {
+    const r = await api("/api/privacy/folder", { project, on });
+    toast(on && !r.localModel ? "This project stays here. Download a local model to chat in it." : on ? "This project’s chats stay here" : "This project can use online models again");
+    await refresh(); done(r.localOnly); placesChanged();
+  };
+  modal({ title: on ? `Keep ${project} on ${THIS_COMPUTER}?` : `Let ${project} use online models?`, confirm: on ? "Keep it here" : "Allow online models",
+    body: on
+      ? `<p style="margin:0 0 8px">From now on its chats use only models on ${THIS_COMPUTER}, with no web search or connected apps, and aren’t copied to your other computers or phone.</p><p style="margin:0">What was already sent or copied stays where it is. A chat outside this project can still open its files if you ask it to.</p>`
+      : '<p style="margin:0">Its chats, including what you wrote while it was private, can then go to online models, search, your other computers and phone.</p>',
+    onConfirm: go, onClose: () => done(null) });
+}
+
+// The sign at the bottom of the sidebar while offline mode is on.
+function paintOfflineSign() {
+  const foot = $(".side-foot"); if (!foot) return;
+  let el = $("#offline-sign");
+  if (!S.data.offline) { el?.remove(); return; }
+  if (el) return;
+  el = document.createElement("a");
+  el.id = "offline-sign"; el.className = "offline-sign"; el.href = "#/settings/privacy"; el.title = "Only models on this computer answer. Open Privacy and data";
+  el.innerHTML = `${icon("lock", 14)}<span>Offline mode is on</span>`;
+  foot.prepend(el);
+}
+
+export { TEMPORARY, changeStays, endTemporary, paintOfflineSign, paintPrivacy, privacyCardsHtml, staysRow, whereLine };

@@ -1,0 +1,423 @@
+"""Orbit's spreadsheet tool (called by engine/sheets.mjs with a JSON request on stdin, JSON answer on stdout).
+
+Actions:
+  map     a compact map of a workbook: sheets, used ranges, header rows, formula blocks (a filled-down formula is one line,
+          not one per cell), named ranges, input cells and error cells. A model learns a 5,000-cell model in ~1 KB.
+  read    cells of a range as a grid: values (computed ones when known) and, for formula cells, the formula.
+  edit    set values or formulas, keeping styles, number formats and everything else openpyxl preserves.
+  values  (internal) computed values of a recalculated copy, for checking.
+
+Formula patterns are compared in a relative form: =B2*C2 in D2 and =B3*C3 in D3 are the same pattern (=B{r}*C{r}).
+"""
+import io
+import json
+import os
+import re
+import shutil
+import sys
+from bisect import bisect_left
+
+import openpyxl
+from openpyxl.formula.translate import Translator
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_to_tuple
+
+ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "Err:")
+# A cell reference with the sheet it names, if any ("Inputs!B2", "'Q1 2026'!$B$2", "C4"). Text in quotes is matched first,
+# so a "Q1" inside it, or in a sheet's own name, is never taken for a cell.
+REF = re.compile(r"""("(?:[^"]|"")*")|((?:'(?:[^']|'')*'|[A-Za-z_][\w.]*)!)?(?<![A-Za-z_\d.])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![\w(!.])""")
+
+# Functions newer than the .xlsx format: the file must name them _xlfn.CONCAT and so on, or Excel and LibreOffice show
+# #NAME?. Excel writes the prefix by itself, openpyxl does not.
+NEWER = set("""ACOT ACOTH AGGREGATE ARABIC ARRAYTOTEXT BASE BETA.DIST BETA.INV BINOM.DIST BINOM.DIST.RANGE BINOM.INV BITAND
+BITLSHIFT BITOR BITRSHIFT BITXOR CEILING.MATH CEILING.PRECISE CHISQ.DIST CHISQ.DIST.RT CHISQ.INV CHISQ.INV.RT CHISQ.TEST
+COMBINA CONCAT CONFIDENCE.NORM CONFIDENCE.T COT COTH COVARIANCE.P COVARIANCE.S CSC CSCH DAYS DECIMAL ERF.PRECISE
+ERFC.PRECISE EXPON.DIST F.DIST F.DIST.RT F.INV F.INV.RT F.TEST FLOOR.MATH FLOOR.PRECISE FORECAST.ETS FORECAST.ETS.CONFINT
+FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FORECAST.LINEAR FORMULATEXT GAMMA GAMMA.DIST GAMMA.INV GAMMALN.PRECISE GAUSS
+HYPGEOM.DIST IFNA IFS ISFORMULA ISOWEEKNUM LOGNORM.DIST LOGNORM.INV MAXIFS MINIFS MODE.MULT MODE.SNGL MUNIT NEGBINOM.DIST
+NORM.DIST NORM.INV NORM.S.DIST NORM.S.INV NUMBERVALUE PDURATION PERCENTILE.EXC PERCENTILE.INC PERCENTRANK.EXC
+PERCENTRANK.INC PERMUTATIONA PHI POISSON.DIST QUARTILE.EXC QUARTILE.INC RANK.AVG RANK.EQ RRI SEC SECH SHEET SHEETS SKEW.P
+STDEV.P STDEV.S SWITCH T.DIST T.DIST.2T T.DIST.RT T.INV T.INV.2T T.TEST TEXTAFTER TEXTBEFORE TEXTJOIN UNICHAR UNICODE
+VALUETOTEXT VAR.P VAR.S WEIBULL.DIST XLOOKUP XMATCH XOR Z.TEST""".split())
+# These fill several cells or name things inside the formula, which takes more in the file than a prefix.
+SPILLING = set("""BYCOL BYROW CHOOSECOLS CHOOSEROWS DROP EXPAND FILTER GROUPBY HSTACK LAMBDA LET MAKEARRAY MAP PIVOTBY
+RANDARRAY REDUCE SCAN SEQUENCE SORT SORTBY TAKE TEXTSPLIT TOCOL TOROW UNIQUE VSTACK WRAPCOLS WRAPROWS""".split())
+# A function's name and its bracket. Quoted text, quoted sheet names and [table columns] are matched first, and left alone.
+CALL = re.compile(r"""("(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\[\]]*\])|(?<![\w.])([A-Za-z][A-Za-z0-9.]*)(?=\()""")
+# Whole columns: D:D, Inputs!$A:$C.
+COLUMNS = re.compile(r"""("(?:[^"]|"")*")|((?:'(?:[^']|'')*'|[A-Za-z_][\w.]*)!)?(?<![\w.$:])\$?([A-Z]{1,3}):\$?([A-Z]{1,3})(?![\w(!.])""")
+# LibreOffice writes a function that it does not know in small letters into its copy: _xlfn.xlookup(.
+UNKNOWN = re.compile(r"""("(?:[^"]|"")*"|'(?:[^']|'')*')|_xlfn\.(?:_xlws\.)?([a-z][a-z0-9.]*)\(""")
+
+
+def prefixed(formula):
+    """=ifs(A1>1,2) as the file needs it: =_xlfn.IFS(A1>1,2). What has its prefix already keeps the one."""
+    def sub(m):
+        name = (m.group(2) or "").upper()
+        return f"_xlfn.{name}" if name in NEWER else m.group(0)
+    return CALL.sub(sub, formula)
+
+
+def calls(formula):
+    return {m.group(2).upper() for m in CALL.finditer(formula) if m.group(2)}
+
+
+def refs(formula, own):
+    """The cells a formula names, as (sheet, "B2"); `own` is the sheet the formula is on."""
+    out, sheet, end = [], own, None
+    for m in REF.finditer(formula):
+        if m.group(1):
+            continue
+        if m.group(2):
+            sheet = m.group(2)[:-1].strip("'").replace("''", "'")
+        elif not (m.start() == (end or -1) + 1 and formula[end] == ":"):  # B10 in Inputs!B2:B10 is on Inputs too
+            sheet = own
+        end = m.end()
+        out.append((sheet, f"{m.group(4)}{m.group(6)}"))
+    return out
+
+
+def relative(formula, row, col):
+    """=B2*C2 in row 2 and =B3*C3 in row 3 are one pattern: =B{r}*C{r}. Absolute rows stay as written."""
+    def sub(m):
+        if m.group(1):
+            return m.group(0)
+        sheet, cabs, cl, rabs, rw = m.groups()[1:]
+        dr = int(rw) - row
+        rpart = f"${rw}" if rabs else ("{r}" if dr == 0 else f"{{r{dr:+d}}}")
+        return f"{sheet or ''}{cabs}{cl}{rpart}"
+    return REF.sub(sub, formula)
+
+
+def existing(ws, coord):
+    """A cell's value without creating the cell (ws["Z99"] would, and grow the sheet)."""
+    cell = ws._cells.get(coordinate_to_tuple(coord))
+    return None if cell is None else cell.value
+
+
+def short(v, n=60):
+    s = str(v)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def load(path, values=None):
+    wb = openpyxl.load_workbook(path, data_only=False)
+    computed = None
+    try:
+        computed = openpyxl.load_workbook(values or path, data_only=True)
+    except Exception:
+        computed = None
+    return wb, computed
+
+
+def cached(computed, sheet, coord):
+    if computed is None or sheet not in computed.sheetnames:
+        return None
+    return computed[sheet][coord].value
+
+
+def not_computed(wb, values):
+    """What the recalculated copy could not know: {(sheet, "D2"): "XLOOKUP"} for the cells with a function that this
+    LibreOffice does not have, and for every cell that is worked out from one of them (even behind an IFERROR, where the
+    wrong result looks like a right one). A #NAME? there is no mistake in the workbook."""
+    try:
+        copy = openpyxl.load_workbook(values, data_only=False) if values else None
+    except Exception:
+        copy = None
+    if copy is None:
+        return {}
+    out, formulas = {}, []
+    for ws in wb.worksheets:
+        other = copy[ws.title] if ws.title in copy.sheetnames else None
+        for row in ws.iter_rows():
+            for c in row:
+                if not (isinstance(c.value, str) and c.value.startswith("=")):
+                    continue
+                formulas.append((ws.title, c.coordinate, c.value))
+                if "_xlfn." not in c.value.lower() or other is None:
+                    continue
+                names = {m.group(2).upper() for m in UNKNOWN.finditer(str(existing(other, c.coordinate) or "")) if m.group(2)}
+                if names & (NEWER | SPILLING):
+                    out[(ws.title, c.coordinate)] = ", ".join(sorted(names & (NEWER | SPILLING)))
+    if not out:
+        return out
+    boxes = []  # per formula cell: the ranges it reads
+    for sheet, coord, formula in formulas:
+        if (sheet, coord) not in out and "#REF!" not in formula:
+            boxes.append((sheet, coord, areas(formula, sheet)))
+    latest = dict(out)
+    while latest:  # each round: the cells that read one found in the round before
+        rows = {}  # sheet -> column -> [(row, why)], sorted
+        for (sheet, coord), why in latest.items():
+            row, col = coordinate_to_tuple(coord)
+            rows.setdefault(sheet.lower(), {}).setdefault(col, []).append((row, why))
+        for cols in rows.values():
+            for hits in cols.values():
+                hits.sort()
+        latest, rest = {}, []
+        for sheet, coord, read_ in boxes:
+            why = next((w for a, r1, c1, r2, c2 in read_ for w in [first_in(rows.get(a, {}), r1, c1, r2, c2)] if w), None)
+            if why:
+                latest[(sheet, coord)] = why
+            else:
+                rest.append((sheet, coord, read_))
+        out.update(latest)
+        boxes = rest
+    return out
+
+
+def first_in(cols, r1, c1, r2, c2):
+    for col, hits in cols.items():
+        if c1 <= col <= c2:
+            i = bisect_left(hits, (r1, ""))
+            if i < len(hits) and hits[i][0] <= r2:
+                return hits[i][1]
+    return None
+
+
+def areas(formula, own):
+    """The cells and ranges a formula reads, as (sheet, first row, first column, last row, last column)."""
+    out, end = [], None
+    for m in REF.finditer(formula):
+        if m.group(1):
+            continue
+        row, col = coordinate_to_tuple(f"{m.group(4)}{m.group(6)}")
+        if out and not m.group(2) and m.start() == (end or -1) + 1 and formula[end] == ":":
+            s, r, c = out[-1][:3]
+            out[-1] = (s, min(r, row), min(c, col), max(r, row), max(c, col))
+        else:
+            sheet = m.group(2)[:-1].strip("'").replace("''", "'") if m.group(2) else own
+            out.append((sheet.lower(), row, col, row, col))
+        end = m.end()
+    for m in COLUMNS.finditer(formula):
+        if m.group(3):
+            sheet = m.group(2)[:-1].strip("'").replace("''", "'") if m.group(2) else own
+            a, b = sorted((column_index_from_string(m.group(3)), column_index_from_string(m.group(4))))
+            out.append((sheet.lower(), 1, a, 1048576, b))
+    return out
+
+
+def say_not_computed(unknown, saved):
+    """One line for the person, or None. `unknown`: { "D2": "XLOOKUP" } of one sheet."""
+    if not unknown:
+        return None
+    names = ", ".join(sorted({n for why in unknown.values() for n in why.split(", ")}))
+    cells = ", ".join(list(unknown)[:12]) + (f" (+{len(unknown) - 12} more)" if len(unknown) > 12 else "")
+    return (f"Not computed here, and not an error in the workbook: this LibreOffice does not know {names}. Newer Excel does. "
+            f"Cells: {cells}" + (" (shown with the result saved in the file, where there is one)" if saved else ""))
+
+
+def saved_values(path, unknown):
+    try:
+        return openpyxl.load_workbook(path, data_only=True) if unknown else None
+    except Exception:
+        return None
+
+
+def sheet_map(path, values=None, only=None):
+    wb, computed = load(path, values)
+    if only and only not in wb.sheetnames:
+        raise KeyError(only)
+    unknown = not_computed(wb, values)
+    saved = saved_values(path, unknown)
+    result = lambda sheet, coord: cached(saved if (sheet, coord) in unknown else computed, sheet, coord)  # noqa: E731
+    out = []
+    names = []
+    try:
+        for name, dn in wb.defined_names.items():
+            names.append(f"{name} = {dn.attr_text}")
+    except Exception:
+        pass
+    referenced = {}  # sheet -> cells that formulas anywhere in the workbook read
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    for sheet, coord in refs(c.value, ws.title):
+                        referenced.setdefault(sheet.lower(), set()).add(coord)
+    for ws in wb.worksheets:
+        if only and ws.title != only:
+            continue
+        info = {"sheet": ws.title, "range": ws.dimensions, "rows": ws.max_row, "cols": ws.max_column}
+        # Header: first row with 2+ text cells.
+        for r in range(1, min(ws.max_row, 10) + 1):
+            texts = [(c.column_letter, c.value) for c in ws[r] if isinstance(c.value, str) and not str(c.value).startswith("=")]
+            if len(texts) >= 2:
+                info["header"] = f"row {r}: " + ", ".join(f"{l}={short(v, 30)}" for l, v in texts[:30])
+                break
+        blocks = {}  # (col, pattern) -> [rows]
+        constants = 0
+        errors = []
+        formula_cells = 0
+        for row in ws.iter_rows():
+            for c in row:
+                v = c.value
+                if v is None:
+                    continue
+                if isinstance(v, str) and v.startswith("="):
+                    formula_cells += 1
+                    pat = relative(v, c.row, c.column)
+                    blocks.setdefault((c.column, pat), []).append(c.row)
+                    val = result(ws.title, c.coordinate)
+                    if isinstance(val, str) and val.startswith(ERRORS):
+                        errors.append(f"{c.coordinate} {val} ({short(v, 50)})")
+                else:
+                    constants += 1
+                    if isinstance(v, str) and v.startswith(ERRORS):
+                        errors.append(f"{c.coordinate} {v}")
+        lines = []
+        for (col, pat), rows in sorted(blocks.items(), key=lambda kv: (kv[0][0], kv[1][0])):
+            runs, start, prev = [], rows[0], rows[0]
+            for r in rows[1:]:
+                if r == prev + 1:
+                    prev = r
+                    continue
+                runs.append((start, prev))
+                start = prev = r
+            runs.append((start, prev))
+            letter = get_column_letter(col)
+            where = ", ".join(f"{letter}{a}" if a == b else f"{letter}{a}:{letter}{b}" for a, b in runs[:6]) + (f" (+{len(runs) - 6} more)" if len(runs) > 6 else "")
+            sample = result(ws.title, f"{letter}{rows[0]}")
+            lines.append(f"{where}  {short(pat, 120)}" + (f"  → {short(sample, 24)}" if sample is not None else ""))
+        info["formulas"] = f"{formula_cells} formula cells in {len(blocks)} patterns"
+        info["formula_blocks"] = lines[:80] + ([f"[{len(lines) - 80} more patterns]"] if len(lines) > 80 else [])
+        values_at = {x: existing(ws, x) for x in referenced.get(ws.title.lower(), ())}
+        inputs = sorted((x for x, v in values_at.items() if v is not None and not str(v).startswith("=")), key=lambda x: (len(x), x))
+        if inputs:
+            info["inputs"] = f"{len(inputs)} constant cells feed formulas, e.g. " + ", ".join(f"{x}={short(values_at[x], 16)}" for x in inputs[:20])
+        info["constants"] = constants
+        if errors:
+            info["errors"] = errors[:40] + ([f"[{len(errors) - 40} more]"] if len(errors) > 40 else [])
+        here = {x: why for (s, x), why in unknown.items() if s == ws.title}
+        if here:
+            info["uncomputed"], info["uncomputed_cells"] = say_not_computed(here, False), list(here)
+        if ws.merged_cells.ranges:
+            info["merged"] = len(ws.merged_cells.ranges)
+        out.append(info)
+    return {"sheets": out, "names": names[:50], "computed": computed is not None and values is not None}
+
+
+def read(path, rng, sheet=None, values=None):
+    wb, computed = load(path, values)
+    ws = wb[sheet] if sheet else wb.worksheets[0]
+    if "!" in rng:
+        sname, rng = rng.rsplit("!", 1)
+        ws = wb[sname.strip("'")]
+    min_col, min_row, max_col, max_row = range_boundaries(rng)
+    max_row = min(max_row or ws.max_row, (min_row or 1) + 199)
+    max_col = min(max_col or ws.max_column, (min_col or 1) + 29)
+    unknown = not_computed(wb, values)
+    saved = saved_values(path, unknown)
+    here = {}
+    rows = []
+    for r in range(min_row or 1, max_row + 1):
+        cells = []
+        for c in range(min_col or 1, max_col + 1):
+            cell = ws.cell(r, c)
+            v = cell.value
+            if isinstance(v, str) and v.startswith("="):
+                why = unknown.get((ws.title, cell.coordinate))
+                if why:
+                    here[cell.coordinate] = why
+                val = cached(saved if why else computed, ws.title, cell.coordinate)
+                cells.append(f"{'' if val is None else short(val, 40)} [{short(v, 80)}]")
+            else:
+                cells.append("" if v is None else short(v, 60))
+        rows.append(f"{r}\t" + "\t".join(cells))
+    head = "\t" + "\t".join(get_column_letter(c) for c in range(min_col or 1, max_col + 1))
+    return {"sheet": ws.title, "grid": head + "\n" + "\n".join(rows), "uncomputed": say_not_computed(here, True)}
+
+
+def coerce(v):
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith("="):
+            return s
+        # Digits that mean a number. A leading zero ("00123") or more digits than a spreadsheet can hold (a card or
+        # account number) means a code: it stays text, or its zeros and last digits would be lost.
+        if re.fullmatch(r"-?(0|[1-9]\d{0,14})", s):
+            return int(s)
+        if re.fullmatch(r"-?\d*\.\d+(e-?\d+)?", s, re.I):
+            return float(s)
+    return v
+
+
+def save(wb, path):
+    """Written beside the workbook first and then put in its place: a full disk or a stop halfway never costs the original."""
+    whole = io.BytesIO()
+    wb.save(whole)
+    path = os.path.realpath(path)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(whole.getvalue())
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def edit(path, edits, sheet=None):
+    wb = openpyxl.load_workbook(path, data_only=False, keep_vba=path.lower().endswith(".xlsm"))
+    done, spilling = [], set()
+    for e in edits:
+        target = e.get("cell") or e.get("range")
+        ws = wb[e.get("sheet") or sheet] if (e.get("sheet") or sheet) else wb.worksheets[0]
+        if "!" in target:
+            sname, target = target.rsplit("!", 1)
+            ws = wb[sname.strip("'")]
+        if e.get("formula") is None and "value" not in e:
+            raise ValueError(f"the edit of {target} has neither a value nor a formula (value: null empties a cell)")
+        value = e.get("formula") if e.get("formula") is not None else e.get("value")
+        if isinstance(value, str) and e.get("formula") is not None and not value.startswith("="):
+            value = "=" + value
+        value = coerce(value)
+        if isinstance(value, str) and value.startswith("="):
+            spilling |= calls(value) & SPILLING
+            value = prefixed(value)
+        if ":" in target:
+            # A formula written for the range's first cell is filled across the range, adjusting relative references.
+            min_col, min_row, max_col, max_row = range_boundaries(target)
+            fill = Translator(value, origin=f"{get_column_letter(min_col)}{min_row}") if isinstance(value, str) and value.startswith("=") else None
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    v = value
+                    if fill:
+                        v = fill.translate_formula(f"{get_column_letter(c)}{r}")
+                    ws.cell(r, c).value = v
+        else:
+            ws[target].value = value
+        done.append(f"{ws.title}!{target}")
+    # Excel, Numbers and LibreOffice recalculate everything when the file is opened.
+    try:
+        wb.calculation.fullCalcOnLoad = True
+    except Exception:
+        pass
+    save(wb, path)
+    note = f"{', '.join(sorted(spilling))} cannot be written by this tool so that Excel understands it: the cell will show #NAME?. Use other functions." if spilling else None
+    return {"edited": done, "note": note}
+
+
+def main():
+    req = json.loads(sys.stdin.read())
+    action = req.get("action")
+    try:
+        if action == "map":
+            res = sheet_map(req["path"], req.get("values"), req.get("sheet"))
+        elif action == "read":
+            res = read(req["path"], req.get("range") or "A1:J40", req.get("sheet"), req.get("values"))
+        elif action == "edit":
+            res = edit(req["path"], req.get("edits") or [], req.get("sheet"))
+        else:
+            res = {"error": f"unknown action {action}"}
+    except KeyError as e:
+        res = {"error": f"no sheet or cell {e}"}
+    except Exception as e:  # noqa: BLE001
+        res = {"error": f"{type(e).__name__}: {e}"}
+    sys.stdout.write(json.dumps(res, default=str))
+
+
+if __name__ == "__main__":
+    main()

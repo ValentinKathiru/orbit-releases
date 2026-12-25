@@ -1,0 +1,254 @@
+// The model library (#/library): open models from Hugging Face that run on this computer, with search, filters and
+// one-click downloads. The server (local-catalog.mjs) reads the Hub, scores quality and works out what fits here.
+import { $, $$, api, debounce, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, loadModels } from "./state.js";
+import { topbar } from "./router.js";
+import { modal } from "./overlays.js";
+
+const GB = 2 ** 30;
+const gb = (n) => (n >= 10 * GB ? `${Math.round(n / GB)} GB` : `${(n / GB).toFixed(1)} GB`);
+const count = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B` : n >= 1e6 ? `${Math.round(n / 1e6)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n));
+const size = (p) => (p >= 1e9 ? `${+(p / 1e9).toFixed(p >= 1e10 ? 0 : 1)}B` : `${Math.round(p / 1e6)}M`);
+const FIT = {
+  fast: ["Runs fast", "ok", "All of it fits in fast memory here."],
+  ok: ["Runs well", "ok", "Part of it sits in system memory, but it reads only a small part per word, so it stays quick."],
+  slow: ["Runs slowly", "warn", "Part of it sits in system memory, so answers come slowly."],
+  no: ["Too big", "bad", "It needs more memory than this computer has."],
+  unknown: ["Size unknown", "", "Open it to see its sizes."],
+};
+const FIT_RANK = { fast: 3, ok: 2, slow: 1, unknown: 0, no: -1 };
+const SORTS = [["best", "Best for this computer"], ["quality", "Highest quality"], ["trending", "Trending"], ["newest", "Newest"], ["downloads", "Most downloaded"], ["fastest", "Fastest here"], ["small", "Smallest first"],
+  ["coding", "Best at coding"], ["knowledge", "Best at knowledge"], ["maths", "Best at math"], ["instructions", "Best at following instructions"], ["vision", "Best with images"]];
+// Kinds of work the benchmarks measure (local-catalog.mjs BENCHMARKS); each is also a sort.
+const AREAS = [["coding", "Coding"], ["knowledge", "Knowledge"], ["maths", "Math"], ["instructions", "Following instructions"], ["vision", "Images"]];
+const AREA_SHORT = { instructions: "Instructions" };
+const TASKS = [["", "All tasks"], ["chat", "Chat"], ["coding", "Coding"], ["vision", "Sees images"], ["reasoning", "Reasoning"]];
+
+// Filters are kept between visits.
+const F = () => ({ format: "gguf", fit: "fits", task: "", licence: "", uncensored: "", sort: "best", ...store.get("libraryFilters", {}) });
+const saveF = (f) => store.set("libraryFilters", f);
+
+export function applyFilters(models, f) {
+  const out = models.filter((m) => {
+    if (f.fit === "fast" && !["fast", "ok"].includes(m.fit)) return false;
+    if (f.fit === "fits" && FIT_RANK[m.fit] < 1) return false;
+    if (f.task && !m.tasks.includes(f.task)) return false;
+    if (f.licence === "open" && !m.licence.open) return false;
+    if (f.uncensored === "only" && !m.uncensored) return false;
+    if (f.uncensored === "hide" && m.uncensored) return false;
+    return true;
+  });
+  // Best here: quality first (copies count their original's), helped by how much people use it and how well it runs.
+  // A changed copy (fine-tuned, uncensored) shows its original's score, but nobody measured the copy: it ranks a bit lower.
+  const best = (m) => (m.quality?.score ?? 45) - (m.derived && m.quality?.of ? 12 : 0) + 5 * Math.log10(m.downloads + 1) + { fast: 25, ok: 18, slow: 0, unknown: -5, no: -100 }[m.fit];
+  const key = { best: (m) => -best(m), quality: (m) => -(m.quality?.score ?? -1), trending: (m) => -m.trending, newest: (m) => -m.created, downloads: (m) => -m.downloads, fastest: (m) => -(m.measured?.write ?? m.speed ?? 0), small: (m) => m.bytes ?? Infinity, ...Object.fromEntries(AREAS.map(([k]) => [k, (m) => -(m.quality?.areas?.[k] ?? -1)])) }[f.sort] ?? ((m) => -best(m));
+  return out.sort((a, b) => key(a) - key(b) || b.downloads - a.downloads);
+}
+
+function LibraryView() {
+  topbar('<div class="crumbs"><a href="#/settings/local">Local models</a><span class="sep">/</span><span class="title">Model library</span></div>');
+  const f = F();
+  let data = null, query = "", open = null, files = {}, download = null, poll = null, error = null, loading = true;
+  $("#view").innerHTML = `<div class="page lib-page">
+    <div class="lib-head"><div><h1>Model library</h1><p class="sub">Open models from Hugging Face that run on this computer, privately and for free. The list updates every day.</p></div>
+      <div class="lib-hw" id="lib-hw"></div></div>
+    <div class="lib-search">${icon("search", 15)}<input id="lib-q" type="search" placeholder="Search all of Hugging Face, for example qwen, gemma or coder" autocomplete="off" spellcheck="false"></div>
+    <div class="lib-filters">
+      <span class="seg" id="lib-fit" role="group" aria-label="Fits this computer">${[["fast", "Runs well"], ["fits", "Fits"], ["all", "All"]].map(([k, l]) => `<button data-k="${k}" class="${f.fit === k ? "on" : ""}">${l}</button>`).join("")}</span>
+      <select id="lib-task" aria-label="Task">${TASKS.map(([k, l]) => `<option value="${k}" ${f.task === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="lib-licence" aria-label="License"><option value="">Any license</option><option value="open" ${f.licence === "open" ? "selected" : ""}>Open source only</option></select>
+      <select id="lib-unc" aria-label="Uncensored"><option value="">Censored and uncensored</option><option value="only" ${f.uncensored === "only" ? "selected" : ""}>Uncensored only</option><option value="hide" ${f.uncensored === "hide" ? "selected" : ""}>Hide uncensored</option></select>
+      <select id="lib-format" class="hidden" aria-label="Format" title="Two ways a Mac can run a model. Standard is the safe choice."><option value="gguf">Standard format</option><option value="mlx" ${f.format === "mlx" ? "selected" : ""}>Apple MLX format</option></select>
+      <span class="grow"></span>
+      <select id="lib-sort" aria-label="Sort">${SORTS.map(([k, l]) => `<option value="${k}" ${f.sort === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+    </div>
+    <p class="lib-qnote faint small hidden" id="lib-mlx">${icon("info", 13)}<span><b>Apple MLX</b> is another format for running models on Apple silicon. Start with the standard format: in our test on one Mac the two were about equally fast, and it reads images where the model can. Most MLX models here read text only. The first one also downloads the MLX engine, about 0.4 GB.</span></p>
+    <div class="lib-count muted" id="lib-count"></div>
+    <p class="lib-qnote faint small">${icon("info", 13)}<span><b>Quality</b> averages the benchmark results each model's maker publishes on Hugging Face, each compared with the best results on that benchmark (0 to 100). The scores below each name split it by kind of work. Makers report these results themselves; nobody checks them.</span></p>
+    <div class="lib-list" id="lib-list" role="list"></div>
+    <p class="lib-foot faint" id="lib-foot"></p></div>`;
+  const root = $(".lib-page"); // this page only: an answer that comes after leaving finds it gone
+
+  const paintHw = () => {
+    const hw = data?.hardware;
+    if (!hw) return;
+    $("#lib-format", root).classList.toggle("hidden", !hw.mlx);
+    $("#lib-mlx", root).classList.toggle("hidden", data.format !== "mlx");
+    const mem = hw.unified ? `${gb(hw.memBytes)} shared memory` : hw.vramBytes ? `${gb(hw.vramBytes)} graphics memory, ${gb(hw.memBytes)} system memory` : `${gb(hw.memBytes)} memory, no graphics card found`;
+    $("#lib-hw", root).innerHTML = `${icon("cpu", 14)}<span>${esc(hw.gpu ? `${hw.gpu} · ` : "")}${esc(mem)}</span>`;
+  };
+  // A download is named after its file, or after its whole folder for an MLX model.
+  const isFrom = (d, id) => `${d.modelId}/`.startsWith(`${id.toLowerCase()}/`);
+  const dlFor = (id) => (download?.state === "running" || download?.state === "failed") && isFrom(download, id) ? download : null;
+  const quality = (m) => {
+    if (!m.quality) return '<span class="lib-q none" title="No published benchmark results yet">–</span>';
+    const tip = `${m.quality.of ? `Score of ${m.quality.of}, the model this is made from. ` : ""}Average of ${m.quality.results.length} benchmark results published on Hugging Face (${m.quality.results.map((r) => `${r.name} ${r.value}`).join(", ")}), each compared with the best results on that benchmark.`;
+    const area = AREAS.find(([k]) => k === f.sort);
+    if (area) {
+      const v = m.quality.areas?.[area[0]];
+      if (v == null) return `<span class="lib-q none" title="No published ${esc(area[1].toLowerCase())} results">–</span>`;
+      return `<span class="lib-q" title="${esc(`${area[1]} score, from ${m.quality.results.filter((r) => r.area === area[0]).map((r) => `${r.name} ${r.value}`).join(", ")}.`)}"><b class="num">${v}</b><i style="--w:${v}%"></i></span>`;
+    }
+    return `<span class="lib-q" title="${esc(tip)}"><b class="num">${m.quality.score}</b><i style="--w:${m.quality.score}%"></i></span>`;
+  };
+  const action = (m) => {
+    const d = dlFor(m.id);
+    if (d?.state === "running" && d.phase === "setup") return '<span class="spin"></span><span class="faint" title="Setting up the MLX engine, once. This can take a few minutes.">Setting up</span><button class="btn sm ghost" data-act="cancel">Cancel</button>';
+    if (d?.state === "running") { const pct = d.total ? Math.floor((100 * d.got) / d.total) : 0; return `<span class="lib-prog" title="${d.phase === "engine" ? "Setting up the model engine" : "Downloading"}"><i style="--w:${pct}%"></i></span><span class="num lib-pct">${pct}%</span><button class="btn sm ghost" data-act="cancel">Cancel</button>`; }
+    if (m.installed) return `<span class="pill ok">${icon("check", 11)}On this computer</span><button class="btn sm" data-act="use" data-id="${esc(m.id)}">Use</button>`;
+    if (m.gated && !S.providers?.some((p) => p.kind === "huggingface")) return `<a class="btn sm" href="https://huggingface.co/${esc(m.id)}" target="_blank" rel="noopener" title="The maker asks you to accept their terms on Hugging Face first">${icon("external", 13)}Accept terms</a>`;
+    return `<button class="btn sm ${m.fit === "no" ? "" : "primary"}" data-act="get" data-id="${esc(m.id)}" ${m.fit === "no" ? 'title="It does not fit on this computer"' : ""}>${icon("download", 13)}Download</button>`;
+  };
+  const day = (t) => (t ? new Date(t).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : null);
+  // Speed: what Orbit measured here when the model has answered on this computer, else an estimate from this
+  // computer's memory speed (said so), else nothing.
+  const speedHtml = (sp, measured, { long = false } = {}) => measured?.write
+    ? `<span class="lib-sp" title="Measured by Orbit over ${measured.replies} repl${measured.replies === 1 ? "y" : "ies"} on this computer"><b class="num">${Math.round(measured.write)}</b> tok/s${long ? " writing, measured here" : '<i class="pill ok">measured</i>'}</span>`
+    : sp ? `<span class="lib-sp" title="Estimate: this computer's memory speed (maker's spec) divided by what the model reads for each token, at the 55% of peak llama.cpp usually reaches. Real speed shows here after it has answered a few times."><b class="num">~${sp}</b> tok/s${long ? " writing (estimate)" : '<i class="faint">est.</i>'}</span>`
+    : '<span class="faint" title="No estimate: the model would not sit wholly in fast memory, or this computer\'s memory speed is unknown">–</span>';
+  const detail = (m) => {
+    const fi = files[m.id];
+    const quants = fi?.quants ? fi.quants.filter((q) => fi.format === "mlx" || q.bits == null || q.bits <= 9) : null;
+    const pick = fi?.chosen ?? fi?.recommended;
+    const chosen = quants?.find((q) => q.quant === pick) ?? null;
+    const rows = quants?.length ? `<div class="lib-quant lib-qh" aria-hidden="true"><span></span><span>Version</span><span>Download</span><span>Memory</span><span>Speed</span><span></span></div>` + quants.map((q) => `<label class="lib-quant ${q.fit === "no" ? "off" : ""}"><input type="radio" name="q-${esc(m.id)}" value="${esc(q.quant)}" ${q.quant === pick ? "checked" : ""} ${q.fit === "no" ? "disabled" : ""}>
+        <span><span class="mono">${esc(q.quant)}</span>${q.bits && fi.format !== "mlx" ? ` <span class="faint num">${q.bits} bits</span>` : ""}</span><span class="num">${gb(q.bytes)}</span><span class="num" title="File plus room for about 32K tokens of conversation (estimate)">~${gb(q.need)}</span>
+        <span class="num">${q.speed ? `~${q.speed} tok/s` : '<span class="faint">–</span>'}</span>
+        <span class="lib-qp"><span class="pill ${FIT[q.fit]?.[1] ?? ""}">${FIT[q.fit]?.[0] ?? ""}</span>${q.quant === fi.recommended ? '<span class="pill accent">Recommended</span>' : ""}${q.installed ? '<span class="pill">Downloaded</span>' : ""}</span></label>`).join("")
+      : fi?.error ? `<p class="muted">${esc(fi.error)}</p>` : fi?.unsupported ? '<p class="muted">This version of Orbit can\'t run this kind of MLX model yet.</p>' : fi ? '<p class="muted">No files this computer can use.</p>' : '<p class="muted"><span class="spin"></span>Reading its files…</p>';
+    const measured = fi?.measured ?? m.measured;
+    const stat = (label, value, note = "") => (value ? `<div class="lib-stat"><dt>${label}</dt><dd>${value}${note ? `<span class="faint">${note}</span>` : ""}</dd></div>` : "");
+    const stats = [
+      stat("Speed here", measured?.write ? `${Math.round(measured.write)} tok/s writing` : (chosen?.speed ?? m.speed) ? `~${chosen?.speed ?? m.speed} tok/s writing` : "", measured?.write ? `measured over ${measured.replies} replies${measured.read ? `, reads ${count(measured.read)} tok/s` : ""}` : (chosen?.speed ?? m.speed) ? "estimate" : ""),
+      stat("Memory needed", chosen ? `~${gb(chosen.need)}` : m.need ? `~${gb(m.need)}` : "", chosen ? `for ${esc(chosen.quant)}, estimate` : "estimate"),
+      stat("Download", chosen ? gb(chosen.bytes + (fi?.mmproj?.bytes ?? 0)) : "", fi?.mmproj ? "with its image reader" : ""),
+      stat("Parameters", m.params ? size(m.params) : "", m.active ? `${size(m.active)} used per token` : ""),
+      stat("Context", m.context ? `${count(m.context)} tokens` : "", "the most it can read at once"),
+      stat("Fits here", chosen?.room ? `${count(chosen.room)} tokens` : "", "of conversation, estimate"),
+      stat("Released", day(m.created), m.updated && m.updated - m.created > 86_400_000 ? `updated ${day(m.updated)}` : ""),
+      stat("Downloads", count(m.downloads), "last 30 days"),
+      stat("Likes", count(m.likes), "on Hugging Face"),
+      stat("License", esc(m.licence.name)),
+      stat("Made from", m.base && m.base !== m.id ? esc(m.base) : ""),
+    ].join("");
+    const areas = m.quality?.areas ? AREAS.filter(([k]) => m.quality.areas[k] != null) : [];
+    const bench = m.quality ? `<h4>Benchmarks</h4>
+        ${areas.length ? `<div class="lib-areas">${areas.map(([k, l]) => `<span class="lib-area"><b class="num">${m.quality.areas[k]}</b>${l}</span>`).join("")}</div>` : ""}
+        <ul class="lib-bench">${m.quality.results.map((r) => `<li title="${r.share != null ? `${r.share}% of the best results on ${esc(r.name)}` : ""}"><span>${esc(r.name)}</span><i style="--w:${r.share ?? 0}%"></i><span class="num">${r.value}</span></li>`).join("")}</ul>
+        <p class="faint small">Results the model's maker published on Hugging Face${m.quality.of ? `, for ${esc(m.quality.of)}` : ""}. Scores are each result compared with the best results on that benchmark.</p>` : '<h4>Benchmarks</h4><p class="faint small">No published results on Hugging Face\'s official benchmarks yet.</p>';
+    return `<div class="lib-detail">
+      <dl class="lib-stats">${stats}</dl>
+      ${m.uncensored ? '<p class="faint small lib-unc">Uncensored: answers without the usual refusals. You are responsible for how you use it.</p>' : ""}
+      <div class="lib-d-cols"><div><h4>${fi?.format === "mlx" ? "Version" : "Versions"}</h4><p class="faint small">${fi?.format === "mlx" ? "Each MLX upload is one version. Search the model\'s name for others: fewer bits use less memory and write faster, more bits answer a little better." : "Smaller versions use less memory and write faster; larger ones answer a little better."}</p><div class="lib-quants">${rows}</div></div>
+        <div>${bench}</div></div>
+      <div class="row lib-d-actions"><a class="btn sm ghost" href="https://huggingface.co/${esc(m.id)}" target="_blank" rel="noopener">${icon("external", 13)}Open on Hugging Face</a><span class="grow"></span>
+        ${m.installed ? `<button class="btn sm ghost danger" data-act="remove" data-id="${esc(m.id)}">${icon("trash", 13)}Remove</button>` : ""}
+        ${quants?.some((q) => q.fit !== "no") && !dlFor(m.id) ? `<button class="btn sm primary" data-act="get" data-id="${esc(m.id)}">${icon("download", 13)}Download ${esc(pick ?? "")}</button>` : ""}</div></div>`;
+  };
+  const row = (m) => `<div class="lib-row ${open === m.id ? "open" : ""}" role="listitem" data-id="${esc(m.id)}">
+      <button class="lib-main" data-act="open" data-id="${esc(m.id)}" aria-expanded="${open === m.id}">
+        <span class="lib-name"><b>${esc(m.name)}</b><span class="faint">${esc(m.author)}</span></span>
+        <span class="lib-tags">${m.params ? `<span class="tag">${size(m.params)}${m.active ? ` · ${size(m.active)} active` : ""}</span>` : ""}${m.context ? `<span class="tag">${count(m.context)} context</span>` : ""}${m.tasks.filter((t) => t !== "chat").map((t) => `<span class="tag">${esc(TASKS.find(([k]) => k === t)?.[1] ?? t)}</span>`).join("")}${m.uncensored ? '<span class="tag">Uncensored</span>' : ""}<span class="tag">${esc(m.licence.name)}</span></span>
+        <span class="lib-meta faint num">${icon("download", 11)}${count(m.downloads)}<span>♥ ${count(m.likes)}</span>${m.created ? `<span>${esc(day(m.created))}</span>` : ""}</span>
+        ${m.quality?.areas ? `<span class="lib-ar">${AREAS.filter(([k]) => m.quality.areas[k] != null).map(([k, l]) => `<span class="${f.sort === k ? "on" : ""}">${AREA_SHORT[k] ?? l} <b class="num">${m.quality.areas[k]}</b></span>`).join("")}</span>` : ""}
+      </button>
+      <span class="lib-cell">${quality(m)}</span>
+      <span class="lib-cell">${speedHtml(m.speed, m.measured)}</span>
+      <span class="lib-cell lib-fit" title="${esc(`${FIT[m.fit]?.[2] ?? ""}${m.need ? ` Needs about ${gb(m.need)} of memory (estimate).` : ""}`)}"><span class="dot ${FIT[m.fit]?.[1] ?? ""}"></span>${FIT[m.fit]?.[0] ?? ""}<span class="faint num">${m.need ? `~${gb(m.need)}` : ""}</span></span>
+      <span class="lib-cell lib-act">${action(m)}</span>
+      ${open === m.id ? detail(m) : ""}</div>`;
+  const paint = () => {
+    if (!root.isConnected) return;
+    const list = $("#lib-list", root);
+    if (loading && !data?.models) { list.innerHTML = '<div class="empty"><span class="spin"></span>Finding the newest models…</div>'; return; }
+    if (error && !data?.models) { list.innerHTML = `<div class="empty"><span>${esc(error)}</span><button class="btn sm" data-act="retry">Try again</button></div>`; return; }
+    const shown = applyFilters(data?.models ?? [], f);
+    const total = data?.models?.length ?? 0;
+    $("#lib-count", root).textContent = query ? `${shown.length} of ${total} results for “${query}”` : `${shown.length} of ${total} popular and new models`;
+    list.innerHTML = shown.length ? `<div class="lib-row lib-th" aria-hidden="true"><span>Model</span><span>${esc(AREAS.find(([k]) => k === f.sort)?.[1] ?? "Quality")}</span><span>Speed here</span><span>Memory needed</span><span></span></div>${shown.slice(0, 120).map(row).join("")}`
+      : `<div class="empty">Nothing matches these filters.${f.fit !== "all" ? '<br><button class="btn sm" data-act="all" style="margin-top:10px">Show models that don\'t fit too</button>' : ""}</div>`;
+    const when = data?.updated ? new Date(data.updated).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : null;
+    $("#lib-foot", root).innerHTML = `Models, files and benchmark results from <a href="https://huggingface.co/models?library=${data?.format === "mlx" ? "mlx" : "gguf"}" target="_blank" rel="noopener">Hugging Face</a>. Quality is the average of a model's published results on ${esc((data?.benchmarks ?? []).join(", ") || "Hugging Face's official benchmarks")}, each compared with the best results on that benchmark. Each model has its own licence.${when ? ` Updated ${esc(when)}${data.stale ? " (could not refresh)" : ""}.` : ""}`;
+    paintHw();
+  };
+
+  let asked = 0; // answers can come back out of order while typing: only the last question's counts
+  const load = async (opts = {}) => {
+    const mine = ++asked;
+    loading = true; error = null; paint();
+    let got = null, failed = null;
+    try { got = await api(`/api/library?format=${f.format}${query ? `&q=${encodeURIComponent(query)}` : opts.refresh ? "&refresh=1" : ""}`); }
+    catch (x) { failed = x.message || "Could not reach Hugging Face. Check your internet connection."; }
+    if (mine !== asked) return;
+    if (got) data = got; else { error = failed; if (query) data = null; }
+    loading = false; paint();
+  };
+  const loadFiles = async (id) => {
+    if (files[id]?.quants) return;
+    try { files[id] = await api(`/api/library/files?repo=${encodeURIComponent(id)}`); } catch (x) { files[id] = { error: x.message }; }
+    paint();
+  };
+  const watch = () => {
+    clearInterval(poll);
+    poll = setInterval(async () => {
+      if (!root.isConnected) { clearInterval(poll); return; }
+      try { download = await api("/api/library/download"); } catch { return; }
+      paint();
+      if (download.state !== "running") {
+        clearInterval(poll);
+        if (download.state === "done") {
+          await loadModels();
+          for (const m of data?.models ?? []) if (isFrom(download, m.id)) m.installed = true;
+          files = {};
+          paint();
+          toast(`${download.model} is ready`, "", { action: { label: "Use it", run: () => useModel(download.modelId) } });
+        } else if (download.state === "failed") fail(new Error(download.error || "The download failed."));
+      }
+    }, 1000);
+  };
+  const useModel = async (id) => {
+    await loadModels();
+    const want = String(id).toLowerCase();
+    const m = S.models.find((x) => x.engine === "local" && (String(x.id).toLowerCase() === want || String(x.id).toLowerCase().startsWith(`${want}/`)));
+    // Kept in both formats, a model is offered once, as the copy Orbit runs here.
+    const other = m ? null : S.models.find((x) => x.engine === "local" && x.twin && String(x.twin).toLowerCase() === want);
+    if (other) { S.draft.localModel = other.id; store.set("localModel", other.id); toast("New chats will use this model. You have it in both formats, so Orbit runs whichever answers faster here."); location.hash = "#/"; return; }
+    if (!m) { toast("Orbit is still reading the new model. Try again in a moment."); return; }
+    S.draft.localModel = m.id; store.set("localModel", m.id);
+    toast("New chats will use this model");
+    location.hash = "#/";
+  };
+  const get = async (id) => {
+    const chosen = $(`input[name="q-${CSS.escape(id)}"]:checked`, root)?.value ?? null;
+    try { download = await api("/api/library/download", { repo: id, quant: chosen }); paint(); if (download.state === "failed") fail(new Error(download.error)); else watch(); }
+    catch (x) { fail(x); }
+  };
+
+  root.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-act]");
+    if (!b || !root.contains(b)) return;
+    const act = b.dataset.act, id = b.dataset.id;
+    if (act === "open") { open = open === id ? null : id; paint(); if (open) loadFiles(id); }
+    else if (act === "get") get(id);
+    else if (act === "cancel") { await api("/api/providers/local/cancel", {}).catch(() => {}); }
+    else if (act === "use") useModel(`${id}`);
+    else if (act === "remove") {
+      modal({ title: "Remove this model?", body: `<p style="margin:0"><b>${esc(id)}</b> is deleted from this computer. You can download it again later.</p>`, confirm: "Remove", danger: true, onConfirm: async () => { await api("/api/library/remove", { repo: id }); const m = data.models.find((x) => x.id === id); if (m) m.installed = false; delete files[id]; await loadModels(); paint(); toast("Removed"); } });
+    } else if (act === "retry") load();
+    else if (act === "all") { f.fit = "all"; saveF(f); $$("#lib-fit button", root).forEach((x) => x.classList.toggle("on", x.dataset.k === "all")); paint(); }
+  });
+  root.addEventListener("change", (e) => {
+    if (e.target.matches?.('.lib-quant input[type="radio"]')) { const id = e.target.name.slice(2); files[id] = { ...files[id], chosen: e.target.value }; paint(); }
+  });
+  $$("#lib-fit button", root).forEach((b) => (b.onclick = () => { f.fit = b.dataset.k; saveF(f); $$("#lib-fit button", root).forEach((x) => x.classList.toggle("on", x === b)); paint(); }));
+  for (const [sel, key] of [["#lib-task", "task"], ["#lib-licence", "licence"], ["#lib-unc", "uncensored"], ["#lib-sort", "sort"]]) $(sel, root).onchange = (e) => { f[key] = e.target.value; saveF(f); paint(); };
+  $("#lib-format", root).onchange = (e) => { f.format = e.target.value; saveF(f); open = null; data = data && { hardware: data.hardware }; load(); };
+  $("#lib-q", root).oninput = debounce((e) => { const q = e.target.value.trim(); if (q === query) return; query = q; open = null; load(); }, 400);
+
+  load();
+  api("/api/library/download").then((d) => { download = d; if (d?.state === "running") watch(); }).catch(() => {});
+  return { unmount: () => clearInterval(poll) };
+}
+
+export { LibraryView };

@@ -1,0 +1,166 @@
+// Citation and number check for researched answers. Plain code, no model: every figure and quotation in a sentence
+// that cites a source must appear in the text Orbit actually read from that source this turn. Language models invent
+// or misplace a large share of their citations (GhostCite, 2026: 14% to 95% depending on the model); a researched
+// answer that cites a page it never opened, or a number the page does not contain, is the failure people check by
+// hand. Orbit checks it for them, and the model gets one chance to fix what failed.
+
+const URL_RE = /https?:\/\/[^\s<>)\]"'`]+/g;
+
+export function normalizeUrl(url) {
+  try {
+    const u = new URL(String(url).replace(/[.,;:!?]+$/, ""));
+    u.hash = "";
+    for (const k of [...u.searchParams.keys()]) if (/^(utm_|fbclid|gclid|ref$|ref_src$)/i.test(k)) u.searchParams.delete(k);
+    const host = u.hostname.replace(/^(www|m)\./, "");
+    return `${host}${u.pathname.replace(/\/+$/, "")}${u.search}`.toLowerCase();
+  } catch { return String(url).toLowerCase(); }
+}
+
+// Numbers as they would be matched: commas and spaces between digit groups removed, a trailing .0 dropped.
+const normNumber = (n) => n.replace(/[,\u202f\u00a0](?=\d{3}\b)/g, "").replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+
+// The figures a sentence states: numbers with two or more significant digits, decimals, percentages, money. Not list
+// markers, citation markers, or numbers inside links.
+export function figures(sentence) {
+  const text = String(sentence).replace(/\[[^\]]*\]\([^)]*\)/g, (m) => m.replace(/\([^)]*\)$/, "")).replace(URL_RE, " ").replace(/\[\d+(?:[,\s–-]+\d+)*\]/g, " ");
+  const out = new Set();
+  for (const m of text.matchAll(/(?<![\w.])[$€£¥]?\d{1,3}(?:[,\u202f]\d{3})+(?:\.\d+)?%?|(?<![\w.])[$€£¥]?\d+(?:\.\d+)?%?/g)) {
+    const raw = m[0];
+    const digits = raw.replace(/[^\d.]/g, "");
+    const n = normNumber(digits);
+    if (!/\./.test(n) && !/%/.test(raw) && n.replace(/^0+/, "").length < 2) continue; // 1, 2, 3: counts and list items
+    if (/^(19|20)\d\d$/.test(n) && raw === n) continue; // years: pages often date things in ways that differ from the answer
+    out.add(n);
+  }
+  return [...out];
+}
+
+// Figures written with a word for their size ("$391.0 billion"): the source may hold them whole (391,035,000,000) or in
+// thousands or millions, as tables do (391,035). They match when the source's number rounds to them.
+const SCALE = { k: 3, thousand: 3, m: 6, mn: 6, million: 6, b: 9, bn: 9, billion: 9, t: 12, tn: 12, trillion: 12 };
+function scaled(sentence) {
+  const out = new Map();
+  for (const m of String(sentence).matchAll(/(?<![\w.])[$€£¥]?(\d[\d,]*(?:\.(\d+))?)[\s-]?(k|thousand|mn?|million|bn?|billion|tn?|trillion)\b/gi))
+    out.set(normNumber(m[1].replace(/,(?=\d{3})/g, "")), { decimals: m[2]?.length ?? 0, power: SCALE[m[3].toLowerCase()] });
+  return out;
+}
+const rounds = (nums, figure, { decimals, power }) => {
+  const half = 0.5 * 10 ** -decimals + 1e-9;
+  for (const s of nums) for (let unit = 0; unit < power; unit += 3) { // the source counts in ones, thousands, millions...
+    const n = Number(s) / 10 ** (power - unit);
+    if (n >= 1 && Math.abs(n - Number(figure)) <= half) return true;
+  }
+  return false;
+};
+
+// Quoted passages of four words or more.
+export function quotations(sentence) {
+  return [...String(sentence).matchAll(/["“]([^"”]{12,300})["”]/g)].map((m) => m[1].trim()).filter((q) => q.split(/\s+/).length >= 4);
+}
+
+const squash = (t) => String(t).toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, " ");
+
+// All numbers a source text contains, normalized, plus the text itself for quotations.
+function sourceIndex(text) {
+  const nums = new Set();
+  for (const m of String(text).matchAll(/\d{1,3}(?:[,\u202f\u00a0]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g)) nums.add(normNumber(m[0]));
+  return { nums, text: squash(text) };
+}
+
+// A numbered Sources list ("[3] Title: https://...") maps [3] to its URL.
+function sourceList(answer) {
+  const map = new Map();
+  for (const line of String(answer).split("\n")) {
+    const m = line.match(/^\s*(?:[-*]\s*)?\[(\d+)\][^\n]*?(https?:\/\/\S+)/);
+    if (m) map.set(m[1], m[2].replace(/[).,;]+$/, ""));
+  }
+  return map;
+}
+
+// Sentences of the answer that cite something, each with the URLs it cites. The Sources list itself is skipped.
+export function citedSentences(answer) {
+  const refs = sourceList(answer);
+  const body = String(answer).split(/\n#{1,6}\s*(?:sources|references|bibliography)\b/i)[0];
+  const out = [];
+  for (const block of body.split(/\n+/)) {
+    if (/^\s*(?:[-*]\s*)?\[\d+\][^\n]*https?:\/\//.test(block)) continue;
+    // Split into sentences, keeping a trailing citation with its sentence.
+    for (const sentence of block.split(/(?<=[.!?](?:\s*\[[^\]]+\]\([^)]*\)|\s*\[\d+(?:[,\s]+\d+)*\])*)\s+(?=[A-Z0-9"“(])/)) {
+      const urls = new Set([...sentence.matchAll(URL_RE)].map((m) => m[0].replace(/[).,;:]+$/, "")));
+      for (const m of sentence.matchAll(/\[(\d+(?:[,\s–-]+\d+)*)\](?!\()/g)) for (const n of m[1].split(/[,\s–-]+/)) if (refs.has(n)) urls.add(refs.get(n));
+      if (urls.size) out.push({ sentence: sentence.trim(), urls: [...urls] });
+    }
+  }
+  return out;
+}
+
+// sources: [{ url, text, read }] — read: the page's text was fetched (false: only seen as a search result).
+// Returns issues: [{ sentence, url, kind: "unread" | "figure" | "quote", missing }].
+export function checkCitations(answer, sources) {
+  const byUrl = new Map();
+  for (const s of sources) {
+    const k = normalizeUrl(s.url);
+    const prev = byUrl.get(k);
+    byUrl.set(k, { read: Boolean(prev?.read || s.read), text: `${prev?.text ?? ""}\n${s.read ? s.text ?? "" : ""}` });
+  }
+  const indexes = new Map();
+  const idx = (k) => { if (!indexes.has(k)) indexes.set(k, sourceIndex(byUrl.get(k).text)); return indexes.get(k); };
+  const issues = [];
+  for (const { sentence, urls } of citedSentences(answer)) {
+    const figs = figures(sentence), quotes = quotations(sentence);
+    const known = urls.map((u) => normalizeUrl(u)).filter((k) => byUrl.get(k)?.read);
+    const unread = urls.filter((u) => !byUrl.get(normalizeUrl(u))?.read);
+    if (!known.length) {
+      // Nothing it cites was read. Only a problem when the sentence makes a checkable claim.
+      if (figs.length || quotes.length) issues.push({ sentence, url: unread[0], kind: "unread", missing: [] });
+      continue;
+    }
+    const sizes = scaled(sentence);
+    const missingFigs = figs.filter((f) => !known.some((k) => idx(k).nums.has(f) || (sizes.has(f) && rounds(idx(k).nums, f, sizes.get(f)))));
+    const missingQuotes = quotes.filter((q) => !known.some((k) => idx(k).text.includes(squash(q))));
+    if (missingFigs.length) issues.push({ sentence, url: urls[0], kind: "figure", missing: missingFigs });
+    if (missingQuotes.length) issues.push({ sentence, url: urls[0], kind: "quote", missing: missingQuotes });
+  }
+  return issues;
+}
+
+const clip = (s, n = 220) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+export function citationFixPrompt(issues, { max = 8 } = {}) {
+  const lines = issues.slice(0, max).map((x, i) => {
+    const what = x.kind === "unread" ? `cites ${x.url}, which was not opened and read this turn (a search result snippet is not a source)`
+      : x.kind === "quote" ? `quotes ${x.missing.map((q) => `"${clip(q, 80)}"`).join(", ")}, which is not in the text read from what it cites`
+        : `states ${x.missing.join(", ")}, which ${x.missing.length === 1 ? "does" : "do"} not appear in the text read from what it cites`;
+    return `${i + 1}. "${clip(x.sentence)}" ${what}.`;
+  });
+  return `[Orbit checked the answer's citations against the pages read this turn.]\n${lines.join("\n")}${issues.length > max ? `\n(${issues.length - max} more like these.)` : ""}\nFor each: correct the figure or quote from a source you read, cite the source that does contain it (read it first if needed), or remove the claim. Then write the complete answer again, in the same form, with no mention of this check.`;
+}
+
+// Sources read in one turn, from the chat history (OpenAI-style messages from `start`): tool results whose call named a
+// URL. Tools that return a page's text count as read; search results count as seen only. A paper's or company's record
+// (papers, sec_filings) is itself the source, so it counts as read for the links it gives.
+export function turnSources(history, start = 0) {
+  const calls = new Map();
+  const out = [];
+  for (const m of history.slice(start)) {
+    if (m.role === "assistant") for (const c of m.tool_calls ?? []) {
+      let args = {};
+      try { args = typeof c.function?.arguments === "string" ? JSON.parse(c.function.arguments || "{}") : c.function?.arguments ?? {}; } catch { /* bad arguments */ }
+      calls.set(c.id, { name: c.function?.name ?? "", args });
+    }
+    if (m.role !== "tool") continue;
+    const call = calls.get(m.tool_call_id) ?? { name: "", args: {} };
+    const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p) => p.text ?? "").join("\n") : "";
+    const url = call.args.url ?? call.args.href ?? null;
+    if (url && !m._isError) out.push({ url, text, read: true });
+    if (/(^|_)(papers|sec_filings)$/.test(call.name) && !m._isError) {
+      // Each numbered record speaks only for its own links, so one paper's figure is not credited to another.
+      for (const record of text.split(/\n(?=\[\d+\] )/)) for (const u of record.match(URL_RE) ?? []) out.push({ url: u, text: record, read: true });
+      continue;
+    }
+    // Search results and any other output: URLs listed are seen, not read; but a page's text quoted inside (e.g. a
+    // browser snapshot) still counts for the URL the tool was on.
+    for (const u of text.match(URL_RE) ?? []) if (normalizeUrl(u) !== normalizeUrl(url ?? "")) out.push({ url: u, text: "", read: false });
+  }
+  return out;
+}
