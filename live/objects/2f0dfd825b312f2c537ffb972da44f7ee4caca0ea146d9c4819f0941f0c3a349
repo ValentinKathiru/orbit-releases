@@ -1,0 +1,52 @@
+// Settings > Keyboard > the shortcut that works in every app (desktop/electron/voice.cjs). Only where the app has it.
+import { $, IS_MAC, fail, store, toast } from "./util.js";
+
+const shell = () => window.orbitShell?.voice;
+const NAMES = IS_MAC ? { Command: "⌘", Control: "⌃", Alt: "⌥", Shift: "⇧" } : { Command: "Win", Control: "Ctrl" };
+const keyCaps = (keys) => String(keys).split("+").map((k) => `<kbd>${NAMES[k] ?? k}</kbd>`).join(" ");
+const CODES = { Space: "Space", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Enter: "Return", Tab: "Tab", Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown", Insert: "Insert", Delete: "Delete",
+  Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`" };
+// What was pressed, as the app writes it, or null while only modifiers are down. By place on the keyboard: Option turns letters into signs.
+function keysOf(e) {
+  const key = /^Key([A-Z])$/.exec(e.code)?.[1] ?? /^Digit(\d)$/.exec(e.code)?.[1] ?? /^(F\d{1,2})$/.exec(e.code)?.[1] ?? CODES[e.code];
+  if (!key) return null;
+  return [...(e.metaKey ? ["Command"] : []), ...(e.ctrlKey ? ["Control"] : []), ...(e.altKey ? ["Alt"] : []), ...(e.shiftKey ? ["Shift"] : []), key].join("+");
+}
+
+const talkCardHtml = (card, row) => (!shell() ? "" : card("Talk to Orbit from any app", "", row("Shortcut", '<span id="talk-note">Press it anywhere, say what you need, and press it again. The answer shows in a small window.</span>', '<span id="talk-keys"></span>')
+  + row("Read answers aloud", "When you speak to Orbit in that window, with this computer's own voice.", '<input type="checkbox" class="switch" id="talk-aloud" aria-label="Read answers aloud">')));
+
+async function wireTalkCard(root) {
+  const el = $("#talk-keys", root);
+  if (!el) return;
+  const aloud = $("#talk-aloud", root); aloud.checked = store.get("quickAloud", false); aloud.onchange = () => store.set("quickAloud", aloud.checked);
+  const paint = (s) => {
+    el.innerHTML = `${s.keys ? `<span class="talk-caps">${keyCaps(s.keys)}</span>` : '<span class="faint">Off</span>'} <button class="btn sm" id="talk-change">Change</button>${s.keys ? ' <button class="btn sm ghost" id="talk-off">Turn off</button>' : ""}`;
+    if (!s.ok) { $("#talk-note", root).textContent = "Another app already uses this shortcut. Choose a different one."; }
+    $("#talk-change", el).onclick = change;
+    if (s.keys) $("#talk-off", el).onclick = () => set(null);
+  };
+  const set = async (keys) => {
+    try {
+      const s = await shell().setKeys(keys);
+      if (s.refused) toast(`Use ${IS_MAC ? "⌘, ⌃ or ⌥" : "Ctrl or Alt"} together with another key.`, "error");
+      if (s.taken) toast("Another app already uses that shortcut. Choose a different one.", "error");
+      paint(s);
+    } catch (error) { fail(error); }
+  };
+  function change() {
+    el.innerHTML = '<button class="btn sm primary" id="talk-press">Press the keys you want…</button>';
+    const b = $("#talk-press", el); b.focus();
+    const back = () => shell().keys().then(paint).catch(fail);
+    b.onkeydown = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.key === "Escape") { b.onblur = null; back(); return; }
+      const keys = keysOf(e);
+      if (keys) { b.onblur = null; set(keys); }
+    };
+    b.onblur = back;
+  }
+  shell().keys().then(paint).catch(fail);
+}
+
+export { keyCaps, keysOf, talkCardHtml, wireTalkCard };

@@ -1,0 +1,57 @@
+// The microphone in the message box: click it, talk, click again (or press Enter), and the words are in the box to read
+// over before sending. Speech is turned into text on this computer (engine/transcribe.mjs).
+import { api, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { canHear, micProblem, startTalking, tellGettingReady } from "./sound.js";
+
+function addDictation({ el, ta, button }) {
+  if (!canHear()) { button.remove(); return; }
+  let talk = null, state = "off";
+  const hint = document.createElement("div"); hint.className = "mic-hint hidden"; hint.setAttribute("role", "status");
+  el.insertBefore(hint, button.closest(".c-bar"));
+  const paint = (next, words = "") => {
+    state = next;
+    button.classList.toggle("on", next === "on"); button.setAttribute("aria-pressed", String(next === "on"));
+    button.disabled = next === "opening" || next === "writing";
+    button.innerHTML = next === "writing" ? '<span class="spin"></span>' : icon(next === "on" ? "stop" : "mic", next === "on" ? 14 : 16);
+    button.title = next === "on" ? "Finish speaking (Enter)" : "Speak instead of typing";
+    button.setAttribute("aria-label", button.title);
+    hint.classList.toggle("hidden", !words); hint.textContent = words;
+  };
+  const leave = () => { if (!el.isConnected) cancel(); };
+  const cancel = () => { talk?.cancel(); talk = null; window.removeEventListener("hashchange", leave); paint("off"); };
+  const start = async () => {
+    paint("opening");
+    try { talk = await startTalking({ post: api, onLevel: (l) => button.style.setProperty("--level", Math.min(1, l * 8).toFixed(2)), onLimit: finish }); }
+    catch (error) { paint("off"); toast(micProblem(error), "error"); return; }
+    if (!el.isConnected) return cancel();
+    window.addEventListener("hashchange", () => setTimeout(leave, 0), { once: true });
+    paint("on", "Listening. Press Enter when you're done, Esc to throw it away.");
+    ta.focus();
+  };
+  async function finish() {
+    if (state !== "on") return;
+    const done = talk; talk = null;
+    paint("writing", "Writing it down…");
+    const stopTelling = tellGettingReady(api, (text) => paint("writing", text));
+    try {
+      const text = await done.finish();
+      if (!text) toast("Orbit didn't hear anything. Check that the right microphone is chosen in your system's sound settings.");
+      else {
+        const from = ta.selectionStart, before = ta.value.slice(0, from), space = before && !/\s$/.test(before) ? " " : "";
+        ta.setRangeText(space + text, from, ta.selectionEnd, "end");
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    } catch (error) { fail(error); } finally { stopTelling(); paint("off"); ta.focus(); }
+  }
+  button.onclick = (e) => { e.stopPropagation(); if (state === "on") finish(); else if (state === "off") start(); };
+  // Before the box's own keys: while it listens, Enter ends the talking and Esc throws it away.
+  el.addEventListener("keydown", (e) => {
+    if (state !== "on" || !["Enter", "Escape"].includes(e.key) || e.isComposing) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.key === "Enter") finish(); else cancel();
+  }, true);
+  paint("off");
+}
+
+export { addDictation };

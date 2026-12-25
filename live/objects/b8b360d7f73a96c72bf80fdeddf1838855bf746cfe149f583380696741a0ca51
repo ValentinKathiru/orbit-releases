@@ -1,0 +1,173 @@
+// Recordings made in Orbit: a meeting (the microphone, and what the computer plays) and a task shown once (the screen, and
+// what the person says). Everything happens on this computer.
+//
+// The page sends each few seconds as they come, so a crash or a closed window loses only the last moments; what was cut
+// off is offered again the next time. Finishing turns a recording into one file a chat can read:
+//   meeting   a transcript with who spoke ("You" from the microphone, "Others" from the computer's sound)
+//   task      a video with the narration, which the read tool shows as pictures and words (see.mjs)
+// The raw sound and picture are deleted as soon as that file is there.
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { stamp } from "./transcribe.mjs";
+
+const RATE = 16000, HEADER = 44; // 16 kHz mono 16-bit, what whisper.cpp reads
+const TRACKS = { meeting: ["you.wav", "others.wav"], task: ["you.wav", "screen.webm"] };
+const LIVE_MS = 30_000; // no sound for this long: the page is gone
+const fault = (status, message) => Object.assign(new Error(message), { status });
+
+export function wavHeader(bytes) {
+  const h = Buffer.alloc(HEADER);
+  h.write("RIFF", 0); h.writeUInt32LE(36 + bytes, 4); h.write("WAVEfmt ", 8); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(RATE, 24); h.writeUInt32LE(RATE * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write("data", 36); h.writeUInt32LE(bytes, 40);
+  return h;
+}
+
+// How loud a part of one of our WAVs is, 0 to 1 (its loudest tenth of a second). whisper.cpp makes up words ("Thank you.") for silence.
+export function loudness(file, from, to) {
+  const fd = openSync(file, "r");
+  try {
+    const start = HEADER + Math.floor(from * RATE) * 2, length = Math.min(60 * RATE * 2, Math.max(0, Math.ceil((to - from) * RATE) * 2));
+    const buf = Buffer.alloc(length), got = readSync(fd, buf, 0, length, start) & ~1;
+    let top = 0;
+    for (let i = 0; i < got; i += RATE / 5) {
+      const end = Math.min(got, i + RATE / 5);
+      let sum = 0;
+      for (let j = i; j < end; j += 2) sum += (buf.readInt16LE(j) / 32768) ** 2;
+      top = Math.max(top, Math.sqrt(sum / ((end - i) / 2)));
+    }
+    return top;
+  } finally { closeSync(fd); }
+}
+const QUIET = 0.004;
+
+const words = (t) => t.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+// Without headphones the microphone hears the others too: the same words at the same time are theirs, not the person's.
+function echo(mine, others) {
+  const near = new Set(others.filter((o) => o.from < mine.to + 2 && o.to > mine.from - 2).flatMap((o) => words(o.text)));
+  const said = words(mine.text);
+  return said.length > 0 && said.filter((w) => near.has(w)).length / said.length >= 0.7;
+}
+
+// Two tracks as one conversation: lines in the order they were said, a speaker's lines in a row joined.
+export function conversation(you, others) {
+  const both = others.length > 0;
+  const all = [...you.filter((s) => !both || !echo(s, others)).map((s) => ({ ...s, who: "You" })), ...others.map((s) => ({ ...s, who: "Others" }))].sort((a, b) => a.from - b.from);
+  const out = [];
+  for (const s of all) {
+    const last = out.at(-1);
+    if (last && last.who === s.who && s.from - last.to < 5 && last.text.length < 500) { last.text += ` ${s.text}`; last.to = s.to; }
+    else out.push({ ...s });
+  }
+  return out.map((s) => `[${stamp(s.from)}] ${both ? `${s.who}: ` : ""}${s.text}`).join("\n");
+}
+
+const run = (cmd, args) => new Promise((resolve, reject) => {
+  const child = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  let err = ""; child.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
+  child.on("error", reject);
+  child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err.trim().split("\n").at(-1) || `exit ${code}`))));
+});
+
+export class Recordings {
+  //   transcriber(): engine/transcribe.mjs. ffmpeg(): its path or null. save(name): the path for a finished file.
+  constructor({ dir, transcriber, ffmpeg, save, now = () => Date.now() }) {
+    Object.assign(this, { dir, transcriber, ffmpeg, save, now });
+    this.items = new Map(); // id -> { id, kind, startedAt, state, heard, seq, out, error }
+    for (const id of existsSync(dir) ? readdirSync(dir) : []) {
+      try { this.items.set(id, { ...JSON.parse(readFileSync(join(dir, id, "about.json"), "utf8")), id, heard: 0, seq: {} }); }
+      catch { rmSync(join(dir, id), { recursive: true, force: true }); }
+    }
+    // Writing it up was cut off by a restart: it can be started again.
+    for (const r of this.items.values()) if (r.state === "working") r.state = "recording";
+  }
+
+  #get(id) { const r = this.items.get(String(id)); if (!r) throw fault(404, "That recording is gone."); return r; }
+  #keep(r) {
+    const { id, kind, startedAt, state, out, error } = r, file = join(this.dir, id, "about.json");
+    writeFileSync(`${file}.new`, JSON.stringify({ kind, startedAt, state, out, error }), { mode: 0o600 }); renameSync(`${file}.new`, file);
+  }
+  #track(r, name) { return join(this.dir, r.id, name); }
+  #length(r) {
+    let s = 0;
+    for (const t of TRACKS[r.kind]) if (t.endsWith(".wav") && existsSync(this.#track(r, t))) s = Math.max(s, (statSync(this.#track(r, t)).size - HEADER) / 2 / RATE);
+    return Math.max(0, Math.round(s));
+  }
+  #live(r) { return r.state === "recording" && this.now() - r.heard < LIVE_MS; }
+
+  view(r) { return { id: r.id, kind: r.kind, startedAt: r.startedAt, state: r.state === "recording" && !this.#live(r) ? "cut-off" : r.state, seconds: r.seconds ?? this.#length(r), out: r.out ?? null, error: r.error ?? null }; }
+  list() { return [...this.items.values()].map((r) => this.view(r)); }
+  // Something Orbit shouldn't restart under.
+  busy() { return [...this.items.values()].some((r) => r.state === "working" || this.#live(r)); }
+
+  start({ kind }) {
+    if (!Object.hasOwn(TRACKS, kind)) throw fault(400, "Unknown kind of recording.");
+    if ([...this.items.values()].some((r) => this.#live(r))) throw fault(409, "Orbit is already recording.");
+    const r = { id: randomUUID(), kind, startedAt: new Date(this.now()).toISOString(), state: "recording", heard: this.now(), seq: {} };
+    mkdirSync(join(this.dir, r.id), { recursive: true, mode: 0o700 });
+    this.items.set(r.id, r); this.#keep(r);
+    return this.view(r);
+  }
+
+  // The next piece of a track, base64. One that was sent twice (the answer got lost) is taken once.
+  add({ id, track, seq, data }) {
+    const r = this.#get(id);
+    if (r.state !== "recording" || !TRACKS[r.kind].includes(track)) throw fault(409, "That recording has ended.");
+    r.heard = this.now();
+    const last = r.seq[track] ?? -1;
+    if (seq <= last) return { ok: true };
+    const file = this.#track(r, track);
+    if (track.endsWith(".wav") && !existsSync(file)) writeFileSync(file, wavHeader(0), { mode: 0o600 });
+    appendFileSync(file, Buffer.from(String(data ?? ""), "base64"), { mode: 0o600 });
+    r.seq[track] = seq;
+    return { ok: true };
+  }
+
+  discard({ id }) {
+    const r = this.items.get(String(id));
+    if (r) { r.gone = true; this.items.delete(r.id); rmSync(join(this.dir, r.id), { recursive: true, force: true, maxRetries: 3 }); }
+    return { ok: true };
+  }
+
+  // Starts writing it up and answers at once; the page asks list() how it goes. Again after a failure is fine.
+  finish({ id }) {
+    const r = this.#get(id);
+    if (r.state === "working" || r.state === "ready") return this.view(r);
+    r.seconds = this.#length(r);
+    r.state = "working"; r.error = null; this.#keep(r);
+    r.job = this.#write(r).then((out) => { r.out = out; r.state = "ready"; for (const t of TRACKS[r.kind]) rmSync(this.#track(r, t), { force: true }); })
+      .catch((error) => { r.state = "failed"; r.error = error.message; })
+      .finally(() => { if (!r.gone) this.#keep(r); });
+    return this.view(r);
+  }
+
+  #seal(file) { // the length goes into the header once it is known
+    const fd = openSync(file, "r+");
+    try { writeSync(fd, wavHeader(statSync(file).size - HEADER), 0, HEADER, 0); } finally { closeSync(fd); }
+  }
+  async #write(r) {
+    const tracks = TRACKS[r.kind].map((t) => this.#track(r, t)).filter((f) => existsSync(f));
+    for (const f of tracks) if (f.endsWith(".wav")) this.#seal(f);
+    const when = new Date(r.startedAt), day = when.toLocaleDateString("en-CA"), at = when.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    if (r.kind === "task") {
+      const screen = tracks.find((f) => f.endsWith(".webm")), voice = tracks.find((f) => f.endsWith(".wav"));
+      if (!screen) throw new Error("Nothing of the screen was recorded.");
+      const ffmpeg = await this.ffmpeg();
+      if (!ffmpeg) throw new Error("Orbit couldn't set up what it needs to put the recording together. Check the internet connection and try again.");
+      const out = this.save(`Task recording ${day} ${at.replace(":", ".")}.webm`);
+      // The picture is copied as it is. Going through it once also gives it a length, which a recording made live lacks.
+      await run(ffmpeg, ["-nostdin", "-y", "-v", "error", "-i", screen, ...(voice ? ["-i", voice, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "libopus", "-b:a", "48k"] : []), "-c:v", "copy", out]);
+      return out;
+    }
+    const heard = {};
+    // One after the other: each already uses the whole processor.
+    for (const f of tracks) heard[f.endsWith("you.wav") ? "you" : "others"] = (await this.transcriber().segments(f)).filter((s) => loudness(f, s.from, s.to) > QUIET);
+    const text = conversation(heard.you ?? [], heard.others ?? []);
+    if (!text) throw new Error("No speech was heard in this recording.");
+    const who = heard.others?.length ? "\"You\" is the person who recorded it (their microphone); \"Others\" is everyone heard through the computer." : "Recorded through one microphone, so speakers aren't told apart.";
+    const out = this.save(`Meeting ${day} ${at.replace(":", ".")}.md`);
+    writeFileSync(out, `# Meeting transcript\n\nRecorded ${day} at ${at}, ${Math.max(1, Math.round(r.seconds / 60))} min. Written down on this computer; names and numbers can be misheard. ${who}\n\n${text}\n`);
+    return out;
+  }
+}

@@ -1,0 +1,142 @@
+// The small window the shortcut opens in any app (desktop/electron/voice.cjs): it listens at once, sends what was said to a
+// chat, and shows the answer. The chat is an ordinary one; "Open in Orbit" goes on with it there.
+import { $, api, esc, store } from "./util.js";
+import { icon } from "./icons.js";
+import { md } from "./markdown.js";
+import { canHear, micProblem, startTalking, tellGettingReady } from "./sound.js";
+
+const shell = window.orbitShell?.voice;
+const box = $("#q-text"), out = $("#q-out"), line = $("#q-state"), mic = $("#q-mic");
+const AFRESH_MS = 10 * 60_000; // a question asked later than this starts a new chat
+let talk = null, mode = "idle"; // idle, opening, on (listening), writing (speech to text), working (Orbit answers)
+let chat = null, stream = null, seq = 0, usedAt = 0, answer = "", needs = null, asked = "", startedAt = 0, spoken = false;
+
+const fit = () => requestAnimationFrame(() => { box.style.height = "auto"; box.style.height = `${Math.min(120, box.scrollHeight)}px`; shell?.height($("#quick").scrollHeight + 2); });
+function say(text, bad = false) { line.textContent = text; line.style.color = bad ? "var(--bad)" : ""; }
+function paint(next = mode) {
+  mode = next;
+  const listening = mode === "on";
+  mic.classList.toggle("on", listening); mic.classList.toggle("hidden", !canHear());
+  mic.disabled = mode === "opening" || mode === "writing";
+  mic.innerHTML = mode === "writing" ? '<span class="spin"></span>' : icon(listening ? "stop" : mode === "working" ? "stop" : "mic", 16);
+  mic.title = listening ? "Finish and send" : mode === "working" ? "Stop" : "Speak"; mic.setAttribute("aria-label", mic.title);
+  $("#q-new").classList.toggle("hidden", !chat); $("#q-open").classList.toggle("hidden", !chat);
+  fit();
+}
+function paintOut() {
+  out.innerHTML = (asked ? `<div class="q-you">${esc(asked)}</div>` : "") + (answer ? `<div class="md">${md(answer)}</div>` : "")
+    + (needs ? `<div class="q-need">${icon("alert", 16)}<span>${esc(needs)}</span><button class="btn sm primary" id="q-go">Open in Orbit</button></div>` : "");
+  const go = $("#q-go"); if (go) go.onclick = () => shell?.openChat(chat);
+  out.scrollTop = out.scrollHeight; fit();
+}
+
+// ---------- speaking ----------
+async function start() {
+  if (!canHear()) { say("Type your question."); box.focus(); return; }
+  speechSynthesis?.cancel();
+  paint("opening"); say("");
+  try { talk = await startTalking({ post: api, onLevel: (l) => mic.style.setProperty("--level", Math.min(1, l * 8).toFixed(2)), onLimit: finish }); }
+  catch (error) { paint("idle"); say(micProblem(error), true); box.focus(); return; }
+  if (mode !== "opening") { talk.cancel(); talk = null; return; } // closed meanwhile
+  startedAt = Date.now(); paint("on"); say("Listening. Press the shortcut again or Enter to send.");
+}
+function drop() { talk?.cancel(); talk = null; if (["on", "opening"].includes(mode)) paint("idle"); }
+async function finish() {
+  if (mode !== "on") return;
+  const done = talk; talk = null;
+  paint("writing"); say("Writing it down…");
+  const stopTelling = tellGettingReady(api, (text) => say(text));
+  try {
+    const text = await done.finish();
+    stopTelling();
+    if (!text) { paint("idle"); say("Orbit didn't hear anything. Try again, or type."); box.focus(); return; }
+    spoken = true;
+    await send(text);
+  } catch (error) { paint("idle"); say(error.message, true); } finally { stopTelling(); }
+}
+
+// ---------- the chat ----------
+function forget() { stream?.close(); stream = null; chat = null; seq = 0; answer = ""; needs = null; asked = ""; paintOut(); paint("idle"); say(""); }
+function follow() {
+  stream = new EventSource(`/api/live/stream?id=${encodeURIComponent(chat)}&since=${seq}`);
+  const id = chat;
+  stream.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (id !== chat || ev.seq < seq) return;
+    seq = ev.seq + 1;
+    if (ev.type === "delta" && ev.kind === "text") { answer += ev.delta; if (mode === "working") say("Answering…"); paintOut(); }
+    else if (ev.type === "stream_start") answer = "";
+    else if (ev.type === "message" && ev.message.role === "assistant") { const text = (ev.message.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim(); if (text) { answer = text; paintOut(); } }
+    else if (ev.type === "tool_start") say("Working…");
+    else if (ev.type === "ui_request") { needs = ev.request.method === "ask" ? "Orbit has a question for you." : "Orbit needs your OK to go on."; paintOut(); }
+    else if (ev.type === "ui_resolved" || ev.type === "ui_request_cancel") { needs = null; paintOut(); }
+    else if ((ev.type === "notice" && ev.level === "error") || ev.type === "crash") { say(ev.text, true); answer = ""; }
+    else if (ev.type === "status" && ev.status === "working") { answer = ""; }
+    else if (ev.type === "status" && ev.status === "ready" && mode === "working") ended();
+  };
+  // Orbit's server restarted, or the chat is no longer open there: the next question starts a new one.
+  stream.onerror = () => { if (id === chat) { stream.close(); stream = null; chat = null; seq = 0; if (mode === "working") { paint("idle"); say("The connection to Orbit was lost. Open Orbit to see the answer.", true); } } };
+}
+function ended() {
+  paint("idle"); usedAt = Date.now();
+  if (!line.style.color) say(needs ? "" : "Ask more, or press Esc to close.");
+  paintOut();
+  if (answer && spoken && store.get("quickAloud", false)) speak(answer);
+}
+async function send(text) {
+  text = text.trim();
+  if (!text) return;
+  if (chat && Date.now() - usedAt > AFRESH_MS) forget();
+  asked = text; answer = ""; needs = null; box.value = ""; paintOut(); paint("working"); say("Thinking…");
+  try {
+    if (!chat) {
+      const made = await api("/api/threads", { engine: "local", provider: "lmstudio", model: store.get("localModel", null) || undefined, thinking: store.get("localThinking", null) || undefined });
+      chat = made.id; seq = 0; follow(); paint("working");
+    } else if (!stream) follow();
+    await api("/api/live/prompt", { id: chat, message: text, images: [], attended: true });
+    usedAt = Date.now();
+  } catch (error) { paint("idle"); say(error.message, true); box.value = text; asked = ""; paintOut(); }
+}
+
+// Aloud, with the computer's own voice: words only, no code or link addresses.
+function speak(text) {
+  if (!window.speechSynthesis) return;
+  const plain = text.replace(/```[\s\S]*?```/g, " ").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/https?:\/\/\S+/g, " ").replace(/[*_`#>|]/g, " ").replace(/\s+/g, " ").trim();
+  speechSynthesis.cancel();
+  if (plain) speechSynthesis.speak(new SpeechSynthesisUtterance(plain.slice(0, 1500)));
+}
+function paintAloud() {
+  const on = store.get("quickAloud", false), b = $("#q-aloud");
+  b.innerHTML = icon(on ? "sound" : "mute", 15); b.title = on ? "Answers are read aloud when you speak. Click to turn off." : "Read answers aloud when you speak"; b.setAttribute("aria-label", b.title); b.setAttribute("aria-pressed", String(on));
+}
+
+function close() { drop(); window.speechSynthesis?.cancel(); shell?.hide(); }
+
+$("#q-aloud").onclick = () => { store.set("quickAloud", !store.get("quickAloud", false)); if (!store.get("quickAloud", false)) speechSynthesis?.cancel(); paintAloud(); };
+Object.assign($("#q-new"), { innerHTML: icon("compose", 15), title: "New chat", onclick: () => { forget(); box.focus(); } });
+Object.assign($("#q-open"), { innerHTML: icon("external", 15), title: "Open in Orbit", onclick: () => shell?.openChat(chat) });
+Object.assign($("#q-close"), { innerHTML: icon("x", 15), title: "Close (Esc)", onclick: close });
+mic.onclick = () => { if (mode === "on") finish(); else if (mode === "working") api("/api/live/abort", { id: chat }).catch(() => {}); else if (mode === "idle") start(); };
+box.addEventListener("input", () => { if (mode === "on") { drop(); say(""); } fit(); }); // typing wins over listening
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); close(); }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !e.target.closest?.("button")) { e.preventDefault(); if (mode === "on") finish(); else if (mode === "idle") { spoken = false; send(box.value); } }
+});
+// The keys were held down while talking and let go now: that ends it too.
+let heldSince = 0;
+document.addEventListener("keyup", (e) => {
+  if (!heldSince || !["Alt", "Control", "Shift", "Meta", " "].includes(e.key)) return;
+  const held = Date.now() - heldSince; heldSince = 0;
+  if (held > 900) finish();
+});
+// Clicked away without having started anything: out of the way again.
+window.addEventListener("blur", () => { if (mode === "idle" && !box.value.trim() && !asked) shell?.hide(); });
+
+let lastPress = 0;
+shell?.onTalk((opened) => {
+  const repeat = Date.now() - lastPress < 300; lastPress = Date.now();
+  if (repeat) return; // some systems send a held key again and again
+  if (opened) { paintAloud(); if (chat && Date.now() - usedAt > AFRESH_MS && mode === "idle") forget(); heldSince = Date.now(); box.focus(); if (mode === "idle") start(); return; }
+  if (mode === "on") { if (Date.now() - startedAt > 300) finish(); } else if (mode === "idle") { heldSince = Date.now(); start(); }
+});
+paintAloud(); paint("idle");

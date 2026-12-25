@@ -1,0 +1,169 @@
+// Help with Orbit itself, from inside a chat: one tool that explains Orbit's features (orbit-guide.mjs), offers a button
+// to the right screen, and sets up jobs, projects and clones.
+//
+// Rules, kept here and not left to the model:
+// - Everything that changes Orbit shows the person a card first, in every permission mode, "Never ask" included. A web
+//   page or file the model read could ask for a job, so the card shows all of what will be set up, never a part.
+// - Sign-ins, tokens, permissions, payments, sharing and deleting are not actions here. They only get a button to the
+//   screen where the person does them.
+// - It is offered only when a person is there: not in jobs, helpers, scripts or messaging apps.
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { SCREENS, TOPICS } from "./orbit-guide.mjs";
+import { nextRun, parseSchedule } from "./jobs.mjs";
+import { triggerText } from "./job-triggers.mjs";
+
+const MAX_TEXT = 1500; // what one card shows in full, on a phone too
+const MAX_SKILL = 6000; // the steps of a whole task; the card scrolls
+
+export const ORBIT_TOOL = { type: "function", function: { name: "orbit_app",
+  description: "Help with Orbit, the app this chat runs in. Use it before answering whenever the person asks how to do something in Orbit, or wants to connect a repository or code host (GitHub, GitLab, Gitea...), a model or an app, schedule or repeat work, do something whenever an email, file, Slack message or pull request arrives, add a project, open a pull request or have one watched until it can merge, or find a setting: Orbit usually has this built in. action guide: how a feature works (topic). open: shows a button to a screen. The other actions: Orbit asks the person to confirm on a card, so don't ask first. The person alone does sign-ins, tokens, permissions, payments, sharing and deleting: offer the screen. Never ask for a password or token in the chat.",
+  parameters: { type: "object", properties: {
+    action: { type: "string", enum: ["guide", "open", "add_job", "add_project", "clone", "add_skill", "open_pull_request", "follow_pull_request"] },
+    topic: { type: "string", enum: Object.keys(TOPICS), description: "guide" },
+    screen: { type: "string", enum: Object.keys(SCREENS), description: "open" },
+    host: { type: "string", description: "open link-repository: the code host, like gitea" },
+    name: { type: "string", description: "add_job, add_project, add_skill" },
+    prompt: { type: "string", description: "add_job: complete instructions; the job does not see this chat" },
+    schedule: { type: "string", description: "add_job: like \"every monday at 9:00\". Empty: once, now" },
+    event: { type: "string", enum: ["file", "email", "slack", "pull_request", "review_request"], description: "add_job: start whenever this arrives, in place of schedule" },
+    watch: { type: "string", description: "event file: the folder to watch. slack: the channel. pull_request, review_request: the repository's folder. email: gmail or outlook (optional)" },
+    from: { type: "string", description: "event email, slack: only from this sender (optional)" },
+    match: { type: "string", description: "event: only these. file: \"*.pdf\" or words in the name. email, slack: words in it (optional)" },
+    kind: { type: "string", enum: ["code", "chat"], description: "add_project" },
+    folder: { type: "string", description: "Full path. add_project code: the folder. add_job: where it works (optional). clone: where to put it (optional)" },
+    instructions: { type: "string", description: "add_project chat (optional). add_skill: the steps, complete, for a later chat that sees nothing of this one" },
+    when: { type: "string", description: "add_skill: one line, when to use it" },
+    title: { type: "string", description: "open_pull_request" },
+    description: { type: "string", description: "open_pull_request: what changed and why" },
+    draft: { type: "boolean", description: "open_pull_request (optional)" },
+    number: { type: "integer", description: "follow_pull_request; empty: the one of this folder's branch" },
+    url: { type: "string", description: "clone: the repository's https address" } },
+    required: ["action"] } } };
+
+export const orbitOffered = (s, { on = true } = {}) =>
+  Boolean(on && s.attended && !s.parentId && !s.leg && s.origin !== "job" && s.origin !== "helper" && !s.budget);
+
+const no = (text) => ({ result: { text, isError: true } });
+const text = (v) => String(v ?? "").trim();
+const oneLine = (v) => text(v).replace(/\s+/g, " ");
+const folderOf = (v) => { const p = text(v).replace(/^~(?=[\\/]|$)/, () => homedir()); return p && isAbsolute(p) ? resolve(p) : null; };
+const isFolder = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const timeOf = (iso) => new Date(iso).toLocaleString(undefined, { weekday: "long", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+// The button under the answer. Everything in it comes from SCREENS and the list of code hosts, not from the model.
+export function screenCard(id, { host = null, hosts = [] } = {}) {
+  const screen = Object.hasOwn(SCREENS, id) ? SCREENS[id] : null;
+  if (!screen) return null;
+  const wanted = text(host).toLowerCase();
+  const found = id === "link-repository" && wanted ? hosts.find((h) => h.id === wanted) ?? hosts.find((h) => h.label.toLowerCase().split(/[^a-z]+/).includes(wanted)) : null;
+  return { kind: "screen", title: found ? `Link ${found.label}` : screen.button, place: screen.place, hash: found ? `${screen.hash}/${found.id}` : screen.hash };
+}
+
+// Opening or following a pull request (engine/pull-watch.mjs). The card says what is committed and that Orbit goes on by itself.
+async function pullCall(action, input, app, { chat, cwd }) {
+  const watches = "Orbit then watches its checks in this chat, fixes what fails, pushes the fixes to this branch, and says when it can merge. It never merges by itself.";
+  if (action === "follow_pull_request") {
+    const number = input.number ? Number(input.number) : null;
+    if (number !== null && !(Number.isInteger(number) && number > 0)) return no("Give the pull request's number.");
+    return { confirm: { title: "Follow this pull request?", message: `${number ? `Pull request: #${number}` : "The pull request of this folder's branch"}\n${watches}` },
+      run: async () => { const p = await app.followPull({ chat, cwd, number }); return { text: `Done. Orbit follows #${p.number} (${p.repo}) from this chat. Its state shows above the message box. Don't watch or wait for the checks yourself.`, isError: false }; } };
+  }
+  const title = oneLine(input.title || input.name).slice(0, 200), body = text(input.description || input.prompt);
+  if (!title) return no("Give it a title.");
+  if (body.length > MAX_TEXT) return no(`Keep description under ${MAX_TEXT} characters, so the person can read all of it on the card.`);
+  let plan;
+  try { plan = await app.pullPlan(cwd); } catch (error) { return no(`Not possible: ${error.message}${error.link ? " Offer the link-repository screen." : ""}`); }
+  if (plan.existing) return no(`This branch already has #${plan.existing.number}. Use follow_pull_request.`);
+  if (!plan.files.length && !plan.commits.length) return no(`There is nothing to open: no changes that aren't in ${plan.base}.`);
+  const files = plan.files.slice(0, 40);
+  return { confirm: { title: `Open this ${plan.noun}?`, message: [`Repository: ${plan.repo} (${plan.host})`, `From: ${plan.onBase ? "a new branch" : plan.branch}, into: ${plan.base}`, `Title: ${title}${input.draft === true ? " (draft)" : ""}`,
+    plan.files.length && `Committed first (${plan.files.length}): ${files.join(", ")}${plan.files.length > files.length ? ` and ${plan.files.length - files.length} more` : ""}`, body && `Description:\n${body}`, watches].filter(Boolean).join("\n") },
+  run: async () => { const p = await app.openPull({ chat, cwd, title, body, draft: input.draft === true, inTurn: true });
+    return { text: `Done. Opened #${p.number}: ${p.url} (branch ${p.branch}). Orbit watches its checks from here on and asks this chat to fix what fails. Don't watch or wait for them yourself.`, isError: false }; } };
+}
+
+// One call, checked before anyone is asked. Returns { result } when there is nothing to confirm, or
+// { confirm: { title, message }, run } where run() does it once the person said yes. Pull requests, and a job that waits
+// for something (is the app connected, is the folder there), are checked first, so those come as a promise.
+//   app: what the server lends this file: hosts(), links(), jobs(), createJob(), prepareTrigger(), addFolder(), addChatProject(), clone(),
+//        cloneFolder(url), pullPlan(cwd), openPull(), followPull(). chat, cwd: where it was asked. closed: why nothing may go online from this chat, or null.
+export function orbitCall(input = {}, app, { closed = null, chat = null, cwd = null } = {}) {
+  const action = text(input.action);
+  if (action === "guide") {
+    const topic = Object.hasOwn(TOPICS, text(input.topic)) ? TOPICS[text(input.topic)] : null;
+    if (!topic) return { result: { text: `Topics:\n${Object.entries(TOPICS).map(([id, t]) => `- ${id}: ${t.about}`).join("\n")}`, isError: false } };
+    const now = text(input.topic) === "repositories" ? `\nLinked now: ${[...new Set(app.links())].join(", ") || "none"}.` : text(input.topic) === "jobs" ? `\nJobs set up now: ${app.jobs()}.` : "";
+    return { result: { text: `${topic.text}${now}\nScreens for action open: ${topic.screens.join(", ")}.`, isError: false } };
+  }
+  if (action === "open") {
+    const card = screenCard(text(input.screen), { host: input.host, hosts: app.hosts() });
+    if (!card) return no(`No such screen. Use one of: ${Object.keys(SCREENS).join(", ")}.`);
+    return { result: { text: `A button "${card.title}" (${card.place}) will show under your answer. It opens only when the person clicks it. Say in a sentence or two what to do there.`, isError: false, cards: [card] } };
+  }
+  if (action === "add_job") {
+    const prompt = text(input.prompt), name = oneLine(input.name).slice(0, 120), when = text(input.schedule);
+    if (!prompt) return no("Say in prompt what the job should do.");
+    if (prompt.length > MAX_TEXT) return no(`Keep prompt under ${MAX_TEXT} characters, so the person can read all of it on the card.`);
+    if (closed) return no(`Not done: ${closed} Offer the jobs screen instead, so the person sets it up with a model they choose.`);
+    let first = null;
+    if (when) {
+      try { first = nextRun(parseSchedule(when)); } catch (error) { return no(error.message); }
+      if (!first) return no("That time has already passed, or never comes up.");
+    }
+    const cwd = text(input.folder) ? folderOf(input.folder) : null;
+    if (text(input.folder) && (!cwd || !isFolder(cwd))) return no("That folder doesn't exist on this computer. Give its full path.");
+    const event = text(input.event);
+    if (event && when) return no("Give schedule or event, not both.");
+    const card = (trigger = null) => ({ confirm: { title: when || trigger ? "Set up this job?" : "Start this job now?",
+      message: [name && `Name: ${name}`, trigger ? `Starts: ${triggerText(trigger)}` : `When: ${when || "once, now"}`, trigger?.type === "file" && `Watches: ${trigger.folder}`, first && `First run: ${timeOf(first)}`, cwd && `Folder: ${cwd}`, `What it does:\n${prompt}`].filter(Boolean).join("\n") },
+    run: async () => {
+      const job = await app.createJob({ prompt, name: name || undefined, schedule: when || null, cwd, ...(trigger ? { trigger } : {}) });
+      return { text: `Done. The job "${job.name}" is ${trigger ? `set up. It runs ${triggerText(trigger)}, while Orbit is open on this computer` : job.nextRun ? `set up. Next run: ${timeOf(job.nextRun)}` : "running now in the background"}.`, isError: false, cards: [screenCard("jobs")] };
+    } });
+    if (!event) return card();
+    const where = text(input.watch), filter = { from: text(input.from), match: text(input.match) };
+    const wanted = event === "file" ? { type: "file", folder: where, ...filter } : event === "slack" ? { type: "slack", channel: where, ...filter }
+      : event === "email" ? { type: "email", app: where.toLowerCase(), ...filter } : { type: "pull_request", folder: where, what: event === "review_request" ? "review" : "opened" };
+    return Promise.resolve().then(() => app.prepareTrigger(wanted)).then(card, (error) => no(error.message));
+  }
+  if (action === "add_project") {
+    const name = oneLine(input.name).slice(0, 80);
+    if (text(input.kind) === "chat") {
+      const instructions = text(input.instructions);
+      if (!name) return no("A Chat project needs a name.");
+      if (instructions.length > MAX_TEXT) return no(`Keep instructions under ${MAX_TEXT} characters, so the person can read all of them on the card.`);
+      return { confirm: { title: "Make this Chat project?", message: [`Name: ${name}`, instructions && `Instructions:\n${instructions}`].filter(Boolean).join("\n") },
+        run: async () => { const p = await app.addChatProject({ name, instructions }); return { text: `Done. The Chat project "${p?.name ?? name}" is ready.`, isError: false, cards: [screenCard("chat-projects")] }; } };
+    }
+    const path = folderOf(input.folder);
+    if (!path || !isFolder(path)) return no("Give the full path of a folder that exists on this computer.");
+    return { confirm: { title: "Add this folder to Code?", message: `${name ? `Name: ${name}\n` : ""}Folder: ${path}` },
+      run: async () => { await app.addFolder({ path, name: name || undefined }); return { text: `Done. ${name || basename(path)} is in Code now. Nothing in the folder was changed.`, isError: false, cards: [screenCard("code")] }; } };
+  }
+  if (action === "clone") {
+    if (closed) return no(`Not done: ${closed}`);
+    const url = text(input.url);
+    if (!/^https:\/\/[^\s@]+$/i.test(url) || url.length > 500) return no("Give the repository's https address, without a user name or token in it.");
+    const dest = text(input.folder) ? folderOf(input.folder) : app.cloneFolder(url);
+    if (!dest) return no("Give the full path of the folder to clone into.");
+    if (existsSync(dest) && !isFolder(dest)) return no(`${dest} is a file.`);
+    return { confirm: { title: "Clone this repository?", message: `From: ${url}\nInto: ${dest}\nThen it is added to Code.` },
+      run: async () => {
+        const job = await app.clone({ url, dest });
+        if (job.state === "done") return { text: `Cloned into ${job.dest} and added to Code.`, isError: false, cards: [screenCard("code")] };
+        if (job.state === "failed") return { text: `The clone failed: ${job.error} If the repository is private, its code host may need linking first: offer the link-repository screen.`, isError: true };
+        return { text: `Still cloning into ${job.dest} in the background. It is added to Code when it finishes.`, isError: false, cards: [screenCard("code")] };
+      } };
+  }
+  if (action === "add_skill") {
+    const name = oneLine(input.name).slice(0, 60), when = oneLine(input.when).slice(0, 300), instructions = text(input.instructions);
+    if (!name || !when || !instructions) return no("add_skill needs name, when (one line, when to use it) and instructions (the steps).");
+    if (instructions.length > MAX_SKILL) return no(`Keep instructions under ${MAX_SKILL} characters, so the person can read all of them on the card.`);
+    return { confirm: { title: "Save this skill?", message: `Name: ${name}\nWhen to use it: ${when}\nSteps:\n${instructions}` },
+      run: async () => { const made = await app.createSkill({ name, description: when, instructions }); return { text: `Done. The skill "${made.name}" is saved, and chats use it from now on.`, isError: false, cards: [screenCard("tools")] }; } };
+  }
+  if (action === "open_pull_request" || action === "follow_pull_request") return closed ? no(`Not done: ${closed}`) : pullCall(action, input, app, { chat, cwd });
+  return no("Unknown action. Use guide, open, add_job, add_project, clone, add_skill, open_pull_request or follow_pull_request.");
+}

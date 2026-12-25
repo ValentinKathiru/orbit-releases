@@ -1,0 +1,106 @@
+// Sound from the microphone or the computer, as 16 kHz mono 16-bit: exactly what Orbit's speech recognition reads, so
+// nothing has to be converted later. Used by dictation, the quick window and recordings.
+const RATE = 16000;
+// Runs beside the page, so a busy page drops nothing. A tenth of a second at a time.
+const WORKLET = `registerProcessor("orbit-sound", class extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(1600); this.at = 0; this.sum = 0; }
+  process([input]) {
+    const n = input[0]?.length ?? 0, k = input.length;
+    for (let i = 0; i < n; i++) {
+      let v = 0; for (let c = 0; c < k; c++) v += input[c][i]; v = Math.max(-1, Math.min(1, v / k));
+      this.buf[this.at++] = v * 32767; this.sum += v * v;
+      if (this.at === 1600) { this.port.postMessage({ pcm: this.buf, level: Math.sqrt(this.sum / 1600) }); this.buf = new Int16Array(1600); this.at = 0; this.sum = 0; }
+    }
+    return true;
+  }
+});`;
+
+// Orbit's first Mac app (before Electron) and Electron apps up to 0.11.6 on a Mac may not use the microphone.
+const shell = () => window.orbitShell;
+const canHear = () => Boolean(navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode) && !window.webkit?.messageHandlers
+  && (!shell() || Boolean(shell().voice) || shell().titleBar === "overlay");
+// Recording the computer's own sound and screen needs the app's part of it (or an ordinary browser, which asks itself).
+const canRecord = () => canHear() && Boolean(navigator.mediaDevices.getDisplayMedia) && (!shell() || Boolean(shell().voice));
+
+// Plain words for what the browser or the system says when there is no microphone to use.
+function micProblem(error) {
+  if (error?.name === "NotAllowedError" || error?.name === "SecurityError") return "Orbit isn't allowed to use the microphone. Allow it in your system's privacy settings, then try again.";
+  if (error?.name === "NotFoundError") return "No microphone was found. Connect one, then try again.";
+  if (error?.name === "NotReadableError") return "Another app is using the microphone. Close it there, then try again.";
+  return error?.message || "The microphone couldn't be used.";
+}
+
+async function openMic() {
+  if (await shell()?.voice?.askMic?.() === false) throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
+  return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+}
+
+// Hands on each tenth of a second of a stream: onSound(Int16Array, level 0 to 1). Returns stop().
+async function listen(stream, onSound) {
+  const ctx = new AudioContext({ sampleRate: RATE });
+  const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+  try { await ctx.audioWorklet.addModule(url); } catch (error) { ctx.close(); throw error; } finally { URL.revokeObjectURL(url); }
+  const node = new AudioWorkletNode(ctx, "orbit-sound", { numberOfOutputs: 0 });
+  node.port.onmessage = ({ data }) => onSound(data.pcm, data.level);
+  ctx.createMediaStreamSource(stream).connect(node);
+  await ctx.resume();
+  return () => { node.port.onmessage = null; ctx.close().catch(() => {}); };
+}
+
+function joinPcm(parts) {
+  const out = new Int16Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0; for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+function b64(bytes) {
+  const u = new Uint8Array(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, bytes.byteLength);
+  let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function wav(pcm) {
+  const out = new DataView(new ArrayBuffer(44 + pcm.length * 2)), text = (o, t) => { for (let i = 0; i < t.length; i++) out.setUint8(o + i, t.charCodeAt(i)); };
+  text(0, "RIFF"); out.setUint32(4, 36 + pcm.length * 2, true); text(8, "WAVEfmt "); out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
+  out.setUint32(24, RATE, true); out.setUint32(28, RATE * 2, true); out.setUint16(32, 2, true); out.setUint16(34, 16, true); text(36, "data"); out.setUint32(40, pcm.length * 2, true);
+  new Int16Array(out.buffer, 44).set(pcm);
+  return new Uint8Array(out.buffer);
+}
+
+const MAX_S = 300;
+// One spoken message: const talk = await startTalking({ onLevel, onLimit }); then talk.finish() -> text, or talk.cancel().
+async function startTalking({ post, onLevel, onLimit } = {}) {
+  const stream = await openMic(), parts = [];
+  let loudest = 0, over = false, stop;
+  const close = () => { stop?.(); stream.getTracks().forEach((t) => t.stop()); };
+  try {
+    stop = await listen(stream, (pcm, level) => {
+      parts.push(pcm); loudest = Math.max(loudest, level); onLevel?.(level);
+      if (parts.length >= MAX_S * 10 && !over) { over = true; onLimit?.(); }
+    });
+  } catch (error) { close(); throw error; }
+  post("/api/voice/prepare", {}).catch(() => {}); // what is missing is on its way while they talk
+  return {
+    cancel: close,
+    async finish() {
+      close();
+      if (parts.length < 4 || loudest < 0.002) return ""; // a slip of the finger, or a muted microphone
+      return (await post("/api/voice", { data: b64(wav(joinPcm(parts))) })).text;
+    },
+  };
+}
+
+// While speech recognition is being fetched the first time: calls say(text) until done() is called.
+function tellGettingReady(get, say) {
+  let over = false;
+  (async () => {
+    await new Promise((r) => setTimeout(r, 700));
+    while (!over) {
+      const p = await get("/api/voice").catch(() => null);
+      if (over) return;
+      if (p && !p.ready) say(`Getting speech ready, only this once${p.part != null ? ` (${Math.floor(p.part * 100)}%)` : ""}…`);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  })();
+  return () => { over = true; };
+}
+
+export { b64, canHear, canRecord, joinPcm, listen, micProblem, openMic, startTalking, tellGettingReady, wav };
