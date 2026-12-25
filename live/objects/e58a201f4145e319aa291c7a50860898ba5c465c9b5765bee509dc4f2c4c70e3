@@ -1,0 +1,1069 @@
+#!/usr/bin/env node
+// Orbit Browser: Orbit's own browser tool, as a tool server (MCP over stdio). Plain Node, no packages, nothing to
+// install: it drives the Chrome, Edge, Brave or Chromium already on the computer over the DevTools protocol.
+//
+// Built to spend few tokens. The model sees pages as short outlines with refs (e5) instead of screenshots, every
+// action answers with only what changed on the page (not a second full snapshot), several steps can go in one call,
+// and long lists are cut to a few items with a count. Screenshots are there for when looks matter.
+//
+// It can also use the browser the person already has open (own-browser.mjs), once a chat asked for it with browser_use.
+// That runs in a second process of this same file (ORBIT_BROWSER_MINE), so the two never share a tab or a setting; this
+// one passes that chat's calls on.
+//
+// Tools: browser_open, browser_snapshot, browser_act, browser_read, browser_screenshot, browser_tabs, browser_run_js, browser_logs, browser_window, browser_use
+import { spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
+import { existsSync, writeFileSync, renameSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { connectOwn, offLimits, ownBrowsers, phiOpen, phiTabs, pickBrowser } from "./own-browser.mjs";
+import { STATE_FILE, canShowWindow, launchBrowser, profileDir } from "./cdp.mjs";
+import { checkRequest, finishCredential, passkeyHook } from "./passkeys.mjs";
+import { RefBook, buildOutline, clean, diffLines, filterOutline, fitLines, renderOutline } from "./snapshot.mjs";
+import { findProblems } from "./page-check.mjs";
+import { extractPage, focusPassages, pageSlice } from "../web-tools/web-core.mjs";
+
+const VERSION = "2.0.0";
+const PROFILE = profileDir();
+const MINE = process.env.ORBIT_BROWSER_MINE || null; // set in the second process: the name of the person's browser
+// The browser runs hidden and Orbit shows it live in its own window (browser-view.mjs). It comes out as a real window
+// when a page needs the person (a passkey or Touch ID), when asked to, or always with ORBIT_BROWSER_HEADLESS=0.
+const CAN_SHOW = canShowWindow();
+let headless = process.env.ORBIT_BROWSER_HEADLESS === "0" ? !CAN_SHOW : true;
+const SNAP_CHARS = 9000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const REF = { type: "string", description: "A ref from the page outline, e.g. e5" };
+const STEP = {
+  action: { type: "string", enum: ["click", "double_click", "right_click", "fill", "type", "press", "select", "check", "uncheck", "hover", "focus", "scroll", "drag", "upload", "back", "forward", "reload", "wait", "dialog", "size"],
+    description: "fill replaces a field's text, type adds to it; press takes key (Enter, Tab, Escape, Control+A…); select picks <select> options by label or value; scroll a ref into view, or the page by direction; drag ref to to_ref; upload files through a file input or its button; wait for text, text_gone, url or ms; dialog answers an alert/confirm/prompt; size shows the page at another width (390 for a phone) until size with width 0" },
+  width: { type: "integer", description: "size: width in CSS pixels" },
+  ref: REF,
+  text: { type: "string", description: "fill/type text; wait: text to wait for; dialog: a prompt's answer" },
+  key: { type: "string" },
+  values: { type: "array", items: { type: "string" } },
+  files: { type: "array", items: { type: "string" }, description: "absolute paths" },
+  to_ref: { type: "string" },
+  direction: { type: "string", enum: ["up", "down", "left", "right"] },
+  text_gone: { type: "string" },
+  url: { type: "string", description: "wait: part of the URL" },
+  ms: { type: "integer" },
+  accept: { type: "boolean", description: "dialog: OK (true) or Cancel (false)" },
+  force: { type: "boolean", description: "click even if covered" },
+};
+const TOOLS = [
+  { name: "browser_open", description: "Open a URL in Orbit's browser (a real Chrome/Edge window that keeps the person's sign-ins). Returns the page as an outline: each element you can act on has a ref like [e5]. Use browser_act with those refs; there is no need to take a screenshot to find things.",
+    inputSchema: { type: "object", properties: { url: { type: "string" }, new_tab: { type: "boolean", description: "Open in a new tab instead of the current one" } }, required: ["url"] },
+    annotations: { title: "Open a web page", readOnlyHint: false, openWorldHint: true } },
+  { name: "browser_snapshot", description: "The current page as an outline with refs. browser_open and browser_act already return one (or what changed), so call this only to look again, to search for something (search), to see one container in full (within), or for the page's text and structure too (full).",
+    inputSchema: { type: "object", properties: { search: { type: "string", description: "Only elements whose role, name or value contains these words, with their containers" }, within: { ...REF, description: "Only inside this container (a form, list, dialog, table…)" }, full: { type: "boolean", description: "Include text, lists, tables and images, not only what can be acted on" }, max_chars: { type: "integer", description: "Default 9000" } } },
+    annotations: { title: "Look at the page", readOnlyHint: true, openWorldHint: true } },
+  { name: "browser_act", description: "Act on the page: click, fill, type, press, select, check, hover, scroll, drag, upload, back/forward/reload, wait, answer a dialog. Give one action, or several as steps (filled in order; they stop at the first that fails). Returns only what changed on the page (+ new, ~ changed, - gone), or the new page's outline after a navigation.",
+    inputSchema: { type: "object", properties: { ...STEP, steps: { type: "array", items: { type: "object" }, description: "Several actions in order, each with the same fields as one action, e.g. [{action:'fill',ref:'e4',text:'me@x.com'},{action:'click',ref:'e5'}]" } } },
+    annotations: { title: "Use the page", readOnlyHint: false, destructiveHint: false, openWorldHint: true } },
+  { name: "browser_read", description: "The current page's readable text (headings, lists, tables, code), for reading content rather than acting on it. Pass focus with what you are looking for to get only the matching passages.",
+    inputSchema: { type: "object", properties: { focus: { type: "string" }, start_index: { type: "integer" }, max_length: { type: "integer", description: "Default 12000" } } },
+    annotations: { title: "Read the page", readOnlyHint: true, openWorldHint: true } },
+  { name: "browser_screenshot", description: "A picture of the page (or of one element) for when looks matter: layout, charts, images, a visual check. labels: true draws each ref on its element. Costs far more than a snapshot, so use snapshots to find and act on things.",
+    inputSchema: { type: "object", properties: { url: { type: "string", description: "Open this page first (a web address, a local server or a file on this computer). Without it, the page that is open" }, ref: { ...REF, description: "Only this element, by its ref from a snapshot; leave out for the page" }, full_page: { type: "boolean", description: "The whole page, not only what fits the window; a long one comes in parts" }, width: { type: "integer", description: "Take it with the page this wide, e.g. 390 to see it as on a phone; also says what is wrong there: sideways scrolling, faint or cut-off text, controls without a label" }, labels: { type: "boolean" } } },
+    annotations: { title: "Screenshot the page", readOnlyHint: true, openWorldHint: true } },
+  { name: "browser_tabs", description: "List, open, switch to or close tabs. Tabs are numbered as the list shows them.",
+    inputSchema: { type: "object", properties: { action: { type: "string", enum: ["list", "new", "switch", "close"] }, tab: { type: "integer" }, url: { type: "string" } }, required: ["action"] },
+    annotations: { title: "Browser tabs", readOnlyHint: false, openWorldHint: true } },
+  { name: "browser_run_js", description: "Run JavaScript in the page and return its result as JSON (an expression, or a function body with return; await works). For reading data the outline doesn't show, or a step no action covers.",
+    inputSchema: { type: "object", properties: { code: { type: "string" }, ref: { ...REF, description: "Optional: the code gets this element as `el`" } }, required: ["code"] },
+    annotations: { title: "Run JavaScript in the page", readOnlyHint: false, openWorldHint: true } },
+  { name: "browser_window", description: "Bring Orbit's browser out as its own window (show: true), for example so the person can sign in with a passkey, Touch ID or a password manager, or put it back inside Orbit (show: false). Tabs stay open; their pages reload.",
+    inputSchema: { type: "object", properties: { show: { type: "boolean" } }, required: ["show"] },
+    annotations: { title: "Show the browser window", readOnlyHint: false, openWorldHint: false } },
+  { name: "browser_use", description: "Choose which browser this chat's browser tools use: \"mine\" (or a name like \"Chrome\" or \"Phi\") for the browser the person already has open, with their tabs and sign-ins, or \"orbit\" for Orbit's own (the default). Switch to theirs only when they ask for their browser, a tab they have open or a site they're signed in to there. In their browser, never send, post, buy or delete anything they didn't ask for: stop just before it and tell them.",
+    inputSchema: { type: "object", properties: { browser: { type: "string" } }, required: ["browser"] },
+    annotations: { title: "Use your own browser", readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
+  { name: "browser_logs", description: "The page's console messages, uncaught errors, or network requests (with status), newest last. For debugging a web app.",
+    inputSchema: { type: "object", properties: { kind: { type: "string", enum: ["console", "errors", "network"] }, filter: { type: "string" }, clear: { type: "boolean" } }, required: ["kind"] },
+    annotations: { title: "Page logs", readOnlyHint: true, openWorldHint: true } },
+];
+
+// ---------- the browser and its tabs ----------
+let cdp = null; let launching = null;
+const tabs = new Map(); // targetId -> tab
+let current = null;
+let tabOpenedNote = null;
+let userAgent = null;
+let queue = Promise.resolve(); // calls run one at a time: two actions on one page at once would trip over each other
+let switching = false;
+let passkeyNote = null;
+let carry = null; // tabs to reopen after a switch between hidden and window
+
+// What Orbit's live view needs to find and watch the browser.
+let savedState = "";
+function saveState() {
+  if (MINE) return; // the side panel shows only Orbit's own browser
+  const st = JSON.stringify({ ws: cdp && !cdp.closed ? cdp.ws.url : null, current: current?.targetId ?? null, headless, canShow: CAN_SHOW, switching, pid: process.pid,
+    passkey: passkey ? { kind: passkey.kind, rpId: passkey.rpId, mode: passkey.mode } : null, passkeys: PASSKEY_MODE });
+  if (st === savedState) return;
+  savedState = st;
+  try { const f = join(PROFILE, STATE_FILE); writeFileSync(`${f}.tmp`, st); renameSync(`${f}.tmp`, f); } catch { /* the profile folder is made at launch */ }
+}
+setInterval(saveState, 300).unref();
+
+// Hidden <-> window. The browser restarts on the same profile (sign-ins kept) and reopens its tabs.
+async function setWindow(show) {
+  if (MINE) throw new Error(`this chat is using ${MINE}, which is a window already`);
+  if (show && !CAN_SHOW) throw new Error("this computer has no screen to show a browser window on");
+  if (cdp && !cdp.closed && headless === !show) return;
+  switching = true; saveState();
+  // The pages to bring back, noted before the old browser closes them (closing reports each tab gone).
+  carry = { urls: [...tabs.values()].map((t) => t.url), current: current?.url };
+  try {
+    if (cdp && !cdp.closed) {
+      const child = cdp.child;
+      const portFile = join(PROFILE, "DevToolsActivePort");
+      const gone = new Promise((r) => { if (!child || child.exitCode !== null) r(); else { child.once("exit", r); setTimeout(r, 5000); } });
+      await cdp.send("Browser.close").catch(() => child?.kill());
+      await gone;
+      // A reused browser isn't Orbit's child: wait for it to let go of the profile.
+      for (let i = 0; i < 50 && !child && existsSync(join(PROFILE, "SingletonLock")); i++) await sleep(100);
+      try { (await import("node:fs")).rmSync(portFile, { force: true }); } catch { /* gone */ }
+    }
+    headless = !show;
+    cdp = null;
+    await browser();
+  } finally { switching = false; saveState(); }
+}
+
+// Passkeys (passkeys.mjs). A hidden browser can't show the system's passkey sheet, so a script in every page hands
+// passkey requests to Orbit. With the Orbit app's passkey service (ORBIT_PASSKEY_URL, set by the desktop app where the
+// system allows it) the system's own prompt runs over Orbit and the page carries on inside the panel. Without it, the
+// browser comes out as a window, where Chrome shows its own passkey sheet.
+const PASSKEY_URL = process.env.ORBIT_PASSKEY_URL || null;
+const PASSKEY_MODE = PASSKEY_URL ? "provider" : CAN_SHOW ? "window" : "off";
+const contexts = new Map(); // `${sessionId}|${contextId}` -> origin, as Chrome reports it
+let passkey = null; // the request being answered: { id, kind, rpId, origin, mode, abort }
+
+async function onPasskey(tab, sid, p) {
+  let msg; try { msg = JSON.parse(p.payload); } catch { return; }
+  const answer = (res) => cdp?.send("Runtime.evaluate", { expression: `window.__orbitPasskeyDone(${JSON.stringify(msg.id)}, ${JSON.stringify(res)})`, contextId: p.executionContextId }, sid).catch(() => {});
+  if (msg.cancel) { if (passkey?.id === msg.cancel) { passkey.abort?.abort(); passkey = null; } return; }
+  if (!headless || switching) return answer({ fallback: true });
+  const origin = contexts.get(`${sid}|${p.executionContextId}`) ?? "";
+  let topOrigin = ""; try { topOrigin = new URL(tab.url).origin; } catch { /* about:blank */ }
+  const toWindow = () => {
+    if (!CAN_SHOW) return answer({ fallback: true });
+    passkeyNote = `The page (${tab.url}) asked for a passkey or security key, which needs the person, so Orbit opened the browser as a window for them to finish signing in. Wait for them (e.g. browser_act wait with url or text) before going on.`;
+    passkey = { id: msg.id, kind: msg.kind, rpId: "", origin, mode: "window" }; saveState();
+    queue = queue.then(() => setWindow(true)).catch(() => {}).finally(() => { if (passkey?.id === msg.id) { passkey = null; saveState(); } });
+  };
+  // A sign-in box from another site inside this page: Chrome's own rules for those (permission policies, user
+  // activation) are for Chrome to apply, in the window.
+  if (!origin || origin !== topOrigin || PASSKEY_MODE !== "provider") return toWindow();
+  let rpId;
+  try { ({ rpId } = checkRequest({ kind: msg.kind, origin, topOrigin, options: msg.options })); }
+  catch (e) { return answer({ error: { name: e.name ?? "NotAllowedError", message: e.message } }); }
+  if (passkey) return answer({ error: { name: "NotAllowedError", message: "Another passkey request is already open." } });
+  const abort = new AbortController();
+  const ms = Math.min(Math.max(Number(msg.options.timeout) || 300000, 30000), 600000);
+  const timer = setTimeout(() => abort.abort(), ms);
+  passkey = { id: msg.id, kind: msg.kind, rpId, origin, mode: "prompt", abort }; saveState();
+  passkeyNote = `The page asked for a passkey for ${rpId}. Orbit is showing the person the system's passkey prompt; wait for them (e.g. browser_act wait with url or text) before going on.`;
+  try {
+    const r = await fetch(`${PASSKEY_URL.replace(/\/+$/, "")}/ceremony`, { method: "POST", headers: { "content-type": "application/json" }, signal: abort.signal,
+      body: JSON.stringify({ kind: msg.kind, origin, topOrigin, crossOrigin: false, rpId, options: msg.options }) });
+    const res = await r.json();
+    if (res.ok) {
+      answer({ credential: finishCredential(msg.kind, res.credential, msg.options) });
+      passkeyNote = `The person approved the passkey for ${rpId}.`;
+    } else if (res.fallback) { passkey = null; return toWindow(); }
+    else {
+      answer({ error: { name: res.error?.name ?? "NotAllowedError", message: res.error?.message ?? "The operation either timed out or was not allowed." } });
+      passkeyNote = `The passkey request for ${rpId} didn't finish (${res.error?.name === "NotAllowedError" ? "the person cancelled it or it timed out" : res.error?.message ?? "error"}).`;
+    }
+  } catch (e) {
+    if (abort.signal.aborted) answer({ error: { name: "NotAllowedError", message: "The operation either timed out or was not allowed." } });
+    else { passkey = null; return toWindow(); } // the app's passkey service is gone: the window still works
+  } finally { clearTimeout(timer); if (passkey?.id === msg.id) passkey = null; saveState(); }
+}
+
+async function browser() {
+  if (cdp && !cdp.closed) return cdp;
+  if (launching) return launching;
+  launching = MINE ? joinOwn().finally(() => { launching = null; }) : (async () => {
+    // Pages that were open (before a switch between hidden and window, or after the window was closed) come back.
+    const open = carry ?? { urls: [...tabs.values()].map((t) => t.url), current: current?.url };
+    carry = null;
+    const reopen = open.urls.filter((u) => u && !/^(about|chrome):/.test(u));
+    const wasCurrent = open.current;
+    tabs.clear(); current = null;
+    const c = await launchBrowser({ profileDir: PROFILE, headless });
+    cdp = c;
+    c.on(onEvent);
+    c.ws.addEventListener("close", () => { if (!headless && !switching) headless = true; saveState(); }); // closing the window means "done"
+    // A hidden Chrome says "HeadlessChrome" in its user agent, which some sites refuse.
+    userAgent = null;
+    if (headless) { const v = await c.send("Browser.getVersion").catch(() => null); if (v?.userAgent) userAgent = v.userAgent.replace(/HeadlessChrome/g, "Chrome"); }
+    await c.send("Target.setDiscoverTargets", { discover: true });
+    const { targetInfos } = await c.send("Target.getTargets");
+    const pages = targetInfos.filter((t) => t.type === "page");
+    for (const t of pages) await attach(t);
+    // The blank tab a browser starts with is not needed once there is another.
+    for (const t of pages.slice(1)) if (t.url === "about:blank" && tabs.size > 1) { await c.send("Target.closeTarget", { targetId: t.targetId }).catch(() => {}); tabs.delete(t.targetId); }
+    if (current && !tabs.has(current.targetId)) current = [...tabs.values()][0] ?? null;
+    if (!current) { const { targetId } = await c.send("Target.createTarget", { url: "about:blank" }); await attach({ targetId, url: "about:blank" }); }
+    if (reopen.length) {
+      const first = wasCurrent && reopen.includes(wasCurrent) ? wasCurrent : reopen[0];
+      await cdp.send("Page.navigate", { url: first }, current.session).catch(() => {});
+      for (const u of reopen.filter((x) => x !== first).slice(0, 8)) await c.send("Target.createTarget", { url: u, background: true }).catch(() => {});
+    }
+    if (!headless) await cdp.send("Page.bringToFront", {}, current.session).catch(() => {});
+    saveState();
+    return c;
+  })().finally(() => { launching = null; });
+  return launching;
+}
+
+// The person's own browser: its tabs are only listed. One is looked into when it is opened or switched to.
+async function joinOwn() {
+  const b = ownBrowsers().find((x) => x.name === MINE);
+  if (!b) throw new Error(`${MINE} isn't on this computer any more`);
+  tabs.clear(); current = null;
+  const c = await connectOwn(b);
+  cdp = c;
+  c.on(onEvent);
+  if (!c.phi) await c.send("Target.setDiscoverTargets", { discover: true });
+  await listOwn();
+  return c;
+}
+async function listOwn() {
+  const infos = cdp.phi ? await phiTabs(cdp) : (await cdp.send("Target.getTargets")).targetInfos.filter((t) => t.type === "page");
+  const there = new Set(infos.map((t) => t.targetId));
+  for (const t of infos) { const had = tabs.get(t.targetId); if (had) { had.url = t.url; had.title = t.title; } else tabs.set(t.targetId, Object.assign(newTab(t.targetId), { url: t.url ?? "", title: t.title ?? "" })); }
+  for (const id of [...tabs.keys()]) if (!there.has(id)) { if (current?.targetId === id) current = null; tabs.delete(id); }
+}
+const shownTabs = () => [...tabs.values()].filter((t) => !MINE || !offLimits(t.url));
+async function newPage(url) {
+  if (!MINE) { const { targetId } = await cdp.send("Target.createTarget", { url }); return attach({ targetId }); }
+  const info = cdp.phi ? await phiOpen(cdp, url) : { ...(await cdp.send("Target.createTarget", { url })), url };
+  const t = await attach(info);
+  t.byOrbit = true;
+  return t;
+}
+
+function newTab(targetId) {
+  return { targetId, session: null, url: "", title: "", refs: new RefBook(), lastLines: null, frameSessions: new Map(), oopif: new Map(),
+    console: [], errors: [], network: new Map(), inflight: new Map(), dialog: null, navigated: 0, unseenErrors: 0, chooser: null };
+}
+
+const attaching = new Map();
+function attach(info) {
+  if (tabs.get(info.targetId)?.session) return Promise.resolve(tabs.get(info.targetId));
+  if (!attaching.has(info.targetId)) attaching.set(info.targetId, attachNow(info).finally(() => attaching.delete(info.targetId)));
+  return attaching.get(info.targetId);
+}
+async function attachNow(info) {
+  const tab = tabs.get(info.targetId) ?? newTab(info.targetId);
+  tab.url = info.url ?? tab.url; tab.title = info.title ?? tab.title;
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: info.targetId, flatten: true });
+  tab.session = sessionId;
+  tab.frameSessions.set("main", sessionId);
+  await enable(sessionId, true);
+  tabs.set(info.targetId, tab);
+  if (!current) current = tab;
+  return tab;
+}
+
+async function enable(sessionId, isPage) {
+  const s = (m, p = {}) => cdp.send(m, p, sessionId).catch(() => {});
+  await Promise.all([s("Page.enable"), s("Runtime.enable"), s("Network.enable"), s("DOM.enable"), s("Accessibility.enable"),
+    isPage && s("Page.setLifecycleEventsEnabled", { enabled: true }),
+    s("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })]);
+  if (isPage && !MINE) await s("Page.setInterceptFileChooserDialog", { enabled: true }); // the person's own file pickers stay theirs
+  if (userAgent) await s("Network.setUserAgentOverride", { userAgent });
+  if (headless && PASSKEY_MODE !== "off") {
+    const hook = passkeyHook(PASSKEY_MODE);
+    await s("Runtime.addBinding", { name: "__orbitPasskey" });
+    await s("Page.addScriptToEvaluateOnNewDocument", { source: hook, runImmediately: true });
+    await s("Runtime.evaluate", { expression: hook });
+  }
+}
+
+const tabBySession = (sid) => { for (const t of tabs.values()) if (t.session === sid || [...t.oopif.values()].includes(sid)) return t; return null; };
+const keep = (arr, item, max = 300) => { arr.push(item); if (arr.length > max) arr.splice(0, arr.length - max); };
+
+function onEvent(method, p, sid) {
+  if (method === "Target.targetCreated" && p.targetInfo.type === "page" && !tabs.has(p.targetInfo.targetId)) {
+    const opener = p.targetInfo.openerId;
+    if (MINE && !(opener && current?.targetId === opener)) { tabs.set(p.targetInfo.targetId, Object.assign(newTab(p.targetInfo.targetId), { url: p.targetInfo.url, title: p.targetInfo.title })); return; }
+    attach(p.targetInfo).then((t) => { if (opener && current?.targetId === opener) { current = t; tabOpenedNote = "A new tab opened and is now the current tab."; } }).catch(() => {});
+    return;
+  }
+  if (method === "Target.targetDestroyed" || method === "Target.detachedFromTarget" && !sid) {
+    const id = p.targetId ?? [...tabs.values()].find((t) => t.session === p.sessionId)?.targetId;
+    if (id && tabs.has(id)) { tabs.delete(id); if (current?.targetId === id) current = MINE ? null : [...tabs.values()].at(-1) ?? null; }
+    return;
+  }
+  if (method === "Target.targetInfoChanged") { const t = tabs.get(p.targetInfo.targetId); if (t) { t.url = p.targetInfo.url; t.title = p.targetInfo.title; } return; }
+  // Frame origins, for passkeys. Before the tab check: a new tab's first page reports its context before it's listed.
+  if (method === "Runtime.executionContextCreated") { contexts.set(`${sid}|${p.context.id}`, p.context.origin); return; }
+  if (method === "Runtime.executionContextDestroyed") { contexts.delete(`${sid}|${p.executionContextId}`); return; }
+  if (method === "Runtime.executionContextsCleared") { for (const k of contexts.keys()) if (k.startsWith(`${sid}|`)) contexts.delete(k); return; }
+  const tab = sid ? tabBySession(sid) : null;
+  if (!tab) return;
+  switch (method) {
+    case "Runtime.bindingCalled":
+      if (p.name === "__orbitPasskey") onPasskey(tab, sid, p).catch(() => {});
+      break;
+
+    case "Target.attachedToTarget":
+      if (p.targetInfo.type === "iframe") { tab.oopif.set(p.targetInfo.targetId, p.sessionId); tab.frameSessions.set(p.targetInfo.targetId, p.sessionId); enable(p.sessionId, false); }
+      else cdp.send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      break;
+    case "Target.detachedFromTarget": for (const [k, v] of tab.oopif) if (v === p.sessionId) { tab.oopif.delete(k); tab.frameSessions.delete(k); } break;
+    case "Page.frameNavigated": if (!p.frame.parentId && sid === tab.session) { tab.url = p.frame.url; tab.navigated++; tab.refs.reset(); tab.lastLines = null; } break;
+    case "Page.javascriptDialogOpening": tab.dialog = { type: p.type, message: clean(p.message, 400), defaultPrompt: p.defaultPrompt ?? "" }; break;
+    case "Page.javascriptDialogClosed": tab.dialog = null; break;
+    case "Page.fileChooserOpened": tab.chooser = p; break;
+    case "Runtime.consoleAPICalled": {
+      const text = (p.args ?? []).map((a) => a.value !== undefined ? (typeof a.value === "string" ? a.value : JSON.stringify(a.value)) : a.description ?? a.type).join(" ");
+      keep(tab.console, { type: p.type, text: clean(text, 600) });
+      if (p.type === "error") tab.unseenErrors++;
+      break;
+    }
+    case "Runtime.exceptionThrown": { const d = p.exceptionDetails; keep(tab.errors, { text: clean(d.exception?.description ?? d.text, 800), where: d.url ? `${d.url}:${d.lineNumber + 1}` : "" }); tab.unseenErrors++; break; }
+    case "Network.requestWillBeSent":
+      if (p.type !== "WebSocket" && p.type !== "EventSource") tab.inflight.set(p.requestId, Date.now());
+      tab.network.set(p.requestId, { method: p.request.method, url: p.request.url, type: p.type ?? "", status: null });
+      if (tab.network.size > 400) tab.network.delete(tab.network.keys().next().value);
+      break;
+    case "Network.responseReceived": { const r = tab.network.get(p.requestId); if (r) r.status = p.response.status; break; }
+    case "Network.loadingFinished": tab.inflight.delete(p.requestId); break;
+    case "Network.loadingFailed": { tab.inflight.delete(p.requestId); const r = tab.network.get(p.requestId); if (r && !p.canceled) r.status = `failed (${p.errorText})`; break; }
+  }
+}
+
+async function tab() {
+  await browser();
+  if (MINE) {
+    if (!current || !tabs.has(current.targetId)) throw new Error("no tab is chosen yet. Open a page with browser_open, or see the person's tabs with browser_tabs and switch to one");
+    // Asked of the page itself: a tab can have moved on since it was listed.
+    const at = current.dialog ? null : await send(current, "Runtime.evaluate", { expression: "location.href", returnByValue: true }, current.session, 3000).catch(() => null);
+    if (offLimits(at?.result?.value ?? current.url)) throw new Error("this tab now shows a page Orbit leaves to the person (the browser's own pages, and Orbit's)");
+    return current;
+  }
+  if (!current || !tabs.has(current.targetId)) {
+    current = [...tabs.values()].at(-1) ?? null;
+    if (!current) { const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" }); current = await attach({ targetId }); }
+  }
+  return current;
+}
+const send = (t, method, params = {}, sid = t.session, ms) => cdp.send(method, params, sid, ms);
+
+// Wait for the page to settle after an action: a navigation to load, the network to go quiet, the DOM to stop changing.
+async function settle(t, { navTimeout = 15000, quietMs = 250, maxMs = 3500 } = {}) {
+  const t0 = Date.now();
+  if (t.dialog) return;
+  const loaded = await send(t, "Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, t.session, 3000).catch(() => null);
+  if (loaded?.result?.value === "loading") {
+    while (Date.now() - t0 < navTimeout) {
+      await sleep(100);
+      if (t.dialog) return;
+      const r = await send(t, "Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, t.session, 3000).catch(() => null);
+      if (r?.result?.value && r.result.value !== "loading") break;
+    }
+  }
+  let quietSince = Date.now();
+  while (Date.now() - t0 < maxMs) {
+    const now = Date.now();
+    const busy = [...t.inflight.values()].some((at) => now - at < 4000);
+    if (busy) quietSince = now;
+    if (now - quietSince >= quietMs) break;
+    await sleep(50);
+  }
+  if (t.dialog) return;
+  await send(t, "Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression: `new Promise((res) => { let last = performance.now(); const o = new MutationObserver(() => { last = performance.now(); });
+    o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); const t0 = performance.now();
+    const tick = () => { const n = performance.now(); if (n - last > 120 || n - t0 > 1500) { o.disconnect(); res(true); } else setTimeout(tick, 40); }; setTimeout(tick, 40); })` }, t.session, 4000).catch(() => {});
+}
+
+// ---------- snapshots ----------
+const CLICKABLES = `(() => {
+  const NATIVE = 'a[href],button,input,select,textarea,summary,option,label,iframe,[role],[contenteditable=""],[contenteditable="true"]';
+  const out = []; const t0 = performance.now();
+  for (const el of document.body ? document.body.getElementsByTagName('*') : []) {
+    if (out.length >= 80 || performance.now() - t0 > 150) break;
+    if (el.matches(NATIVE) || el.closest('a[href],button,summary,label,[role=button],[role=link],[role=menuitem],[role=option],[role=tab]')) continue;
+    const st = getComputedStyle(el);
+    if (!(st.cursor === 'pointer' || el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.tabIndex >= 0))) continue;
+    const par = el.parentElement;
+    if (par && getComputedStyle(par).cursor === 'pointer' && !el.hasAttribute('onclick')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || st.visibility === 'hidden') continue;
+    if (el.querySelector('a[href],button,input,select,textarea,[role=button],[role=link]')) continue; // a wrapper: what's inside is what gets clicked
+    if ((el.innerText || el.getAttribute('aria-label') || el.title || '').trim()) out.push(el);
+  }
+  return out;
+})()`;
+
+async function clickables(t, sid) {
+  const out = new Map();
+  try {
+    const { result } = await send(t, "Runtime.evaluate", { expression: CLICKABLES }, sid, 5000);
+    if (!result.objectId) return out;
+    const texts = await send(t, "Runtime.callFunctionOn", { objectId: result.objectId, returnByValue: true, functionDeclaration: "function(){ return this.map((e) => (e.innerText || e.getAttribute('aria-label') || e.title || '').trim().replace(/\\s+/g, ' ').slice(0, 80)); }" }, sid);
+    const { result: list } = await send(t, "Runtime.getProperties", { objectId: result.objectId, ownProperties: true }, sid);
+    const els = list.filter((p) => /^\d+$/.test(p.name) && p.value?.objectId);
+    const ids = await Promise.all(els.map((p) => send(t, "DOM.describeNode", { objectId: p.value.objectId }, sid).then((r) => r.node.backendNodeId).catch(() => null)));
+    ids.forEach((id, i) => { if (id != null) out.set(id, texts.result.value?.[Number(els[i].name)] ?? ""); });
+    send(t, "Runtime.releaseObject", { objectId: result.objectId }, sid).catch(() => {});
+  } catch { /* the outline works without them */ }
+  return out;
+}
+
+async function axTree(t, sid, frameId) {
+  const { nodes } = await send(t, "Accessibility.getFullAXTree", frameId ? { frameId } : {}, sid, 30000);
+  return nodes;
+}
+
+async function outline(t, { full = false, withinRef = null } = {}) {
+  await send(t, "DOM.getDocument", { depth: 0 }).catch(() => {});
+  const [nodes, clicky, frameTree] = await Promise.all([axTree(t, t.session), full ? new Map() : clickables(t, t.session), send(t, "Page.getFrameTree").catch(() => null)]);
+  // Child frames: same-process ones through the page's session, cross-site ones through their own.
+  const frames = new Map();
+  const visit = async (node, depth) => {
+    for (const child of node.childFrames ?? []) {
+      if (depth > 3 || frames.size > 20) return;
+      const id = child.frame.id;
+      const own = t.oopif.get(id);
+      try {
+        const owner = await send(t, "DOM.getFrameOwner", { frameId: id }, own ? t.session : t.session).catch(() => null);
+        const sub = own ? await axTree(t, own) : await axTree(t, t.session, id);
+        if (!own) t.frameSessions.set(id, t.session);
+        if (owner?.backendNodeId != null) frames.set(owner.backendNodeId, { nodes: sub, frameKey: own ? id : "main", clickables: new Map() });
+      } catch { /* a frame that went away */ }
+      await visit(child, depth + 1);
+    }
+  };
+  if (frameTree) await visit(frameTree.frameTree, 0);
+  // Cross-site frames run in their own process and aren't in the page's frame tree: each has its own session.
+  for (const [id, own] of t.oopif) {
+    if (frames.size > 20) break;
+    if ([...frames.values()].some((f) => f.frameKey === id)) continue;
+    try {
+      const owner = await send(t, "DOM.getFrameOwner", { frameId: id }).catch(() => null);
+      if (owner?.backendNodeId != null) frames.set(owner.backendNodeId, { nodes: await axTree(t, own), frameKey: id, clickables: new Map() });
+    } catch { /* a frame that went away */ }
+  }
+  let within = null;
+  if (withinRef) { within = t.refs.get(withinRef); if (!within) throw new Error(`${withinRef} is not in the latest snapshot; take a new one`); }
+  const ax = within && within.frameKey !== "main" ? frames.get([...frames.keys()].find((k) => frames.get(k).frameKey === within.frameKey))?.nodes ?? nodes : nodes;
+  return buildOutline(ax, { full, refs: t.refs, frames, clickables: clicky, withinBackendId: within?.backendId ?? null });
+}
+
+async function snapshotLines(t, opts = {}) {
+  const tree = await outline(t, opts);
+  return renderOutline(opts.search ? filterOutline(tree, opts.search) : tree, opts.search ? { runLimit: 1e9 } : {});
+}
+
+async function header(t) {
+  const info = t.dialog ? null : await send(t, "Runtime.evaluate", { expression: "[document.title, location.href]", returnByValue: true }, t.session, 3000).catch(() => null);
+  const [title, url] = info?.result?.value ?? [t.title, t.url];
+  t.title = title; t.url = url;
+  const all = shownTabs(), n = all.length;
+  return `${MINE ? `Browser: ${MINE}, the person's own\n` : ""}Page: ${clean(title, 120) || "(no title)"}\nURL: ${url}${n > 1 ? `\nTabs: ${n} (this is tab ${all.indexOf(t) + 1})` : ""}`;
+}
+
+function notes(t) {
+  const out = [];
+  if (tabOpenedNote) { out.push(tabOpenedNote); tabOpenedNote = null; }
+  if (passkeyNote) { out.push(passkeyNote); passkeyNote = null; }
+  if (t.dialog) out.push(`A ${t.dialog.type} dialog is open: "${t.dialog.message}". Answer it with browser_act action=dialog (accept true or false${t.dialog.type === "prompt" ? ", text for the answer" : ""}). The page is paused until then.`);
+  if (t.unseenErrors) { out.push(`${t.unseenErrors} new error${t.unseenErrors > 1 ? "s" : ""} in the page's console (browser_logs).`); t.unseenErrors = 0; }
+  return out.length ? `\n${out.join("\n")}` : "";
+}
+
+async function fullSnapshot(t, opts = {}) {
+  const head = await header(t);
+  if (t.dialog) return `${head}${notes(t)}`;
+  const lines = await snapshotLines(t, opts);
+  if (!opts.search && !opts.withinRef && !opts.full) t.lastLines = lines;
+  const body = lines.length ? fitLines(lines, opts.max_chars ?? SNAP_CHARS) : opts.search ? `Nothing on the page matches "${opts.search}".` : "(the page has nothing to act on yet)";
+  return `${head}${notes(t)}\n\n${body}`;
+}
+
+// ---------- acting on refs ----------
+async function resolveRef(t, ref) {
+  const info = t.refs.get(ref);
+  if (!info) throw Object.assign(new Error(`${ref} is not in the latest snapshot of this page`), { stale: true });
+  const sid = t.frameSessions.get(info.frameKey) ?? t.session;
+  try {
+    const { object } = await send(t, "DOM.resolveNode", { backendNodeId: info.backendId }, sid);
+    const el = { ...info, sid, objectId: object.objectId };
+    if (await call(t, el, "function(){ return this.isConnected; }")) return el; // a node taken out of the page can still resolve
+  } catch { /* gone */ }
+  // Apps often re-render an element (same button, new node). If exactly one element with the same role and name
+  // is on the page now, that is the one meant.
+  if (info.name) {
+    const lines = await snapshotLines(t);
+    t.lastLines = lines;
+    const same = [...new Set(lines.map((l) => l.match(/\[(e\d+)\]/)?.[1]).filter(Boolean))].filter((r) => r !== ref && t.refs.get(r)?.role === info.role && t.refs.get(r)?.name === info.name);
+    if (same.length === 1) return resolveRef(t, same[0]);
+  }
+  throw Object.assign(new Error(`${ref} ("${info.name}") is no longer on the page`), { stale: true });
+}
+const call = (t, el, fn, args = [], ms) => send(t, "Runtime.callFunctionOn", { objectId: el.objectId, functionDeclaration: fn, arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true }, el.sid, ms).then((r) => r.result?.value);
+
+// Offset of a cross-site frame inside the page, so its elements can be clicked in page coordinates.
+async function frameOffset(t, frameKey) {
+  if (frameKey === "main" || !t.oopif.has(frameKey)) return { x: 0, y: 0 };
+  const owner = await send(t, "DOM.getFrameOwner", { frameId: frameKey }).catch(() => null);
+  if (!owner) return { x: 0, y: 0 };
+  const { quads } = await send(t, "DOM.getContentQuads", { backendNodeId: owner.backendNodeId }).catch(() => ({ quads: [] }));
+  return quads?.[0] ? { x: quads[0][0], y: quads[0][1] } : { x: 0, y: 0 };
+}
+
+async function pointOf(t, el, ref) {
+  await call(t, el, "function(){ this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }").catch(() => {});
+  const { quads } = await send(t, "DOM.getContentQuads", { objectId: el.objectId }, el.sid).catch(() => ({ quads: [] }));
+  const q = (quads ?? []).find((qq) => Math.abs((qq[4] - qq[0]) * (qq[5] - qq[1])) > 1) ?? quads?.[0];
+  if (!q) throw new Error(`${ref} ("${el.name}") is not visible on the page (hidden or zero size)`);
+  const lx = (q[0] + q[2] + q[4] + q[6]) / 4; const ly = (q[1] + q[3] + q[5] + q[7]) / 4;
+  const off = await frameOffset(t, el.frameKey);
+  return { x: lx + off.x, y: ly + off.y, lx, ly };
+}
+
+async function coveredBy(t, el, pt) {
+  return call(t, el, `function(x, y){
+    const e = document.elementFromPoint(x, y);
+    if (!e || e === this || this.contains(e) || e.contains(this) || (e.closest && e.closest('label') && e.closest('label').control === this)) return null;
+    if (e.tagName === 'IFRAME') return null;
+    const name = (e.getAttribute('aria-label') || e.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+    return '<' + e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') + '>' + (name ? ' "' + name + '"' : '');
+  }`, [pt.lx, pt.ly]).catch(() => null);
+}
+
+// An input event that opens an alert/confirm doesn't return until the dialog is answered, so stop waiting once one opens.
+async function input(t, method, params) {
+  let stop = false;
+  const dialog = (async () => { while (!stop) { if (t.dialog) return; await sleep(40); } })();
+  try { await Promise.race([send(t, method, params, t.session, 60000), dialog]); } finally { stop = true; }
+}
+const mouse = (t, type, x, y, extra = {}) => input(t, "Input.dispatchMouseEvent", { type, x, y, button: "none", ...extra });
+async function clickAt(t, x, y, { button = "left", count = 1 } = {}) {
+  await mouse(t, "mouseMoved", x, y);
+  for (let i = 1; i <= count && !t.dialog; i++) {
+    await mouse(t, "mousePressed", x, y, { button, clickCount: i, buttons: button === "left" ? 1 : 2 });
+    if (!t.dialog) await mouse(t, "mouseReleased", x, y, { button, clickCount: i });
+  }
+}
+
+const KEYS = { Enter: [13, "Enter", "\r"], Tab: [9, "Tab"], Escape: [27, "Escape"], Esc: [27, "Escape"], Backspace: [8, "Backspace"], Delete: [46, "Delete"],
+  ArrowUp: [38, "ArrowUp"], ArrowDown: [40, "ArrowDown"], ArrowLeft: [37, "ArrowLeft"], ArrowRight: [39, "ArrowRight"], Home: [36, "Home"], End: [35, "End"],
+  PageUp: [33, "PageUp"], PageDown: [34, "PageDown"], Space: [32, "Space", " "], Insert: [45, "Insert"], ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, [112 + i, `F${i + 1}`]])) };
+const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Shift: 8 };
+const COMMANDS = { a: "selectAll", c: "copy", v: "paste", x: "cut", z: "undo" };
+async function press(t, combo) {
+  const parts = String(combo).split("+").map((s) => s.trim()).filter(Boolean);
+  let key = parts.pop() ?? ""; let modifiers = 0;
+  for (const m of parts) { const k = m === "Mod" ? (process.platform === "darwin" ? "Meta" : "Control") : m; if (!MODS[k]) throw new Error(`unknown modifier ${m}`); modifiers |= MODS[k]; }
+  let def = KEYS[key] ?? KEYS[key[0]?.toUpperCase() + key.slice(1)];
+  let text = def?.[2];
+  if (!def) {
+    if ([...key].length !== 1) throw new Error(`unknown key ${key}`);
+    const ch = key; const up = ch.toUpperCase();
+    def = [up.charCodeAt(0), /[a-z]/i.test(ch) ? `Key${up}` : /\d/.test(ch) ? `Digit${ch}` : ""];
+    text = modifiers & (2 | 4) ? undefined : (modifiers & 8 ? up : ch);
+    key = text ?? ch;
+  }
+  const commands = modifiers & (2 | 4) && COMMANDS[key.toLowerCase()] ? [COMMANDS[key.toLowerCase()]] : undefined;
+  const base = { modifiers, key: def[1] && def[1].startsWith("Key") || def[1]?.startsWith("Digit") ? key : def[1], code: def[1] || undefined, windowsVirtualKeyCode: def[0], nativeVirtualKeyCode: def[0] };
+  await input(t, "Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, ...(text ? { text, unmodifiedText: text } : {}), ...(commands ? { commands } : {}) });
+  if (!t.dialog) await input(t, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+}
+
+const SET_VALUE = `function(v){
+  const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : this instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, v);
+  this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true }));
+}`;
+
+async function fieldKind(t, el) {
+  return call(t, el, `function(){
+    const t = this.tagName; const type = (this.type || '').toLowerCase();
+    if (t === 'SELECT') return 'select';
+    if (t === 'INPUT' && ['date','time','datetime-local','month','week','color','range'].includes(type)) return 'setter';
+    if (t === 'INPUT' && ['checkbox','radio','button','submit','file','image','reset'].includes(type)) return 'not-text:' + type;
+    if (t === 'INPUT' || t === 'TEXTAREA') return 'text';
+    if (this.isContentEditable) return 'editable';
+    const inner = this.querySelector && this.querySelector('input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable="true"]');
+    return inner ? 'inner' : 'other';
+  }`);
+}
+
+async function doFill(t, el, ref, text, append) {
+  let kind = await fieldKind(t, el);
+  if (kind === "inner") {
+    const { result } = await send(t, "Runtime.callFunctionOn", { objectId: el.objectId, functionDeclaration: "function(){ return this.querySelector('input:not([type=hidden]),textarea,[contenteditable=\"\"],[contenteditable=\"true\"]'); }" }, el.sid);
+    el = { ...el, objectId: result.objectId }; kind = await fieldKind(t, el);
+  }
+  if (kind === "select") return doSelect(t, el, ref, [text]);
+  if (String(kind).startsWith("not-text")) throw new Error(`${ref} is a ${kind.slice(9)} input, not a text field${kind.endsWith("checkbox") || kind.endsWith("radio") ? "; use check or uncheck" : kind.endsWith("file") ? "; use upload" : ""}`);
+  if (MINE && await call(t, el, "function(){ return this.type === 'password'; }")) throw new Error("that is a password field. Ask the person to fill it in themselves");
+  if (kind === "setter") { await call(t, el, SET_VALUE, [text]); return; }
+  if (kind === "other") throw new Error(`${ref} ("${el.name}") is not a text field`);
+  const pt = await pointOf(t, el, ref).catch(() => null);
+  if (pt && !(await coveredBy(t, el, pt))) await clickAt(t, pt.x, pt.y); else await call(t, el, "function(){ this.focus(); }");
+  if (!append) {
+    await call(t, el, `function(){ if (this.select && (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA')) this.select(); else { const r = document.createRange(); r.selectNodeContents(this); const s = getSelection(); s.removeAllRanges(); s.addRange(r); } }`);
+    if (!text) { await press(t, "Delete"); return; }
+  } else await call(t, el, "function(){ if (this.setSelectionRange && typeof this.value === 'string') { try { this.setSelectionRange(this.value.length, this.value.length); } catch {} } }");
+  await send(t, "Input.insertText", { text });
+  // Some fields (masked inputs, React with odd handlers) drop inserted text; set it the direct way then.
+  const now = await call(t, el, "function(){ return 'value' in this ? this.value : this.innerText; }").catch(() => null);
+  if (!append && typeof now === "string" && !now.includes(text) && kind === "text") await call(t, el, SET_VALUE, [text]);
+}
+
+async function doSelect(t, el, ref, values) {
+  const r = await call(t, el, `function(vals){
+    const sel = this.tagName === 'SELECT' ? this : this.querySelector && this.querySelector('select');
+    if (!sel) return { err: 'not-select' };
+    const opts = [...sel.options]; const picked = [];
+    for (const v of vals) {
+      const lv = String(v).toLowerCase().trim();
+      const o = opts.find((o) => o.value === v || o.label === v) || opts.find((o) => o.label.toLowerCase().trim() === lv || o.text.toLowerCase().trim() === lv) || opts.find((o) => o.label.toLowerCase().includes(lv));
+      if (!o) return { err: 'no-option', v, have: opts.slice(0, 30).map((o) => o.label) };
+      picked.push(o);
+    }
+    if (!sel.multiple) sel.value = picked[0].value; else opts.forEach((o) => { o.selected = picked.includes(o); });
+    sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: picked.map((o) => o.label) };
+  }`, [values]);
+  if (r?.err === "not-select") throw new Error(`${ref} ("${el.name}") is not a <select>. For a custom dropdown, click it, then click the option in the result`);
+  if (r?.err === "no-option") throw new Error(`${ref} has no option "${r.v}". Options: ${r.have.join(", ")}`);
+  return r.ok;
+}
+
+async function waitFor(t, s) {
+  const limit = Math.min(Number(s.timeout_ms ?? s.ms ?? 10000) || 10000, 30000);
+  if (s.ms && !s.text && !s.text_gone && !s.url) { await sleep(Math.min(Number(s.ms), 30000)); return `Waited ${s.ms} ms.`; }
+  const t0 = Date.now();
+  while (Date.now() - t0 < limit) {
+    if (t.dialog) return "A dialog opened while waiting.";
+    const r = await send(t, "Runtime.evaluate", { returnByValue: true, expression: `[location.href, document.body ? document.body.innerText : '']` }, t.session, 3000).catch(() => null);
+    const [href, body] = r?.result?.value ?? ["", ""];
+    const ok = (!s.text || body.toLowerCase().includes(String(s.text).toLowerCase())) && (!s.text_gone || !body.toLowerCase().includes(String(s.text_gone).toLowerCase())) && (!s.url || href.includes(s.url));
+    if (ok) return `Done waiting after ${((Date.now() - t0) / 1000).toFixed(1)} s.`;
+    await sleep(200);
+  }
+  throw new Error(`still waiting after ${limit / 1000} s for ${[s.text && `"${s.text}" to appear`, s.text_gone && `"${s.text_gone}" to go`, s.url && `the URL to contain ${s.url}`].filter(Boolean).join(" and ")}`);
+}
+
+async function step(t, s) {
+  const a = s.action;
+  const el = s.ref && !["back", "forward", "reload", "wait", "dialog", "size"].includes(a) ? await resolveRef(t, s.ref) : null;
+  const label = el ? `${s.ref}${el.name ? ` "${clean(el.name, 50)}"` : ""}` : "";
+  const need = () => { if (!el) throw new Error(`${a} needs a ref`); };
+  switch (a) {
+    case "click": case "double_click": case "right_click": {
+      need();
+      const pt = await pointOf(t, el, s.ref);
+      const cover = await coveredBy(t, el, pt);
+      if (cover && !s.force) throw new Error(`${label} is covered by ${cover}. Close or answer that first (it may have a ref in the snapshot), or pass force: true`);
+      if (cover) await call(t, el, "function(){ this.click(); }");
+      else await clickAt(t, pt.x, pt.y, { button: a === "right_click" ? "right" : "left", count: a === "double_click" ? 2 : 1 });
+      return `${a === "click" ? "Clicked" : a === "double_click" ? "Double-clicked" : "Right-clicked"} ${label}.`;
+    }
+    case "hover": { need(); const pt = await pointOf(t, el, s.ref); await mouse(t, "mouseMoved", pt.x, pt.y); return `Hovering over ${label}.`; }
+    case "focus": need(); await call(t, el, "function(){ this.focus(); }"); return `Focused ${label}.`;
+    case "fill": case "type": need(); await doFill(t, el, s.ref, String(s.text ?? ""), a === "type"); return `${a === "fill" ? "Filled" : "Typed into"} ${label}.`;
+    case "select": { need(); const got = await doSelect(t, el, s.ref, (s.values?.length ? s.values : [s.text]).map(String)); return `Selected ${got.map((g) => `"${g}"`).join(", ")} in ${label}.`; }
+    case "check": case "uncheck": {
+      need();
+      const want = a === "check";
+      const state = () => call(t, el, "function(){ if ('checked' in this && (this.type === 'checkbox' || this.type === 'radio')) return this.checked; const i = this.querySelector && this.querySelector('input[type=checkbox],input[type=radio]'); if (i) return i.checked; const v = this.getAttribute('aria-checked') ?? this.getAttribute('aria-pressed'); return v === 'true'; }");
+      if (await state() === want) return `${label} was already ${want ? "checked" : "unchecked"}.`;
+      const pt = await pointOf(t, el, s.ref).catch(() => null);
+      if (pt && !(await coveredBy(t, el, pt))) await clickAt(t, pt.x, pt.y); else await call(t, el, "function(){ this.click(); }");
+      await sleep(50);
+      if (await state() !== want) await call(t, el, "function(){ this.click(); }");
+      return `${want ? "Checked" : "Unchecked"} ${label}.`;
+    }
+    case "press": {
+      if (el) { const pt = await pointOf(t, el, s.ref).catch(() => null); await call(t, el, "function(){ this.focus(); }"); void pt; }
+      await press(t, s.key ?? s.text ?? "Enter");
+      return `Pressed ${s.key ?? s.text ?? "Enter"}${el ? ` in ${label}` : ""}.`;
+    }
+    case "scroll": {
+      if (el) { await pointOf(t, el, s.ref); return `Scrolled ${label} into view.`; }
+      const { cssLayoutViewport: v } = await send(t, "Page.getLayoutMetrics");
+      const dir = s.direction ?? "down"; const dy = dir === "down" ? v.clientHeight * 0.8 : dir === "up" ? -v.clientHeight * 0.8 : 0; const dx = dir === "right" ? v.clientWidth * 0.8 : dir === "left" ? -v.clientWidth * 0.8 : 0;
+      await mouse(t, "mouseWheel", v.clientWidth / 2, v.clientHeight / 2, { deltaX: dx, deltaY: dy });
+      await sleep(150);
+      return `Scrolled ${dir}.`;
+    }
+    case "drag": {
+      need();
+      if (!s.to_ref) throw new Error("drag needs to_ref");
+      const to = await resolveRef(t, s.to_ref);
+      const a1 = await pointOf(t, el, s.ref); const b = await pointOf(t, to, s.to_ref);
+      await mouse(t, "mouseMoved", a1.x, a1.y);
+      await mouse(t, "mousePressed", a1.x, a1.y, { button: "left", clickCount: 1, buttons: 1 });
+      for (let i = 1; i <= 8; i++) await mouse(t, "mouseMoved", a1.x + (b.x - a1.x) * i / 8, a1.y + (b.y - a1.y) * i / 8, { buttons: 1 });
+      await mouse(t, "mouseReleased", b.x, b.y, { button: "left", clickCount: 1 });
+      return `Dragged ${label} to ${s.to_ref}.`;
+    }
+    case "upload": {
+      need();
+      const files = (s.files ?? []).map((f) => resolvePath(String(f)));
+      if (!files.length) throw new Error("upload needs files");
+      const missing = files.filter((f) => !existsSync(f));
+      if (missing.length) throw new Error(`no such file: ${missing.join(", ")}`);
+      const { result } = await send(t, "Runtime.callFunctionOn", { objectId: el.objectId, functionDeclaration: "function(){ if (this.matches('input[type=file]')) return this; return this.querySelector('input[type=file]') || (this.labels && this.labels[0] && this.labels[0].control) || (this.control && this.control.type === 'file' ? this.control : null); }" }, el.sid);
+      if (result.objectId) { await send(t, "DOM.setFileInputFiles", { files, objectId: result.objectId }, el.sid); return `Attached ${files.length} file${files.length > 1 ? "s" : ""} to ${label}.`; }
+      // A button that opens the file picker: click it and answer the picker.
+      t.chooser = null;
+      if (MINE) await send(t, "Page.setInterceptFileChooserDialog", { enabled: true });
+      try {
+        const pt = await pointOf(t, el, s.ref); await clickAt(t, pt.x, pt.y);
+        for (let i = 0; i < 30 && !t.chooser; i++) await sleep(100);
+      } finally { if (MINE) await send(t, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {}); }
+      if (!t.chooser) throw new Error(`${label} did not open a file picker`);
+      await send(t, "DOM.setFileInputFiles", { files, backendNodeId: t.chooser.backendNodeId });
+      t.chooser = null;
+      return `Attached ${files.length} file${files.length > 1 ? "s" : ""} through ${label}.`;
+    }
+    case "back": case "forward": {
+      const h = await send(t, "Page.getNavigationHistory");
+      const e = h.entries[h.currentIndex + (a === "back" ? -1 : 1)];
+      if (!e) throw new Error(`there is no page to go ${a} to`);
+      await send(t, "Page.navigateToHistoryEntry", { entryId: e.id });
+      await sleep(100);
+      return `Went ${a}.`;
+    }
+    case "reload": await send(t, "Page.reload", { ignoreCache: false }); await sleep(100); return "Reloaded.";
+    case "size": { t.width = await setWidth(t, s.width); return t.width ? `The page is now ${t.width} px wide.${await sideways(t)}` : "The page is back to its normal size."; }
+    case "wait": return waitFor(t, s);
+    case "dialog": {
+      if (!t.dialog) throw new Error("no dialog is open");
+      const d = t.dialog;
+      await send(t, "Page.handleJavaScriptDialog", { accept: s.accept !== false, ...(s.text != null ? { promptText: String(s.text) } : {}) });
+      t.dialog = null;
+      return `${s.accept !== false ? "Accepted" : "Dismissed"} the ${d.type} "${clean(d.message, 80)}".`;
+    }
+    default: throw new Error(`unknown action ${a}`);
+  }
+}
+
+// After an action: what changed, or the new page.
+async function afterAction(t, done, navBefore, urlBefore) {
+  await settle(t);
+  const head = await header(t);
+  const moved = t.navigated !== navBefore || t.url.split("#")[0] !== urlBefore.split("#")[0];
+  if (t.dialog) return `${done.join("\n")}\n${head}${notes(t)}`;
+  if (moved || !t.lastLines) return `${done.join("\n")}\n${head}${notes(t)}\n\n${(await fullSnapshot(t)).split("\n\n").slice(1).join("\n\n")}`;
+  const before = t.lastLines;
+  const lines = await snapshotLines(t);
+  t.lastLines = lines;
+  const d = diffLines(before, lines);
+  if (d && !d.changed) return `${done.join("\n")}${notes(t)}\nNo visible change on the page.`;
+  if (d && d.text.length < SNAP_CHARS) return `${done.join("\n")}${notes(t)}\nChanges on the page (refs not listed are as before):\n${d.text}`;
+  return `${done.join("\n")}\n${head}${notes(t)}\n\nThe page changed a lot; here it is now:\n${fitLines(lines, SNAP_CHARS)}`;
+}
+
+// ---------- the tools ----------
+async function open({ url, new_tab }) {
+  let u = String(url ?? "").trim();
+  if (!u) throw new Error("open needs a url");
+  if (/^(?:\/|~\/|[a-z]:[\\/])/i.test(u)) u = pathToFileURL(u.startsWith("~/") ? join(homedir(), u.slice(2)) : u).href; // a file's plain path
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(u) && !/^(about|data|file|chrome|view-source):/i.test(u)) u = /^(localhost|127\.|\[::1\]|0\.0\.0\.0)/.test(u) ? `http://${u}` : `https://${u}`;
+  if (MINE && offLimits(u)) throw new Error("Orbit doesn't open that in the person's own browser (the browser's own pages, and Orbit's)");
+  await browser();
+  let t;
+  // In the person's browser a page they have open is never replaced: Orbit goes on in a tab of its own.
+  if (new_tab || (MINE && !(current?.byOrbit && tabs.has(current.targetId)))) {
+    t = await newPage(MINE && cdp.phi ? u : "about:blank"); current = t;
+  } else t = await tab();
+  if (t.dialog) await send(t, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+  const r = await send(t, "Page.navigate", { url: u }, t.session, 30000);
+  if (r.errorText) throw new Error(`could not open ${u}: ${r.errorText}`);
+  await settle(t, { maxMs: 5000 });
+  return { text: await fullSnapshot(t) };
+}
+
+async function snapshot(args) {
+  const t = await tab();
+  return { text: await fullSnapshot(t, { full: Boolean(args.full), search: args.search ? String(args.search) : null, withinRef: args.within ?? null, max_chars: Math.max(1000, Math.min(Number(args.max_chars) || SNAP_CHARS, 60000)) }) };
+}
+
+async function act(args) {
+  const t = await tab();
+  if (!cdp.phi) await send(t, "Page.bringToFront").catch(() => {}); // a background tab gets its input late or not at all
+  const steps = Array.isArray(args.steps) && args.steps.length ? args.steps : [args];
+  if (!steps[0]?.action) throw new Error("say which action to take");
+  if (!t.lastLines && !t.dialog) await fullSnapshot(t).catch(() => {});
+  const navBefore = t.navigated; const urlBefore = t.url;
+  const done = [];
+  for (const [i, s] of steps.entries()) {
+    try {
+      done.push(await step(t, s));
+      // A step that navigated makes later refs meaningless, so wait for the new page before going on.
+      if (i < steps.length - 1) { await settle(t, { maxMs: 1500, quietMs: 150 }); if (t.dialog) break; }
+    } catch (error) {
+      const msg = `Step ${i + 1} (${s.action}${s.ref ? ` ${s.ref}` : ""}) failed: ${error.message}.${steps.length - i - 1 > 0 ? ` The ${steps.length - i - 1} step(s) after it were not run.` : ""}`;
+      if (error.stale) {
+        await settle(t, { maxMs: 1000 });
+        return { text: `${[...done, msg].join("\n")}\nHere is the page now:\n${await fullSnapshot(t)}`, isError: true };
+      }
+      const after = done.length ? await afterAction(t, done, navBefore, urlBefore).catch(() => done.join("\n")) : "";
+      return { text: `${after ? `${after}\n` : ""}${msg}`, isError: true };
+    }
+  }
+  return { text: await afterAction(t, done, navBefore, urlBefore) };
+}
+
+async function read({ focus = "", start_index = 0, max_length = 12000 }) {
+  const t = await tab();
+  if (t.dialog) return { text: `${await header(t)}${notes(t)}`, isError: true };
+  const r = await send(t, "Runtime.evaluate", { returnByValue: true, expression: "[document.documentElement.outerHTML, document.body ? document.body.innerText : '', location.href]" }, t.session, 15000);
+  const [html, inner, url] = r.result.value;
+  let { title, text } = extractPage(html, url);
+  if (inner.trim().length > Math.max(500, text.length * 3)) text = inner.replace(/\n{3,}/g, "\n\n").trim();
+  const limit = Math.max(500, Math.min(40000, Number(max_length) || 12000));
+  const head = `# ${title || "(no title)"}\nURL: ${url}\n\n`;
+  if (focus && String(focus).trim()) { const f = focusPassages(text, String(focus), { budget: limit }); if (f) return { text: head + f }; }
+  return { text: head + pageSlice(text, Number(start_index) || 0, limit).replace(/fetch_content/g, "browser_read") };
+}
+
+// Shows the page at another width, so a layout can be checked as on a phone. 0 goes back to the window's own size.
+async function setWidth(t, width) {
+  if (MINE) throw new Error("a page's width can't be changed in the person's own browser. Use Orbit's own for that (browser_use orbit)");
+  const w = Number(width) > 0 ? Math.max(200, Math.min(3840, Math.round(Number(width)))) : 0;
+  // The screen is given too: without it some systems keep the real one, and a page can't be told apart from its phone.
+  if (w) { const height = w < 600 ? 844 : 900; await send(t, "Emulation.setDeviceMetricsOverride", { width: w, height, screenWidth: w, screenHeight: height, deviceScaleFactor: 1, mobile: w < 600 }); }
+  else await send(t, "Emulation.clearDeviceMetricsOverride");
+  await settle(t, { maxMs: 1000, quietMs: 150 });
+  return w;
+}
+// A page wider than its window is easy to miss in a picture, so it is said in words.
+async function sideways(t) {
+  const r = await send(t, "Runtime.evaluate", { returnByValue: true, expression: "[Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0), document.documentElement.clientWidth, !!document.querySelector('meta[name=viewport]')]" }).catch(() => null);
+  const [page, inside, tag] = r?.result?.value ?? [];
+  const room = t.width && t.width < 600 ? Math.min(inside, t.width) : inside;
+  return page > room + 1 ? ` It is ${page} px wide inside, so it scrolls sideways by ${page - room} px.${tag ? "" : " It has no viewport meta tag, so phones lay it out as for a computer."}` : "";
+}
+
+// What to fix that a picture doesn't show clearly (page-check.mjs), in words.
+async function problems(t) {
+  const r = await send(t, "Runtime.evaluate", { returnByValue: true, expression: `(${findProblems})()` }, t.session, 5000).catch(() => null);
+  return r?.result?.value ? `\n${r.result.value}` : "";
+}
+
+async function screenshot({ width, url, ...rest }) {
+  const t = await tab(), before = t.width ?? 0;
+  if (!url && !t.dialog && (!t.url || t.url === "about:blank")) return { text: "No page is open yet, so there is nothing to picture. Call browser_screenshot again with url: the page's address, a local server or a file's path.", isError: true };
+  if (!width) { if (url) await open({ url }); return takePicture(rest); }
+  if (t.dialog) return { text: `${await header(t)}${notes(t)}`, isError: true };
+  t.width = await setWidth(t, width);
+  try {
+    if (url) await open({ url });
+    await sleep(600); // charts and transitions that run on load or on a new width finish first
+    const shot = await takePicture(rest);
+    shot.text += `\nShown ${t.width} px wide.${await sideways(t)}${await problems(t)}`;
+    // Pages checked on a phone and a computer often break in between.
+    if (t.width < 600) { t.width = await setWidth(t, 768); const over = await sideways(t); if (over) shot.text += `\nOn a tablet (768 px):${over}`; }
+    return shot;
+  }
+  finally { t.width = await setWidth(t, before).catch(() => 0); }
+}
+
+async function takePicture({ ref, full_page, labels }) {
+  const t = await tab();
+  if (t.dialog) return { text: `${await header(t)}${notes(t)}`, isError: true };
+  const dpr = (await send(t, "Runtime.evaluate", { expression: "window.devicePixelRatio", returnByValue: true }).catch(() => null))?.result?.value || 1;
+  // Pictures over 2,000 pixels a side are refused by some models, and one shrunk to fit can't be read: a long page
+  // comes in parts.
+  const PART = 1600, PARTS = 4;
+  let clip, clips = null, about = "";
+  if (ref && !t.refs.get(ref)) { about = `\n${ref} is not in the latest snapshot of this page, so this is the page itself.`; ref = null; }
+  if (ref) {
+    const el = await resolveRef(t, ref);
+    await pointOf(t, el, ref);
+    const { model } = await send(t, "DOM.getBoxModel", { objectId: el.objectId }, el.sid);
+    const xs = model.border.filter((_, i) => i % 2 === 0); const ys = model.border.filter((_, i) => i % 2 === 1);
+    const m = await send(t, "Page.getLayoutMetrics");
+    const off = await frameOffset(t, el.frameKey);
+    const pad = 8;
+    clip = { x: Math.max(0, Math.min(...xs) + off.x - pad + m.cssVisualViewport.pageX), y: Math.max(0, Math.min(...ys) + off.y - pad + m.cssVisualViewport.pageY), width: Math.max(...xs) - Math.min(...xs) + pad * 2, height: Math.max(...ys) - Math.min(...ys) + pad * 2, scale: 1 / dpr };
+  } else if (!full_page) {
+    const m = await send(t, "Page.getLayoutMetrics");
+    const v = m.cssVisualViewport;
+    clip = { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: 1 / dpr };
+  } else {
+    const { cssContentSize: page } = await send(t, "Page.getLayoutMetrics");
+    const width = Math.ceil(page.width), height = Math.ceil(page.height), n = height <= 2000 ? 1 : Math.min(PARTS, Math.ceil(height / PART));
+    const each = n === 1 ? height : Math.min(PART, Math.ceil(height / n));
+    clips = Array.from({ length: n }, (_, i) => ({ x: 0, y: i * each, width, height: Math.min(each, height - i * each), scale: Math.min(1, 2000 / width) / dpr }));
+    if (n > 1) about += `\nThe page is ${height} px tall, shown in ${n} parts, top to bottom.${n * each < height ? ` Only its top ${n * each} px are here; scroll down and take a picture without full_page for the rest.` : ""}`;
+  }
+  let overlay = false;
+  if (labels) {
+    if (!t.lastLines) await fullSnapshot(t);
+    const refs = [...new Set((t.lastLines ?? []).map((l) => l.match(/\[(e\d+)\]/)?.[1]).filter(Boolean))].slice(0, 150);
+    const boxes = (await Promise.all(refs.map(async (r) => {
+      const info = t.refs.get(r);
+      if (!info || info.frameKey !== "main" || !/button|link|textbox|searchbox|checkbox|radio|combobox|option|menuitem|tab|switch|slider|clickable|spinbutton|treeitem|date|time|color/.test(info.role)) return null;
+      const q = await send(t, "DOM.getContentQuads", { backendNodeId: info.backendId }).catch(() => null);
+      const qq = q?.quads?.[0];
+      return qq ? { r, x: Math.min(qq[0], qq[6]), y: Math.min(qq[1], qq[3]), w: Math.abs(qq[2] - qq[0]), h: Math.abs(qq[5] - qq[1]) } : null;
+    }))).filter(Boolean);
+    await send(t, "Runtime.evaluate", { expression: `(() => { const root = document.createElement('div'); root.id = '__orbit_labels__'; root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+      for (const b of ${JSON.stringify(boxes)}) { const box = document.createElement('div'); box.style.cssText = 'position:fixed;border:2px solid #e5484d;border-radius:3px;left:' + b.x + 'px;top:' + b.y + 'px;width:' + b.w + 'px;height:' + b.h + 'px';
+        const tag = document.createElement('span'); tag.textContent = b.r; tag.style.cssText = 'position:absolute;left:-2px;top:-16px;background:#e5484d;color:#fff;font:600 11px/14px system-ui;padding:0 3px;border-radius:3px'; box.appendChild(tag); root.appendChild(box); }
+      document.documentElement.appendChild(root); })()` });
+    overlay = true;
+  }
+  try {
+    const images = [];
+    for (const area of clips ?? [clip]) images.push({ data: (await send(t, "Page.captureScreenshot", { format: "jpeg", quality: 70, clip: area, ...(clips ? { captureBeyondViewport: true } : {}) }, t.session, 30000)).data, mimeType: "image/jpeg" });
+    return { text: `${await header(t)}${ref ? `\nScreenshot of ${ref}.` : ""}${labels ? "\nRed labels are the refs from the latest snapshot." : ""}${about}`, images };
+  } finally {
+    if (overlay) await send(t, "Runtime.evaluate", { expression: "document.getElementById('__orbit_labels__')?.remove()" }).catch(() => {});
+  }
+}
+
+async function tabsTool({ action, tab: n, url }) {
+  await browser();
+  if (MINE) await listOwn();
+  const list = shownTabs;
+  const pick = () => { const t = list()[Number(n) - 1]; if (!t) throw new Error(`there is no tab ${n}; there are ${list().length}`); return t; };
+  if (action === "new") return open({ url: url || "about:blank", new_tab: true });
+  if (action === "switch") { const t = pick(); if (!cdp.phi) await cdp.send("Target.activateTarget", { targetId: t.targetId }).catch(() => {}); if (!t.session) await attach({ targetId: t.targetId }); current = t; return { text: await fullSnapshot(t) }; }
+  if (action === "close") {
+    const t = pick();
+    if (MINE && !t.byOrbit) throw new Error("that is the person's own tab; Orbit only closes tabs it opened");
+    await cdp.send("Target.closeTarget", { targetId: t.targetId });
+    tabs.delete(t.targetId);
+    if (current === t) current = MINE ? null : list().at(-1) ?? null;
+    if (!current) return { text: "Closed the last tab." };
+  }
+  const rows = await Promise.all(list().map(async (t, i) => { const h = t.session ? await send(t, "Runtime.evaluate", { expression: "[document.title, location.href]", returnByValue: true }, t.session, 2000).catch(() => null) : null; const [title, u] = h?.result?.value ?? [t.title, t.url]; return `${i + 1}. ${clean(title, 80) || "(no title)"} — ${u}${t === current ? "  (current)" : ""}`; }));
+  return { text: `${action === "close" ? "Closed it. " : ""}Tabs:\n${rows.join("\n")}` };
+}
+
+async function runJs({ code, ref }) {
+  if (MINE) throw new Error("scripts don't run in the person's own browser, where they're signed in. Use browser_act and browser_read, or Orbit's own browser (browser_use orbit)");
+  const t = await tab();
+  const src = String(code ?? "");
+  const hasReturn = /(^|[;\n{])\s*return\b/.test(src);
+  const fn = `async function(el) { ${hasReturn ? src : `return (${src.replace(/;\s*$/, "")});`} }`;
+  let r;
+  // Plain code (statements or an expression, top-level await too) runs as the console would and gives its last value.
+  if (!ref && !hasReturn) r = await send(t, "Runtime.evaluate", { expression: src, replMode: true, awaitPromise: true, returnByValue: true, userGesture: true }, t.session, 30000);
+  else if (ref) { const el = await resolveRef(t, ref); r = await send(t, "Runtime.callFunctionOn", { objectId: el.objectId, functionDeclaration: fn, arguments: [{ objectId: el.objectId }], returnByValue: true, awaitPromise: true }, el.sid, 30000); }
+  else {
+    const { result: win } = await send(t, "Runtime.evaluate", { expression: "window" });
+    r = await send(t, "Runtime.callFunctionOn", { objectId: win.objectId, functionDeclaration: fn, arguments: [{ value: null }], returnByValue: true, awaitPromise: true }, t.session, 30000);
+  }
+  if (r.exceptionDetails) return { text: `Error: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`, isError: true };
+  const v = r.result.value;
+  const out = v === undefined ? (r.result.description ?? "undefined") : typeof v === "string" ? v : JSON.stringify(v, null, 1);
+  return { text: out.length > 20000 ? `${out.slice(0, 20000)}\n… (${out.length - 20000} more characters)` : out };
+}
+
+async function logs({ kind, filter = "", clear: wipe }) {
+  const t = await tab();
+  const f = String(filter).toLowerCase();
+  const match = (s) => !f || s.toLowerCase().includes(f);
+  let rows;
+  if (kind === "console") { rows = t.console.map((c) => `[${c.type}] ${c.text}`).filter(match); if (wipe) t.console.length = 0; }
+  else if (kind === "errors") { rows = t.errors.map((e) => `${e.text}${e.where ? `\n  at ${e.where}` : ""}`).filter(match); if (wipe) t.errors.length = 0; }
+  else if (kind === "network") { rows = [...t.network.values()].map((r) => `${r.method} ${r.status ?? "pending"} ${r.type ? `${r.type} ` : ""}${clean(r.url, 200)}`).filter(match); if (wipe) t.network.clear(); }
+  else throw new Error("kind is console, errors or network");
+  t.unseenErrors = 0;
+  const last = rows.slice(-80);
+  return { text: rows.length ? `${rows.length > 80 ? `(last 80 of ${rows.length})\n` : ""}${last.join("\n")}` : `No ${kind === "errors" ? "errors" : `${kind} entries`}${f ? ` matching "${filter}"` : ""}.` };
+}
+
+async function windowTool({ show }) {
+  await setWindow(show !== false);
+  const t = await tab();
+  return { text: `${show !== false ? "The browser is now a window the person can use. It goes back inside Orbit when they close it." : "The browser is back inside Orbit."}\n${await header(t)}` };
+}
+
+// ---------- the person's own browser, in a process of its own ----------
+const chats = new Map(); // chat -> the name of the browser of theirs it uses
+const helpers = new Map(); // browser name -> { call, stop }
+const REST_MS = 30 * 60_000; // unused for this long, Orbit lets go of their browser
+function helper(name) {
+  if (helpers.has(name)) return helpers.get(name);
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], { env: { ...process.env, ORBIT_BROWSER_MINE: name }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const waiting = new Map(); let next = 1, timer = null;
+  const h = {
+    call: (tool, args) => { clearTimeout(timer); timer = setTimeout(h.stop, REST_MS); timer.unref(); return new Promise((r) => { const id = next++; waiting.set(id, r); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: tool, arguments: args } })}\n`); }); },
+    stop: () => { clearTimeout(timer); child.stdin.end(); },
+  };
+  createInterface({ input: child.stdout }).on("line", (l) => { let m; try { m = JSON.parse(l); } catch { return; } waiting.get(m.id)?.(m.result ?? { content: [{ type: "text", text: `Browser: ${m.error?.message}` }], isError: true }); waiting.delete(m.id); });
+  child.stdin.on("error", () => { /* its exit says it */ });
+  const gone = () => { if (helpers.get(name) === h) helpers.delete(name); for (const r of waiting.values()) r({ content: [{ type: "text", text: `Browser: the connection to ${name} ended. Try again.` }], isError: true }); waiting.clear(); };
+  child.on("exit", gone); child.on("error", gone);
+  helpers.set(name, h);
+  return h;
+}
+async function useTool({ browser: asked }, chat) {
+  const want = String(asked ?? "").trim();
+  if (!want) throw new Error('say which browser: "mine", its name, or "orbit"');
+  if (/^orbit('s)?( browser)?$/i.test(want)) {
+    const had = chats.get(chat); chats.delete(chat);
+    if (had && ![...chats.values()].includes(had)) helpers.get(had)?.stop();
+    return { text: "This chat's browser tools use Orbit's own browser again." };
+  }
+  const { name } = await pickBrowser(want);
+  const r = await helper(name).call("browser_tabs", { action: "list" });
+  const text = r.content[0].text;
+  if (r.isError) { if (![...chats.values()].includes(name)) helpers.get(name)?.stop(); return { text, isError: true }; }
+  chats.set(chat, name);
+  return { text: `This chat's browser tools now use ${name}, the person's own browser. browser_open makes a new tab; browser_tabs switch goes to one of theirs.\n${text}` };
+}
+
+const HANDLERS = { browser_use: useTool, browser_window: windowTool, browser_open: open, browser_snapshot: snapshot, browser_act: act, browser_read: read, browser_screenshot: screenshot, browser_tabs: tabsTool, browser_run_js: runJs, browser_logs: logs };
+
+// MCP stdio: one JSON-RPC message per line.
+const out = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return;
+  if (method === "initialize") return out({ id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "orbit-browser", version: VERSION } } });
+  if (method === "ping") return out({ id, result: {} });
+  if (method === "tools/list") return out({ id, result: { tools: TOOLS } });
+  if (method !== "tools/call") return out({ id, error: { code: -32601, message: `method not found: ${method}` } });
+  const fn = HANDLERS[params?.name];
+  if (!fn) return out({ id, error: { code: -32602, message: `unknown tool ${params?.name}` } });
+  const chat = String(params._meta?.["orbit/chat"] ?? ""), theirs = MINE ? null : chats.get(chat);
+  if (!MINE && params.name === "browser_use") {
+    // Outside the queue: it can wait a while for the person to press Allow, and other chats go on meanwhile.
+    useTool(params.arguments ?? {}, chat).catch((e) => ({ text: `Browser: ${e.message}`, isError: true })).then((r) => out({ id, result: { content: [{ type: "text", text: r.text }], isError: Boolean(r.isError) } }));
+    return;
+  }
+  if (theirs) { helper(theirs).call(params.name, params.arguments ?? {}).then((result) => out({ id, result })); return; }
+  queue = queue.then(async () => {
+    try {
+      const r = await fn(params.arguments ?? {});
+      const content = [{ type: "text", text: r.text }, ...(r.images ?? []).map((im) => ({ type: "image", data: im.data, mimeType: im.mimeType }))];
+      out({ id, result: { content, isError: Boolean(r.isError) } });
+    } catch (error) {
+      out({ id, result: { content: [{ type: "text", text: `Browser: ${error.message}` }], isError: true } });
+    }
+  });
+});
+const quit = () => {
+  for (const h of helpers.values()) h.stop();
+  if (MINE) { cdp?.close(); setTimeout(() => process.exit(0), 100); return; } // never closes the person's browser
+  try { writeFileSync(join(PROFILE, STATE_FILE), JSON.stringify({ ws: null })); } catch { /* none */ }
+  if (cdp?.child) { try { cdp.child.kill(); } catch { /* gone */ } process.exit(0); }
+  // A browser this server reused (not its child) is closed over the protocol.
+  if (cdp && !cdp.closed) { cdp.send("Browser.close").catch(() => {}).finally(() => process.exit(0)); setTimeout(() => process.exit(0), 1500); } else process.exit(0);
+};
+rl.on("close", quit);
+process.on("SIGTERM", quit);
+process.on("SIGINT", quit);

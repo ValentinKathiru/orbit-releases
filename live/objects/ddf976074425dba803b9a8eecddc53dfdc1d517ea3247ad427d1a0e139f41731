@@ -1,0 +1,193 @@
+// The browser the person already uses (Chrome, Edge, Brave, Phi…), with their tabs and sign-ins, instead of Orbit's own
+// one. Orbit connects to the running browser, and the browser itself asks the person before it lets anything in:
+//
+//   Chrome and its relatives (version 144 and newer): a switch on chrome://inspect/#remote-debugging, then an Allow
+//   question at each connection. Where to connect is in the file DevToolsActivePort in the browser's data folder.
+//   Phi (Mac): its own socket for agents, with its own Allow question. Where it is, is in the file CDPAgentSocket.
+//
+// Safari, Firefox and others offer nothing like it; the computer tools (../computer-tools) can use those as an app.
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { request } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Cdp } from "./cdp.mjs";
+
+const ALLOW_MS = 300_000; // how long the person has to press Allow
+
+// id: how the system names it when it is the default browser.
+const FAMILY = [
+  { name: "Google Chrome", also: ["chrome"], page: "chrome", mac: ["Google Chrome.app", "Google/Chrome", "com.google.chrome"], win: ["Google\\Chrome\\Application\\chrome.exe", "Google\\Chrome\\User Data", "ChromeHTML"], linux: [["google-chrome", "google-chrome-stable"], "google-chrome"] },
+  { name: "Microsoft Edge", also: ["edge"], page: "edge", mac: ["Microsoft Edge.app", "Microsoft Edge", "com.microsoft.edgemac"], win: ["Microsoft\\Edge\\Application\\msedge.exe", "Microsoft\\Edge\\User Data", "MSEdgeHTM"], linux: [["microsoft-edge", "microsoft-edge-stable"], "microsoft-edge"] },
+  { name: "Brave", also: ["brave browser"], page: "brave", mac: ["Brave Browser.app", "BraveSoftware/Brave-Browser", "com.brave.browser"], win: ["BraveSoftware\\Brave-Browser\\Application\\brave.exe", "BraveSoftware\\Brave-Browser\\User Data", "BraveHTML"], linux: [["brave-browser", "brave"], "BraveSoftware/Brave-Browser"] },
+  { name: "Vivaldi", also: [], page: "vivaldi", mac: ["Vivaldi.app", "Vivaldi", "com.vivaldi.vivaldi"], win: ["Vivaldi\\Application\\vivaldi.exe", "Vivaldi\\User Data", "VivaldiHTM"], linux: [["vivaldi", "vivaldi-stable"], "vivaldi"] },
+  { name: "Chromium", also: [], page: "chrome", mac: ["Chromium.app", "Chromium", "org.chromium.chromium"], win: ["Chromium\\Application\\chrome.exe", "Chromium\\User Data", "ChromiumHTM"], linux: [["chromium", "chromium-browser"], "chromium"] },
+  { name: "Phi", also: ["phi browser"], phi: true, mac: ["Phi.app", "com.phibrowser.Mac", "com.phibrowser.mac"] },
+];
+
+// The browsers on this computer that Orbit can connect to: { name, also, page, phi, dir, id }.
+export function ownBrowsers({ env = process.env, platform = process.platform, home = homedir(), exists = existsSync } = {}) {
+  if (env.ORBIT_OWN_BROWSER_DIR) return [{ ...FAMILY[0], dir: env.ORBIT_OWN_BROWSER_DIR, id: "" }]; // tests
+  const out = [];
+  for (const b of FAMILY) {
+    if (platform === "darwin" && b.mac) { if (["/Applications", join(home, "Applications")].some((d) => exists(join(d, b.mac[0])))) out.push({ ...b, dir: join(home, "Library", "Application Support", b.mac[1]), id: b.mac[2] }); }
+    else if (platform === "win32" && b.win) { if ([env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(Boolean).some((d) => exists(join(d, b.win[0])))) out.push({ ...b, dir: join(env.LOCALAPPDATA ?? "", b.win[1]), id: b.win[2] }); }
+    else if (platform === "linux" && b.linux) { if ((env.PATH ?? "").split(":").some((d) => b.linux[0].some((n) => exists(join(d, n))))) out.push({ ...b, dir: join(env.XDG_CONFIG_HOME || join(home, ".config"), b.linux[1]), id: b.linux[0][0] }); }
+  }
+  return out;
+}
+
+const said = (cmd, args) => new Promise((r) => execFile(cmd, args, { timeout: 5000, windowsHide: true }, (e, out) => r(e ? "" : String(out))));
+// The id of the browser links open in, lower case, or "".
+export async function defaultBrowserId() {
+  if (process.env.ORBIT_OWN_BROWSER_DIR) return ""; // tests: the stand-in is the only browser there is
+  if (process.platform === "darwin") {
+    const json = await said("/bin/sh", ["-c", 'plutil -convert json -o - "$HOME/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"']);
+    try { return String(JSON.parse(json).LSHandlers.find((h) => h.LSHandlerURLScheme === "https")?.LSHandlerRoleAll ?? "").toLowerCase(); } catch { return ""; }
+  }
+  if (process.platform === "win32") return ((await said("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice", "/v", "ProgId"])).match(/ProgId\s+REG_SZ\s+(\S+)/)?.[1] ?? "").toLowerCase();
+  return (await said("xdg-settings", ["get", "default-web-browser"])).trim().replace(/\.desktop$/, "").toLowerCase();
+}
+
+// Which browser is meant by a name, or by "mine": the one links open in, or the only one there is.
+export async function pickBrowser(asked, { browsers = ownBrowsers(), defaultId = defaultBrowserId } = {}) {
+  const want = String(asked ?? "mine").trim().toLowerCase().replace(/\.app$/, "");
+  const names = browsers.map((b) => b.name).join(", ");
+  const viaApp = "Another browser, like Safari or Firefox, can be used as an app with the computer tools";
+  if (!browsers.length) throw new Error(`none of the browsers Orbit can connect to is on this computer (Chrome, Edge, Brave, Vivaldi, Phi). ${viaApp}`);
+  if (want !== "mine") {
+    const b = browsers.find((x) => x.name.toLowerCase() === want || x.also.includes(want));
+    if (!b) throw new Error(`Orbit can't connect to ${asked} here. It can connect to: ${names}. ${viaApp}`);
+    return b;
+  }
+  const id = await defaultId();
+  const b = browsers.find((x) => id && x.id && id.startsWith(x.id.toLowerCase())) ?? (browsers.length === 1 && !id ? browsers[0] : null);
+  if (!b) throw new Error(`say which browser: ${names}. ${viaApp}`);
+  return b;
+}
+
+const firstLine = (file) => { try { return readFileSync(file, "utf8").split("\n").map((l) => l.trim()).filter(Boolean); } catch { return []; } };
+
+// A connection to the running browser. Nothing is started, and nothing is closed when it ends.
+export async function connectOwn(b, { allowMs = ALLOW_MS } = {}) {
+  if (b.phi) return connectPhi(b, allowMs);
+  const how = `${b.name} hasn't been told to let other apps in. Ask the person to open ${b.page}://inspect/#remote-debugging in ${b.name} (version 144 or newer), tick "Allow remote debugging for this browser instance", and say when it's done. ${b.name} then asks them to allow Orbit`;
+  const [port, path] = firstLine(join(b.dir, "DevToolsActivePort"));
+  if (!/^\d+$/.test(port ?? "") || !path?.startsWith("/devtools/browser")) throw new Error(how);
+  const t0 = Date.now();
+  try { return await Cdp.connect(`ws://127.0.0.1:${port}${path}`, allowMs); }
+  catch { throw new Error(Date.now() - t0 > allowMs - 1000 ? `nobody pressed Allow in ${b.name}. Ask the person to look at ${b.name} and try again` : Date.now() - t0 > 1500 ? `${b.name} didn't let Orbit in. Ask the person whether they want to allow it; don't try again by yourself` : how); }
+}
+
+// ---------- Phi ----------
+// WebSocket over a Unix socket, which Node's own WebSocket can't do. The same few methods as that one.
+class SocketLine extends EventTarget {
+  constructor(socket, url, head) {
+    super();
+    this.socket = socket; this.url = url; this.buffer = Buffer.alloc(0); this.parts = [];
+    socket.on("data", (d) => this.#read(d));
+    socket.on("close", () => this.dispatchEvent(new Event("close")));
+    socket.on("error", () => { /* close follows */ });
+    if (head?.length) queueMicrotask(() => this.#read(head));
+  }
+  #read(d) {
+    this.buffer = Buffer.concat([this.buffer, d]);
+    for (;;) {
+      const b = this.buffer; if (b.length < 2) return;
+      let n = b[1] & 127, at = 2;
+      if (n === 126) { if (b.length < 4) return; n = b.readUInt16BE(2); at = 4; } else if (n === 127) { if (b.length < 10) return; n = Number(b.readBigUInt64BE(2)); at = 10; }
+      if (b.length < at + n) return;
+      const body = b.subarray(at, at + n), op = b[0] & 15;
+      this.buffer = b.subarray(at + n);
+      if (op === 8) { this.close(); return; }
+      if (op === 9) { this.#write(10, body); continue; }
+      if (op > 2) continue;
+      this.parts.push(body);
+      if (b[0] & 128) { const data = Buffer.concat(this.parts).toString("utf8"); this.parts = []; this.dispatchEvent(Object.assign(new Event("message"), { data })); }
+    }
+  }
+  #write(op, body) {
+    if (this.socket.destroyed) return;
+    const n = body.length, head = n < 126 ? Buffer.from([128 | op, 128 | n]) : n < 65536 ? Buffer.from([128 | op, 254, n >> 8, n & 255]) : Buffer.concat([Buffer.from([128 | op, 255]), (() => { const x = Buffer.alloc(8); x.writeBigUInt64BE(BigInt(n)); return x; })()]);
+    const mask = randomBytes(4), out = Buffer.from(body);
+    for (let i = 0; i < n; i++) out[i] ^= mask[i & 3];
+    this.socket.write(Buffer.concat([head, mask, out]));
+  }
+  send(text) { this.#write(1, Buffer.from(text)); }
+  close() { this.#write(8, Buffer.alloc(0)); this.socket.end(() => this.socket.destroy()); } // without waiting for the other side
+}
+
+const ask = (socketPath, path, headers = {}, timeout = 15000) => new Promise((resolve, reject) => {
+  const req = request({ socketPath, path, headers: { Host: "localhost", ...headers } });
+  const timer = setTimeout(() => req.destroy(new Error("timeout")), timeout);
+  req.on("response", (res) => { let s = ""; res.setEncoding("utf8").on("data", (d) => { s += d; }).on("end", () => { clearTimeout(timer); resolve({ status: res.statusCode, body: s }); }); });
+  req.on("upgrade", (res, socket, head) => { clearTimeout(timer); resolve({ status: 101, socket, head, accept: res.headers["sec-websocket-accept"] }); });
+  req.on("error", (e) => { clearTimeout(timer); reject(e); });
+  req.end();
+});
+async function openLine(socketPath, path) {
+  const key = randomBytes(16).toString("base64");
+  const r = await ask(socketPath, path, { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13" });
+  if (r.status !== 101 || r.accept !== createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")) { r.socket?.destroy(); throw new Error("Phi refused the connection"); }
+  r.socket.setNoDelay(true); r.socket.setTimeout(0);
+  return new SocketLine(r.socket, `unix:${path}`, r.head);
+}
+
+async function connectPhi(b, allowMs) {
+  const [socketPath] = firstLine(join(b.dir, "CDPAgentSocket"));
+  const closed = "Phi isn't open, or is too old to let other apps in. Ask the person to open or update it";
+  if (!socketPath) throw new Error(closed);
+  let version;
+  try { version = await ask(socketPath, "/json/version", {}, allowMs); } // answered once the person has chosen in Phi
+  catch (e) { throw new Error(e.message === "timeout" ? "nobody answered Phi's question. Ask the person to look at Phi and press Allow, then try again" : closed); }
+  if (version.status !== 200) throw new Error("Phi didn't let Orbit in. The person can change that in Phi under Settings > Developer > Agent control; don't try again by yourself");
+  const cdp = new Cdp(await openLine(socketPath, new URL(JSON.parse(version.body).webSocketDebuggerUrl).pathname));
+  const line = await openLine(socketPath, "/phi-agent");
+  const waiting = new Map(); let next = 1;
+  line.addEventListener("message", (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } const w = waiting.get(m.id); if (!w) return; waiting.delete(m.id); w(m); });
+  line.addEventListener("close", () => { for (const w of waiting.values()) w({ error: "Phi closed" }); waiting.clear(); });
+  cdp.ws.addEventListener("close", () => line.close());
+  cdp.phi = (type, payload = {}) => new Promise((resolve, reject) => {
+    const id = next++, timer = setTimeout(() => { waiting.delete(id); reject(new Error("Phi didn't answer in time")); }, 15000);
+    waiting.set(id, (m) => {
+      clearTimeout(timer);
+      let r = {}; try { r = JSON.parse(m.responseJson ?? "{}"); } catch { /* an empty answer */ }
+      const bad = m.error ?? (r.ok === false ? r.error : null);
+      if (!bad) return resolve(r);
+      reject(new Error(String(bad.message ?? bad) === "user_space_operations_disabled" ? `Phi lets Orbit in but not into the person's own windows. Ask them to switch on "Allow agents to operate your Spaces" in Phi under Settings > Developer` : `Phi: ${bad.message ?? bad}`));
+    });
+    line.send(JSON.stringify({ id, type, payloadJson: JSON.stringify(payload) }));
+  });
+  return cdp;
+}
+
+// The tabs of the person's own Phi windows, as targets of the connection.
+export async function phiTabs(cdp) {
+  const { spaces = [] } = await cdp.phi("agentSpace.spaces.list");
+  const lists = await Promise.all(spaces.flatMap((s) => (s.windowIds ?? []).map((windowId) => cdp.phi("agentSpace.spaces.listTabs", { spaceId: s.spaceId, windowId }).catch((e) => { if (/Allow agents/.test(e.message)) throw e; return { tabs: [] }; }))));
+  const known = new Map(lists.flatMap((l) => l.tabs ?? []).map((t) => [t.tabId, t]));
+  const { targetInfos } = await cdp.send("Target.getTargets");
+  const pages = targetInfos.filter((t) => t.type === "page");
+  if (!pages.length) return [];
+  const { tabIds } = await cdp.send("PhiAgentSpace.resolveTabIds", { targetIds: pages.map((t) => t.targetId) });
+  return pages.filter((t, i) => known.has(tabIds[i]));
+}
+// A new tab in the Phi window the person is in; its target's id.
+export async function phiOpen(cdp, url) {
+  const before = new Set((await phiTabs(cdp)).map((t) => t.targetId));
+  let at = await cdp.phi("agentSpace.spaces.focus").catch((e) => { if (/Allow agents/.test(e.message)) throw e; return null; });
+  if (!at?.spaceId || at.isAgentSpace || at.isIncognito) { const { spaces = [] } = await cdp.phi("agentSpace.spaces.list"); const s = spaces.find((x) => x.isActive) ?? spaces.find((x) => x.isDefault) ?? spaces[0]; if (!s) throw new Error("Phi has no Space to open a tab in"); at = { spaceId: s.spaceId }; }
+  await cdp.phi("agentSpace.spaces.openTab", { spaceId: at.spaceId, url, activate: true, ...(at.windowId ? { windowId: at.windowId } : {}) });
+  for (let i = 0; i < 50; i++) { const t = (await phiTabs(cdp)).find((x) => !before.has(x.targetId)); if (t) return t; await new Promise((r) => setTimeout(r, 200)); }
+  throw new Error("Phi didn't open the tab");
+}
+
+// Pages Orbit leaves alone in the person's browser: the browser's own pages, and Orbit's (it could answer its own questions there).
+export function offLimits(url, env = process.env) {
+  if (!url || url === "about:blank") return false;
+  let u; try { u = new URL(url); } catch { return true; }
+  if (!/^(https?|file|data|blob|about):$/.test(u.protocol)) return true;
+  if (/(^|\.)orbitharness\.ai$/i.test(u.hostname)) return true;
+  return Boolean(env.ORBIT_PORT) && u.port === String(env.ORBIT_PORT) && /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0|\[::\])$/i.test(u.hostname);
+}

@@ -1,0 +1,40 @@
+// What Orbit may do in the apps on this computer, in one place for the permission check (permissions.mjs, which sees the
+// name the model gave) and the tool server itself (computer-server.mjs, which sees the app that is really there).
+//
+//   blocked  never: Orbit's own window (it could press its own approval buttons) and password managers
+//   careful  asks before every action: a terminal runs anything that is typed into it, and system settings change the computer
+//   normal   asks once per app in each chat
+export const SCREEN = "screen"; // the whole screen instead of one app
+
+const BLOCKED = /^(orbit|ai\.quantarc\.orbit|1password.*|com\.1password.*|com\.agilebits.*|bitwarden|com\.bitwarden.*|dashlane|com\.dashlane.*|lastpass|com\.lastpass.*|keepass.*|org\.keepass.*|enpass|proton ?pass|passwords|com\.apple\.passwords|keychain access|com\.apple\.keychainaccess|securityagent|com\.apple\.securityagent|loginwindow|com\.apple\.loginwindow|universalaccessauthwarn|credentialuibroker|consent|lockapp|logonui)$/i;
+const CAREFUL = /^(terminal|com\.apple\.terminal|iterm2?|com\.googlecode\.iterm2|warp|dev\.warp.*|ghostty|com\.mitchellh\.ghostty|kitty|net\.kovidgoyal\.kitty|alacritty|org\.alacritty|wezterm.*|com\.github\.wez\.wezterm|hyper|tabby|windowsterminal|windows terminal|wt|cmd|command prompt|powershell.*|windows powershell.*|pwsh|conhost|openconsole|mintty|git bash|wsl|gnome-terminal.*|konsole|xterm|xfce4-terminal|tilix|script editor|com\.apple\.scripteditor2|automator|com\.apple\.automator|shortcuts|com\.apple\.shortcuts|system settings|system preferences|com\.apple\.systempreferences|systemsettings|settings|control panel|control|regedit|registry editor|taskmgr|task manager|mmc|activity monitor|com\.apple\.activitymonitor|disk utility|com\.apple\.diskutility)$/i;
+
+export const plainApp = (name) => String(name ?? "").trim().replace(/\.(app|exe)$/i, "").replace(/\s+/g, " ");
+// The strictest answer over every name an app goes by (its name, its id, its program).
+export function appClass(...names) {
+  const all = names.map(plainApp).filter(Boolean);
+  return all.some((n) => BLOCKED.test(n)) ? "blocked" : all.some((n) => CAREFUL.test(n)) ? "careful" : "normal";
+}
+
+// How the permission check treats a call: null when it isn't about the person's own apps or browser, else
+// { key, every, title, message, reason }. `key` is what a yes covers for the rest of the chat.
+export function controlAsk(name, args = {}) {
+  const a = args ?? {};
+  if (name === "browser_use") {
+    if (a.browser === "orbit") return null;
+    const which = plainApp(a.browser === "mine" ? "" : a.browser);
+    return { key: `browser:${which.toLowerCase()}`, every: false, title: `Let Orbit use ${which || "your own browser"}?`,
+      message: "For the rest of this chat Orbit can see your open tabs, open pages and click and type in them, with the sites you're signed in to. Orbit opens its own tab and never closes yours. Anything a page shows goes to the model you're using.",
+      reason: "it uses your own browser, with your sign-ins" };
+  }
+  if (name !== "computer_look" && name !== "computer_act") return null;
+  const app = plainApp(a.app) || SCREEN;
+  if (app.toLowerCase() === SCREEN) return { key: `app:${SCREEN}`, every: false, title: "Let Orbit see and use your whole screen?",
+    message: "For the rest of this chat Orbit can take pictures of the screen and click and type in any app on it. What is on the screen goes to the model you're using. Move the mouse to stop it in the middle of something.", reason: "it uses your screen" };
+  const every = appClass(app) === "careful" && name === "computer_act";
+  return { key: `app:${app.toLowerCase()}`, every, title: `Let Orbit use ${app}?`,
+    message: every ? describe(a) : "For the rest of this chat Orbit can see this app's window and click and type in it. What the window shows goes to the model you're using. Move the mouse to stop it in the middle of something.",
+    reason: every ? `${app} can change this computer, so each step needs a yes` : `it uses ${app} on this computer` };
+}
+
+const describe = (a) => (Array.isArray(a.steps) && a.steps.length ? a.steps : [a]).map((s) => [s?.action, s?.ref ?? (s?.x != null ? `at ${s.x}, ${s.y}` : ""), s?.key, s?.menu, s?.text != null ? JSON.stringify(String(s.text).slice(0, 1000)) : ""].filter(Boolean).join(" ")).join("\n");

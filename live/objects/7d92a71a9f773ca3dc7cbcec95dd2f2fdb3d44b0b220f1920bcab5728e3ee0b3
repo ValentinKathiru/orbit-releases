@@ -1,0 +1,149 @@
+// Fewer tokens for tool definitions, sent with every request.
+//
+// - Schemas are cleaned without changing their meaning: "$schema" keys and JavaScript's max-safe-integer bounds
+//   (MCP SDKs add both) say nothing to a model.
+// - A tool server with many tools (Orbit's default Memory server has 9, about 2,300 tokens, nearly half of a new
+//   chat's prompt) is offered as one tool: {action, args}, with each action's signature written compactly. The
+//   model still sees every action, its arguments with their shapes, and its description; the call is unwrapped
+//   before permissions and dispatch, so approvals, the work box and the server see the real tool.
+// Grouping is off unless ORBIT_TOOL_GROUPS=on: on Qwen3.5-9B it saved ~1,000 tokens of a new chat's ~4,900, but in
+// a store / recall / update test (test/e2e/memory-tools.mjs, 3 runs each) the model removed an outdated fact in 0
+// of 3 runs against 2 of 3 with the separate tools. Turn it on only after it matches on that test.
+
+const BIG_INT = 2 ** 53 - 1;
+const GROUP_MIN_TOOLS = 5;
+const GROUP_MIN_CHARS = 3000;
+
+export function cleanSchema(o) {
+  if (Array.isArray(o)) return o.map(cleanSchema);
+  if (!o || typeof o !== "object") return o;
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === "$schema") continue;
+    if ((k === "maximum" || k === "minimum") && typeof v === "number" && Math.abs(v) >= BIG_INT) continue;
+    out[k] = cleanSchema(v);
+  }
+  return out;
+}
+
+// A compact, TypeScript-like shape: {name: string, observations: [string], limit?: integer}.
+export function shape(s, depth = 0) {
+  if (!s || typeof s !== "object" || depth > 4) return "any";
+  if (Array.isArray(s.enum)) return s.enum.map((v) => JSON.stringify(v)).join(" | ");
+  const type = Array.isArray(s.type) ? s.type.find((t) => t !== "null") : s.type;
+  if (type === "array") return `[${shape(s.items, depth + 1)}]`;
+  if (type === "object" || s.properties) {
+    const req = new Set(s.required ?? []);
+    const props = Object.entries(s.properties ?? {});
+    if (!props.length) return "object";
+    return `{${props.map(([k, v]) => `${k}${req.has(k) ? "" : "?"}: ${shape(v, depth + 1)}`).join(", ")}}`;
+  }
+  if (s.anyOf || s.oneOf) return (s.anyOf ?? s.oneOf).map((x) => shape(x, depth + 1)).join(" | ");
+  return type ?? "any";
+}
+
+// Notes on single arguments that a signature can't show ("Both ends must name existing entities").
+// A note repeated across actions (the same optional argument) is written once.
+function argNotes(params, seen) {
+  const notes = [];
+  for (const [k, v] of Object.entries(params?.properties ?? {})) {
+    const d = String(v?.description ?? "").trim();
+    if (!d || d.length <= 40) continue;
+    notes.push(seen.has(d) ? `${k}: as above` : `${k}: ${d}`);
+    seen.add(d);
+  }
+  return notes;
+}
+
+// defs: OpenAI-style tool definitions; serverOf(name) -> server name or null (Orbit's own tools have none).
+// Returns { tools, groups } where groups maps a group tool's name to { server, actions: Set }.
+export function groupTools(defs, serverOf, { enabled = process.env.ORBIT_TOOL_GROUPS === "on" } = {}) {
+  const cleaned = defs.map((t) => (t?.function ? { ...t, function: { ...t.function, parameters: cleanSchema(t.function.parameters ?? { type: "object", properties: {} }) } } : t));
+  const groups = new Map();
+  if (!enabled) return { tools: cleaned, groups };
+  const byServer = new Map();
+  for (const t of cleaned) { const s = serverOf(t.function?.name); if (s) byServer.set(s, [...(byServer.get(s) ?? []), t]); }
+  const taken = new Set(cleaned.map((t) => t.function?.name));
+  const replaced = new Set();
+  for (const [server, list] of byServer) {
+    if (list.length < GROUP_MIN_TOOLS || JSON.stringify(list).length < GROUP_MIN_CHARS) continue;
+    let name = server.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "tools";
+    if (taken.has(name)) name = `${name}_tools`;
+    if (taken.has(name)) continue;
+    taken.add(name);
+    const actions = list.map((t) => t.function.name);
+    const seen = new Set();
+    const lines = list.map((t) => {
+      const notes = argNotes(t.function.parameters, seen);
+      return `- ${t.function.name}${shape(t.function.parameters).replace(/^\{/, "(").replace(/\}$/, ")").replace(/^object$/, "()")}: ${String(t.function.description ?? "").trim()}${notes.length ? ` (${notes.join("; ")})` : ""}`;
+    });
+    groups.set(name, { server, actions: new Set(actions) });
+    for (const a of actions) replaced.add(a);
+    cleaned.push({ type: "function", function: {
+      name,
+      description: `The ${server} tool server's actions. Call with action set to one of the names below and args holding that action's arguments (? marks optional ones).\n${lines.join("\n")}`,
+      parameters: { type: "object", properties: { action: { type: "string", enum: actions }, args: { type: "object" } }, required: ["action", "args"] },
+    } });
+  }
+  return { tools: cleaned.filter((t) => !replaced.has(t.function?.name)), groups };
+}
+
+// A call to a group tool becomes a call to the real tool. Small models sometimes put the arguments next to
+// action instead of inside args, or send args as a JSON string: both are accepted.
+export function unwrapCall(call, groups) {
+  const g = groups?.get(call?.name);
+  if (!g) return call;
+  const input = call.input ?? {};
+  const action = String(input.action ?? "");
+  if (!g.actions.has(action)) return { ...call, badGroup: `Unknown action "${action}" for ${call.name}. Use one of: ${[...g.actions].join(", ")}.` };
+  let args = input.args;
+  if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = undefined; } }
+  if (!args || typeof args !== "object") { const { action: _a, args: _b, ...rest } = input; args = rest; }
+  return { ...call, name: action, input: args, group: call.name };
+}
+
+// Deferred tools: tool servers past a budget enter the prompt as one line per tool, and their full definitions are
+// sent only after the model asks for them with load_tools. Each connector a person adds (Jira, Sentry, a mailbox ...)
+// would otherwise cost its whole schema on every turn of every chat, used or not.
+// - Orbit's own servers (web, browser, memory, ...) are never deferred: they are used all the time.
+// - Nothing is deferred while every server fits the budget, so small setups see no change.
+// - Largest servers are deferred first, until the rest fits.
+// - A deferred tool the model calls by name without loading it still runs; loading just shows its arguments.
+export const DEFER_BUDGET_CHARS = Number(process.env.ORBIT_DEFER_BUDGET) || 12000;
+export const CORE_SERVERS = new Set(["web", "browser", "computer", "memory", "time", "fetch", "files", "workbench", "orbit-sheets"]);
+
+const firstSentence = (d) => { const t = String(d ?? "").replace(/\s+/g, " ").trim(); const m = t.match(/^.{20,}?[.!?](\s|$)/); return (m ? m[0] : t).trim().slice(0, 140); };
+
+// defs: tool definitions; serverOf(name) -> server or null. Returns { deferred: Map name -> { server, line } }.
+export function planDeferral(defs, serverOf, { budget = DEFER_BUDGET_CHARS, enabled = process.env.ORBIT_DEFER_TOOLS !== "off", core = CORE_SERVERS } = {}) {
+  const deferred = new Map();
+  if (!enabled) return { deferred };
+  const byServer = new Map();
+  for (const t of defs) {
+    const server = serverOf(t.function?.name);
+    if (!server) continue;
+    const e = byServer.get(server) ?? { server, tools: [], chars: 0 };
+    e.tools.push(t); e.chars += JSON.stringify(t).length;
+    byServer.set(server, e);
+  }
+  let total = [...byServer.values()].reduce((n, e) => n + e.chars, 0);
+  for (const e of [...byServer.values()].filter((x) => !core.has(x.server)).sort((a, b) => b.chars - a.chars)) {
+    if (total <= budget) break;
+    for (const t of e.tools) deferred.set(t.function.name, { server: e.server, line: `${t.function.name}: ${firstSentence(t.function.description)}` });
+    total -= e.chars;
+  }
+  return { deferred };
+}
+
+// The load_tools definition listing what is deferred, grouped by server, or null when nothing is.
+export function loadToolsDef(deferred, loaded = new Set()) {
+  const waiting = [...deferred].filter(([name]) => !loaded.has(name));
+  if (!waiting.length) return null;
+  const byServer = new Map();
+  for (const [, v] of waiting) byServer.set(v.server, [...(byServer.get(v.server) ?? []), v.line]);
+  const list = [...byServer].map(([server, lines]) => `${server}:\n${lines.map((l) => `- ${l}`).join("\n")}`).join("\n");
+  return { type: "function", function: {
+    name: "load_tools",
+    description: `More tools are available but not loaded, to save space. Call load_tools with the names you need; their full definitions are added and you can call them right after.\n${list}`,
+    parameters: { type: "object", properties: { names: { type: "array", items: { type: "string" }, description: "Tool names from the list" } }, required: ["names"] } } };
+}

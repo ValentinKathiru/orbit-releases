@@ -1,0 +1,64 @@
+// The usage history (usage-history.mjs, Lab > Usage) is the same on all of the person's computers (Orbit Plus).
+//
+// Only its lines travel: times, chat ids, model names and counts, never words. They are sealed with the account's sync key
+// like every Link message. Each computer keeps the others' lines apart from its own, so nothing is counted twice.
+//
+// Messages (stored, so a computer that's off gets them later):
+//   usage.hello { count: { device: { month: rows } } }  on connecting: "send me what I'm missing"
+//   usage.rows  { rows }                                new rows, and the ones a hello was missing
+//   usage.clear { at }                                  the person cleared the history: everything up to then goes everywhere
+import { rowKey } from "../usage-history.mjs";
+
+const BATCH = 1000;
+const FLUSH_MS = 5000;
+
+export class UsageSync {
+  // relay: RelayClient; history: UsageHistory; plus(): the account is on Orbit Plus.
+  constructor({ relay, history, plus = () => false, log = () => {}, flushMs = FLUSH_MS }) {
+    Object.assign(this, { relay, history, plus, log, flushMs, pending: [] });
+    history.onAdd = (row) => { if (this.on()) { this.pending.push(row); this.#schedule(); } };
+    history.onClear = (at) => { this.pending = []; if (this.on()) this.#send("usage.clear", { at }); };
+    relay.on("message", (m) => { if (m.kind.startsWith("usage.")) { try { this.#receive(m); } catch (error) { this.log(`link usage: ${error.message}`); } } });
+    relay.on("status", (st) => { if (st?.connected) this.hello(); });
+  }
+
+  on() { try { return Boolean(this.plus()) && Boolean(this.relay.accessOf?.()); } catch { return false; } }
+
+  #send(kind, data, opts = {}) {
+    try {
+      const ids = (this.relay.presence?.() ?? []).filter((p) => !p.self).map((p) => p.id);
+      return this.relay.send(kind, data, { to: ids.length ? ids : "all", ...opts }).catch(() => null);
+    } catch { return null; }
+  }
+  #sendRows(rows, opts) { for (let i = 0; i < rows.length; i += BATCH) this.#send("usage.rows", { rows: rows.slice(i, i + BATCH) }, opts); }
+
+  #schedule() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, this.flushMs);
+    this.timer.unref?.();
+  }
+  flush() { this.#sendRows(this.pending.splice(0)); }
+
+  hello() { if (this.on()) this.#send("usage.hello", { count: this.history.counts(), cleared: this.history.clearedAt() }); }
+
+  #receive(m) {
+    if (!this.on()) return;
+    const d = m.data ?? {};
+    if (m.kind === "usage.rows") this.history.addLinked(m.from, d.rows);
+    else if (m.kind === "usage.clear") this.#cleared(d.at);
+    else if (m.kind === "usage.hello") {
+      this.#cleared(d.cleared); // a Clear whose own message got lost
+      const theirs = d.count?.[this.relay.accessOf()?.device] ?? {}, months = new Map();
+      for (const r of this.history.own()) { const k = r.at.slice(0, 7); if (!months.has(k)) months.set(k, new Map()); months.get(k).set(rowKey(r), r); }
+      // Whole months of which the other one has fewer; it skips the rows it has.
+      this.#sendRows([...months].filter(([k, rows]) => rows.size > (Number(theirs[k]) || 0)).flatMap(([, rows]) => [...rows.values()]), { to: [m.from] });
+    }
+  }
+
+  #cleared(at) {
+    // A clock that is ahead must not clear what is still to come.
+    if (typeof at !== "string" || Number.isNaN(Date.parse(at)) || Date.parse(at) > Date.now() + 5 * 60_000 || this.history.clearedAt() >= at) return;
+    this.pending = this.pending.filter((r) => r.at > at);
+    this.history.clear(at);
+  }
+}

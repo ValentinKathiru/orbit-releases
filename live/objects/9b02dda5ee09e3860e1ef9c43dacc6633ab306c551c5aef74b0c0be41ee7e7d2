@@ -1,0 +1,85 @@
+// Linux: pictures and x, y only, through xdotool and whichever screenshot program is there. X11; Wayland lets no program
+// see or use another one's windows.
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { randomUUID } from "node:crypto";
+
+const run = (cmd, args) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 15000, maxBuffer: 32e6, env: utf8 }, (e, out, err) => (e ? reject(new Error(String(err || e.message).trim().split("\n")[0])) : resolve(String(out)))));
+// xdotool only types letters beyond English when the language setting is UTF-8.
+const utf8 = /utf-?8/i.test(process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || "") ? process.env : { ...process.env, LC_ALL: "C.UTF-8" };
+const x = (...args) => run("xdotool", args.map(String));
+const has = (cmd) => (process.env.PATH ?? "").split(":").some((d) => existsSync(join(d, cmd)));
+const vars = (text) => Object.fromEntries(text.trim().split("\n").map((l) => l.split("=")));
+const KEY = { enter: "Return", esc: "Escape", tab: "Tab", space: "space", backspace: "BackSpace", delete: "Delete", up: "Up", down: "Down", left: "Left", right: "Right", home: "Home", end: "End", pageup: "Prior", pagedown: "Next" };
+const MAX = 1400; // a picture's longest side
+
+export function createDriver() {
+  const pidOf = async (win) => Number((await x("getwindowpid", win).catch(() => "0")).trim()) || -Number(win);
+  const describe = async (win) => {
+    const pid = await pidOf(win);
+    let program = ""; try { program = basename(readlinkSync(`/proc/${pid}/exe`)); } catch { /* another user's */ }
+    const cls = (await x("getwindowclassname", win).catch(() => "")).trim();
+    return { pid, window: Number(win), name: cls || program || (await x("getwindowname", win).catch(() => "")).trim(), id: cls, program };
+  };
+  const box = async (win) => { const g = vars(await x("getwindowgeometry", "--shell", win)); return { x: +g.X, y: +g.Y, w: +g.WIDTH, h: +g.HEIGHT }; };
+  const active = async () => (await x("getactivewindow").catch(() => "")).trim();
+  const ops = {
+    async permissions() {
+      if (!process.env.DISPLAY) return { problem: process.env.WAYLAND_DISPLAY ? "this desktop runs on Wayland, which doesn't let Orbit use other apps. Signing in to an X11 session makes it work" : "this computer has no screen Orbit can use" };
+      if (!has("xdotool")) return { problem: "using apps on Linux needs the program xdotool. Ask the person to install it (sudo apt install xdotool)" };
+      return { noOutline: true, ...(has("import") ? {} : { noPicture: "Pictures need ImageMagick on Linux. Ask the person to install it (sudo apt install imagemagick)" }) };
+    },
+    async apps() {
+      const front = await active(), out = new Map();
+      const ids = (await x("search", "--onlyvisible", "--name", ".+").catch(() => "")).trim().split("\n").filter(Boolean);
+      for (const win of ids) {
+        const { w, h } = await box(win).catch(() => ({ w: 0, h: 0 }));
+        if (w < 50 || h < 30) continue;
+        const a = await describe(win), had = out.get(a.pid);
+        if (!a.name) continue;
+        out.set(a.pid, { ...(had && win !== front ? had : a), windows: (had?.windows ?? 0) + 1, front: had?.front || win === front });
+      }
+      return [...out.values()];
+    },
+    async open({ name }) {
+      const cmd = name.toLowerCase().replace(/\s+/g, "-");
+      if (!/^[\w.+-]+$/.test(cmd)) throw new Error("that isn't an app's name");
+      await (has("gtk-launch") ? run("gtk-launch", [cmd]) : Promise.reject(new Error("no such app")));
+      return { ok: true };
+    },
+    async activate({ window }) { await x("windowactivate", "--sync", window); return { ok: true }; },
+    async front() { const w = await active(); return w ? describe(w) : null; },
+    async at({ x: px, y: py }) {
+      const here = vars(await x("getmouselocation", "--shell"));
+      await x("mousemove", Math.round(px), Math.round(py));
+      const { WINDOW } = vars(await x("getmouselocation", "--shell"));
+      await x("mousemove", here.X, here.Y);
+      // The window under the mouse can be the window manager's frame: go by the app window whose box holds the point.
+      const direct = await describe(WINDOW);
+      if (direct.program) return direct;
+      for (const a of await this.apps()) { const b = await box(a.window); if (a.front && px >= b.x && py >= b.y && px <= b.x + b.w && py <= b.y + b.h) return a; }
+      return direct;
+    },
+    async middle({ window }) { const b = await box(window); return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; },
+    async cursor() { const g = vars(await x("getmouselocation", "--shell")); return { x: +g.X, y: +g.Y }; },
+    async move({ x: px, y: py }) { await x("mousemove", Math.round(px), Math.round(py)); },
+    async click({ x: px, y: py, button, count }) { await x("mousemove", Math.round(px), Math.round(py), "click", "--repeat", count, "--delay", 60, button === "right" ? 3 : 1); },
+    async scroll({ x: px, y: py, direction }) { await x("mousemove", Math.round(px), Math.round(py), "click", "--repeat", 6, "--delay", 15, { up: 4, down: 5, left: 6, right: 7 }[direction]); },
+    async drag({ x: px, y: py, toX, toY }) {
+      await x("mousemove", Math.round(px), Math.round(py), "mousedown", 1);
+      try { for (let i = 1; i <= 8; i++) await x("mousemove", Math.round(px + (toX - px) * i / 8), Math.round(py + (toY - py) * i / 8), "sleep", 0.02); } finally { await x("mouseup", 1); }
+    },
+    async type({ text }) { await x("type", "--clearmodifiers", "--delay", 8, "--", text); },
+    async key({ mods, key }) { await x("key", "--clearmodifiers", [...mods, KEY[key] ?? (/^f\d+$/.test(key) ? key.toUpperCase() : /^[a-z0-9]$/.test(key) ? key : `U${key.codePointAt(0).toString(16).padStart(4, "0")}`)].join("+")); },
+    async shot({ window }) {
+      const file = join(tmpdir(), `orbit-shot-${randomUUID()}.jpg`);
+      const b = window ? await box(window) : (([w, h]) => ({ x: 0, y: 0, w, h }))((await x("getdisplaygeometry")).trim().split(" ").map(Number));
+      const k = Math.min(1, MAX / Math.max(b.w, b.h)), pw = Math.round(b.w * k), ph = Math.round(b.h * k);
+      try { await run("import", ["-window", window ? String(window) : "root", "-resize", `${pw}x${ph}!`, "-quality", "75", file]); return { ...b, pw, ph, data: readFileSync(file).toString("base64") }; }
+      finally { rmSync(file, { force: true }); }
+    },
+  };
+  return { call: async (op, args = {}) => { if (!ops[op]) throw new Error(`${op} isn't available on Linux`); return ops[op](args); }, close() {} };
+}
