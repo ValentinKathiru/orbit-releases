@@ -1,0 +1,863 @@
+// Orbit Link code workspaces (remote control): a chat's code follows it to whichever computer carries it on.
+//
+// When a turn ends (and when a computer goes away mid-turn), the chat's folder is described and, if it is in a Git
+// repository, its state is captured the way Git itself would move it: the repository's address, the branch, the
+// commit, a bundle of the commits that aren't on any remote yet, the uncommitted changes as a binary patch, and new
+// files Git doesn't ignore. Dependencies and build output never travel (they are ignored, and rebuilt from the
+// lockfile where needed). Only a state that changed is sent, end-to-end encrypted, in pieces small enough for the relay.
+//
+// The computer that carries the chat on prepares it before the turn runs: it finds its own clone of the same
+// repository (or clones it), brings in the commits, and puts the work in place. The result is put together beside the
+// folder first, so code that can't be used changes nothing. It writes over a folder only when that folder is still exactly
+// as this computer last left it for this chat, and the arriving code was built on that; otherwise it uses a separate
+// worktree, so the person's own changes are never lost. What it replaces stays reachable (refs/orbit/before/<chat>). Folders that aren't repositories map by their place (General, the workspace,
+// home) instead of a path that only exists on the other computer, and their files are kept the same by folders.mjs.
+import { createHash, randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir, homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { guard } from "../net-guard.mjs";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const CHUNK = 256 * 1024;            // characters of state per relay message
+const MAX_STATE = 24 * 1024 * 1024;  // a bigger state isn't sent (the note says so)
+const MAX_FILE = 2 * 1024 * 1024;    // new files bigger than this stay behind
+const MAX_UNTRACKED = 8 * 1024 * 1024;
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const HAD = 80;                      // versions of the code a state says it was built on
+// The same patch whatever the person's own Git settings say about how changes are shown to them.
+const DIFF = ["-c", "diff.suppressBlankEmpty=false", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=3", "--inter-hunk-context=0",
+  "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=dirty"];
+const ORBIT = { GIT_AUTHOR_NAME: "Orbit", GIT_AUTHOR_EMAIL: "orbit@localhost", GIT_COMMITTER_NAME: "Orbit", GIT_COMMITTER_EMAIL: "orbit@localhost" };
+const before = (rec) => rec.had ?? [rec.applied, rec.mine].filter(Boolean); // what a chat's code here was built on (records from before 2026-12-25 don't say)
+const lst = (path) => { try { return lstatSync(path); } catch { return null; } };
+const few = (names) => `${names.slice(0, 3).join(", ")}${names.length > 3 ? "…" : ""}`;
+const join2 = (...notes) => notes.filter(Boolean).join(" ") || null;
+
+// The same repository wherever it was cloned from: host and path, no user, no .git, no scheme.
+export function repoKey(url) {
+  let s = String(url ?? "").trim();
+  if (!s) return null;
+  const scp = /^([^@/]+@)?([^:/]+):(?!\/)(.+)$/.exec(s); // git@github.com:owner/name.git
+  if (scp && !/^[a-z]+:\/\//i.test(s)) s = `ssh://${scp[2]}/${scp[3]}`;
+  try {
+    const u = new URL(s);
+    if (u.protocol === "file:") return `file:${u.pathname.replace(/\/+$/, "").replace(/\.git$/i, "")}`;
+    return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, "").replace(/\.git$/i, "")}`.replace(/\/+/g, "/");
+  } catch { return s.replace(/\.git$/i, ""); }
+}
+const cleanUrl = (url) => String(url ?? "").replace(/^(https?:\/\/)[^/@]*@/i, "$1"); // never send a token in a URL
+const sha = (...parts) => { const h = createHash("sha256"); for (const p of parts) h.update(typeof p === "string" ? p : p ?? "").update("\0"); return h.digest("base64url").slice(0, 22); };
+// Real paths on both sides before comparing: Git reports them (macOS's /var is /private/var), Orbit keeps the given ones.
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+// A folder inside the repository or place, as path parts: never one outside it, or on another drive.
+const relParts = (rel) => (String(rel ?? "").includes(":") ? [] : String(rel ?? "").split("/").filter((p) => p && p !== "." && p !== ".."));
+const inside = (root, path) => { const r = relative(root, path); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+// Where a file another computer sent goes in `top`, or null when it may not be written: outside it, in Git's own folder
+// (a hook there would run), or through a link that leads elsewhere.
+const GIT_DIR = /^(\.git|git~\d+)[. ]*(:.*)?$/i; // also as Windows and macOS spell it
+const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g; // older Mac disks skip these in names
+export function placeFor(top, path) {
+  const parts = String(path ?? "").split(process.platform === "win32" ? /[\\/]/ : "/");
+  if (parts.some((p) => GIT_DIR.test(p.replace(HFS_IGNORED, "")))) return null;
+  if (process.platform === "win32" && parts.some((p) => /[<>:"|?*\x00-\x1f]|[. ]$/.test(p))) return null; // Windows has no such names ("a:b" would go inside "a")
+  const full = resolve(top, ...parts);
+  if (full === resolve(top) || !inside(resolve(top), full)) return null;
+  let at = dirname(full);
+  while (!existsSync(at) && at !== dirname(at)) at = dirname(at);
+  if (!inside(real(top), real(at))) return null;
+  try { if (lstatSync(full).isSymbolicLink()) return null; } catch { /* a new file */ }
+  return full;
+}
+const slash = (p) => p.split(sep).join("/");
+const news = (snap) => [...snap.files, ...snap.links].map((f) => f.path); // the new files a snapshot took in
+
+export function runGit(args, { cwd, input = null, env = null, timeoutMs = 120_000, git = "git" } = {}) {
+  return new Promise((ok, no) => {
+    const child = spawn(git, args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", ...(env ?? {}) }, stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"], windowsHide: true });
+    if (args.some((a) => ["clone", "fetch", "push", "pull", "ls-remote"].includes(a))) guard.watch(child); // the ones that go online
+    const out = [], err = [];
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs); timer.unref?.();
+    child.stdout.on("data", (c) => out.push(c));
+    child.stderr.on("data", (c) => err.push(c));
+    child.on("error", (error) => { clearTimeout(timer); no(error.code === "ENOENT" ? Object.assign(new Error("Git isn't installed on this computer."), { code: "no_git" }) : error); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const stdout = Buffer.concat(out);
+      if (code === 0) ok(stdout);
+      else no(Object.assign(new Error(Buffer.concat(err).toString().trim().split("\n").filter(Boolean).at(-1)?.replace(/^(fatal|error):\s*/, "") || `git ${args[0]} failed`), { code: "git", exit: code }));
+    });
+    if (input !== null) { child.stdin.on("error", () => {}); child.stdin.end(input); } // git may refuse before reading it all
+  });
+}
+
+export class Workspaces {
+  // relay: RelayClient; local: LocalSessionManager (readSaved, setCwd, get); dir: link folder; roots: { general, workspace,
+  // home, repos } on this computer; clone(url, dest): clones with this computer's linked accounts.
+  // here(path): the folder exists on this computer (tests run two computers on one disk).
+  constructor({ relay, local, dir, roots, clone = null, git = (args, opts) => runGit(args, opts), log = () => {}, searchDirs = null, here = (p) => existsSync(p) }) {
+    Object.assign(this, { relay, local, git, log, clone, here });
+    this.dir = join(dir, "workspaces");
+    this.roots = { home: homedir(), ...roots };
+    this.searchDirs = searchDirs;
+    this.parts = new Map(); // `${from}:${chat}:${hash}:${sending}` -> { n, got: [] }
+    this.working = new Map(); // repository -> what is being done in it
+    this.indexFile = join(this.dir, "repos.json");
+    this.index = readJsonFile(this.indexFile); // repo key -> local clone
+    relay?.on("message", (m) => {
+      if (m.kind === "ws.state") this.#receivePart(m);
+      else if (m.kind === "ws.need") this.#again(m).catch((error) => this.log(`link: code of chat ${m.data?.id} not sent again: ${error.message}`));
+    });
+  }
+
+  // ---------- records ----------
+  #file(id) { return join(this.dir, `${id}.json`); }
+  #read(id) { return readJsonFile(this.#file(id)); }
+  // Changes a chat's record as it is on disk at that moment: another computer's code may arrive while this one works.
+  #update(id, change) {
+    const rec = this.#read(id);
+    change(rec);
+    writeFileSafe(this.#file(id), JSON.stringify(rec), { mode: 0o600 });
+    return rec;
+  }
+  #remember(key, path) {
+    if (!key || this.index[key] === path) return;
+    this.index[key] = path;
+    writeFileSafe(this.indexFile, JSON.stringify(this.index));
+  }
+  // One at a time per repository: two chats in one folder never read it while the other one's code is put there.
+  #one(key, work) {
+    const next = (this.working.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
+    this.working.set(key, next);
+    const done = () => { if (this.working.get(key) === next) this.working.delete(key); };
+    next.then(done, done);
+    return next;
+  }
+
+  // ---------- where a folder is ----------
+  // { kind: "repo", key, url, rel, top } for a folder in a Git repository, { kind: "dir", root, rel } for one under a
+  // known place, null otherwise. strict: a repository Git can't read right now is an error, not a plain folder (the chat
+  // would leave its repository on the other computers).
+  async describe(cwd, { strict = false } = {}) {
+    if (!cwd || !this.here(cwd)) return null;
+    let unborn = false;
+    try {
+      const top = (await this.git(["rev-parse", "--show-toplevel"], { cwd })).toString().trim();
+      if (top) {
+        const remotes = (await this.git(["remote"], { cwd: top })).toString().split("\n").filter(Boolean);
+        const remote = remotes.includes("origin") ? "origin" : remotes[0];
+        const url = remote ? cleanUrl((await this.git(["remote", "get-url", remote], { cwd: top })).toString().trim()) : null;
+        let key = repoKey(url);
+        if (!key) { const root = (await this.git(["rev-list", "--max-parents=0", "HEAD"], { cwd: top }).catch((error) => { if (/revision/.test(error.message)) return ""; throw error; })).toString().trim().split("\n")[0]; key = root ? `local:${root}` : null; }
+        if (key) return { kind: "repo", key, url, remote: remote ?? null, rel: slash(relative(real(top), real(cwd))), top: real(top) };
+        unborn = true; // no commit and no address: nothing another computer could know it by
+      }
+    } catch (error) { // not a repository, or no Git
+      if (strict && error.code !== "no_git") for (let d = resolve(cwd); ; d = dirname(d)) { if (existsSync(join(d, ".git"))) throw new Error(`Git couldn't read ${basename(d)} (${error.message})`); if (dirname(d) === d) break; }
+    }
+    for (const root of ["general", "workspace", "home"]) {
+      const base = this.roots[root];
+      if (base && inside(real(base), real(cwd))) return { kind: "dir", root, rel: slash(relative(real(base), real(cwd))), ...(unborn ? { unborn } : {}) };
+    }
+    return null;
+  }
+
+  async #text(args, cwd, opts = {}) { return (await this.git(args, { cwd, ...opts })).toString().trim(); }
+  async #headOf(top) {
+    const [at, name] = (await this.#text(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], top).catch(() => "")).split("\n");
+    if (name) return { head: at, branch: name.startsWith("refs/heads/") ? name.slice(11) : null };
+    // No commit yet.
+    const head = await this.#text(["rev-parse", "--verify", "-q", "HEAD"], top).catch(() => "") || null;
+    return { head, branch: await this.#text(["symbolic-ref", "--short", "-q", "HEAD"], top).catch(() => "") || null };
+  }
+  // The code in a repository folder as it is now: commit, branch, unpushed commits, uncommitted changes, new files.
+  // Read again when a commit is made meanwhile: a patch only fits the commit it was made from.
+  // old: compared the way Orbit did before 2026-12-25, for a folder it left back then.
+  async snapshot(top, { content = true, old = false } = {}) {
+    for (let go = 1; ; go++) {
+      const at = await this.#headOf(top), snap = await this.#look(top, at, { content, old }), now = await this.#headOf(top);
+      if (now.head === at.head && now.branch === at.branch) return snap;
+      if (go === 5) throw new Error("commits are being made in it right now");
+    }
+  }
+  async #look(top, { head, branch }, { content, old }) {
+    // Before the first commit: everything is new, also what is staged.
+    const patch = head ? await this.git(old ? ["diff", "--binary", "--no-color", "--no-ext-diff", "HEAD"] : [...DIFF, head], { cwd: top }) : Buffer.from("");
+    const names = (await this.git(["ls-files", "--others", ...(head ? [] : ["--cached"]), "--exclude-standard", "-z"], { cwd: top })).toString().split("\0").filter(Boolean);
+    const files = [], links = [], left = [], inner = [];
+    let total = 0;
+    for (const name of new Set(names)) {
+      if (name.endsWith("/")) { inner.push(name.slice(0, -1)); continue; } // a repository of its own
+      const full = join(top, name), st = lst(full);
+      if (!st) { if (name.includes("\ufffd")) left.push(name); continue; } // deleted just now; or a name that isn't text
+      try {
+        if (st.isSymbolicLink()) { links.push({ path: name, target: readlinkSync(full) }); continue; }
+        if (!st.isFile()) continue;
+        if (st.size > MAX_FILE || total + st.size > MAX_UNTRACKED) { left.push(name); continue; }
+        const data = readFileSync(full);
+        total += data.length;
+        files.push({ path: name, data: content ? data.toString("base64") : null, h: sha(data), ...(process.platform !== "win32" && st.mode & 0o100 ? { x: true } : {}) });
+      } catch { if (lst(full)) left.push(name); } // it can't be read
+    }
+    const hash = sha(head ?? "", branch ?? "", patch, ...files.map((f) => `${f.path}:${f.h}${f.x && !old ? ":x" : ""}`), ...(old ? [] : links.map((l) => `${l.path}>${l.target}`)));
+    return { head, branch, patch, files, links, left, inner, hash };
+  }
+  // Repositories inside this one with work of their own, which doesn't travel with it.
+  async #inner(top) {
+    if (!existsSync(join(top, ".gitmodules"))) return [];
+    const out = (await this.git(["status", "--porcelain=v2", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=none"], { cwd: top }).catch(() => Buffer.from(""))).toString().split("\0");
+    return out.map((l) => l.split(" ")).filter((f) => f[0] === "1" && /^S.*[CMU]/.test(f[2])).map((f) => f.slice(8).join(" "));
+  }
+  // The merge, rebase or the like a folder is in the middle of, or null.
+  async #midway(top) {
+    const all = [["MERGE_HEAD", "merge"], ["rebase-merge", "rebase"], ["rebase-apply", "rebase"], ["CHERRY_PICK_HEAD", "cherry-pick"], ["REVERT_HEAD", "revert"], ["BISECT_LOG", "bisect"]];
+    const paths = (await this.git(["rev-parse", ...all.flatMap(([f]) => ["--git-path", f])], { cwd: top })).toString().split("\n");
+    const i = all.findIndex((_, k) => existsSync(resolve(top, paths[k])));
+    return i >= 0 ? all[i][1] : (await this.git(["ls-files", "--unmerged", "-z"], { cwd: top })).length ? "merge" : null;
+  }
+
+  // Commits the remote hasn't got yet (all of them, for a repository with no remote), or null when there are none.
+  // have: commits the other computer says it has, instead of the remote's.
+  async #bundle(place, head, have = null) {
+    let not = place.remote ? ["--not", `--remotes=${place.remote}`] : [];
+    if (have) {
+      const known = (await this.#text(["cat-file", "--batch-check=%(objectname) %(objecttype)"], place.top, { input: `${have.join("\n")}\n` })).split("\n").filter((l) => l.endsWith(" commit")).map((l) => l.split(" ")[0]);
+      not = known.length ? ["--not", ...known] : [];
+    }
+    if (!(await this.#text(["rev-list", "-n", "1", head, ...not], place.top))) return null;
+    const tmp = join(tmpdir(), `orbit-ws-${randomBytes(6).toString("hex")}.bundle`);
+    try {
+      await this.git(["bundle", "create", "-q", tmp, "HEAD", ...not], { cwd: place.top });
+      return readFileSync(tmp).toString("base64");
+    } finally { rmSync(tmp, { force: true }); }
+  }
+  // The folder's code and the commits that go with it, both of the same moment. known(snap): it needn't be sent, and why.
+  async #take(place, { have = null, known = async () => null } = {}) {
+    for (let go = 1; ; go++) {
+      const snap = await this.snapshot(place.top), same = await known(snap);
+      if (same) return { snap, same };
+      const bundle = snap.head ? await this.#bundle(place, snap.head, have) : null;
+      const now = await this.#headOf(place.top);
+      if (now.head === snap.head && now.branch === snap.branch) return { snap, bundle };
+      if (go === 5) throw new Error("commits are being made in it right now");
+    }
+  }
+
+  // A repository's code as it is now, to run on another computer (project-run.mjs): { head, bundle, patch, files, links, left }.
+  async pack(place) {
+    const { snap, bundle } = await this.#take(place);
+    if (!snap.head) throw new Error("This project has no commit yet. Make a first commit, then try again.");
+    const state = { head: snap.head, bundle, patch: snap.patch.toString("base64"), files: snap.files.map(({ h: _, ...f }) => f), links: snap.links, left: snap.left };
+    if (JSON.stringify(state).length > MAX_STATE) throw new Error("The changes that aren't pushed yet are too big to send. Push them first, then try again.");
+    return state;
+  }
+  // Puts code another computer packed into a copy of its own next to the clone, `name` in .orbit-worktrees. What Git ignores
+  // there (installed dependencies, build caches) stays from the last time, so only the first run is slow.
+  async unpack(clone, name, place, state) {
+    const ref = `run-${name.replace(/[^\w-]/g, "-")}`;
+    await this.#commits(clone, place, state, ref);
+    const g = (args, cwd = clone) => this.git(args, { cwd });
+    if (!state.head) throw new Error("the code didn't arrive");
+    const wt = join(dirname(clone), ".orbit-worktrees", name);
+    if (existsSync(wt) && !(await g(["rev-parse", "--show-toplevel"], wt).then((o) => real(o.toString().trim()) === real(wt), () => false))) rmSync(wt, { recursive: true, force: true }); // half made, or Git forgot it
+    if (!existsSync(wt)) {
+      mkdirSync(dirname(wt), { recursive: true });
+      await g(["worktree", "add", "--quiet", "--force", "--detach", wt, state.head]); // force: Git may still list one that is gone
+    }
+    await g(["reset", "--quiet", "--hard"], wt);
+    await g(["clean", "-fdq"], wt);
+    await g(["checkout", "--quiet", "--detach", state.head], wt);
+    if (state.patch) await this.#patch(wt, state.patch, []);
+    state.left = [...(state.left ?? []), ...this.#newFiles(wt, state, "a run")];
+    return wt;
+  }
+  // The commits a state needs: the remote's, then the ones only the other computer had.
+  async #commits(clone, place, state, ref) {
+    const missing = () => Object.assign(new Error("its commit isn't on this computer or the remote yet"), { code: "no_commit" });
+    const g = (args, opts = {}) => this.git(args, { cwd: clone, ...opts });
+    // The remote that is this repository: a clone may have others, and call them differently.
+    const urls = (await g(["remote", "-v"])).toString().split("\n").filter(Boolean).map((l) => l.split(/\s+/)), same = urls.filter(([, url]) => repoKey(url) === place.key).map(([name]) => name);
+    const remote = [place.remote, "origin"].find((r) => same.includes(r)) ?? same[0] ?? [place.remote, "origin"].find((r) => urls.some(([name]) => name === r)) ?? urls[0]?.[0] ?? null;
+    if (remote) await g(["fetch", "--quiet", remote], { timeoutMs: 180_000 }).catch((error) => this.log(`link: fetch in ${clone}: ${error.message}`));
+    if (state.bundle) {
+      const tmp = join(tmpdir(), `orbit-ws-${randomBytes(6).toString("hex")}.bundle`);
+      writeFileSync(tmp, Buffer.from(state.bundle, "base64"));
+      try { await g(["fetch", "--quiet", tmp, `+HEAD:refs/orbit/link/${ref}`]); }
+      catch (error) { if (/prerequisite/i.test(error.message)) throw missing(); throw error; }
+      finally { rmSync(tmp, { force: true }); }
+    }
+    if (state.head) await g(["cat-file", "-e", `${state.head}^{commit}`]).catch(() => { throw missing(); });
+    return remote;
+  }
+  async #patch(cwd, patch, how, env = {}) {
+    const tmp = join(tmpdir(), `orbit-ws-${randomBytes(6).toString("hex")}.patch`), data = Buffer.from(patch, "base64");
+    if (!data.length) return;
+    writeFileSync(tmp, data);
+    try { await this.git(["-c", "apply.ignoreWhitespace=no", "apply", ...how, "--binary", "--whitespace=nowarn", tmp], { cwd, env }); }
+    finally { rmSync(tmp, { force: true }); }
+  }
+  // A state's new files and links, where nothing is in their place. Returns the ones that couldn't be written.
+  #newFiles(target, state, what) {
+    const not = [];
+    for (const f of [...(state.files ?? []), ...(state.links ?? [])]) {
+      const full = placeFor(target, f.path);
+      if (!full) { this.log(`link: a file of ${what} wasn't written: not a place in the project`); not.push(String(f.path)); continue; }
+      try {
+        mkdirSync(dirname(full), { recursive: true });
+        if (typeof f.target === "string") symlinkSync(f.target, full);
+        else writeFileSync(full, Buffer.from(f.data ?? "", "base64"), { flag: "wx", mode: f.x ? 0o777 : 0o666 });
+      } catch (error) {
+        if (!["EEXIST", "ENOTDIR", "EISDIR", "EPERM", "EINVAL", "ENAMETOOLONG", "EILSEQ", "ENOENT"].includes(error.code)) throw error;
+        this.log(`link: a file of ${what} wasn't written: ${error.code}`); not.push(f.path);
+      }
+    }
+    return not;
+  }
+  // The folder `rel` names inside `top`, never outside it.
+  within(top, rel) { return resolve(top, ...relParts(rel)); }
+
+  // ---------- this computer: send the chat's code when it changed ----------
+  // step: a turn is still running (its last step was just saved).
+  // behind: the chat's newest code is another computer's and was never put in place here (see behind()). What this folder
+  // holds is older, so only a note goes out, naming the code to use.
+  // again: the whole of it once more, for one computer (to) that didn't get it, with the commits it says it has (have).
+  async capture(id, { step = false, behind = false, again = false, to = "all", have = null } = {}) {
+    if (!this.relay?.running || !ID.test(id)) return null;
+    const data = this.local.readSaved(id);
+    if (!data || this.local.keepsHere?.(data)) return null;
+    await this.bringBack(data.cwd);
+    const place = await this.describe(data.cwd, { strict: true }), rec = this.#read(id), len = data.history?.length ?? 0;
+    let state = { id, place: place ? { ...place, top: undefined } : null, at: Date.now(), len };
+    // Unchanged since it was last sent: a short note says so (the other computer waits for the code of the chat's
+    // latest steps before carrying it on, and this tells it that it already has it).
+    const same = async (hash) => { await this.#post(id, hash, { id, hash, len, same: true }, to); return { skipped: true, hash }; };
+    if (behind && rec.theirs?.hash) return same(rec.theirs.hash);
+    let done;
+    if (place?.kind === "repo") {
+      const taken = await this.#one(place.key, async () => {
+        for (let go = 1; ; go++) {
+          let extra, midway, hash;
+          const where = sha(JSON.stringify(state.place));
+          const { snap, bundle, same: known } = await this.#take(place, { have, known: async (snap) => {
+            extra = [...snap.left, ...snap.inner, ...await this.#inner(place.top)]; midway = await this.#midway(place.top);
+            // Work that stays behind is part of what is said, so it counts as a change.
+            hash = extra.length || midway ? sha(snap.hash, ...extra, midway) : snap.hash;
+            if (again) return null;
+            const asGot = snap.hash === rec.put && rec.putRel === place.rel; // nothing done since it came: the others know it by that name
+            return rec.v && !extra.length && !midway && asGot ? rec.applied : rec.sent === hash && rec.sentPlace === where ? hash : null;
+          } });
+          if (known) return { same: known };
+          const left = await this.#markLeft(id, place.top, snap);
+          // Something was written meanwhile: what this folder is said to hold has to be what it holds.
+          if (!step && go < 3 && (await this.snapshot(place.top, { content: false })).hash !== snap.hash) continue;
+          return { snap, bundle, hash, left, midway, inner: extra.slice(snap.left.length), still: await this.#still(place.top, rec.names, snap) };
+        }
+      });
+      if (taken.same) return same(taken.same);
+      const { snap, bundle, hash, left, midway, inner, still } = taken;
+      if (process.platform === "win32") for (const f of snap.files) if (rec.runs?.includes(f.path)) f.x = true; // Windows doesn't know what may be run
+      Object.assign(state, { hash, head: snap.head, branch: snap.branch, ...(!snap.branch && rec.off ? { off: rec.off } : {}), bundle, patch: snap.patch.toString("base64"), files: snap.files.map(({ h: _, ...f }) => f), links: snap.links, left: snap.left, inner, midway, still, had: [...before(rec), ...(hash === snap.hash ? [] : [snap.hash])].slice(-HAD) });
+      done = (r) => {
+        Object.assign(r, { v: 2, mine: snap.hash, head: snap.head, branch: snap.branch, cwd: data.cwd, left, names: [...snap.files, ...snap.links].map((f) => f.path).concat(still) });
+        if (snap.branch) delete r.off;
+        r.had = [...before(r).filter((h) => h !== hash && h !== snap.hash), ...new Set([snap.hash, hash])].slice(-HAD);
+        if (to === "all") r.sent = hash;
+      };
+    } else {
+      // Its files first: a computer that hears of the chat's last step has heard of the files too (folders.mjs).
+      // Only what they are, not their contents, which can take a while. Where the chat works goes ahead of all that, with no
+      // `len`: known at once, and the other computer still waits for the rest.
+      state.hash = sha(JSON.stringify(state.place));
+      // The chat's repository couldn't be got here, so this folder only stands in for it: the others stay in theirs.
+      const standsIn = this.placeOf(id)?.kind === "repo";
+      if (place && this.folders) {
+        if (rec.sentPlace !== state.hash && !standsIn) await this.#post(id, state.hash, { ...state, len: 0 }, to);
+        await new Promise((told) => { this.folders.changed(data.cwd, { step, told }).catch((error) => this.log(`link: files of chat ${id}: ${error.message}`)).then(told); });
+      }
+      if (standsIn) return same(this.#read(id).theirs.hash);
+      if (!again && rec.sentPlace === state.hash) return same(state.hash);
+      done = () => {};
+    }
+    const text = JSON.stringify(state);
+    if (text.length > MAX_STATE) {
+      this.log(`link: code of chat ${id} is too big to send (${Math.round(text.length / 1e6)} MB); sending where it is only`);
+      state = { id, place: state.place, hash: state.hash, head: state.head, branch: state.branch, off: state.off, tooBig: true, at: state.at, len: state.len, had: state.had };
+    }
+    // As this computer left it, whether or not it can be sent; that it was sent only once it was.
+    const n = await this.#post(id, state.hash, state, to).catch((error) => { this.#update(id, (r) => { done(r); delete r.sent; }); throw error; });
+    this.#update(id, (r) => { done(r); if (to === "all") r.sentPlace = sha(JSON.stringify(state.place)); });
+    return { sent: true, hash: state.hash, parts: n };
+  }
+  // A message in pieces the relay takes. k: which sending they belong to, so pieces of two never mix.
+  async #post(id, hash, state, to) {
+    const k = randomBytes(6).toString("base64url"), body = JSON.stringify(state.same ? state : { ...state, k }), n = Math.max(1, Math.ceil(body.length / CHUNK));
+    for (let i = 0; i < n; i++) {
+      const r = await this.relay.send("ws.state", { id, hash, k, i, n, part: body.slice(i * CHUNK, (i + 1) * CHUNK) }, { to });
+      if (r?.sent === false && !r.queued) throw new Error(r.error ?? "not sent");
+    }
+    return n;
+  }
+  // Files that went along as new and that Git ignores by now: still here, so the other computer keeps its own too.
+  async #still(top, names, snap) {
+    const listed = new Set([...snap.files, ...snap.links].map((f) => f.path).concat(snap.left)), gone = (names ?? []).filter((p) => !listed.has(p) && lst(join(top, p)));
+    if (!gone.length) return [];
+    return (await this.git(["check-ignore", "-z", "--stdin"], { cwd: top, input: gone.join("\0") }).catch(() => Buffer.from(""))).toString().split("\0").filter(Boolean);
+  }
+
+  // ---------- another computer: keep its latest state for each chat ----------
+  #receivePart(m) {
+    const { id, hash, k = null, i, n, part } = m.data ?? {};
+    if (!ID.test(String(id ?? "")) || !Number.isInteger(i) || !Number.isInteger(n) || n < 1 || n > 200 || i < 0 || i >= n || typeof part !== "string") return;
+    const chat = `${m.from}:${id}:`, key = `${chat}${hash}:${k ?? ""}`;
+    let entry = this.parts.get(key);
+    if (!entry || entry.n !== n || (!k && i === 0 && entry.got[0] !== null && entry.got[0] !== part)) {
+      for (const other of this.parts.keys()) if (other.startsWith(chat)) this.parts.delete(other); // cut off: the rest never comes
+      this.parts.set(key, entry = { n, got: new Array(n).fill(null), count: 0 });
+    }
+    if (entry.got[i] === null) { entry.got[i] = part; entry.count++; }
+    if (entry.count < n) return;
+    this.parts.delete(key);
+    try {
+      const state = JSON.parse(entry.got.join(""));
+      if (state.id !== id) return;
+      let ask = false;
+      this.#update(id, (rec) => {
+        const cur = rec.theirs;
+        if (state.same) {
+          // Nothing new: the state this computer already has (from that computer, or applied) goes with these steps too.
+          if (cur?.hash === state.hash) rec.theirs = { ...cur, len: state.len, from: m.from };
+          else { rec.seen = { from: m.from, len: state.len, hash: state.hash }; ask = !this.#known(rec, state.hash); }
+        // Older than what is here (sent twice, or overtaken by a third computer's): what came after it stays.
+        } else if (state.had && ((cur?.had?.includes(state.hash) && !state.had.includes(cur.hash)) || (rec.had?.includes(state.hash) && state.hash !== rec.mine && !this.#builtOn(rec, state)))) rec.seen = { from: m.from, len: state.len, hash: state.hash };
+        // done: its code is in place here. The same code can come back later (a change that was undone), so its hash alone
+        // doesn't tell.
+        else rec.theirs = { ...state, from: m.from, fromName: m.fromName ?? null, done: state.hash === rec.mine || (state.hash === rec.applied && (!state.had || rec.mine === rec.put)) };
+      });
+      // It never got here whole (Orbit was closed in the middle, or the relay no longer had it): ask for it.
+      if (ask) this.#need(id, m.from, state.hash);
+    } catch (error) { this.log(`link: code of chat ${id} unreadable: ${error.message}`); }
+  }
+  #known(rec, hash) { return [rec.theirs?.hash, rec.theirs?.had?.includes(hash) && hash, rec.applied, rec.mine, rec.sent, ...(rec.had ?? [])].includes(hash); }
+  // Another computer's code is here and not in place yet.
+  #waits(rec) { return Boolean(rec.theirs?.hash) && !(rec.theirs.done ?? [rec.applied, rec.mine].includes(rec.theirs.hash)); }
+  #need(id, from, hash, have = null) {
+    Promise.resolve().then(() => this.relay.send("ws.need", { id, hash, ...(have ? { have } : {}) }, { to: [from] })).catch((error) => this.log(`link: code of chat ${id} not asked for: ${error.message}`));
+  }
+  async #again(m) {
+    const { id, hash } = m.data ?? {}, have = Array.isArray(m.data?.have) ? m.data.have.filter((c) => /^[0-9a-f]{40,64}$/.test(c)).slice(0, 500) : null;
+    if (!ID.test(String(id ?? "")) || (this.relay.accessOf?.()?.viewers ?? []).includes(m.from)) return;
+    const data = this.local.readSaved(id);
+    if (!data || this.local.keepsHere?.(data)) return;
+    const { theirs } = this.#read(id);
+    if (!this.behind(id)) await this.capture(id, { again: true, to: [m.from], have });
+    else if (theirs.hash === hash && !have) { const { from: _, fromName: __, done: ___, ...state } = theirs; await this.#post(id, hash, state, [m.from]); } // a third computer's, passed on
+  }
+
+  // A chat's own copy of a repository that was put away to save space (disk.mjs) comes back before anything works in it.
+  async bringBack(cwd) { return this.disk ? this.disk.bringBack(cwd) : false; }
+  // The copies chats have of repositories on this computer: where they may be, and whose each is.
+  copyFolders() { return [...new Set([this.roots.repos, ...Object.values(this.index).map((clone) => dirname(clone))].filter(Boolean).map((d) => join(d, ".orbit-worktrees")))]; }
+  copies() {
+    const out = new Map(); // real folder -> chat id
+    let names = []; try { names = readdirSync(this.dir); } catch { /* none yet */ }
+    for (const name of names) if (name.endsWith(".json") && name !== "repos.json") { const id = name.slice(0, -5), wt = this.#read(id).worktree; if (wt) out.set(real(wt), id); }
+    return out;
+  }
+  // The folder's state as a commit, whatever it is (see #commitOf).
+  stateOf(top, message) { return this.#commitOf(top, message, { always: true }); }
+
+  // Another computer worked in the chat last, and its code hasn't been put in place here since.
+  behind(id) { return ID.test(id) && this.#waits(this.#read(id)); }
+  // Where such a chat works on the computer that has its code: its folder here may only be a stand-in.
+  placeOf(id) { return this.behind(id) ? this.#read(id).theirs.place ?? null : null; }
+
+  // The folder a chat should use on this computer, for a chat that came from another computer and has no folder here yet.
+  localCwd(remoteCwd, mineCwd = null) {
+    if (mineCwd && (this.here(mineCwd) || this.disk?.has(mineCwd))) return mineCwd;
+    if (remoteCwd && this.here(remoteCwd)) return remoteCwd;
+    return mineCwd ?? this.roots.general ?? remoteCwd;
+  }
+
+  // ---------- this computer is about to carry the chat on ----------
+  // Puts the other computer's latest code or files in place and points the chat at them. { ok, cwd, note, choose } (note is
+  // for the person; choose: there are versions to choose from).
+  async prepare(id, options = {}) {
+    const late = {}, out = await this.#prepare(id, { ...options, late });
+    if (late.from) out.note = [out.note, `The newest changes from ${this.relay?.accessOf?.()?.names?.[late.from] ?? "your other computer"} may not be here yet.`].filter(Boolean).join(" ");
+    if (!this.folders || !out.cwd) return out;
+    const more = await this.folders.bring(out.cwd, { except: id }).catch((error) => { this.log(`link: files for chat ${id}: ${error.message}`); return {}; });
+    return { ...out, note: [out.note, more.note].filter(Boolean).join(" ") || null, choose: Boolean(out.choose || more.choose) };
+  }
+  async #prepare(id, { waitMs = 5000, late = {} } = {}) {
+    if (!ID.test(id)) return { ok: false };
+    // The chat's latest steps came from another computer: its code for them follows right after; wait for it briefly.
+    const lr = this.chatSync?.lastRemote(id);
+    if (lr) {
+      const has = () => { const r = this.#read(id); return [r.theirs, r.seen].some((x) => x && x.from === lr.from && (x.len ?? 0) >= lr.len && this.#known(r, x.hash)); };
+      const from = Date.now(); let asked = false;
+      // Longer while that computer is on: a folder with thousands of files, or a big repository, takes it a while.
+      const slow = () => this.relay.presence?.().some((p) => p.id === lr.from && p.online);
+      while (!has() && (Date.now() - from < waitMs || (Date.now() - from < waitMs * 4 && slow()))) {
+        // Nothing yet: it may never have been sent (no connection just then, a full disk), so that computer is asked for it.
+        if (!asked && Date.now() - from > waitMs / 2) { asked = true; this.#need(id, lr.from, null); }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!has()) late.from = lr.from; // said to the person by prepare()
+    }
+    const rec = this.#read(id), data = this.local.readSaved(id);
+    if (!data) return { ok: false };
+    await this.bringBack(data.cwd);
+    const theirs = rec.theirs;
+    if (!this.#waits(rec)) {
+      // Nothing new from another computer. A folder that only exists there still needs a place here.
+      if (data.cwd && this.here(data.cwd)) return { ok: true, cwd: data.cwd };
+      const cwd = this.mapDir(theirs?.place) ?? this.roots.general;
+      if (cwd) { mkdirSync(cwd, { recursive: true }); this.local.setCwd(id, cwd); }
+      return { ok: true, cwd, note: theirs?.place ? null : "This chat's folder is only on your other computer, so it works in General here." };
+    }
+    const place = theirs.place;
+    if (place?.kind !== "repo") {
+      const cwd = this.mapDir(place) ?? (data.cwd && this.here(data.cwd) ? data.cwd : this.roots.general);
+      if (cwd) { mkdirSync(cwd, { recursive: true }); this.local.setCwd(id, cwd); }
+      this.#update(id, (r) => { r.applied = theirs.hash; if (r.theirs.k === theirs.k && r.theirs.hash === theirs.hash) r.theirs.done = true; });
+      return { ok: true, cwd, note: place?.unborn ? `The project has no commit yet, so its files stayed on ${theirs.fromName ?? "your other computer"}. Once it has one and a remote, its code follows this chat.` : null };
+    }
+    try {
+      if (theirs.tooBig) throw new Error("the changes were too big to send");
+      const clone = await this.findClone(place);
+      const put = (state) => this.#one(place.key, () => this.#applyRepo(id, this.#read(id), state, data, clone));
+      let used = theirs;
+      const out = await put(theirs).catch(async (error) => {
+        // Commits the other computer took to be on the remote, and this one can't get there: it sends them itself.
+        if (error.code !== "no_commit" || !this.relay?.presence?.().some((p) => p.id === theirs.from && p.online)) throw error;
+        const have = (await this.#text(["for-each-ref", "--count=500", "--sort=-committerdate", "--format=%(objectname)", "refs/heads", "refs/remotes"], clone)).split("\n").filter(Boolean);
+        this.#need(id, theirs.from, theirs.hash, have);
+        for (const end = Date.now() + waitMs * 2; Date.now() < end && (used = this.#read(id).theirs).k === theirs.k;) await new Promise((r) => setTimeout(r, 50));
+        if (used.k === theirs.k || used.tooBig || used.place?.key !== place.key) throw error;
+        return put(used);
+      });
+      this.#update(id, (r) => {
+        Object.assign(r, { v: 2, applied: used.hash, mine: out.hash, put: out.hash, head: out.head, branch: out.branch, off: out.branch ? undefined : used.branch ?? used.off, cwd: out.cwd, left: out.left, names: out.names, runs: (used.files ?? []).filter((f) => f.x).map((f) => f.path) });
+        r.had = [...new Set([...(used.had ?? []), used.hash, out.hash])].slice(-HAD);
+        r.putRel = place.rel; delete r.sent;
+        if (r.theirs.k === used.k && r.theirs.hash === used.hash) r.theirs.done = true; // else newer code came meanwhile
+        if (out.worktree) r.worktree = out.worktree;
+        if (out.aside) r.aside = out.aside;
+      });
+      this.local.setCwd(id, out.cwd);
+      return { ok: true, cwd: out.cwd, note: out.note, choose: Boolean(out.aside) };
+    } catch (error) {
+      this.log(`link: code of chat ${id} not brought over: ${error.message}`);
+      const cwd = data.cwd && this.here(data.cwd) ? data.cwd : this.roots.general;
+      if (cwd !== data.cwd) this.local.setCwd(id, cwd);
+      return { ok: false, cwd, note: `The code from ${theirs.fromName ?? "your other computer"} couldn't be brought over (${error.message}). Working in ${cwd} instead.` };
+    }
+  }
+
+  // A turn of another chat than `except` is running in this folder, inside it, or around it.
+  workingIn(top, except = null) {
+    const t = real(top);
+    return (this.local.runningIds?.() ?? []).some((id) => { const cwd = id !== except && this.local.get(id)?.cwd; if (!cwd) return false; const c = real(cwd); return inside(t, c) || inside(c, t); });
+  }
+  // This computer's folder for a place another computer named.
+  mapDir(place) {
+    if (place?.kind !== "dir") return null;
+    const base = this.roots[place.root];
+    if (!base) return null;
+    const target = resolve(base, ...relParts(place.rel));
+    return inside(resolve(base), target) ? target : base;
+  }
+
+  // A clone of the repository on this computer: one this computer knows, one found in the usual folders, or a new one.
+  async findClone(place) {
+    const known = this.index[place.key];
+    if (known && this.here(known) && await this.#sameRepo(known, place.key, true)) return known;
+    for (const dir of this.#candidates()) {
+      if (await this.#sameRepo(dir, place.key)) { this.#remember(place.key, dir); return dir; }
+    }
+    if (!place.url || !this.clone) throw new Error(place.url ? "no clone of the repository here" : "the repository has no remote, and isn't on this computer");
+    let dest = join(this.roots.repos, basename(place.key).replace(/[^\w.-]+/g, "-") || "repository");
+    const base = dest;
+    for (let k = 2; existsSync(dest); k++) dest = `${base}-${k}`;
+    await this.clone(place.url, dest);
+    this.#remember(place.key, dest);
+    return dest;
+  }
+  #candidates() {
+    const home = this.roots.home;
+    const roots = this.searchDirs ?? [this.roots.repos, join(home, "Documents"), join(home, "Documents", "Apps"), join(home, "Documents", "GitHub"), join(home, "Projects"),
+      join(home, "code"), join(home, "dev"), join(home, "src"), join(home, "repos"), join(home, "source", "repos"), join(home, "Developer"), this.roots.workspace, home];
+    const seen = new Set(), out = [];
+    for (const root of roots) {
+      if (!root || !existsSync(root)) continue;
+      let entries = [];
+      try { entries = readdirSync(root, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
+        const dir = join(root, e.name);
+        if (!seen.has(dir) && existsSync(join(dir, ".git"))) { seen.add(dir); out.push(dir); }
+      }
+    }
+    return out;
+  }
+  // sure: a repository known to be the one is never taken for another because Git failed for a moment (it would be cloned again).
+  async #sameRepo(dir, key, sure = false) {
+    try {
+      if (key.startsWith("local:")) return (await this.git(["rev-list", "--max-parents=0", "HEAD"], { cwd: dir })).toString().split("\n").includes(key.slice(6));
+      const remotes = (await this.git(["remote", "-v"], { cwd: dir })).toString();
+      return remotes.split("\n").some((line) => repoKey(line.split(/\s+/)[1]) === key);
+    } catch (error) { if (sure && error.code === "git" && !/not a git repository/i.test(error.message)) throw error; return false; }
+  }
+
+  // The folder's current state (tracked changes and new files Git doesn't ignore) as a commit, without touching the folder,
+  // its index or its branch. null when it is exactly its last commit, unless `always`. only: the new files to take in (the
+  // big ones a snapshot leaves out stay where they are, so they needn't be stored too). staged: what is staged goes along
+  // as a second parent, as `git stash` does.
+  async #commitOf(top, message, { always = false, only = null, staged = false } = {}) {
+    const index = join(tmpdir(), `orbit-aside-${randomBytes(6).toString("hex")}.index`);
+    try {
+      const { head } = await this.#headOf(top), env = await this.#indexOf(top, index, head, only);
+      const tree = await this.#text(["write-tree"], top, { env }), was = head ? await this.#text(["rev-parse", `${head}^{tree}`], top) : null;
+      const waiting = staged ? await this.#text(["write-tree"], top).catch(() => null) : null; // null: in the middle of a merge
+      if (tree === was && (!waiting || waiting === was)) return always ? head : null;
+      // Git wants both a name and an address, and some people have told it never to guess.
+      const named = (await Promise.all(["user.name", "user.email"].map((k) => this.#text(["config", k], top).catch(() => "")))).every(Boolean);
+      const commit = (of, text, parents) => this.#text(["commit-tree", of, ...parents.flatMap((p) => ["-p", p]), "-m", text], top, { env: named ? {} : ORBIT });
+      const own = head ? [head] : [];
+      return await commit(tree, message, waiting && waiting !== was && waiting !== tree ? [...own, await commit(waiting, "Orbit: what was staged", own)] : own);
+    } finally { rmSync(index, { force: true }); rmSync(`${index}.lock`, { force: true }); }
+  }
+  // An index of the folder as it is, in a file of its own. Returns the environment that makes Git use it.
+  async #indexOf(top, index, head, only) {
+    const env = { GIT_INDEX_FILE: index }, add = (args, opts = {}) => this.git(["-c", "core.safecrlf=false", ...args], { cwd: top, env, ...opts });
+    // Starting from a copy of its index keeps this quick in a big repository, and right in a sparse checkout.
+    const own = resolve(top, await this.#text(["rev-parse", "--git-path", "index"], top));
+    try { copyFileSync(own, index); } catch { if (head) await this.git(["read-tree", head], { cwd: top, env }); }
+    if (!only) await add(["add", "-A"]);
+    else {
+      await add(["add", "-u"]);
+      if (only.length) await add(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { input: only.map((p) => `${p}\0`).join("") });
+    }
+    return env;
+  }
+  // Commits a folder's current state to a new branch orbit/<computer>-<date>. Returns the branch, or null if there is
+  // nothing to save.
+  async saveAside(top, { name = null, now = new Date() } = {}) {
+    const access = this.relay?.accessOf?.();
+    const who = String(name ?? access?.names?.[access?.device] ?? "this-computer").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "computer";
+    const snap = await this.snapshot(top, { content: false });
+    let commit = await this.#commitOf(top, `Changes on ${name ?? access?.names?.[access?.device] ?? "this computer"}, kept by Orbit`, { only: news(snap) });
+    // Nothing uncommitted: still worth a branch when no branch has its commits.
+    if (!commit && snap.head && !snap.branch && !(await this.#text(["for-each-ref", "--count=1", `--contains=${snap.head}`, "refs/heads", "refs/remotes", "refs/tags"], top))) commit = snap.head;
+    if (!commit) return null;
+    // Someone may have a branch that is just called "orbit"; then there can't be any inside it.
+    const free = !(await this.#text(["for-each-ref", "refs/heads/orbit"], top)).split("\n").some((l) => l.endsWith("\trefs/heads/orbit"));
+    const base = `orbit${free ? "/" : "-"}${who}-${now.toISOString().slice(0, 10)}`;
+    let branch = base;
+    for (let k = 2; await this.git(["rev-parse", "--verify", "-q", `refs/heads/${branch}`], { cwd: top }).then(() => true, () => false); k++) branch = `${base}-${k}`;
+    await this.git(["branch", "--no-track", branch, commit], { cwd: top });
+    return branch;
+  }
+
+  // The folder as this computer leaves it for a chat (refs/orbit/left/<chat>): what later changes here are measured against.
+  // null when it couldn't be written down: then nothing is measured against an older one instead.
+  async #markLeft(id, top, snap) {
+    try {
+      const commit = await this.#commitOf(top, "Orbit: as this computer left it", { always: true, only: news(snap) });
+      if (commit) await this.git(["update-ref", `refs/orbit/left/${id}`, commit], { cwd: top });
+      return commit;
+    } catch (error) { this.log(`link: ${error.message}`); return null; }
+  }
+  // Changes made here while the chat was on another computer, still to be brought into the chat's folder (repo-versions.mjs).
+  placeFor(top, path) { return placeFor(top, path); }
+  asideOf(id) { return ID.test(String(id)) ? this.#read(id).aside ?? null : null; }
+  asideDone(id, commit, paths) { if (this.#read(id).aside?.commit === commit && paths.length) this.#update(id, (r) => { r.aside.done = [...(r.aside.done ?? []), ...paths]; }); }
+  asideClose(id) {
+    const top = this.#read(id).aside?.top;
+    if (!top) return;
+    this.#update(id, (r) => { delete r.aside; });
+    if (existsSync(top)) this.git(["update-ref", "-d", `refs/orbit/base/${id}`], { cwd: top }).catch(() => {});
+  }
+
+  // The arriving code was made with everything this computer left in mind, so nothing of it is lost by going on with that.
+  // Computers with an Orbit from before 2026-12-25 don't say what theirs was built on.
+  #builtOn(rec, theirs) {
+    return !theirs.had || rec.mine === theirs.hash || theirs.had.includes(rec.mine) || (rec.mine === rec.put && theirs.had.includes(rec.applied));
+  }
+  // Why the folder this chat used here isn't to be written over, or null: it is as this computer left it, and what is in it
+  // that Git doesn't look after isn't in the way.
+  async #notHere(id, top, rec, theirs, tree, snap) {
+    const was = rec.v ? snap.hash : (await this.snapshot(top, { content: false, old: true })).hash;
+    if (!rec.mine || was !== rec.mine) return { why: "changed" };
+    if (!this.#builtOn(rec, theirs)) return { why: "apart" };
+    if (this.workingIn(top, id)) return { why: "busy" };
+    const midway = await this.#midway(top);
+    if (midway) return { why: "midway", midway };
+    if (existsSync(resolve(top, await this.#text(["rev-parse", "--git-path", "index.lock"], top)))) return { why: "busy" };
+    // [tag, path]: a small letter or S is a file Git was told to overlook, so a change in it doesn't show.
+    const tracked = (await this.git(["ls-files", "-v", "-z"], { cwd: top })).toString().split("\0").filter(Boolean).map((l) => [l[0], l.slice(2)]);
+    const known = new Set([...tracked.map(([, p]) => p), ...news(snap)]), folders = new Set(), low = new Set([...known].map((p) => p.toLowerCase()));
+    for (const p of known) for (let d = p; (d = d.slice(0, Math.max(0, d.lastIndexOf("/"))));) folders.add(d);
+    const changes = (await this.git(["diff", "--name-only", "--no-renames", "-z", snap.head ?? await this.#emptyTree(top), tree], { cwd: top })).toString().split("\0").filter(Boolean);
+    const hidden = new Set(tracked.filter(([t]) => t === "S" || t !== t.toUpperCase()).map(([, p]) => p));
+    const inWay = changes.filter((p) => hidden.has(p) && lst(join(top, p)));
+    for (const path of new Set([...changes, ...(theirs.files ?? []), ...(theirs.links ?? [])].map((f) => f.path ?? f))) {
+      const parts = path.split("/");
+      for (let i = 1; i <= parts.length; i++) {
+        const p = parts.slice(0, i).join("/"), st = known.has(p) ? null : lst(join(top, p));
+        if (!st || (st.isDirectory() && (i < parts.length || folders.has(p)))) { if (known.has(p) || !st) break; continue; }
+        // On a disk that takes "Readme" and "README" for one name, it may be a file that only changes its name.
+        if (low.has(p.toLowerCase()) && !readdirSync(dirname(join(top, p))).includes(parts[i - 1])) break;
+        inWay.push(p); break;
+      }
+    }
+    return inWay.length ? { why: "inWay", inWay: [...new Set(inWay)] } : null;
+  }
+  async #emptyTree(cwd) { return this.#text(["hash-object", "-w", "-t", "tree", "--stdin"], cwd, { input: "" }); }
+
+  // The commit a state is on with its uncommitted changes, as a tree: put together in Git's storage, away from any folder.
+  async #treeOf(clone, state) {
+    const index = join(tmpdir(), `orbit-tree-${randomBytes(6).toString("hex")}.index`), env = { GIT_INDEX_FILE: index };
+    try {
+      await this.git(["read-tree", state.head], { cwd: clone, env });
+      if (state.patch) await this.#patch(clone, state.patch, ["--cached"], env);
+      return await this.#text(["write-tree"], clone, { env });
+    } finally { rmSync(index, { force: true }); rmSync(`${index}.lock`, { force: true }); }
+  }
+
+  // Turns the folder from what it holds now (snap) into `tree` plus the state's new files. Git itself checks every file it
+  // is about to replace and stops before the first one if any was written since. Files that are the same aren't touched.
+  async #turnInto(target, snap, tree, theirs) {
+    const now = join(tmpdir(), `orbit-now-${randomBytes(6).toString("hex")}.index`), next = `${now}.next`, g = (args, opts = {}) => this.git(args, { cwd: target, ...opts });
+    try {
+      let env = await this.#indexOf(target, now, snap.head, news(snap));
+      const from = await this.#text(["write-tree"], target, { env });
+      // New files that stay as they are: the same there, or there still but ignored by Git by now.
+      const new2 = new Map([...(theirs.files ?? []), ...(theirs.links ?? [])].map((f) => [f.path, f])), still = new Set(theirs.still ?? []);
+      const same = (f) => { const t = new2.get(f.path); return t ? (f.target !== undefined ? f.target === t.target : t.data !== undefined && f.h === sha(Buffer.from(t.data ?? "", "base64")) && Boolean(f.x) === Boolean(t.x)) : still.has(f.path); };
+      const stay = new Set([...snap.files, ...snap.links].filter(same).map((f) => f.path));
+      const env2 = { GIT_INDEX_FILE: next };
+      await g(["read-tree", tree], { env: env2 });
+      if (stay.size) {
+        const has = new Set((await g(["ls-files", "-z"], { env: env2 })).toString().split("\0"));
+        const lines = (await g(["ls-tree", "-r", "-z", from])).toString().split("\0").filter((l) => { const p = l.slice(l.indexOf("\t") + 1); return stay.has(p) && !has.has(p); });
+        if (lines.length) await g(["update-index", "--add", "-z", "--index-info"], { env: env2, input: lines.map((l) => `${l}\0`).join("") });
+      }
+      const to = await this.#text(["write-tree"], target, { env: env2 });
+      for (let go = 1; ; go++) {
+        try { await g(["read-tree", "-m", "-u", "--no-recurse-submodules", from, to], { env }); break; }
+        catch (error) {
+          // Git can't tell whether a file written in this very second was written again since: looked at once more in the next.
+          if (!/not uptodate/.test(error.message)) throw error;
+          if (go === 3) throw new Error("something in the folder is being changed right now");
+          await new Promise((r) => setTimeout(r, 1100));
+          rmSync(now, { force: true });
+          env = await this.#indexOf(target, now, snap.head, news(snap));
+          if (await this.#text(["write-tree"], target, { env }) !== from) throw new Error("something in the folder was changed just now");
+        }
+      }
+      return this.#newFiles(target, { files: (theirs.files ?? []).filter((f) => !stay.has(f.path)), links: (theirs.links ?? []).filter((f) => !stay.has(f.path)) }, "a chat");
+    } finally { for (const f of [now, next]) for (const x of [f, `${f}.lock`]) rmSync(x, { force: true }); }
+  }
+
+  // On the state's commit, and on its branch when that loses nothing: it is new here, only behind, or as this computer left
+  // it and changed there on purpose. No other branch is ever moved. Returns what to tell the person.
+  // off: the branch the other computer worked without only because it couldn't be used there (open in another folder, say).
+  // Back where it can be, the commits made meanwhile go on it, so the person's own folder isn't left on no branch.
+  async #onBranch(target, rec, theirs, builtOn, remote) {
+    const t = (args) => this.git(args, { cwd: target });
+    await t(["update-ref", "--no-deref", "-m", "orbit: code from another computer", "HEAD", theirs.head]);
+    let note = null;
+    const branch = theirs.branch ?? theirs.off;
+    if (branch) {
+      const { head } = theirs, tip = await this.#text(["rev-parse", "--verify", "-q", `refs/heads/${branch}`], target).catch(() => null);
+      const onward = !tip || tip === head || await t(["merge-base", "--is-ancestor", tip, head]).then(() => true, () => false) || (theirs.branch && builtOn && Boolean(theirs.had) && rec.branch === branch && rec.head === tip);
+      const open = onward && (await this.git(["worktree", "list", "--porcelain"], { cwd: target })).toString().split("\n").includes(`branch refs/heads/${branch}`);
+      if (!onward) note = `Your branch ${branch} here has commits the other computer doesn't, so both were kept: this chat works on the other computer's commit without the branch.`;
+      else if (open) note = `The branch ${branch} is open in another folder here, so this chat works on the same commit without it.`;
+      else {
+        const why = await t(["branch", "--no-track", "--force", "--", branch, head]).then(() => null, (error) => error.message);
+        if (why) note = `The branch ${branch} couldn't be used here (${why}), so this chat works on the same commit without it.`;
+        else {
+          await t(["symbolic-ref", "-m", "orbit: code from another computer", "HEAD", `refs/heads/${branch}`]);
+          if (!tip && remote) await t(["branch", "--quiet", "--set-upstream-to", `${remote}/${branch}`]).catch(() => {});
+        }
+      }
+    }
+    // What isn't committed shows as changes. What Git was told to overlook stays that way (-m); the files don't matter (-i).
+    await t(["read-tree", "-i", "-m", theirs.head]);
+    await t(["update-index", "-q", "--refresh"]).catch(() => {}); // it says which files differ; that is fine
+    return note;
+  }
+
+  async #applyRepo(id, rec, theirs, data, clone) {
+    const place = theirs.place, other = theirs.fromName ?? "your other computer";
+    if (!theirs.head) throw new Error("the project has no commit there yet; once it has one, its code can follow the chat");
+    const remote = await this.#commits(clone, place, theirs, id);
+    const tree = await this.#treeOf(clone, theirs); // before any folder is touched: code that can't be put together changes nothing
+
+    // Where: the folder this chat used here, if nothing in it would be lost; else this chat's own worktree.
+    await this.bringBack(rec.cwd);
+    const prev = rec.cwd && this.here(rec.cwd) ? await this.describe(rec.cwd, { strict: true }) : null;
+    let target = null, note = null, aside = null, snap = null, fresh = false;
+    if (prev?.kind === "repo" && prev.key === place.key) {
+      snap = await this.snapshot(prev.top, { content: false });
+      const not = await this.#notHere(id, prev.top, rec, theirs, tree, snap), name = basename(prev.top);
+      if (!not) target = prev.top;
+      else if (not.why === "busy") note = `Another chat is working in ${name} right now, so this chat goes on in its own copy.`;
+      else if (not.why === "midway") note = `${name} is in the middle of a ${not.midway} here, so it stays as it is and this chat goes on in its own copy.`;
+      else if (not.why === "inWay") note = `${name} holds files here that the code from ${other} would replace (${few(not.inWay)}), so it stays as it is and this chat goes on in its own copy.`;
+      else {
+        // The folder changed here since, or holds work the other computer never got: that (offline work, or the person's own)
+        // also goes on a branch of its own, orbit/<this computer>-<date>, so combining them later is one merge. The folder
+        // itself is left as it is.
+        const left = not.why === "changed" ? (rec.v ? rec.left : await this.#text(["rev-parse", "--verify", "-q", `refs/orbit/left/${id}`], prev.top).catch(() => null)) : null;
+        const branch = await this.saveAside(prev.top).catch((error) => { this.log(`link: couldn't save the changes in ${prev.top} on a branch: ${error.message}`); return null; });
+        if (branch) note = `The changes in ${name} made here while this chat was on ${other} are kept, and saved on the branch ${branch}. ${left ? "Choose versions to bring them into this chat, or ask" : "To combine them, ask"} Orbit to merge ${branch}.`;
+        else note = `${name} has work here that ${other} didn't have, so it stays as it is and this chat goes on in its own copy.`;
+        if (branch && left) {
+          aside = { branch, base: left, commit: await this.#text(["rev-parse", `refs/heads/${branch}`], prev.top), from: theirs.fromName ?? null, at: Date.now() };
+          await this.git(["update-ref", `refs/orbit/base/${id}`, left], { cwd: prev.top }); // so Git never clears it away
+        }
+      }
+    }
+    if (!target) {
+      const base = join(dirname(clone), ".orbit-worktrees", `${basename(clone)}-${id}`), taken = (dir) => lst(dir) || this.disk?.has(dir); // also one that is put away
+      target = base;
+      if (taken(base)) {
+        for (let k = 2; taken(target); k++) target = `${base}-${k}`;
+        note = join2(note, "The folder this chat used here had other changes, so they were kept and the chat now works in its own copy.");
+      }
+      mkdirSync(dirname(target), { recursive: true });
+      fresh = true;
+    }
+    try {
+      if (fresh) {
+        await this.git(["worktree", "add", "--quiet", "--force", "--detach", target, theirs.head], { cwd: clone }); // force: Git may still list one that is gone
+        snap = await this.snapshot(target, { content: false });
+      } else {
+        // What was here stays reachable for a month (`git log -g refs/orbit/before/<chat>`): the ref's own history keeps it.
+        const before = await this.#commitOf(target, "Orbit: before the code from another computer", { always: true, only: news(snap), staged: true });
+        await this.git(["update-ref", "--create-reflog", "-m", `before the code from ${other}`, `refs/orbit/before/${id}`, before], { cwd: target, env: ORBIT });
+      }
+      const not = await this.#turnInto(target, snap, tree, theirs);
+      note = join2(note, await this.#onBranch(target, rec, theirs, !fresh && this.#builtOn(rec, theirs), remote));
+      if (not.length) note = join2(note, `${not.length} new file(s) from ${other} couldn't be written here: ${few(not)}.`);
+    } catch (error) {
+      // A copy that was only just made holds nothing yet; left there, every new try would make one more.
+      if (fresh) await this.git(["worktree", "remove", "--force", target], { cwd: clone }).catch(() => {});
+      throw error;
+    }
+    if (theirs.left?.length) note = join2(note, `${theirs.left.length} large new file(s) stayed on the other computer: ${few(theirs.left)}.`);
+    if (theirs.inner?.length) note = join2(note, `Changes in the repositories inside this one stayed on the other computer: ${few(theirs.inner)}.`);
+    if (theirs.midway) note = join2(note, `The project is in the middle of a ${theirs.midway} on ${other}. Its files came along as they are, but finish the ${theirs.midway} there.`);
+    this.#remember(place.key, clone);
+    let cwd = resolve(target, ...relParts(place.rel));
+    if (rec.cwd && this.here(rec.cwd) && real(rec.cwd) === real(cwd)) cwd = rec.cwd; // the same folder, as the person knows it
+    if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
+    const now = await this.snapshot(target, { content: false }), left = await this.#markLeft(id, target, now);
+    if (aside) aside.top = target;
+    return { cwd, hash: now.hash, head: now.head, branch: now.branch, left, names: [...news(now), ...(theirs.still ?? [])], note, aside, top: target, worktree: fresh ? target : null };
+  }
+}
