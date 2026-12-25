@@ -1,0 +1,260 @@
+// Settings > Skills and tools: tool servers (MCP), skills and Chat's own tools, each switched on per mode.
+// Plain words on screen: a "tool" is something Orbit can use (web search, a folder, GitHub); a "skill" is know-how
+// it follows for a kind of job. The server side is capabilities.mjs.
+import { $, $$, IS_MAC, api, debounce, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { chooseFolderDialog, modal } from "./overlays.js";
+
+const MODES = [["chat", "Chat"], ["code", "Code"], ["agents", "Agents"]];
+let data = null;
+
+const modeChips = (kind, name, modes) => `<div class="cap-modes" role="group" aria-label="Where it is on">${MODES.map(([id, label]) =>
+  `<button type="button" class="cap-mode ${modes[id] ? "on" : ""}" data-kind="${kind}" data-name="${esc(name)}" data-mode="${id}" aria-pressed="${modes[id] ? "true" : "false"}" title="${modes[id] ? `On in ${label}. Click to turn off.` : `Off in ${label}. Click to turn on.`}">${modes[id] ? icon("check", 12) : ""}${label}</button>`).join("")}</div>`;
+
+function serverStatus(s, installs) {
+  if (Object.values(s.modes).every((v) => !v)) return '<span class="cap-dot off"></span>Off everywhere';
+  if (s.signedIn === false) return '<span class="cap-dot bad"></span>Signed out. Open Details and click Sign in again to use it';
+  if (s.error) return `<span class="cap-dot bad"></span><span class="cap-err">Couldn't start: ${esc(s.error.split("\n")[0].slice(0, 140))}</span>`;
+  if (s.running && s.tools) return `<span class="cap-dot ok"></span>Ready · ${s.tools.length} tool${s.tools.length === 1 ? "" : "s"}${s.off.length ? `, ${s.off.length} switched off` : ""}`;
+  if (installs[s.name]?.state === "running") return '<span class="spin sm"></span>Downloading (only this once)…';
+  return '<span class="cap-dot"></span>Starts when it is needed';
+}
+
+const serverRow = (s, installs) => `<div class="cap-row" data-server="${esc(s.name)}">
+  <span class="cap-ico">${icon(s.icon, 16)}</span>
+  <div class="cap-text"><b>${esc(s.title)}</b><span>${esc(s.blurb)}</span><small>${serverStatus(s, installs)}</small></div>
+  ${modeChips("server", s.name, s.modes)}
+  <button class="icon-btn" data-server-menu="${esc(s.name)}" aria-label="More for ${esc(s.title)}" title="Details">${icon("more", 16)}</button></div>`;
+
+const skillRow = (k) => `<div class="cap-row" data-skill="${esc(k.name)}">
+  <span class="cap-ico">${icon("bulb", 16)}</span>
+  <div class="cap-text"><b>${esc(k.name.replace(/-/g, " "))}${k.builtin ? ' <span class="pill">Orbit</span>' : ""}</b><span>${esc(k.description.slice(0, 220))}</span></div>
+  ${modeChips("skill", k.name, k.modes)}
+  ${k.builtin ? '<span class="cap-spacer"></span>' : `<button class="icon-btn" data-skill-del="${esc(k.name)}" aria-label="Delete ${esc(k.name)}" title="Delete this skill">${icon("trash", 15)}</button>`}</div>`;
+
+function toolsPaneHtml(card, head) {
+  return head("Skills and tools", "What Orbit can use besides talking. Turn each one on for Chat, Code or Agents.")
+    + card("Tools", "Programs Orbit can use, like web search, a folder of files or GitHub.", '<div id="cap-servers" class="cap-list"><div class="empty"><span class="spin"></span>Loading…</div></div>',
+      `<span class="s-hint grow" id="cap-servers-hint"></span><button class="btn sm primary" id="cap-add-tool">${icon("plus", 14)}Add a tool</button>`)
+    + card("Built into Chat", "Things Chat can always do on this computer.", '<div id="cap-builtins" class="cap-list"></div>')
+    + card("Skills", "Step-by-step know-how Orbit follows for certain jobs, like making slides or checking a website.", '<div id="cap-skills" class="cap-list"></div>',
+      `<span class="s-hint grow">Skills are folders with a SKILL.md file.</span><button class="btn sm" id="cap-import-skill">${icon("download", 14)}Import</button><button class="btn sm primary" id="cap-new-skill">${icon("plus", 14)}New skill</button>`);
+}
+
+async function wireToolsPane(root, { route } = {}) {
+  const box = $("#cap-servers", root);
+  if (!box) return;
+  const paint = () => {
+    if (!box.isConnected || !data) return;
+    box.innerHTML = data.servers.map((s) => serverRow(s, data.installs)).join("") || '<div class="empty">No tools yet.</div>';
+    const ready = data.servers.filter((s) => s.running).length;
+    $("#cap-servers-hint", root).textContent = data.agentsReady ? `${data.servers.length} tool${data.servers.length === 1 ? "" : "s"}${ready ? `, ${ready} running` : ""}.` : "Agents aren't installed yet, so the Agents switches apply once they are.";
+    $("#cap-builtins", root).innerHTML = data.builtins.map((b) => `<div class="cap-row"><span class="cap-ico">${icon(b.id === "python" ? "python" : b.id === "search" ? "globe" : b.id === "ask_user" ? "message" : b.id === "orbit_app" ? "bulb" : "file", 16)}</span><div class="cap-text"><b>${esc(b.name)}</b><span>${esc(b.blurb)}</span></div><input type="checkbox" class="switch" data-builtin="${b.id}" ${b.on ? "checked" : ""} aria-label="${esc(b.name)}"></div>`).join("");
+    const mine = data.skills.filter((k) => !k.builtin), orbit = data.skills.filter((k) => k.builtin);
+    $("#cap-skills", root).innerHTML = `${mine.length ? mine.map(skillRow).join("") : '<div class="cap-empty">You have no skills of your own yet. Click <b>New skill</b> to teach Orbit how you like something done.</div>'}
+      <details class="cap-more"><summary>Orbit's own skills (${orbit.length})</summary>${orbit.map(skillRow).join("")}</details>`;
+    wire();
+  };
+  const load = async () => { data = await api("/api/capabilities"); paint(); };
+  const wire = () => {
+    $$(".cap-mode", root).forEach((b) => (b.onclick = async () => {
+      const on = b.getAttribute("aria-pressed") !== "true";
+      const path = b.dataset.kind === "server" ? "/api/capabilities/server/modes" : "/api/capabilities/skill/modes";
+      b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
+      try { await api(path, { name: b.dataset.name, modes: { [b.dataset.mode]: on } }); await load(); }
+      catch (error) { fail(error); load(); }
+    }));
+    $$("[data-builtin]", root).forEach((c) => (c.onchange = () => api("/api/capabilities/builtin", { id: c.dataset.builtin, on: c.checked }).catch(fail)));
+    $$("[data-server-menu]", root).forEach((b) => (b.onclick = () => serverDetails(data.servers.find((s) => s.name === b.dataset.serverMenu), load)));
+    $$("[data-skill-del]", root).forEach((b) => (b.onclick = () => {
+      const name = b.dataset.skillDel;
+      modal({ title: "Delete this skill?", body: `<p>Orbit will stop using <b>${esc(name)}</b> and its folder is deleted.</p>`, confirm: "Delete",
+        onConfirm: async () => { await api("/api/capabilities/skill/remove", { name }); toast("Skill deleted"); await load(); } });
+    }));
+  };
+  $("#cap-add-tool", root).onclick = () => addToolDialog(load);
+  if (route?.sub === "add") $("#cap-add-tool", root).click();
+  $("#cap-new-skill", root).onclick = () => newSkillDialog(load);
+  $("#cap-import-skill", root).onclick = () => importSkillDialog(load);
+  try { await load(); } catch (error) { box.innerHTML = `<div class="cap-empty">${esc(error.message)}</div>`; }
+  // While something downloads, check again every couple of seconds.
+  const timer = setInterval(() => { if (!box.isConnected) return clearInterval(timer); if (data && Object.values(data.installs).some((j) => j.state === "running")) load().catch(() => {}); }, 2000);
+}
+
+// What one tool server offers, with a switch per tool, a Test button and Remove.
+async function serverDetails(s, reload) {
+  const m = modal({ title: s.title, wide: true, body: `<p class="muted" style="margin:0 0 12px">${esc(s.blurb)}</p><div id="cap-detail" class="cap-list"><div class="empty"><span class="spin"></span>Starting it to see what it can do…</div></div>
+    <div class="cap-detail-f">${s.builtin ? "" : `<button class="btn sm ghost danger" id="cap-remove">${icon("trash", 14)}Remove</button>`}<span class="grow"></span>${s.signedIn !== null && s.signedIn !== undefined ? `<button class="btn sm" id="cap-signin">${icon("key", 14)}Sign in again</button>` : ""}<button class="btn sm" id="cap-test">${icon("refresh", 14)}Test again</button></div>` });
+  const paint = async () => {
+    $("#cap-detail", m.el).innerHTML = '<div class="empty"><span class="spin"></span>Starting it to see what it can do…</div>';
+    const r = await api("/api/capabilities/server/check", { name: s.name }).catch((e) => ({ ok: false, error: e.message, tools: [] }));
+    if (!m.el.isConnected) return;
+    const fresh = (await api("/api/capabilities")).servers.find((x) => x.name === s.name) ?? s;
+    $("#cap-detail", m.el).innerHTML = !r.ok ? `<div class="ob-alert bad">${icon("alert", 16)}<div><b>${fresh.signedIn === false ? "You need to sign in again" : "It didn't start"}</b>${esc(r.error)}</div></div>`
+      : r.tools.map((t) => `<div class="cap-row"><div class="cap-text"><b class="mono">${esc(t.name)}</b><span>${esc(t.description)}</span></div><input type="checkbox" class="switch" data-tool="${esc(t.name)}" ${fresh.off.includes(t.name) ? "" : "checked"} aria-label="${esc(t.name)}"></div>`).join("") || '<div class="empty">It offers no tools.</div>';
+    $$("[data-tool]", m.el).forEach((c) => (c.onchange = () => api("/api/capabilities/server/tool", { server: s.name, tool: c.dataset.tool, on: c.checked }).then(reload).catch(fail)));
+  };
+  $("#cap-test", m.el).onclick = paint;
+  const si = $("#cap-signin", m.el);
+  if (si) si.onclick = async () => {
+    si.disabled = true;
+    try { const r = await api("/api/capabilities/server/signin", { name: s.name }); si.insertAdjacentHTML("afterend", '<div id="cap-progress"></div>'); await waitForSignIn(r.signIn, s.title, si, "Sign in again", m, reload); }
+    catch (error) { fail(error); si.disabled = false; }
+  };
+  const rm = $("#cap-remove", m.el);
+  if (rm) rm.onclick = async () => { try { await api("/api/capabilities/server/remove", { name: s.name }); toast(`Removed ${s.title}`); m.close(); reload(); } catch (error) { fail(error); } };
+  paint();
+}
+
+// The connector gallery: Orbit's catalog by category, a search box, and the official MCP registry for the rest.
+const authTag = (g) => g.added ? "<em>Added</em>" : g.auth === "oauth" ? "<em>Sign in</em>" : g.auth === "key" ? "<em>Key</em>" : g.auth === "open" ? "<em>Free</em>" : g.local ? "<em>On this computer</em>" : "";
+const tile = (g) => `<button class="cap-tile" data-preset="${esc(g.id)}" ${g.added ? "disabled" : ""}><span class="cap-ico">${icon(g.icon, 18)}</span><b>${esc(g.name)}</b><span>${esc(g.blurb)}</span>${g.publisher ? `<small class="cap-pub">${g.verified === "domain" ? icon("check", 11) : ""}${esc(g.publisher)}</small>` : ""}${authTag(g)}</button>`;
+
+function addToolDialog(reload) {
+  const gallery = data?.gallery ?? [];
+  const found = new Map();
+  const cats = [...new Set(gallery.map((g) => g.category))];
+  let cat = "All", query = "", regSeq = 0;
+  const m = modal({ title: "Add a tool", wide: true, body: `<div class="cap-pick"><p class="muted cap-intro" style="margin:0 0 10px">${gallery.length} ready to add. Search for anything else: Orbit also looks in the official MCP registry.</p>
+    <div class="cap-search"><input id="cap-find" type="search" placeholder="Search tools: Linear, Postgres, Gmail, Stripe…" autocomplete="off" aria-label="Search tools"></div>
+    <div class="cap-cats seg" role="tablist">${["All", ...cats].map((c) => `<button data-cat="${esc(c)}" class="${c === "All" ? "on" : ""}">${esc(c)}</button>`).join("")}</div>
+    <div class="cap-gallery" id="cap-tiles"></div>
+    <div id="cap-reg"></div></div>
+    <div id="cap-ask" class="ob-connect hidden"></div>` });
+  const pick = $(".cap-pick", m.el), ask = $("#cap-ask", m.el);
+  const custom = `<button class="cap-tile" data-preset="__custom"><span class="cap-ico">${icon("plus", 18)}</span><b>Something else</b><span>A tool server you have the address or command for.</span></button>`;
+  const matches = (g) => !query || `${g.name} ${g.blurb} ${g.category}`.toLowerCase().includes(query);
+  const wireTiles = (el) => $$("[data-preset]", el).forEach((b) => (b.onclick = () => openOne(b.dataset.preset)));
+  const paint = () => {
+    const list = gallery.filter((g) => (cat === "All" || g.category === cat) && matches(g));
+    $("#cap-tiles", m.el).innerHTML = list.map(tile).join("") + custom;
+    wireTiles($("#cap-tiles", m.el));
+  };
+  const searchRegistry = debounce(async () => {
+    const box = $("#cap-reg", m.el), seq = ++regSeq;
+    if (query.length < 2) { box.innerHTML = ""; return; }
+    box.innerHTML = '<h4 class="cap-reg-h">From the MCP registry</h4><div class="empty"><span class="spin"></span>Searching…</div>';
+    try {
+      const r = await api(`/api/capabilities/registry?q=${encodeURIComponent(query)}`);
+      if (seq !== regSeq || !box.isConnected) return;
+      for (const g of r.results) found.set(g.id, g);
+      box.innerHTML = `<h4 class="cap-reg-h">From the MCP registry</h4>${r.results.length ? `<p class="ob-muted">Published by their makers, not checked by Orbit. A check mark means the publisher owns that web address.</p><div class="cap-gallery">${r.results.slice(0, 30).map(tile).join("")}</div>` : '<p class="ob-muted">Nothing else found.</p>'}`;
+      wireTiles(box);
+    } catch (error) { if (seq === regSeq) box.innerHTML = `<p class="ob-muted">Couldn't search the registry: ${esc(error.message)}</p>`; }
+  }, 350);
+  $("#cap-find", m.el).oninput = (e) => { query = e.target.value.trim().toLowerCase(); paint(); searchRegistry(); };
+  $$("[data-cat]", m.el).forEach((b) => (b.onclick = () => { cat = b.dataset.cat; $$("[data-cat]", m.el).forEach((x) => x.classList.toggle("on", x === b)); paint(); }));
+  const back = () => { ask.classList.add("hidden"); pick.classList.remove("hidden"); };
+
+  const openOne = (id) => {
+    pick.classList.add("hidden"); ask.classList.remove("hidden");
+    if (id === "__custom") return customForm(ask, m, reload, back);
+    const g = gallery.find((x) => x.id === id) ?? found.get(id);
+    const fields = [...g.ask, ...(g.client ? [{ key: "clientId", label: "Client id", type: "text", help: g.clientHelp }, { key: "clientSecret", label: "Client secret", type: "secret" }] : [])];
+    const verb = g.auth === "oauth" && !g.ask.length ? `Sign in to ${g.name}` : `Add ${g.name}`;
+    ask.innerHTML = `<div class="ob-subhead"><h3>${esc(g.name)}</h3><p>${esc(g.blurb)}</p></div>
+      ${g.redirect ? `<div class="ob-field"><label for="cap-redirect">Redirect address, for the app you make there</label><div class="row"><input id="cap-redirect" readonly value="${esc(g.redirect)}" style="flex:1"><button class="btn sm" data-copy-redirect>Copy</button></div></div>` : ""}
+      ${fields.map((q) => `<div class="ob-field"><label for="cap-q-${q.key}">${esc(q.label)}${q.optional ? ' <span class="ob-muted">(optional)</span>' : ""}</label>${q.type === "folder" ? `<div class="row"><input id="cap-q-${q.key}" placeholder="Choose a folder" style="flex:1"><button class="btn sm" data-pick="${q.key}">Choose…</button></div>` : `<input id="cap-q-${q.key}" type="${q.type === "secret" ? "password" : "text"}" autocomplete="off">`}${q.help ? `<span class="ob-muted">${esc(q.help)}</span>` : ""}</div>`).join("")}
+      ${g.auth === "oauth" ? `<p class="ob-muted">Your browser opens ${esc(g.name)}'s own sign-in page. Orbit keeps the sign-in ${IS_MAC ? "in your Mac's Keychain" : "in a private file on this computer"}.</p>` : ""}
+      ${g.remote ? '<p class="ob-muted">This tool runs on the company\'s servers. What Orbit sends it follows their privacy terms.</p>' : ""}
+      ${g.registryName && g.local ? `<p class="ob-muted">This runs on your computer as you: ${esc(g.publisher)} wrote it, not Orbit. Only add tools you trust.</p>` : ""}
+      <div class="ob-two"><button class="btn outline" data-back>Back</button><button class="btn primary" data-go>${esc(verb)}</button></div><div id="cap-progress"></div>`;
+    $$("[data-pick]", ask).forEach((p) => (p.onclick = () => chooseFolderDialog({ title: "Which folder can it use?", confirm: "Use this folder", onPick: (path) => { $(`#cap-q-${p.dataset.pick}`, ask).value = path; } })));
+    const copy = $("[data-copy-redirect]", ask);
+    if (copy) copy.onclick = () => navigator.clipboard.writeText(g.redirect).then(() => toast("Copied"), () => $("#cap-redirect", ask).select());
+    $("[data-back]", ask).onclick = back;
+    const go = $("[data-go]", ask);
+    go.onclick = async () => {
+      const answers = Object.fromEntries(fields.map((q) => [q.key, $(`#cap-q-${q.key}`, ask).value]));
+      go.disabled = true; go.innerHTML = `<span class="spin sm"></span>${g.auth === "oauth" ? "Opening the sign-in page…" : g.remote ? "Connecting…" : "Downloading… (only this once)"}`;
+      try {
+        const r = await api("/api/capabilities/server/connect", { id: g.id, answers });
+        if (r.signIn) return await waitForSignIn(r.signIn, g.name, go, verb, m, reload);
+        m.close(); await reload();
+        toast(r.check?.ok ? `${g.name} is ready` : `${g.name} was added but didn't start: ${r.check?.error ?? ""}`, r.check?.ok ? "" : "error");
+      } catch (error) { fail(error); go.disabled = false; go.textContent = verb; }
+    };
+    ($("input:not([readonly])", ask) ?? go).focus();
+  };
+  paint();
+  $("#cap-find", m.el).focus();
+}
+
+// Opens the service's sign-in page and waits for Orbit's callback to finish it.
+async function waitForSignIn({ url, state }, label, go, verb, m, reload) {
+  window.open(url, "_blank");
+  go.innerHTML = `<span class="spin sm"></span>Finish signing in to ${esc(label)} in your browser…`;
+  const again = document.createElement("button");
+  again.className = "btn sm ghost"; again.textContent = "Open the sign-in page again"; again.onclick = () => window.open(url, "_blank");
+  const progress = $("#cap-progress", m.el);
+  if (progress) { progress.textContent = ""; progress.append(again); }
+  const until = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < until && m.el.isConnected) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const p = await api(`/api/capabilities/server/signin?state=${encodeURIComponent(state)}`).catch(() => ({ done: false }));
+    if (!p.done) continue;
+    if (progress) progress.textContent = "";
+    if (!p.ok) { fail(new Error(p.error ?? "Sign-in didn't finish.")); go.disabled = false; go.textContent = verb; return; }
+    m.close(); await reload();
+    toast(p.problem ? `You're signed in to ${label}, but it didn't start: ${p.problem}` : `${label} is connected`, p.problem ? "error" : ""); return;
+  }
+  if (m.el.isConnected) { if (progress) progress.textContent = "The sign-in wasn't finished in time. Click the button to start again."; go.disabled = false; go.textContent = verb; }
+}
+
+function customForm(ask, m, reload, back) {
+  let how = "url";
+  ask.innerHTML = `<div class="ob-subhead"><h3>Add a tool server</h3><p>Use this when a service gives you an MCP address, or a command to run.</p></div>
+    <div class="ob-field"><label for="cap-c-name">Name</label><input id="cap-c-name" placeholder="for example: weather" autocomplete="off"></div>
+    <span class="seg" id="cap-c-how"><button data-k="url" class="on">Web address</button><button data-k="cmd">Command</button></span>
+    <div data-how="url"><div class="ob-field"><label for="cap-c-url">Address</label><input id="cap-c-url" placeholder="https://example.com/mcp" autocomplete="off"></div>
+      <div class="ob-field"><label for="cap-c-token">Token, if it needs one</label><input id="cap-c-token" type="password" autocomplete="off"></div></div>
+    <div data-how="cmd" class="hidden"><div class="ob-field"><label for="cap-c-cmd">Command</label><input id="cap-c-cmd" placeholder="/path/to/server --stdio" autocomplete="off"><span class="ob-muted">It runs on this computer as you. Only add commands you trust.</span></div></div>
+    <div class="ob-two"><button class="btn outline" data-back>Back</button><button class="btn primary" data-go>Add</button></div>`;
+  $$("#cap-c-how button", ask).forEach((b) => (b.onclick = () => { how = b.dataset.k; $$("#cap-c-how button", ask).forEach((x) => x.classList.toggle("on", x === b)); $$("[data-how]", ask).forEach((d) => d.classList.toggle("hidden", d.dataset.how !== how)); }));
+  $("[data-back]", ask).onclick = back;
+  const go = $("[data-go]", ask);
+  go.onclick = async () => {
+    const name = $("#cap-c-name", ask).value;
+    let payload;
+    if (how === "url") payload = { name, url: $("#cap-c-url", ask).value.trim(), token: $("#cap-c-token", ask).value.trim() };
+    else { const parts = $("#cap-c-cmd", ask).value.trim().match(/"[^"]*"|\S+/g) ?? []; payload = { name, command: (parts.shift() ?? "").replace(/^"|"$/g, ""), args: parts.map((a) => a.replace(/^"|"$/g, "")) }; }
+    go.disabled = true; go.innerHTML = '<span class="spin sm"></span>Connecting…';
+    try {
+      const r = await api("/api/capabilities/server/add", payload);
+      if (r.signIn) { go.insertAdjacentHTML("afterend", '<div id="cap-progress"></div>'); return await waitForSignIn(r.signIn, r.name, go, "Add", m, reload); }
+      m.close(); await reload(); toast(r.check?.ok ? `${r.name} is ready · ${r.check.tools.length} tools` : `Added, but it didn't start: ${r.check?.error ?? ""}`, r.check?.ok ? "" : "error"); }
+    catch (error) { fail(error); go.disabled = false; go.textContent = "Add"; }
+  };
+  $("#cap-c-name", ask).focus();
+}
+
+function newSkillDialog(reload) {
+  const m = modal({ title: "New skill", wide: true, confirm: "Save skill",
+    body: `<div class="ob-connect"><div class="ob-field"><label for="sk-name">Name</label><input id="sk-name" placeholder="for example: weekly-report" maxlength="64" autocomplete="off"></div>
+      <div class="ob-field"><label for="sk-when">When should Orbit use it?</label><input id="sk-when" placeholder="When I ask for my weekly report" autocomplete="off"></div>
+      <div class="ob-field"><label for="sk-how">What should Orbit do?</label><textarea id="sk-how" rows="9" placeholder="1. Read the notes in my Reports folder.&#10;2. Write three short sections: Done, Next, Blocked.&#10;3. Keep it under one page."></textarea><span class="ob-muted">Write it like you would explain it to a helpful friend.</span></div></div>`,
+    onConfirm: async () => {
+      await api("/api/capabilities/skill/create", { name: $("#sk-name", m.el).value, description: $("#sk-when", m.el).value, instructions: $("#sk-how", m.el).value });
+      toast("Skill saved"); await reload();
+    } });
+  $("#sk-name", m.el).focus();
+}
+
+function importSkillDialog(reload) {
+  const m = modal({ title: "Import a skill", body: `<p class="muted" style="margin:0 0 12px">A skill is a folder with a SKILL.md file inside, or a .zip or .skill file of one.</p>
+    <div class="ob-stack"><button class="btn outline block" id="sk-folder">${icon("folder", 15)}Choose a folder</button><button class="btn outline block" id="sk-file">${icon("file", 15)}Choose a .zip or .skill file</button><input type="file" id="sk-input" accept=".zip,.skill" class="hidden"></div>
+    <p class="ob-muted" style="margin-top:12px">Only import skills from people you trust: a skill can tell Orbit to run programs.</p>` });
+  const done = async (r) => { m.close(); toast(`Imported ${r.added.join(", ")}`); await reload(); };
+  $("#sk-folder", m.el).onclick = () => chooseFolderDialog({ title: "Choose the skill's folder", confirm: "Import", onPick: async (path) => done(await api("/api/capabilities/skill/import", { path })) });
+  $("#sk-file", m.el).onclick = () => $("#sk-input", m.el).click();
+  $("#sk-input", m.el).onchange = async (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      done(await api("/api/capabilities/skill/import", { archive: btoa(bin) }));
+    } catch (error) { fail(error); }
+  };
+}
+
+export { toolsPaneHtml, wireToolsPane };

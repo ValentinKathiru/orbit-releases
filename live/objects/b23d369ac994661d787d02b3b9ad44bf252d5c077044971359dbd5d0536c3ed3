@@ -1,0 +1,37 @@
+// Cards under an answer for what connected tools sent back (card-html.js draws them): lists, small tables, and one line
+// for each thing a tool changed. Everything in them comes from the tool, not from the model. A tool can also let the
+// person tick a task off right there (docs/result-cards.md); Orbit then calls it, without the model.
+import { api, fail, toast } from "./util.js";
+import { S } from "./state.js";
+import { cardsHtml } from "./card-html.js";
+
+function renderToolCards(turn) {
+  const steps = [...turn.work, ...(turn.lead ? [turn.lead] : [])].filter((b) => b.type === "group").flatMap((b) => b.steps).filter((s) => s.result?.status === "ok");
+  return cardsHtml(steps, turn.lead?.type === "text" ? turn.lead.text : "", { open: S.openGroups, closed: S.closedGroups, ticking, screens: true });
+}
+
+// Cards of an earlier answer changed: kept in both places a step's result is read from.
+function applyCards(t, { id, cards }) {
+  const result = t.tools.get(id), message = t.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
+  if (result) result.cards = cards;
+  if (message) message.cards = cards;
+  t.dirtySettled = true;
+}
+const ticking = new Set();
+async function tickCard(t, button, repaint) {
+  const key = button.dataset.tick, [call, card, item, done] = JSON.parse(key);
+  if (ticking.has(key) || !t?.file) return;
+  const focused = document.activeElement === button;
+  ticking.add(key); repaint();
+  try {
+    const r = await api("/api/live/card-tick", { file: t.file, call, card, item, done });
+    if (r.ok) for (const update of r.updates) applyCards(t, update); else toast(r.message, "error", { plain: true, ms: 8000 }); // the app's own words: not an Orbit error to report
+  } catch (error) { fail(error); }
+  ticking.delete(key);
+  if (S.thread !== t) return;
+  repaint();
+  // The button just used is gone or was off meanwhile, so the keyboard goes on from the one that takes its place.
+  if (focused) (document.querySelector(`[data-tick="${CSS.escape(JSON.stringify([call, card, item, !done]))}"]`) ?? document.querySelector(`[data-tick="${CSS.escape(key)}"]`))?.focus();
+}
+
+export { applyCards, renderToolCards, tickCard };
