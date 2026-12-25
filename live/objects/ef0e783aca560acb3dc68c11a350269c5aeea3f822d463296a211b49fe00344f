@@ -1,0 +1,87 @@
+// What a project needs before its code runs on a computer, and how its tests are run, read from the project's own files
+// (docs/link.md, "Tests and setup on a chosen computer"). Dependencies never travel between computers: they are installed
+// where the code runs, exactly as the lockfile says, and only again once the lockfile changed.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
+const SKIP = /^(node_modules|vendor|dist|build|target|out|venv|env|__pycache__|coverage|Pods|\..*)$/;
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+const json = (file) => { try { return JSON.parse(read(file)) ?? {}; } catch { return {}; } };
+const has = (dir, ...names) => names.find((n) => existsSync(join(dir, n))) ?? null;
+
+// Each kind of lockfile: the command that installs exactly what it says, and the folder that shows it was done.
+// `family`: only the first of a family counts in one folder (a leftover package-lock.json next to pnpm-lock.yaml).
+const KINDS = [
+  { family: "js", files: ["pnpm-lock.yaml"], run: () => "pnpm install --frozen-lockfile", makes: "node_modules" },
+  { family: "js", files: ["bun.lock", "bun.lockb"], run: () => "bun install --frozen-lockfile", makes: "node_modules" },
+  { family: "js", files: ["yarn.lock"], run: (d) => (has(d, ".yarnrc.yml") ? "yarn install --immutable" : "yarn install --frozen-lockfile"), makes: (d) => (has(d, ".yarnrc.yml") && !/nodeLinker:\s*node-modules/.test(read(join(d, ".yarnrc.yml"))) ? null : "node_modules") },
+  { family: "js", files: ["package-lock.json", "npm-shrinkwrap.json"], run: () => "npm ci", makes: "node_modules" },
+  { family: "python", files: ["uv.lock"], run: () => "uv sync --frozen", makes: ".venv" },
+  { family: "python", files: ["poetry.lock"], run: () => "poetry install", makes: null },
+  { family: "python", files: ["Pipfile.lock"], run: () => "pipenv sync --dev", makes: null },
+  { family: "python", files: ["requirements.txt"], run: (d, win) => (win ? "python -m venv .venv && .venv\\Scripts\\python -m pip install -r requirements.txt" : "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt"), makes: ".venv" },
+  { family: "rust", files: ["Cargo.lock"], run: () => "cargo fetch --locked", makes: null },
+  { family: "go", files: ["go.sum"], run: () => "go mod download", makes: null },
+  { family: "ruby", files: ["Gemfile.lock"], run: () => "bundle install", makes: null },
+  { family: "php", files: ["composer.lock"], run: () => "composer install", makes: "vendor" },
+  { family: "elixir", files: ["mix.lock"], run: () => "mix deps.get", makes: "deps" },
+];
+
+// The install steps of a project, its own folder first, then folders inside it with a lockfile of their own (up to two
+// deep): [{ dir (relative, "" for the project itself), lockfile, command, done }].
+export function setupSteps(top, { platform = process.platform } = {}) {
+  const out = [], win = platform === "win32";
+  const look = (dir, depth) => {
+    const seen = new Set();
+    for (const k of KINDS) {
+      const lockfile = has(dir, ...k.files);
+      if (!lockfile || seen.has(k.family)) continue;
+      seen.add(k.family);
+      const makes = typeof k.makes === "function" ? k.makes(dir) : k.makes;
+      out.push({ dir: relative(top, dir).split("\\").join("/"), lockfile, command: k.run(dir, win), there: makes ? existsSync(join(dir, makes)) : true });
+    }
+    if (depth >= 2 || out.length >= 8) return;
+    let names = []; try { names = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !SKIP.test(e.name)).map((e) => e.name).sort().slice(0, 60); } catch { /* unreadable */ }
+    for (const n of names) if (out.length < 8) look(join(dir, n), depth + 1);
+  };
+  look(top, 0);
+  return out;
+}
+
+// The same as long as nothing that decides the install changed: the lockfiles and the system it was made for.
+export function setupHash(top, steps, { platform = process.platform, arch = process.arch } = {}) {
+  const h = createHash("sha256").update(`${platform}-${arch}`);
+  for (const s of steps) h.update("\0").update(s.dir).update("\0").update(s.command).update("\0").update(readFileSync(join(top, s.dir, s.lockfile)));
+  return h.digest("hex").slice(0, 32);
+}
+
+const NO_TEST = /no test specified/i;
+function testIn(dir, win) {
+  const js = has(dir, "pnpm-lock.yaml") ? "pnpm test" : has(dir, "bun.lock", "bun.lockb") ? "bun run test" : has(dir, "yarn.lock") ? "yarn test" : "npm test";
+  const script = json(join(dir, "package.json")).scripts?.test;
+  if (typeof script === "string" && script.trim() && !NO_TEST.test(script)) return js;
+  if (has(dir, "Cargo.toml")) return "cargo test";
+  if (has(dir, "go.mod")) return "go test ./...";
+  const py = has(dir, "pytest.ini", "tox.ini", "conftest.py") || /\[tool\.pytest|pytest/.test(read(join(dir, "pyproject.toml")) + read(join(dir, "setup.cfg")) + read(join(dir, "requirements.txt")) + read(join(dir, "requirements-dev.txt")));
+  if (py) return has(dir, "uv.lock") ? "uv run pytest" : has(dir, "poetry.lock") ? "poetry run pytest" : has(dir, "Pipfile.lock") ? "pipenv run pytest" : has(dir, "requirements.txt") ? (win ? ".venv\\Scripts\\python -m pytest" : ".venv/bin/python -m pytest") : win ? "python -m pytest" : "python3 -m pytest";
+  if (has(dir, "gradlew")) return win ? ".\\gradlew.bat test" : "./gradlew test";
+  if (has(dir, "mvnw")) return win ? ".\\mvnw.cmd test" : "./mvnw test";
+  if (has(dir, "pom.xml")) return "mvn test";
+  if (has(dir, "mix.exs")) return "mix test";
+  if (has(dir, "Gemfile") && existsSync(join(dir, "spec"))) return "bundle exec rspec";
+  if (/^test\s*:/m.test(read(join(dir, "Makefile")))) return "make test";
+  try { if (readdirSync(dir).some((n) => /\.(sln|slnx|csproj)$/i.test(n))) return "dotnet test"; } catch { /* unreadable */ }
+  return null;
+}
+// How the tests of the project around `cwd` are run: { command, dir } with the nearest folder (up to `top`) that says so,
+// or null when nothing does.
+export function testCommand(cwd, top = cwd, { platform = process.platform } = {}) {
+  const end = resolve(top);
+  for (let d = resolve(cwd); ; d = dirname(d)) {
+    const command = testIn(d, platform === "win32");
+    if (command) return { command, dir: d };
+    if (d === end || dirname(d) === d) return null;
+  }
+}
+export const isFolder = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };

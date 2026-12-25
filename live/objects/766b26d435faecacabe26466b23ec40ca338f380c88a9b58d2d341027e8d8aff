@@ -1,0 +1,923 @@
+// Orbit Link folder sync (docs/link.md, "Folders that aren't repositories"): the files of a plain folder a chat works in
+// are the same on every linked computer. Code in Git repositories travels as Git does (workspaces.mjs).
+//
+// The rule above all others: nobody's file is lost or silently replaced.
+//
+//   - Every version of a file carries a version vector (how many changes each computer has made to it), so any two
+//     versions compare the same way everywhere: one came after the other, or both changed apart. Clocks don't decide.
+//   - Before a version is written, the file on the disk is looked at again. If it isn't what this computer last saw, that
+//     is a change of its own, and the two are compared as such.
+//   - A file is replaced or removed only by a version that came after it, and only once the old one is in Orbit's kept
+//     files (folder-store.mjs, 30 days). It is written beside the target and renamed over it, never in place.
+//   - Changed on two computers: text files are merged when the changes are in different places (merge-text.mjs). Otherwise
+//     each computer goes on with its own version, and the person chooses: this one, the other one, or both.
+//   - Deleted on one and changed on the other: the changed file stays.
+//   - A folder that is missing (a drive that isn't there, a renamed project) deletes nothing anywhere. Most of a folder's
+//     files disappearing at once is asked about before it goes to the other computers.
+//   - Nothing is written into a folder while a turn runs in it here: the model may be about to save a file it read earlier.
+//
+// A folder is known by its place (Orbit's workspace, General, or under the home folder; workspaces.mjs maps it), and takes
+// files on a computer once a chat has worked in it there. Until then that computer only notes what exists.
+//
+// Messages, sealed like every Link message:
+//   dir.index { root, rel, files: { path: [version] }, on }   what changed (stored for computers that are off)
+//   dir.sums  { folders: [[root, rel, sum]] }                 on meeting: a fingerprint of each folder (live)
+//   dir.want  { root, rel }                                   "send me that folder's whole index" (live)
+//   dir.look  { root, rel, rid } / dir.looked { rid }         "send me what changed there just now" (live), before a chat starts
+//   dir.blob  { h, size, off, b64 }                           contents of a changed file, not too big (stored)
+//   dir.get   { root, rel, h, off } / dir.part { h, size, off, b64, gone }   contents asked for piece by piece (live)
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statfsSync, unlinkSync, utimesSync } from "node:fs";
+import { lstat, readFile, readdir } from "node:fs/promises";
+import { basename, dirname, extname, join, sep } from "node:path";
+import { diskFull, readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { ENV_FILE } from "./env-files.mjs";
+import { FolderStore, HASH, hashFile, hashFileSync, hashOf } from "./folder-store.mjs";
+import { asText, diffText, mergeText } from "./merge-text.mjs";
+import { placeFor } from "./workspaces.mjs";
+
+const PIECE = 256 * 1024;                 // bytes of a file per message
+const INDEX_BATCH = 400;                  // files per dir.index
+const TEXT_MAX = 1024 * 1024;             // text files up to this size are merged (their last versions are kept for it)
+const TEXT_TOTAL = 64 * 1024 * 1024;      // of those, per folder
+const PAST = 10;                          // earlier versions remembered per file
+export const LIMITS = {
+  files: 10_000,                          // a folder with more isn't synced
+  file: 100 * 1024 * 1024,                // a bigger file stays on its computer
+  push: 8 * 1024 * 1024,                  // files up to this wait in the mailbox for computers that are off; bigger ones are fetched
+  round: 24 * 1024 * 1024,                // ... and at most this much at a time
+  step: 256 * 1024, stepRound: 2 * 1024 * 1024, // the same, after each step of a turn that is still running
+  room: 1024 ** 3,                        // disk space always left free
+};
+const TICK_MS = 20_000;
+const ACTIVE_MS = 14 * 864e5;             // folders not used here for longer are only looked at when a chat opens them
+const win = process.platform === "win32";
+const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+
+// ---------- what never syncs ----------
+const DIRS = new Set(["node_modules", ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".next", ".nuxt", ".turbo", ".parcel-cache", ".gradle", ".terraform", ".tox",
+  ".versions", ".orbit-worktrees", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".trash", ".trashes", ".spotlight-v100", ".fseventsd", ".documentrevisions-v100", ".temporaryitems", "$recycle.bin", "system volume information", "site-packages"]);
+const BUILT = new Set(["dist", "build", "target", "out"]); // build output, but only next to one of these:
+const MANIFEST = new Set(["package.json", "cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "cmakelists.txt"]);
+const JUNK = /^(\.ds_store|\._.*|thumbs\.db|desktop\.ini|~\$.*|\.~lock\..*|.*\.(tmp|part|partial|crdownload|download|swp|swo)|\.orbit-sync-.*|icon\r)$/i;
+const SECRET = /(^|\/)(id_(rsa|dsa|ecdsa|ed25519)(_sk)?|[^/]*\.(pem|pfx|p12|p8|ppk|jks|keystore|kdbx|keychain-db)|[._]netrc|\.pgpass|\.pypirc|\.git-credentials|\.htpasswd|\.envrc)$/i;
+export const isSecret = (path) => ENV_FILE.test(path) || SECRET.test(path);
+const isIgnored = (path) => { const parts = path.split("/"); return parts.slice(0, -1).some((d) => DIRS.has(d.toLowerCase())) || JUNK.test(parts.at(-1)); };
+const BAD_ON_WINDOWS = /[<>:"|?*\\\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
+// Places too broad to be somebody's project, or not theirs to share: the home folder itself, its standard folders, hidden
+// folders, and where programs keep their data.
+const BROAD = new Set(["desktop", "documents", "downloads", "pictures", "music", "movies", "videos", "public", "applications", "onedrive", "dropbox", "google drive", "icloud drive", "creative cloud files"]);
+const OWNED = new Set(["library", "appdata", "applications", "snap"]);
+export function placeRefused(place) {
+  if (place?.kind !== "dir") return "outside";
+  if (place.root !== "home") return null;
+  const parts = place.rel.split("/").filter(Boolean).map((p) => p.toLowerCase());
+  if (!parts.length || (parts.length === 1 && (BROAD.has(parts[0]) || parts[0].startsWith("onedrive")))) return "broad";
+  if (parts.some((p) => p.startsWith(".")) || OWNED.has(parts[0]) || parts.some((p) => DIRS.has(p))) return "private";
+  return null;
+}
+const cleanRel = (rel) => { const s = String(rel ?? ""); return s === "" || (s.length <= 1000 && !s.includes("\\") && !s.includes("\0") && !/^[a-z]:/i.test(s) && s.split("/").every((p) => p && p !== "." && p !== "..")) ? s.normalize("NFC") : null; };
+
+// ---------- version vectors ----------
+// "same", "after" (a includes everything in b), "before", or "apart" (each has a change the other doesn't).
+export function compare(a, b) {
+  let more = false, less = false;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) { const x = a[k] ?? 0, y = b[k] ?? 0; if (x > y) more = true; else if (x < y) less = true; }
+  return more ? (less ? "apart" : "after") : less ? "before" : "same";
+}
+export const join2 = (a, b) => { const v = { ...a }; for (const [k, n] of Object.entries(b)) if (n > (v[k] ?? 0)) v[k] = n; return v; };
+const sameFile = (a, b) => Boolean(a.del) === Boolean(b.del) && (a.del || a.h === b.h);
+const wire = ({ h, s, x, v, at, by, m, del, mg }) => (del ? { del: true, v, at, by } : { h, s, v, at, by, m, ...(x ? { x: true } : {}), ...(mg ? { mg: true } : {}) });
+function readVersion(r) {
+  if (!r || typeof r !== "object" || !r.v || typeof r.v !== "object" || Array.isArray(r.v)) return null;
+  const v = {};
+  for (const [k, n] of Object.entries(r.v)) { if (!/^[0-9a-z]{1,32}$/.test(k) || !Number.isSafeInteger(n) || n <= 0) return null; v[k] = n; }
+  if (!Object.keys(v).length) return null;
+  const at = Number.isFinite(r.at) ? r.at : 0, by = String(r.by ?? "").slice(0, 32);
+  if (r.del) return { del: true, v, at, by };
+  if (!HASH.test(String(r.h)) || !Number.isSafeInteger(r.s) || r.s < 0) return null;
+  return { h: r.h, s: r.s, v, at, by, m: Number.isFinite(r.m) ? r.m : at, ...(r.x ? { x: true } : {}), ...(r.mg ? { mg: true } : {}) };
+}
+const sigOf = (st) => `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms).unref?.(); });
+
+export class Folders {
+  // relay: RelayClient; workspaces: Workspaces (describe, mapDir, roots); busy(path, except): a turn (of another chat than
+  // `except`) is running in that folder here; dir: the link folder.
+  constructor({ relay, workspaces, dir, busy = () => false, log = () => {}, now = () => Date.now(), tickMs = TICK_MS, limits = {}, pullMs = 8000, stays = () => false }) {
+    // stays(path): the person set this folder to stay on this computer (privacy.mjs), or it is a temporary chat's.
+    Object.assign(this, { relay, workspaces, busy, log, now, pullMs, stays });
+    this.limits = { ...LIMITS, ...limits };
+    this.base = join(dir, "folders");
+    this.units = new Map();    // "root:rel" -> unit
+    this.locks = new Map();
+    this.pulls = new Map();    // hash -> promise
+    this.waiters = new Map();  // hash -> Set of functions called with each dir.part
+    this.pushed = new Set();   // contents sent since Orbit started
+    this.speaks = new Set();   // computers whose Orbit has folder sync
+    this.looks = new Map();    // dir.look request -> called for each answer
+    relay.on("message", (m) => { if (m.kind.startsWith("dir.")) this.#receive(m).catch((error) => this.log(`link folders: ${error.message}`)); });
+    relay.on("presence", () => this.#meet());
+    relay.on("status", (st) => { if (!st?.connected) this.met = null; });
+    if (tickMs) { this.timer = setInterval(() => this.tick().catch((error) => this.log(`link folders: ${error.message}`)), tickMs); this.timer.unref?.(); }
+  }
+
+  // ---------- who ----------
+  #access() { const a = this.relay.accessOf?.(); if (a) this.#open(a.account); return a ?? null; }
+  // Each account has its own state: signing in to another one never sends it what the last one had.
+  #open(account) {
+    const id = createHash("sha256").update(String(account ?? "")).digest("base64url").slice(0, 16);
+    if (this.account === id) return;
+    this.account = id; this.dir = join(this.base, id); this.units.clear(); this.met = null; this.pushed.clear();
+    this.store = new FolderStore(this.dir, { now: this.now });
+    this.parked = Number(readJsonFile(join(this.dir, "parked.json")).bytes) || 0;
+    let names = []; try { names = readdirSync(join(this.dir, "index")); } catch { /* nothing yet */ }
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const u = readJsonFile(join(this.dir, "index", name));
+      if (u.root && cleanRel(u.rel) !== null && u.files) this.units.set(this.#key(u), { ...u, files: new Map(Object.entries(u.files)) });
+    }
+  }
+  #others() { const a = this.#access(); if (!a) return []; const v = new Set(a.viewers ?? []); return Object.keys(a.names ?? {}).filter((id) => id !== a.device && !v.has(id)); }
+  #online() { if (!this.relay.connected) return []; const ids = new Set(this.#others()); return this.relay.presence().filter((p) => p.online && ids.has(p.id)).map((p) => p.id); }
+  #name(id) { const a = this.#access(); return id === a?.device ? "this computer" : a?.names?.[id] ?? "another computer"; }
+  get on() { return Boolean(this.relay.running && this.#others().length); }
+
+  // ---------- folders ----------
+  #key({ root, rel }) { return `${root}:${rel}`; }
+  // The folder a place belongs to: a project, the shared workspace, General, or (under home) the chat's own folder or one
+  // around it that already syncs.
+  #placeOf(place) {
+    const rel = cleanRel(place.rel);
+    if (rel === null) return null;
+    const parts = rel.split("/").filter(Boolean);
+    if (place.root === "general") return { root: "general", rel: "" };
+    if (place.root === "workspace") return { root: "workspace", rel: parts[0] === "Projects" && parts[1] ? `Projects/${parts[1]}` : "" };
+    for (let n = 1; n < parts.length; n++) { const up = { root: "home", rel: parts.slice(0, n).join("/") }; if (this.units.has(this.#key(up))) return up; }
+    return { root: "home", rel };
+  }
+  #unit({ root, rel }, create = false) {
+    const key = this.#key({ root, rel });
+    let u = this.units.get(key);
+    if (!u && create) { u = { root, rel, files: new Map(), on: true, onAt: 0, used: 0, held: null }; this.units.set(key, u); }
+    return u ?? null;
+  }
+  #path(u) { return this.workspaces.mapDir({ kind: "dir", root: u.root, rel: u.rel }); }
+  // Stays on this computer (it, or a folder around it): nothing about it is sent, answered or taken in, while the other
+  // computers go on with the copies they have.
+  #stays(u) { const p = this.#path(u); return Boolean(p && (this.stays(p) || this.stays(real(p)))); }
+  #fileStays(u, path) { const p = this.#path(u); return Boolean(p && this.stays(join(p, ...path.split("/")))); }
+  // The person switched that on or off for some folder. Off again: both sides compare what they have, as on meeting.
+  staysChanged() {
+    if (!this.on) return;
+    for (const u of this.units.values()) if (!this.#stays(u)) { this.#soon(u, 0); if (this.#online().length) this.#send("dir.want", { root: u.root, rel: u.rel }, { to: this.#online(), live: true }); }
+    this.met = null; this.#meet();
+  }
+  // Takes files here: a chat has worked in it on this computer, or it is one of Orbit's own folders and exists.
+  #active(u) { const p = this.#path(u); return Boolean(p && u.on && !this.#stays(u) && !placeRefused({ kind: "dir", ...u }) && (u.used || (u.root !== "home" && this.workspaces.here(p)))); }
+  #save(u) {
+    const name = createHash("sha256").update(this.#key(u)).digest("base64url").slice(0, 24);
+    writeFileSafe(join(this.dir, "index", `${name}.json`), JSON.stringify({ ...u, files: Object.fromEntries(u.files), sum: undefined, note: undefined, nextAt: undefined }), { mode: 0o600 });
+    u.sum = null;
+  }
+  // One thing at a time per folder.
+  #lock(u, fn) {
+    const key = this.#key(u), next = (this.locks.get(key) ?? Promise.resolve()).then(fn);
+    const settled = next.catch(() => {});
+    this.locks.set(key, settled);
+    settled.then(() => { if (this.locks.get(key) === settled) this.locks.delete(key); });
+    return next;
+  }
+  // Another synced folder, or one of Orbit's own places, inside this one: it looks after its own files.
+  #nested(u) {
+    const top = this.#path(u), out = new Set();
+    if (u.root === "workspace" && !u.rel) out.add("Projects");
+    for (const o of this.units.values()) if (o !== u && o.root === u.root && o.rel.startsWith(u.rel ? `${u.rel}/` : "") && o.rel !== u.rel) out.add(o.rel.slice(u.rel ? u.rel.length + 1 : 0));
+    for (const root of ["general", "workspace"]) { const p = this.workspaces.roots[root]; if (p && top && p.startsWith(top + sep)) out.add(p.slice(top.length + 1).split(sep).join("/")); }
+    out.stays = (path) => this.#fileStays(u, path);
+    return out;
+  }
+  // Why a path another computer has isn't put here, or null.
+  #refuses(nested, path) {
+    if (cleanRel(path) !== path || path === "") return "name";
+    if (isSecret(path)) return "secret";
+    if (isIgnored(path)) return "ignored";
+    for (const n of nested) if (path === n || path.startsWith(`${n}/`)) return "nested";
+    if (nested.stays(path)) return "nested";
+    if (win && path.split("/").some((p) => BAD_ON_WINDOWS.test(p))) return "windows";
+    return null;
+  }
+
+  // ---------- what is on the disk ----------
+  // Looks at the folder and records what the person or a program changed. Returns { ok } or { why } when it can't be synced.
+  async #scan(u) {
+    const top = this.#path(u), me = this.#access()?.device;
+    if (!top || !me) return { why: "unlinked" };
+    if (!this.workspaces.here(top)) { u.note = "missing"; if (!u.lost) { u.lost = true; this.#save(u); } return { why: "missing" }; }
+    if (existsSync(join(top, ".git"))) { u.note = "repo"; return { why: "repo" }; }
+    const nested = this.#nested(u), found = new Map(), listed = new Map(), left = [];
+    const walk = async (dir, rel, disk) => {
+      let entries; try { entries = await readdir(dir, { withFileTypes: true }); } catch { return true; } // can't look: nothing is known about it
+      const names = new Set(), lower = new Set(entries.map((e) => e.name.toLowerCase()));
+      listed.set(rel, names);
+      const built = [...MANIFEST].some((m) => lower.has(m));
+      for (const e of entries) {
+        const name = e.name.normalize("NFC"), path = rel ? `${rel}/${name}` : name, full = join(dir, e.name), onDisk = disk ? `${disk}/${e.name}` : e.name;
+        names.add(name);
+        // iCloud leaves ".name.icloud" where a file was moved to the cloud: it isn't deleted.
+        const cloud = /^\.(.+)\.icloud$/.exec(name); if (cloud) { names.add(cloud[1]); continue; }
+        if (e.isDirectory()) {
+          if (DIRS.has(name.toLowerCase()) || (built && BUILT.has(name.toLowerCase())) || nested.has(path) || this.stays(full)) continue;
+          if (existsSync(join(full, ".git"))) { left.push({ path, why: "repo" }); continue; }
+          if (!(await walk(full, path, onDisk))) return false;
+          continue;
+        }
+        if (!e.isFile()) { if (e.isSymbolicLink()) left.push({ path, why: "link" }); continue; }
+        if (JUNK.test(name)) continue;
+        if (isSecret(path)) { left.push({ path, why: "secret" }); continue; }
+        if (found.has(path) || path.length > 1000 || path.includes("\\")) { left.push({ path, why: "name" }); continue; }
+        let st; try { st = await lstat(full); } catch { continue; }
+        if (st.size > this.limits.file) { left.push({ path, why: "big" }); continue; }
+        // A file whose contents are only in iCloud: reading it would download it.
+        if (process.platform === "darwin" && st.size > 0 && st.blocks === 0) continue;
+        found.set(path, { full, st, as: onDisk === path ? null : onDisk }); // Macs may spell accents another way on the disk
+        if (found.size > this.limits.files) return false;
+      }
+      return true;
+    };
+    if (!(await walk(top, "", ""))) { u.note = "many"; return { why: "many" }; }
+    if (!listed.has("")) { u.note = "missing"; return { why: "missing" }; }
+    u.note = null; u.left = left.slice(0, 200); u.leftCount = left.length;
+
+    let changed = false;
+    for (const [path, { full, st, as }] of found) {
+      const f = u.files.get(path), M = f?.mine, x = win ? Boolean(M?.x) : Boolean(st.mode & 0o100);
+      const sig = sigOf(st);
+      // Seen before and untouched. A file written in the last moments before it was looked at is read again: another
+      // write in the same tick of the disk's clock would look the same.
+      if (f && M && !M.del && f.sig === sig && !f.fresh && Boolean(M.x) === x) continue;
+      let h, data = null;
+      try {
+        if (st.size <= TEXT_MAX) { data = await readFile(full); h = hashOf(data); } else h = await hashFile(full);
+        if (sigOf(await lstat(full)) !== sig) continue; // still being written: next time
+      } catch { continue; }
+      const fresh = this.now() - st.mtimeMs < 3000;
+      if (M && !M.del && M.h === h && Boolean(M.x) === x) { if (f.sig !== sig || Boolean(f.fresh) !== fresh || (f.as ?? null) !== as) { f.sig = sig; f.fresh = fresh; f.as = as; changed = true; } continue; }
+      const rec = f ?? { mine: null, others: [], past: [] };
+      this.#remember(rec);
+      rec.mine = { h, s: st.size, v: this.#bump(M?.v ?? {}, me), at: this.now(), by: me, m: st.mtimeMs, ...(x ? { x: true } : {}) };
+      Object.assign(rec, { sig, fresh, as, dirty: true, push: true, stuck: null });
+      u.files.set(path, rec);
+      if (data) this.#keepText(u, h, data);
+      changed = true;
+    }
+    // Gone: its folder was looked at (or a folder above it, which no longer has it), and it isn't there.
+    const gone = [];
+    let live = 0;
+    for (const [path, f] of u.files) {
+      if (!f.mine || f.mine.del) continue;
+      live++;
+      if (found.has(path) || this.#refuses(nested, path)) continue;
+      const parts = path.split("/");
+      let is = false;
+      for (let i = parts.length - 1; i >= 0; i--) { const names = listed.get(parts.slice(0, i).join("/")); if (names) { is = !names.has(parts[i]); break; } }
+      if (is) gone.push(f);
+    }
+    // Also when the folder itself had been away: an empty folder in its place says nothing about its files.
+    const lots = (gone.length && u.lost) || (gone.length >= 10 && gone.length > live / 2) || (gone.length >= 3 && gone.length === live);
+    if (lots && !u.deleteOk) { if (u.held?.n !== gone.length) { u.held = { n: gone.length, at: this.now() }; changed = true; } }
+    else {
+      if (u.held) { u.held = null; changed = true; }
+      for (const f of gone) { this.#remember(f); f.mine = { del: true, v: this.#bump(f.mine.v, me), at: this.now(), by: me }; Object.assign(f, { sig: null, dirty: true, push: false }); changed = true; }
+    }
+    u.deleteOk = false;
+    if (u.lost && !u.held) { u.lost = false; changed = true; }
+    if (changed) this.#save(u);
+    return { ok: true, changed };
+  }
+  // Counters are times, never lower than before: a computer that lost its notes can't mistake a new change for an old one.
+  #bump(v, me) { return { ...v, [me]: Math.max((v[me] ?? 0) + 1, this.now()) }; }
+  // The version being left behind, if another computer can have it: a merge starts from the last one both had.
+  #remember(f) {
+    if (!f.mine || f.mine.del || f.dirty || !this.store.find(f.mine.h)) return;
+    f.past.push({ h: f.mine.h, v: f.mine.v, at: this.now() });
+    if (f.past.length > PAST) { let k = 1; for (let i = 2; i < f.past.length - 1; i++) if (f.past[i].at - f.past[i - 1].at < f.past[k].at - f.past[k - 1].at) k = i; f.past.splice(k, 1); }
+  }
+  #keepText(u, h, data) {
+    if (data.length > TEXT_MAX || asText(data) === null || this.store.find(h)) return;
+    let total = 0; for (const f of u.files.values()) if (f.mine && !f.mine.del && f.mine.s <= TEXT_MAX) total += f.mine.s;
+    if (total > TEXT_TOTAL) return;
+    try { this.store.put(h, data); } catch (error) { this.log(`link folders: no copy to merge from: ${error.message}`); }
+  }
+
+  // ---------- another computer's versions ----------
+  #add(f, r) {
+    const all = [f.mine, ...f.others].filter(Boolean);
+    if (all.some((o) => { const c = compare(o.v, r.v); return c === "after" || (c === "same" && sameFile(o, r)); })) return false;
+    f.others = f.others.filter((o) => { const c = compare(o.v, r.v); return c !== "before" && !(c === "same" && sameFile(o, r)); });
+    f.others.push(r); f.stuck = null;
+    return true;
+  }
+  // Contents of a version: Orbit's copy, or any file of the folder that has them now.
+  #source(u, h) {
+    const kept = this.store.find(h);
+    if (kept) return kept;
+    for (const [path, f] of u.files) if (f.mine?.h === h && f.sig) {
+      const full = this.#full(u, path, f);
+      try { if (full && sigOf(lstatSync(full)) === f.sig) return full; } catch { /* gone */ }
+    }
+    return null;
+  }
+  #full(u, path, f) { const top = this.#path(u); return join(top, ...(f?.as ?? path).split("/")); }
+
+  // Brings the folder up to date with what the others sent, as far as their contents are here. The folder was just scanned.
+  // Returns the hashes still missing.
+  #apply(u) {
+    const nested = this.#nested(u), missing = new Map();
+    let changed = false;
+    const todo = [...u.files].filter(([path, f]) => f.others.length && !this.#refuses(nested, path));
+    // Removals first: a file renamed only in its capitals is the same name on many disks.
+    const removes = ([, f]) => (f.others.some((r) => r.del && f.mine && !f.mine.del && compare(r.v, f.mine.v) === "after") ? 0 : 1);
+    todo.sort((a, b) => removes(a) - removes(b));
+    for (const [path, f] of todo) {
+      for (let again = true; again;) {
+        again = false;
+        for (const r of [...f.others]) {
+          const M = f.mine, c = M ? compare(M.v, r.v) : "before";
+          const drop = () => { f.others = f.others.filter((o) => o !== r); changed = true; };
+          if (c === "after" || (c === "same" && sameFile(M, r))) { drop(); continue; }
+          if (M && sameFile(M, r)) { // the same contents on both, however they got there
+            const x = c === "before" ? r.x : M.x || r.x;
+            if (Boolean(x) !== Boolean(M.x) && !this.#mode(u, path, f, x)) continue;
+            drop(); f.mine = { ...(c === "before" ? r : M), v: join2(M.v, r.v), ...(M.del ? {} : { s: M.s, m: M.m }) }; if (x) f.mine.x = true; else delete f.mine.x;
+            again = true; break;
+          }
+          if (c === "before") {
+            if (r.del) {
+              if (!M || M.del) { drop(); f.mine = r; again = true; break; }
+              if (this.#remove(u, path, f, r)) { drop(); f.mine = r; f.push = false; again = true; break; }
+              continue;
+            }
+            const from = this.#source(u, r.h);
+            if (!from) { missing.set(r.h, r); continue; }
+            if (this.#write(u, path, f, r, from, { v: M ? join2(M.v, r.v) : r.v, why: "updated" })) { drop(); again = true; break; }
+            continue;
+          }
+          // Changed on both.
+          if (M.del) { // removed here, changed there: the change stays
+            const from = this.#source(u, r.h);
+            if (!from) { missing.set(r.h, r); continue; }
+            if (this.#write(u, path, f, r, from, { v: join2(M.v, r.v), why: "updated" })) { drop(); again = true; break; }
+            continue;
+          }
+          if (r.del) { drop(); f.mine = { ...M, v: join2(M.v, r.v) }; again = true; break; }
+          if (f.asked?.includes(`${M.h}:${r.h}`)) { if (!this.#source(u, r.h)) missing.set(r.h, r); continue; } // the person's to choose
+          const from = this.#source(u, r.h);
+          if (!from) { missing.set(r.h, r); continue; }
+          const merged = this.#merge(u, path, f, r);
+          if (merged === "later") continue;
+          if (merged) { drop(); f.dirty = true; f.push = true; again = true; break; }
+          f.asked = [...(f.asked ?? []).slice(-7), `${M.h}:${r.h}`]; changed = true;
+        }
+      }
+      if (!f.others.length && f.asked) { delete f.asked; changed = true; }
+    }
+    if (changed) this.#save(u);
+    return missing;
+  }
+
+  // The file is still what this computer last saw (or still not there).
+  #untouched(full, f) {
+    let st; try { st = lstatSync(full); } catch (error) { return error.code === "ENOENT" && (!f.mine || Boolean(f.mine.del)); }
+    if (!f.mine || f.mine.del || !st.isFile()) return false;
+    if (sigOf(st) !== f.sig) return false;
+    return !f.fresh || hashOf(readFileSync(full)) === f.mine.h;
+  }
+  #place(u, path, f) {
+    const top = this.#path(u), full = placeFor(top, f.as ?? path);
+    if (!full) return null;
+    for (let at = dirname(full); at.length > top.length; at = dirname(at)) { try { if (!lstatSync(at).isDirectory()) return null; } catch { /* made below */ } } // not through links
+    return full;
+  }
+  #stuck(f, why, error) { if (f.stuck !== why && error) this.log(`link folders: a file wasn't written (${error.code ?? error.message}); trying again`); f.stuck = why; return false; }
+
+  #write(u, path, f, r, from, { v, why, by = r.by }) {
+    const full = this.#place(u, path, f);
+    if (!full) return this.#stuck(f, "place");
+    if (!this.#untouched(full, f)) return this.#stuck(f, existsSync(full) && (!f.mine || f.mine.del) ? "taken" : "changing");
+    const tmp = join(dirname(full), `.orbit-sync-${randomBytes(6).toString("hex")}.tmp`);
+    try {
+      mkdirSync(dirname(full), { recursive: true });
+      try { const d = statfsSync(dirname(full)); if (d.bavail * d.bsize < r.s + this.limits.room) return this.#stuck(f, "room"); } catch { /* not every disk says */ }
+      copyFileSync(from, tmp, constants.COPYFILE_EXCL);
+      const fd = openSync(tmp, "r+"); try { try { fsyncSync(fd); } catch { /* some network folders have no fsync */ } } finally { closeSync(fd); }
+      if (hashFileSync(tmp) !== r.h) { if (from === this.store.blob(r.h)) this.store.drop(r.h); return this.#stuck(f, null); } // a damaged copy: fetched again
+      const old = f.mine && !f.mine.del ? lstatSync(full) : null;
+      if (!win) chmodSync(tmp, old ? (r.x ? old.mode | 0o111 : old.mode & ~0o111) & 0o777 : r.x ? 0o755 : 0o644);
+      if (r.m) utimesSync(tmp, new Date(), new Date(r.m));
+      if (old) {
+        const kept = this.store.keepCopy(full, { unit: this.#key(u), path, h: f.mine.h, why, by });
+        if (!this.#untouched(full, f)) { this.store.forget(kept.id); return this.#stuck(f, "changing"); }
+        renameSync(tmp, full);
+      } else {
+        // Never over a file that appeared meanwhile: making a link fails if the name is taken.
+        try { linkSync(tmp, full); unlinkSync(tmp); } catch (error) {
+          if (error.code === "EEXIST") return this.#stuck(f, "taken");
+          copyFileSync(tmp, full, constants.COPYFILE_EXCL); if (r.m) utimesSync(full, new Date(), new Date(r.m));
+        }
+      }
+    } catch (error) { return this.#stuck(f, diskFull(error) ? "room" : "locked", error); }
+    finally { try { unlinkSync(tmp); } catch { /* renamed */ } }
+    this.#remember(f);
+    const { x, ...rest } = r;
+    f.mine = { ...rest, v, ...(win ? (x ? { x } : {}) : r.x ? { x: true } : {}) };
+    f.sig = sigOf(lstatSync(full)); f.fresh = false; f.stuck = null; f.push = false;
+    if (r.s <= TEXT_MAX) this.#keepText(u, r.h, readFileSync(full));
+    return true;
+  }
+  #remove(u, path, f, r) {
+    const full = this.#place(u, path, f);
+    if (!full) return this.#stuck(f, "place");
+    if (!this.#untouched(full, f)) return this.#stuck(f, "changing");
+    try { this.store.keepMoved(full, { unit: this.#key(u), path, h: f.mine.h, why: "removed", by: r.by }); }
+    catch (error) { return this.#stuck(f, diskFull(error) ? "room" : "locked", error); }
+    // Folders this leaves empty go too, up to the synced folder itself.
+    for (let at = dirname(full), top = this.#path(u); at.length > top.length; at = dirname(at)) { try { rmdirSync(at); } catch { break; } }
+    this.#remember(f); f.sig = null; f.as = null; f.stuck = null;
+    return true;
+  }
+  #mode(u, path, f, x) {
+    if (win) return true;
+    const full = this.#place(u, path, f);
+    if (!full || !this.#untouched(full, f)) return this.#stuck(f, "changing");
+    try { const st = lstatSync(full); chmodSync(full, (x ? st.mode | 0o111 : st.mode & ~0o111) & 0o777); f.sig = sigOf(lstatSync(full)); return true; } catch (error) { return this.#stuck(f, "locked", error); }
+  }
+  // true: merged and written. false: the person chooses. "later": the file is changing right now.
+  #merge(u, path, f, r) {
+    const M = f.mine;
+    if (M.s > TEXT_MAX || r.s > TEXT_MAX || (M.mg && r.mg)) return false; // two different merges aren't merged again
+    // The last version both came from. More than one (each side settled the same two versions its own way): nothing to
+    // measure the changes against.
+    const both = f.past.filter((p) => ["before", "same"].includes(compare(p.v, M.v)) && ["before", "same"].includes(compare(p.v, r.v)));
+    const last = both.filter((p) => !both.some((q) => compare(q.v, p.v) === "after")), base = last[0];
+    if (!base || last.some((p) => p.h !== base.h)) return false;
+    const read = (h) => { const from = this.#source(u, h); if (!from) return null; const d = readFileSync(from); return hashOf(d) === h ? asText(d) : null; };
+    const [b, a, c] = [base.h, M.h, r.h].map(read);
+    if (b === null || a === null || c === null) return false;
+    const text = mergeText(b, a, c);
+    if (text === null) return false;
+    const data = Buffer.from(text), h = hashOf(data), me = this.#access().device;
+    this.store.put(h, data);
+    const theirs = Buffer.from(c), done = this.#write(u, path, f, { h, s: data.length, x: M.x || r.x, at: this.now(), by: me, m: this.now(), mg: true }, this.store.find(h), { v: this.#bump(join2(M.v, r.v), me), why: "merged", by: me });
+    if (!done) return "later";
+    f.past.push({ h: r.h, v: r.v, at: this.now() });
+    // The other computer's version is also in the kept files, like the one replaced here.
+    if (h !== r.h) this.store.keepData(theirs, { unit: this.#key(u), path, h: r.h, why: "merged", by: r.by });
+    return true;
+  }
+
+  // ---------- sending ----------
+  #send(kind, data, opts) { try { return this.relay.send(kind, data, opts).catch((error) => ({ sent: false, error: error.message })); } catch (error) { return Promise.resolve({ sent: false, error: error.message }); } }
+  #index(u, files, opts) {
+    if (this.#stays(u)) return Promise.resolve([]);
+    files = files.filter(([path]) => !this.#fileStays(u, path));
+    const jobs = [], head = { root: u.root, rel: u.rel, on: u.on, onAt: u.onAt };
+    for (let i = 0; i === 0 || i < files.length; i += INDEX_BATCH)
+      jobs.push(this.#send("dir.index", { ...head, files: Object.fromEntries(files.slice(i, i + INDEX_BATCH).map(([p, f]) => [p, [f.mine, ...f.others].filter(Boolean).map(wire)])) }, opts));
+    return Promise.all(jobs);
+  }
+  // What changed here goes out: first what it is, then the contents of the files that aren't too big. While a turn is still
+  // running (`step`), only small ones: the rest follow when it ends.
+  async #flush(u, { step = false, told = null } = {}) {
+    if (!this.relay.connected || !this.on || !u.on || this.#stays(u)) return;
+    const dirty = [...u.files].filter(([path, f]) => f.dirty && f.mine && !this.#fileStays(u, path));
+    if (dirty.length) {
+      const r = await this.#index(u, dirty, { to: this.#others() });
+      if (r.some((x) => x.sent === false && !x.queued)) return; // still to send
+      for (const [, f] of dirty) f.dirty = false;
+      this.#save(u);
+    }
+    told?.();
+    let room = step ? this.limits.stepRound : this.limits.round, saved = false, group = [], size = 0;
+    const later = (f) => { if (!step) { f.push = false; saved = true; } }; // fetched instead, or with the next look
+    // Several files at a time: one by one, a folder of a few hundred small files would take a minute.
+    const send = async () => {
+      const now = group; group = []; size = 0;
+      const sent = await Promise.all(now.map(async ({ f, h, s, data }) => {
+        const jobs = [];
+        for (let off = 0; off === 0 || off < s; off += PIECE) jobs.push(this.#send("dir.blob", { h, size: s, off, b64: data.subarray(off, off + PIECE).toString("base64") }, { to: this.#others() }));
+        if ((await Promise.all(jobs)).some((x) => x.sent === false)) return false;
+        this.pushed.add(h); f.push = false; saved = true;
+        return true;
+      }));
+      if (this.#online().length < this.#others().length) this.#park(this.parked + now.reduce((n, x, i) => n + (sent[i] ? x.s : 0), 0));
+      return sent.every(Boolean); // the mailbox is full, or the line dropped: they ask for the rest when they're back
+    };
+    for (const [path, f] of u.files) {
+      if (!f.push || !f.mine || f.mine.del || this.#stays(u) || this.#fileStays(u, path)) continue;
+      const { h, s } = f.mine;
+      if (this.parked + size + s > this.limits.round || s > (step ? this.limits.step : this.limits.push) || s > room) { later(f); continue; }
+      room -= s;
+      if (this.pushed.has(h)) { f.push = false; saved = true; continue; }
+      let data; try { data = readFileSync(this.#full(u, path, f)); } catch { continue; }
+      if (hashOf(data) !== h) continue; // changed since: the next look sends the new version
+      group.push({ f, h, s, data }); size += s;
+      if ((group.length >= 50 || size > 4 * 1024 * 1024) && !(await send())) { group = []; break; }
+    }
+    if (group.length) await send();
+    if (saved) this.#save(u);
+  }
+
+  // Bytes of files left in the mailbox for computers that are off. The mailbox is shared with chats, which mustn't wait
+  // because of files: past the limit, a computer that comes back fetches the rest.
+  #park(n) { if (n === this.parked) return; this.parked = n; try { writeFileSafe(join(this.dir, "parked.json"), JSON.stringify({ bytes: n })); } catch { /* counted again next time */ } }
+
+  // ---------- receiving ----------
+  async #receive(m) {
+    if (!this.#others().includes(m.from)) return; // the person's computers only, not a phone
+    const d = m.data ?? {};
+    if (m.kind === "dir.part" || m.kind === "dir.blob") {
+      if (!HASH.test(String(d.h))) return;
+      if (m.kind === "dir.part") { for (const fn of this.waiters.get(d.h) ?? []) fn(d); return; }
+      if (!Number.isSafeInteger(d.size) || d.size > this.limits.push || !Number.isSafeInteger(d.off) || d.off < 0) return;
+      const whole = await this.store.part(d.h, d.size, d.off, Buffer.from(String(d.b64 ?? ""), "base64"));
+      if (whole) for (const u of this.units.values()) if (this.#wants(u, d.h)) this.#soon(u);
+      return;
+    }
+    this.speaks.add(m.from);
+    if (m.kind === "dir.looked") { this.looks.get(String(d.rid))?.(m.from); return; }
+    if (m.kind === "dir.sums") {
+      for (const [root, rel, sum] of Array.isArray(d.folders) ? d.folders : []) {
+        const place = this.#remotePlace({ root, rel }); if (!place || this.#stays(place)) continue;
+        const u = this.#unit(place);
+        if (u && this.#sum(u) === sum) continue;
+        this.#send("dir.want", place, { to: [m.from], live: true });
+      }
+      return;
+    }
+    const place = this.#remotePlace(d);
+    if (!place) return;
+    if (this.#stays(place) && ["dir.want", "dir.index"].includes(m.kind)) return;
+    if (m.kind === "dir.want") { const u = this.#unit(place); if (u) await this.#lock(u, () => this.#index(u, [...u.files], { to: [m.from], live: true })); return; }
+    if (m.kind === "dir.look") {
+      const u = this.#unit(place);
+      try { if (u) await this.#round(u, { take: false, pull: false }); } finally { this.#send("dir.looked", { rid: String(d.rid).slice(0, 40) }, { to: [m.from], live: true }); }
+      return;
+    }
+    if (m.kind === "dir.get") {
+      const u = this.#unit(place), h = String(d.h), off = Number(d.off);
+      // Only contents of this folder's files, by their hash.
+      const known = u?.on && !this.#stays(u) && HASH.test(h) && [...u.files].some(([path, f]) => !this.#fileStays(u, path) && (f.mine?.h === h || f.others.some((o) => o.h === h)));
+      const from = known && Number.isSafeInteger(off) && off >= 0 ? this.#source(u, h) : null;
+      if (!from) return this.#send("dir.part", { h, gone: true }, { to: [m.from], live: true });
+      let fd;
+      try {
+        fd = openSync(from, "r");
+        const size = lstatSync(from).size, buf = Buffer.alloc(Math.max(0, Math.min(PIECE, size - off)));
+        const n = buf.length ? readSync(fd, buf, 0, buf.length, off) : 0;
+        await this.#send("dir.part", { h, size, off, b64: buf.subarray(0, n).toString("base64") }, { to: [m.from], live: true });
+      } catch { await this.#send("dir.part", { h, gone: true }, { to: [m.from], live: true }); }
+      finally { if (fd !== undefined) closeSync(fd); }
+      return;
+    }
+    if (m.kind === "dir.index") {
+      const u = this.#unit(place, true);
+      await this.#lock(u, () => {
+        let changed = false;
+        if (typeof d.on === "boolean" && Number.isFinite(d.onAt) && d.onAt > u.onAt) { u.on = d.on; u.onAt = d.onAt; changed = true; }
+        for (const [path, list] of Object.entries(d.files && typeof d.files === "object" ? d.files : {})) {
+          if (cleanRel(path) !== path || !path || !Array.isArray(list)) continue;
+          if (!u.files.has(path) && u.files.size >= this.limits.files * 2) continue;
+          const f = u.files.get(path) ?? { mine: null, others: [], past: [] };
+          for (const raw of list.slice(0, 20)) { const r = readVersion(raw); if (r && this.#add(f, r)) { u.files.set(path, f); changed = true; } }
+        }
+        if (changed) this.#save(u);
+      });
+      this.#soon(u);
+    }
+  }
+  #remotePlace({ root, rel }) {
+    const clean = cleanRel(rel);
+    if (!["general", "workspace", "home"].includes(root) || clean === null || typeof rel !== "string") return null;
+    if (root === "general" && clean) return null;
+    if (root === "workspace" && clean && !/^Projects\/[^/]+$/.test(clean)) return null;
+    return placeRefused({ kind: "dir", root, rel: clean }) ? null : { root, rel: clean };
+  }
+  #wants(u, h) { return this.#active(u) && [...u.files.values()].some((f) => f.others.some((o) => o.h === h)); }
+  #soon(u, ms = 400) {
+    if (u.soon || !this.#active(u)) return;
+    Object.defineProperty(u, "soon", { value: setTimeout(() => { delete u.soon; this.#round(u).catch((error) => this.log(`link folders: ${error.message}`)); }, ms), configurable: true, enumerable: false });
+    u.soon.unref?.();
+  }
+
+  // ---------- meeting another computer ----------
+  // Both say what they have as one fingerprint per folder; where those differ, they send each other the whole list. So a
+  // message that got lost, or was dropped by a full mailbox, is made good the next time both are on.
+  #meet() {
+    if (!this.relay.connected || !this.on) return;
+    const online = this.#online(), fresh = online.filter((id) => !this.met?.has(id));
+    this.met = new Set(online);
+    if (this.#others().every((id) => online.includes(id))) this.#park(0);
+    for (const u of this.units.values()) if (fresh.length || [...u.files.values()].some((f) => f.dirty || f.push)) this.#soon(u);
+    if (!fresh.length) return;
+    const list = [...this.units.values()].filter((u) => !this.#stays(u)).map((u) => [u.root, u.rel, this.#sum(u)]);
+    for (let i = 0; i === 0 || i < list.length; i += 1000) this.#send("dir.sums", { folders: list.slice(i, i + 1000) }, { to: fresh, live: true });
+  }
+  #sum(u) {
+    if (u.sum) return u.sum;
+    const h = createHash("sha256").update(`${u.on}:${u.onAt}\n`);
+    for (const path of [...u.files.keys()].sort()) {
+      const f = u.files.get(path);
+      h.update(`${path}\0${[f.mine, ...f.others].filter(Boolean).map((r) => `${r.del ? "-" : r.h}${Object.entries(r.v).sort(([a], [b]) => (a < b ? -1 : 1)).join()}`).sort().join("\0")}\n`);
+    }
+    return (u.sum = h.digest("base64url"));
+  }
+
+  // ---------- fetching contents ----------
+  // From any computer that is on and has them, a few pieces at a time; asked again when one gets lost.
+  #pull(u, r) {
+    if (this.pulls.has(r.h)) return this.pulls.get(r.h);
+    const job = this.#fetch(u, r).catch((error) => { this.log(`link folders: ${error.message}`); return false; }).finally(() => { this.pulls.delete(r.h); });
+    this.pulls.set(r.h, job);
+    return job;
+  }
+  async #fetch(u, { h, s }) {
+    if (s > this.limits.file) return false;
+    for (const device of this.#online()) {
+      if (this.store.find(h)) return true; // it came by the mailbox meanwhile
+      const todo = []; for (let off = 0; off === 0 || off < s; off += PIECE) todo.push(off);
+      const open = new Map(); // offset -> when asked
+      let whole = false, gone = false, wake = () => {}, misses = 0, writing = Promise.resolve();
+      const on = (d) => {
+        if (d.gone || d.size !== s) { gone = true; return wake(); }
+        if (!open.delete(d.off)) return;
+        misses = 0;
+        writing = writing.then(() => this.store.part(h, s, d.off, Buffer.from(String(d.b64 ?? ""), "base64"))).then((ok) => { whole ||= ok; }, (error) => { gone = true; this.log(`link folders: ${error.message}`); }).then(() => wake());
+      };
+      if (!this.waiters.has(h)) this.waiters.set(h, new Set());
+      this.waiters.get(h).add(on);
+      try {
+        while (!whole && !gone && (todo.length || open.size)) {
+          while (todo.length && open.size < 4) { const off = todo.shift(); open.set(off, this.now()); this.#send("dir.get", { root: u.root, rel: u.rel, h, off }, { to: [device], live: true }); }
+          await Promise.race([new Promise((ok) => { wake = ok; }), wait(this.pullMs / 4)]);
+          for (const [off, at] of open) if (this.now() - at > this.pullMs) { open.delete(off); todo.unshift(off); misses++; }
+          if (misses > 6 || !this.#online().includes(device)) break;
+        }
+        await writing;
+      } finally { this.waiters.get(h).delete(on); if (!this.waiters.get(h).size) this.waiters.delete(h); }
+      if (whole || this.store.find(h)) return true;
+      this.store.dropPart(h);
+    }
+    return false;
+  }
+
+  // ---------- the work ----------
+  // Look, take what came, fetch what's missing, take that, and send what changed here.
+  async #round(u, { except = null, step = false, take = true, pull = true, told = null } = {}) {
+    if (!this.on || !this.#active(u)) return new Map();
+    const top = this.#path(u);
+    const pass = () => this.#lock(u, async () => {
+      const seen = await this.#scan(u);
+      if (!seen.ok) return new Map();
+      const missing = take && !this.busy(top, except) ? this.#apply(u) : new Map();
+      await this.#flush(u, { step, told });
+      return missing;
+    });
+    let missing = await pass();
+    if (missing.size && pull && this.#online().length) {
+      const list = [...missing.values()];
+      let got = false;
+      await Promise.all(Array.from({ length: 3 }, async () => { while (list.length) got = (await this.#pull(u, list.shift())) || got; }));
+      if (got) missing = await pass();
+    }
+    return missing;
+  }
+
+  // A turn (or one of its steps) finished in this folder: what it changed goes out. `told` is called once the other
+  // computers have been told what changed; the contents follow.
+  async changed(cwd, { step = false, told = null } = {}) {
+    if (!this.on || this.stays(cwd)) return;
+    const u = await this.#unitOf(cwd, true);
+    if (!u) return;
+    u.used = this.now();
+    await this.#round(u, { step, take: false, pull: false, told });
+    if (!step) this.#soon(u, 1500); // what came in meanwhile
+  }
+  async #unitOf(cwd, create = false) {
+    const place = await this.workspaces.describe(cwd);
+    if (!this.#access() || place?.kind !== "dir" || placeRefused(place)) return null;
+    const at = this.#placeOf(place);
+    return at ? this.#unit(at, create) : null;
+  }
+
+  // A chat is about to work in this folder here: the other computers' files go in first. Waits for ones still on their way.
+  // Returns { note, choose } for the person, if there is something to say.
+  async bring(cwd, { except = null, waitMs = 15_000 } = {}) {
+    if (!this.on || this.stays(cwd)) return {};
+    const u = await this.#unitOf(cwd, true);
+    if (!u || !u.on) return {};
+    u.used = this.now();
+    mkdirSync(this.#path(u), { recursive: true });
+    // The folder was gone and has just been made again for this chat: its files come back with it. (Someone emptying it
+    // on purpose is noticed at the next look, before any chat starts there, and asked about.)
+    if (!u.held && !readdirSync(this.#path(u)).length) await this.#lock(u, async () => {
+      const lost = [...u.files.values()].filter((f) => f.mine && !f.mine.del);
+      if (!lost.length || u.held) return;
+      for (const f of lost) this.#lostFile(f);
+      u.lost = false; this.#save(u);
+    });
+    const work = this.#ask(u).then(() => this.#round(u, { except }));
+    const done = await Promise.race([work.then(() => true), wait(waitMs).then(() => false)]);
+    if (!done) work.then(() => this.#soon(u)).catch(() => {});
+    const s = this.#status(u), notes = [];
+    if (s.clashes.length) {
+      const names = [...new Set(s.clashes.flatMap((c) => c.others.map((o) => o.name)))].join(" and ");
+      notes.push(`${s.clashes.length === 1 ? `${s.clashes[0].path} was` : `${s.clashes.length} files were`} changed both here and on ${names}. Both versions are kept. Orbit works with this computer's until you choose.`);
+    }
+    if (s.waiting.length) {
+      const one = s.waiting.length === 1, w = s.waiting[0], why = WHY[w.why];
+      const then = this.busy(this.#path(u), except) ? `${one ? "It is" : "They are"} put here when the other chat working in this folder is done.`
+        : why ? `${one ? "" : "The first one: "}${why}.` : done && !this.#online().length ? `${one ? "It follows" : "They follow"} when that computer is on.` : `${one ? "It is" : "They are"} still on the way.`;
+      notes.push(`${one ? w.path : `${s.waiting.length} files`} from ${w.name} ${one ? "isn't" : "aren't"} here yet. ${then}`);
+    }
+    if (s.held) notes.push(HELD(s.held));
+    return { note: notes.join(" ") || null, choose: Boolean(s.clashes.length || s.held) };
+  }
+
+  // The computers that are on look at their copy of the folder and send what changed since they last looked: a file dropped
+  // in a moment ago is there too. Only computers whose Orbit knows folder sync, and not for long.
+  async #ask(u) {
+    const asked = this.relay.connected ? this.#online().filter((id) => this.speaks.has(id)) : [];
+    if (!asked.length) return;
+    const rid = randomBytes(8).toString("hex"), left = new Set(asked);
+    try {
+      await Promise.race([wait(1500), new Promise((ok) => {
+        this.looks.set(rid, (id) => { left.delete(id); if (!left.size) ok(); });
+        this.#send("dir.look", { root: u.root, rel: u.rel, rid }, { to: asked, live: true });
+      })]);
+    } finally { this.looks.delete(rid); }
+  }
+
+  // Now and then: files the person dropped in or changed by hand.
+  async tick() {
+    if (!this.on || this.ticking) return;
+    this.ticking = true;
+    try {
+      const t = this.now();
+      for (const u of [...this.units.values()]) {
+        if (!this.#active(u) || t - (u.used || 0) > ACTIVE_MS || (u.nextAt ?? 0) > t) continue;
+        const from = performance.now();
+        await this.#round(u).catch((error) => this.log(`link folders: ${error.message}`));
+        // Folders used today every time; older ones, and ones slow to look through, less often.
+        u.nextAt = this.now() + Math.max(t - u.used > 864e5 ? 300_000 : 0, (performance.now() - from) * 30);
+      }
+      if (t - (this.swept ?? 0) > 3600_000) {
+        this.swept = t;
+        const used = new Set();
+        for (const u of this.units.values()) for (const f of u.files.values()) { if (f.mine?.h) used.add(f.mine.h); for (const x of [...f.others, ...f.past]) if (x.h) used.add(x.h); }
+        this.store.sweep(used);
+      }
+    } finally { this.ticking = false; }
+  }
+  // Orbit is closing or the computer is going to sleep: a last look at the folders in use.
+  async leave() {
+    if (!this.on) return;
+    const t = this.now();
+    await Promise.all([...this.units.values()].filter((u) => this.#active(u) && t - u.used < 864e5).map((u) => this.#round(u, { take: false, pull: false }).catch(() => {})));
+  }
+
+  // ---------- what the person sees and does ----------
+  #status(u) {
+    const clashes = [], waiting = [], nested = this.#nested(u);
+    let files = 0;
+    for (const [path, f] of u.files) {
+      if (f.mine && !f.mine.del) files++;
+      if (!f.others.length || this.#refuses(nested, path) === "nested") continue;
+      const apart = f.mine && !f.mine.del ? f.others.filter((r) => !r.del && ["apart", "same"].includes(compare(f.mine.v, r.v)) && f.asked?.includes(`${f.mine.h}:${r.h}`)) : [];
+      if (apart.length) clashes.push({ path, mine: { h: f.mine.h, size: f.mine.s, at: f.mine.m }, others: apart.map((r) => ({ h: r.h, size: r.s, at: r.m, name: this.#name(r.by), here: Boolean(this.#source(u, r.h)) })) });
+      else { const why = this.#refuses(nested, path) ?? f.stuck; if (!GONE_BY.has(why)) waiting.push({ path, name: this.#name(f.others[0].by), why: why ?? null }); }
+    }
+    return { synced: u.on, folder: u.rel ? basename(u.rel) : u.root === "general" ? "General" : "Workspace", files, clashes: clashes.sort((a, b) => (a.path < b.path ? -1 : 1)), waiting, held: u.held?.n ?? 0,
+      why: u.note ?? null, left: (u.left ?? []).slice(0, 50), leftCount: u.leftCount ?? 0, computers: this.#others().map((id) => this.#name(id)), kept: this.store.keptOf(this.#key(u)).length };
+  }
+  // For a chat's folder: whether and what syncs, files to choose a version of, files left behind.
+  async status(cwd) {
+    const place = await this.workspaces.describe(cwd);
+    if (place?.kind === "repo") return { available: false, why: "repo" };
+    if (!this.on) return { available: false };
+    if (this.stays(cwd)) return { available: false, why: "stays" };
+    const why = placeRefused(place);
+    if (why) return { available: false, why };
+    const u = this.#unit(this.#placeOf(place));
+    return { available: true, ...(u ? this.#status(u) : { synced: true, files: 0, clashes: [], waiting: [], held: 0, left: [], leftCount: 0, kept: 0, computers: this.#others().map((id) => this.#name(id)) }) };
+  }
+  async #need(cwd) { const u = this.#access() ? await this.#unitOf(cwd) : null; if (!u) throw fail(404, "This folder isn't shared with your other computers."); return u; }
+
+  // Switches a folder's syncing on or off, on every computer. Files stay where they are.
+  async set(cwd, on) {
+    const u = this.on && !this.stays(cwd) ? await this.#unitOf(cwd, true) : null;
+    if (!u) throw fail(400, "This folder can't be shared with your other computers.");
+    await this.#lock(u, async () => { u.on = Boolean(on); u.onAt = Math.max(this.now(), u.onAt + 1); if (on) u.used = this.now(); this.#save(u); await this.#index(u, [], { to: this.#others() }); });
+    if (on) this.#soon(u, 0);
+    return this.status(cwd);
+  }
+
+  // Both versions of one file, as text when they are text.
+  async versions(cwd, path) {
+    const u = await this.#need(cwd), c = this.#status(u).clashes.find((x) => x.path === path);
+    if (!c) throw fail(404, "There is nothing to choose for this file any more.");
+    const f = u.files.get(path);
+    await Promise.all(c.others.filter((o) => !o.here).map((o) => Promise.race([this.#pull(u, f.others.find((r) => r.h === o.h)), wait(10_000)])));
+    const text = (h, size) => { const from = this.#source(u, h); return from && size <= 200_000 ? asText(readFileSync(from)) : null; };
+    const mine = text(c.mine.h, c.mine.size);
+    return { path, mine: { ...c.mine, text: mine }, others: c.others.map((o) => { const t = text(o.h, o.size); return { ...o, here: Boolean(this.#source(u, o.h)), text: t, diff: mine !== null && t !== null ? diffText(mine, t) : null }; }) };
+  }
+
+  // The person chose. keep: "mine", "theirs" (with `other`: which one), or "both". `mine` and `others` are the versions the
+  // person was looking at: if one has changed since, nothing happens and they look again. What isn't kept as the file goes
+  // to the kept files.
+  async choose(cwd, { path, keep, mine, other = null, others = [] }) {
+    const u = await this.#need(cwd);
+    if (!["mine", "theirs", "both"].includes(keep)) throw fail(400, "Choose this computer's version, the other one, or both.");
+    await this.#lock(u, async () => {
+      const seen = await this.#scan(u);
+      const f = u.files.get(path), c = this.#status(u).clashes.find((x) => x.path === path);
+      const moved = () => fail(409, "One of the versions has changed since you opened this. Look again before choosing.");
+      if (!seen.ok || !c || !f.sig) throw moved();
+      const theirs = c.others.map((o) => f.others.find((r) => r.h === o.h));
+      if (f.mine.h !== mine || theirs.length !== others.length || theirs.some((r) => !others.includes(r.h))) throw moved();
+      const me = this.#access().device, v = this.#bump(theirs.reduce((a, r) => join2(a, r.v), f.mine.v), me);
+      const rest = keep === "theirs" ? theirs.filter((r) => r.h !== other) : theirs;
+      const away = [...theirs].filter((r) => !this.#source(u, r.h));
+      if (away.length) throw fail(409, `That version is still on ${this.#name(away[0].by)}. Turn it on, then choose.`);
+      if (keep === "both") {
+        for (const r of theirs) {
+          const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "", ext = extname(path), stem = basename(path, ext);
+          const who = this.#name(r.by).replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").replace(/[. ]+$/, "");
+          let copy = null;
+          for (let k = 1; !copy; k++) {
+            const full = placeFor(this.#path(u), `${dir}${stem} (${who}${k > 1 ? ` ${k}` : ""})${ext}`);
+            if (!full) throw fail(400, "The second version can't be saved in this folder.");
+            try { copyFileSync(this.#source(u, r.h), full, constants.COPYFILE_EXCL); copy = full; } catch (error) { if (error.code !== "EEXIST") throw error; }
+          }
+          const fd = openSync(copy, "r+"); try { fsyncSync(fd); } catch { /* as in write */ } finally { closeSync(fd); }
+        }
+      } else for (const r of rest) this.store.keepData(readFileSync(this.#source(u, r.h)), { unit: this.#key(u), path, h: r.h, why: "chosen", by: r.by });
+      if (keep === "theirs") {
+        const r = theirs.find((x) => x.h === other);
+        if (!r) throw moved();
+        const { mg, ...plain } = r;
+        if (!this.#write(u, path, f, plain, this.#source(u, r.h), { v, why: "chosen", by: me })) throw fail(409, f.stuck === "room" ? "There isn't enough space on this disk for that version." : "The file is open in another program. Close it, then choose again.");
+      } else { this.#remember(f); const { mg, ...plain } = f.mine; f.mine = { ...plain, v }; f.push = true; }
+      // A version that came in unseen, or isn't here yet, is still to be compared.
+      f.past.push(...theirs.map((r) => ({ h: r.h, v: r.v, at: this.now() }))); // both are where the choice came from
+      f.others = f.others.filter((r) => !theirs.includes(r)); delete f.asked; f.dirty = true; f.stuck = null;
+      this.#save(u);
+    });
+    await this.#round(u);
+    return this.status(cwd);
+  }
+
+  // Most of the folder's files disappeared here: delete them on the other computers too, or put them back here.
+  async missing(cwd, act) {
+    const u = await this.#need(cwd);
+    if (act === "delete") u.deleteOk = true;
+    else if (act === "restore") {
+      await this.#lock(u, async () => {
+        for (const [path, f] of u.files) {
+          if (!f.mine || f.mine.del || existsSync(this.#full(u, path, f))) continue;
+          this.#lostFile(f);
+        }
+        u.held = null; u.lost = false; this.#save(u);
+      });
+    } else throw fail(400, "Delete them everywhere, or bring them back.");
+    await this.#round(u);
+    return this.status(cwd);
+  }
+
+  // Known, but not on this disk any more without having been deleted: it is written again like a file that just arrived.
+  #lostFile(f) { f.others = [f.mine, ...f.others]; f.mine = null; f.sig = null; f.as = null; f.stuck = null; }
+
+  // Files sync replaced or removed here in the last 30 days, and putting one back.
+  async keptFiles(cwd) { const u = await this.#need(cwd); return { files: this.store.keptOf(this.#key(u)).map(({ id, path, at, size, why, by }) => ({ id, path, at, size, why, name: this.#name(by) })) }; }
+  async restore(cwd, id) {
+    const u = await this.#need(cwd), k = this.store.keptPath(id);
+    if (!k || k.unit !== this.#key(u)) throw fail(404, "That version is no longer kept.");
+    await this.#lock(u, async () => {
+      if (!(await this.#scan(u)).ok) throw fail(409, "The folder isn't there right now.");
+      const f = u.files.get(k.path) ?? { mine: null, others: [], past: [] }, me = this.#access().device;
+      const h = await hashFile(k.file);
+      if (f.mine && !f.mine.del && f.mine.h === h) return;
+      if (!this.#write(u, k.path, f, { h, s: k.size, x: f.mine?.x, at: this.now(), by: me, m: this.now() }, k.file, { v: this.#bump(f.mine?.v ?? {}, me), why: "restored", by: me }))
+        throw fail(409, "The file couldn't be put back. If it is open in another program, close it and try again.");
+      f.dirty = true; f.push = true; u.files.set(k.path, f); this.#save(u);
+    });
+    await this.#round(u);
+    return this.status(cwd);
+  }
+}
+
+const GONE_BY = new Set(["ignored", "secret"]); // reasons that aren't worth a word
+const WHY = { windows: "Windows can't save a file with that name", taken: "Something else here has that name", room: "This disk is almost full", locked: "It is open in another program", place: "It would be saved through a link" };
+const HELD = (n) => `${n} files disappeared from this folder here. They are still on your other computers until you decide.`;

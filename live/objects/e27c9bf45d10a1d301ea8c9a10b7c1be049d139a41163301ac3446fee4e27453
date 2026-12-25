@@ -1,0 +1,194 @@
+// Timeline rendering, approval cards and thread chrome.
+import { questionCardHtml } from "./question-card.js";
+import { paintPlanMarks } from "./plan-review.js";
+import { TEMPORARY, endTemporary } from "./privacy-controls.js";
+import { $, $$, api, elapsedLive, esc, fail, morph, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, engineName, projectName, refresh } from "./state.js";
+import { hermesControls } from "./hermes-controls.js";
+import { topbar } from "./router.js";
+import { groupTurns, renderTurn } from "./thread-blocks.js";
+import { renderHermesActivity } from "./hermes-thread.js";
+import { HERMES_SECRET_REQUESTS, ensureLive, loadSaved, wipeApprovalFields } from "./thread.js";
+import { buildBlocks } from "./tool-steps.js";
+import { paintInspector } from "./inspector.js";
+import { modal } from "./overlays.js";
+import { chatProjectOf, isChatThread } from "./chat.js";
+import { routerAlertFor, switchDialog } from "./meters.js";
+
+function nearBottom() { const tl = $("#timeline"); return !tl || tl.scrollHeight - tl.scrollTop - tl.clientHeight < 140; }
+function scrollToBottom(force) { const tl = $("#timeline"); if (tl && (force || S.stickBottom)) tl.scrollTop = tl.scrollHeight; }
+
+// One renderer for the whole timeline. Earlier turns go in #tl-settled and are only rewritten when their
+// HTML changes; the newest turn (which streams) plus approval prompts go in #tl-live.
+function renderThread(forceBottom) {
+  const t = S.thread;
+  const settledBox = $("#tl-settled"), liveBox = $("#tl-live");
+  if (!t || !settledBox || !liveBox) return;
+  S.stickBottom = forceBottom === true || nearBottom();
+  const streaming = t.streaming?.parts?.some(Boolean)
+    ? [{ role: "assistant", streaming: true, timestamp: t.streaming.startedAt || Date.now(), parts: t.streaming.parts.filter(Boolean) }] : [];
+  const blocks = buildBlocks([...t.messages, ...streaming], t.tools);
+  // A tool that is still executing or text still streaming means Pi is working, whatever the last status said.
+  const busy = Boolean(t.liveId) && t.status !== "ended" && (Boolean(t.streaming?.parts?.some(Boolean)) || [...t.tools.values()].some((x) => x.status === "running"));
+  const working = busy || t.status === "working" || t.status === "running" || (t.status === "starting" && t.messages.some((m) => m.pending));
+  if (!blocks.length) {
+    t._settledHtml = null;
+    const loadingHistory = t.engine === "hermes" && t.liveId && !t.hasHistory;
+    settledBox.innerHTML = loadingHistory ? '<div class="empty" role="status"><span class="spin"></span>Loading conversation…</div>' : t.liveId || t.status === "starting"
+      ? `<div class="empty hello"><div class="big"><img src="/brand/mark.svg" alt=""></div>${t.status === "starting" ? "Starting Orbit…" : `Ready in <b>${esc(projectName(t.project || t.cwd))}</b>. Say what you need.`}</div>`
+      : t.status === "saved" && t.file ? '<div class="empty">Nothing here yet.</div>' : "";
+    liveBox.innerHTML = ""; t._liveHtml = null;
+  } else {
+    const turns = groupTurns(blocks);
+    const hidden = Math.max(0, turns.length - t.limit);
+    const shown = turns.slice(hidden);
+    const last = shown.pop();
+    const settledHtml = `${hidden ? `<button class="btn sm show-earlier" id="show-earlier">Show ${Math.min(20, hidden)} earlier turns</button>` : ""}${shown.map((turn) => renderTurn(turn, { cwd: t.cwd })).join("")}`;
+    const liveHtml = renderTurn(last, { cwd: t.cwd, working, isLast: true });
+    if (settledHtml !== t._settledHtml || liveHtml !== t._liveHtml) {
+      // Scrollable boxes (thoughts, code, output) keep their place across re-renders, even when a box is rebuilt
+      // because it moved: a box you scrolled up in stays put; one resting at its bottom keeps following new lines.
+      const saved = new Map();
+      for (const el of $$(".think-body[data-tk]", settledBox.parentElement)) {
+        saved.set(el.dataset.tk, { top: el.scrollTop, follow: el.scrollHeight - el.scrollTop - el.clientHeight < 32 });
+      }
+      if (settledHtml !== t._settledHtml) { morph(settledBox, settledHtml); t._settledHtml = settledHtml; }
+      if (liveHtml !== t._liveHtml) { morph(liveBox, liveHtml); t._liveHtml = liveHtml; }
+      for (const el of $$(".think-body[data-tk]", settledBox.parentElement)) {
+        const s = saved.get(el.dataset.tk);
+        if (s) { const want = s.follow ? el.scrollHeight : s.top; if (Math.abs(el.scrollTop - want) > 1) el.scrollTop = want; }
+        else if (working && liveBox.contains(el)) el.scrollTop = el.scrollHeight; // a new live thought starts at its newest line
+      }
+    }
+  }
+  paintPlanMarks();
+  syncApprovalCards(t.approvals, $("#thread-approvals"), t.engine === "hermes");
+  renderHermesActivity(t);
+  scrollToBottom();
+}
+const renderSettled = (force) => renderThread(force);
+const renderLive = () => renderThread();
+
+function clarifyQuestionHtml(question, requestId, accepted) {
+  const qid = String(question.qid || "single"), choices = question.choices || [];
+  const locked = accepted != null;
+  return `<fieldset class="ap-question" data-ap-question="${esc(qid)}" ${locked ? "disabled" : ""}><legend>${esc(question.question || "Your answer")}</legend>
+    ${locked ? `<p class="muted">${icon("check", 13)} Answer accepted: ${esc(accepted)}</p>` : `${choices.length ? `<div class="ap-choices">${choices.map((choice) => `<label><input type="${question.multi_select ? "checkbox" : "radio"}" name="${esc(`${requestId}:${qid}`)}" value="${esc(choice)}"><span>${esc(choice)}</span></label>`).join("")}</div>` : ""}<label class="ap-free"><span>${choices.length ? "Other answer (optional)" : "Answer"}</span><textarea data-ap-free rows="2" autocomplete="off" placeholder="Type your answer…"></textarea></label>`}</fieldset>`;
+}
+function approvalCardHtml(req, hermes = false) {
+  if (hermes) {
+    const p = req.params || {}, sensitive = req.sensitive || HERMES_SECRET_REQUESTS.has(req.method);
+    let body = "", buttons = "";
+    const submit = `<button class="btn primary sm" type="submit" data-ap="${esc(req.id)}" data-answer="submit">${sensitive ? "Send securely" : "Send answer"}</button>`;
+    if (req.nativeHost) {
+      body = req.hostUnavailable ? '<p class="muted small">Live computer actions need support on the worker host. This workspace is not executing this request.</p>' : '<p class="muted small">Using the connected Orbit host. The host reports unsupported actions directly to the agent.</p>';
+    } else if (req.method === "connection") {
+      body = (p.targets || []).map((target) => {
+        let link = "";
+        try { const url = new URL(target.connect_url); if (["https:", "http:"].includes(url.protocol)) link = `<a class="btn sm" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">Open connection setup${icon("external", 13)}</a>`; } catch { /* no safe connection URL */ }
+        return `<fieldset class="ap-question" data-ap-target="${esc(target.name)}"><legend>${esc(target.name)}</legend><p class="muted small">${esc([target.kind, target.action, target.state].filter(Boolean).join(" · "))}</p>${link}<div class="ap-choices"><label><input type="radio" name="${esc(`${req.id}:${target.name}`)}" value="approved"><span>Approve setup</span></label><label><input type="radio" name="${esc(`${req.id}:${target.name}`)}" value="skipped" checked><span>Skip</span></label></div>${(target.required_env || []).map((field) => `<label class="ap-free"><span>${esc(field.prompt || field.name)}${field.required ? " · required when approved" : ""}</span><input data-ap-env="${esc(field.name)}" data-ap-required="${field.required ? "true" : "false"}" type="${field.secret ? "password" : "text"}" value="${field.secret ? "" : esc(field.default || "")}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>`).join("")}</fieldset>`;
+      }).join("");
+      buttons = `<button class="btn primary sm" type="submit" data-ap="${esc(req.id)}" data-answer="submit">Continue setup</button>`;
+    } else if (req.method === "approval") {
+      const choices = p.choices?.length ? p.choices : ["once", ...(p.allow_session ? ["session"] : []), ...(p.allow_permanent ? ["always"] : []), "deny"];
+      const labels = { once: "Allow once", session: "Allow this session", always: "Always allow", deny: "Deny" };
+      body = p.command ? `<pre class="wrap ap-command">${esc(p.command)}</pre>` : "";
+      buttons = choices.filter((c) => labels[c]).map((choice) => `<button class="btn sm ${choice === "once" ? "primary" : ""}" type="button" data-ap="${esc(req.id)}" data-answer="${choice}">${labels[choice]}</button>`).join("");
+    } else if (req.method === "clarify") {
+      const questions = Array.isArray(p.questions) ? p.questions : [{ qid: "single", question: p.question || req.message, choices: p.choices || req.options, multi_select: p.multi_select }];
+      body = questions.map((q) => clarifyQuestionHtml(q, req.id, p.answers?.[q.qid])).join(""); buttons = submit;
+    } else if (sensitive) {
+      const label = req.method === "vault.code" ? "One-time code" : req.method === "secret" ? p.env_var || "Secret value" : req.method === "vault.unlock_prompt" ? `${p.display_name || p.backend || "Vault"} password` : "Password";
+      if (p.site || p.origin) body += `<p class="muted small">For ${esc(p.site || p.origin)}</p>`;
+      if (p.command) body += `<pre class="wrap ap-command">${esc(p.command)}</pre>`;
+      if (req.method === "vault.save_login") body += '<label class="ap-free"><span>Username or email</span><input data-ap-identifier autocomplete="off" autocapitalize="none" spellcheck="false"></label>';
+      body += `<label class="ap-free"><span>${esc(label)}</span><input type="password" data-ap-secret autocomplete="off" autocapitalize="none" spellcheck="false" ${req.method === "vault.code" ? 'inputmode="numeric"' : ""}></label><p class="ap-secure-note">Sent directly to the agent. The value stays out of the conversation and browser storage.</p>`;
+      buttons = submit;
+    } else body = '<p class="muted">This request needs a native Orbit bridge that is not connected. Cancel it to continue.</p>';
+    const description = req.message || p.description || p.prompt || p.hint || "";
+    return `<form data-ap-form="${esc(req.id)}"><div class="ap-t">${icon(sensitive ? "info" : "alert", 16)}${esc(req.title || (req.method === "approval" ? "The agent needs approval" : req.method === "clarify" ? "The agent needs your input" : "Secure input for the agent"))}<span class="pill">${sensitive ? "private" : "Hermes"}</span></div>
+      ${description && req.method !== "clarify" ? `<div class="ap-m">${esc(description)}</div>` : ""}${body}<div class="row ap-actions">${buttons}<button class="btn ghost sm" type="button" data-ap="${esc(req.id)}" data-answer="__cancel">Cancel request</button></div><div data-ap-error class="ap-error" role="status"></div></form>`;
+  }
+    if (req.method === "ask") return questionCardHtml(req);
+    // type="button" on every one: a bare <button> is a submit button, and the timeline's click handler leaves
+    // submit buttons to the Hermes form handler, so these did nothing.
+    const buttons = req.method === "confirm" ? `<button type="button" class="btn primary sm" data-ap="${esc(req.id)}" data-answer="yes">Allow</button><button type="button" class="btn sm" data-ap="${esc(req.id)}" data-answer="no">Don't allow</button>`
+      : req.method === "select" ? (req.options || []).map((o, i) => `<button type="button" class="btn sm ${i === 0 ? "primary" : ""}" data-ap="${esc(req.id)}" data-answer="${esc(o)}">${esc(o)}</button>`).join("")
+      : `<input data-ap-input="${esc(req.id)}" placeholder="${esc(req.placeholder || "")}" value="${esc(req.prefill || "")}" style="flex:1;min-width:200px"><button type="button" class="btn primary sm" data-ap="${esc(req.id)}" data-answer="submit">Submit</button>`;
+    const why = req.reason ? `<div class="ap-why">${icon("shield", 13)}${esc(req.reason)}</div>` : "";
+    return `<div class="ap-t">${icon("alert", 16)}${esc(req.title || "Orbit needs your input")}</div>${req.message ? `<div class="ap-m">${esc(req.message)}</div>` : ""}${why}<div class="row">${buttons}${req.method === "confirm" ? "" : `<button type="button" class="btn ghost sm" data-ap="${esc(req.id)}" data-answer="__cancel">Skip</button>`}<span class="spacer"></span><button type="button" class="btn ghost sm" data-ap-mode="${esc(req.id)}" title="Choose when Orbit asks before acting">${icon("shield", 13)}Permissions</button></div>`;
+}
+function syncApprovalCards(requests, root, hermes = false) {
+  if (!root) return;
+  for (const card of $$('[data-ap-card]', root)) if (!requests.has(card.dataset.apCard)) { wipeApprovalFields(card); card.remove(); }
+  for (const request of requests.values()) {
+    const id = String(request.id);
+    if ($(`[data-ap-card="${CSS.escape(id)}"]`, root)) continue;
+    const card = document.createElement("div");
+    card.className = `approval ${hermes ? "hermes-approval" : request.method === "ask" ? "ask-card" : ""}`; card.dataset.apCard = id;
+    card.innerHTML = approvalCardHtml({ ...request, id }, hermes); root.append(card);
+  }
+}
+function paintThreadChrome() {
+  const t = S.thread; if (!t) return;
+  $("#hermes-host-pane")?.classList.toggle("hidden", t.engine !== "hermes");
+  if (t.renaming) { S.threadComposer?.paint(); paintInspector(); return; }
+  const status = t.approvals.size ? ["warn", [...t.approvals.values()].every((r) => r.method === "ask") ? "Has a question" : "Needs approval"]
+    : { working: ["accent", "Working"], starting: ["accent", "Starting"], running: ["accent", "Working"], ready: ["", ""], idle: ["", ""], ended: ["", ""], saved: ["", ""], error: ["bad", "Something went wrong"] }[t.status] || ["", ""];
+  const proj = t.project || t.cwd;
+  const last = t.messages?.[t.messages.length - 1]?.timestamp;
+  const liveClock = t.status === "working" || t.status === "running" || t.status === "starting"
+    ? `<span class="took live" data-from="${last || Date.now()}" title="Elapsed since the last activity">${elapsedLive(last)}</span>` : "";
+  // An external session is running in a terminal; the UI is observing it, not driving it.
+  const observed = t.external
+    ? `<span class="pill accent" title="An Orbit process is running this session in a terminal. The view updates as it writes new messages.">${t.status === "idle" ? "" : '<span class="spin" style="width:9px;height:9px;flex-basis:9px"></span>'} ${t.status === "idle" ? "open in a terminal · idle" : t.externalStreaming ? "running in a terminal" : "running in a terminal · long step"} · pid ${t.pid}</span>`
+    : "";
+  // Where the thread lives, in the words of its section: a chat project, Chats, Agents, or the code folder.
+  const row = S.data.threads.find((x) => (t.file && x.file === t.file) || (t.liveId && x.liveId === t.liveId));
+  // A chat started a moment ago isn't in the list yet: its folder says where it belongs.
+  const chatProject = row?.chatProject ?? chatProjectOf(t.cwd);
+  const [backHref, backName] = row?.origin || t.engine === "hermes" ? ["#/agents/overview", "Agents"]
+    : chatProject && (!row || row.chatProject) ? [`#/cp/${encodeURIComponent(chatProject)}`, chatProject]
+    : isChatThread(row ?? { engine: t.engine, cwd: t.cwd, kind: t.kind }) ? ["#/", "Chats"] : [proj ? `#/p/${encodeURIComponent(proj)}` : "#/", projectName(proj)];
+  topbar(`<div class="crumbs"><a data-href="${esc(backHref)}">${esc(backName)}</a><span class="sep">/</span>
+      <span class="title" id="thread-title" title="Double-click to rename">${esc(t.title)}</span></div>
+    ${status[1] ? `<span class="pill ${status[0]}">${status[0] === "accent" ? '<span class="spin" style="width:9px;height:9px;flex-basis:9px"></span>' : ""}${esc(status[1])}</span>` : ""}
+    ${t.engine === "hermes" ? `<span class="pill engine-pill">${esc(engineName(t.engine))}</span>` : ""}
+    ${t.temporary ? `<span class="pill" title="${esc(TEMPORARY)}">${icon("clock", 12)}Temporary</span>` : ""}
+    ${observed}
+    ${t.external && t.pid && t.status !== "idle" ? `<button class="btn sm ghost" id="t-kill" title="Stop the Orbit process running this thread outside the dashboard (pid ${t.pid})">${icon("stop", 13)}Stop run</button>` : ""}
+    ${t.engine !== "hermes" && routerAlertFor(t.file) ? `<button class="pill ok route-pill" id="t-route" title="A cheaper host is available for this thread">${icon("stack", 12)}Save ${Math.round(routerAlertFor(t.file).savingsPct ?? 0)}%</button>` : ""}
+    ${liveClock}
+    <span class="spacer"></span>
+    ${t.engine === "hermes" ? `<button class="btn sm ghost" id="t-hermes">${icon("settings", 16)}Agent settings</button>` : ""}
+    ${t.temporary ? '<button class="btn sm ghost" id="t-end-temp">End chat</button>' : ""}
+    <button class="btn sm ghost" id="t-insp" title="${S.inspectorOpen ? "Hide the details panel" : "Show session details, preview, changes and files"}" aria-pressed="${S.inspectorOpen}">${icon("panel", 16)}<span class="btn-label">${S.inspectorOpen ? "Hide details" : "Details"}</span></button>`, { patch: true });
+  const hermesButton = $("#t-hermes"); if (hermesButton) hermesButton.onclick = () => hermesControls();
+  $("#t-insp").onclick = () => { S.inspectorOpen = !S.inspectorOpen; store.set("inspector", S.inspectorOpen); $("#app").classList.toggle("inspector-open", S.inspectorOpen); $("#inspector").classList.toggle("hidden", !S.inspectorOpen); paintThreadChrome(); paintInspector(); };
+  const endTemp = $("#t-end-temp"); if (endTemp) endTemp.onclick = () => endTemporary(t);
+  const killBtn = $("#t-kill");
+  if (killBtn) killBtn.onclick = () => modal({ title: "Stop this run?", confirm: "Stop it",
+    body: `<p style="margin:0">Orbit is running this thread in another process (pid ${t.pid}). Stopping it ends the current step; the conversation stays saved and you can continue it here.</p>`,
+    onConfirm: async () => { await api("/api/process/stop", { pid: t.pid }); toast("Stopped."); setTimeout(() => { loadSaved(); refresh(); }, 1200); } });
+  const routeBtn = $("#t-route");
+  if (routeBtn) routeBtn.onclick = () => switchDialog(routerAlertFor(t.file));
+  const compact = $("#t-compact");
+  if (compact) compact.onclick = async () => { compact.disabled = true; toast("Compacting context…"); try { await api("/api/live/compact", { id: t.liveId }); } catch (error) { fail(error); } compact.disabled = false; };
+  const end = $("#t-end");
+  if (end) end.onclick = async () => { await api("/api/live/stop", { id: t.liveId }).catch(fail); toast("Session ended. Send a message to resume it."); setTimeout(refresh, 500); };
+  const title = $("#thread-title");
+  title.ondblclick = () => { t.renaming = true; title.contentEditable = "true"; title.focus(); document.getSelection().selectAllChildren(title); };
+  title.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); title.blur(); } if (e.key === "Escape") { title.textContent = t.title; title.blur(); } };
+  title.onblur = async () => {
+    if (title.contentEditable !== "true") return;
+    title.contentEditable = "false"; t.renaming = false;
+    const name = title.textContent.trim();
+    if (!name || name === t.title) return;
+    try { await ensureLive(); await api("/api/live/rename", { id: t.liveId, name }); t.title = name; t.titleLocked = true; refresh(); } catch (error) { fail(error); title.textContent = t.title; }
+  };
+  S.threadComposer?.paint();
+  paintInspector();
+}
+
+export { paintThreadChrome, renderLive, renderSettled, renderThread, scrollToBottom, syncApprovalCards };

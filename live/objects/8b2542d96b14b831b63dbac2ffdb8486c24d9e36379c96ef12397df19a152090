@@ -1,0 +1,54 @@
+// What a terminal printed, as one long text with positions: every character has a number that never changes, so anyone
+// watching can say "I have everything up to 48213" and get the rest, after a lost connection or a restart. The oldest part
+// is dropped once there is too much of it. What a program had switched on by then (the full-screen view, mouse reports,
+// a hidden cursor) is remembered, so a screen drawn from the remaining part is still right.
+"use strict";
+
+const CAP = 1_000_000; // characters kept: about 10,000 to 20,000 lines
+const MODE = /\x1b(?:\[\?([\d;]+)([hl])|c)/g;
+
+// The private modes switched on after `text`, starting from `on`.
+function modesAfter(text, on = []) {
+  const set = new Set(on);
+  for (const m of text.matchAll(MODE)) {
+    if (!m[1]) { set.clear(); set.delete("25l"); continue; } // a full reset
+    for (const n of m[1].split(";")) {
+      if (n === "25") { if (m[2] === "l") set.add("25l"); else set.delete("25l"); } // the cursor is on unless switched off
+      else if (m[2] === "h") set.add(n); else set.delete(n);
+    }
+  }
+  return [...set];
+}
+const modeCodes = (on) => on.map((n) => (n === "25l" ? "\x1b[?25l" : `\x1b[?${n}h`)).join("");
+
+class Tape {
+  constructor({ cap = CAP, start = 0, text = "", modes = [] } = {}) { Object.assign(this, { cap, start, text, modes }); }
+  get end() { return this.start + this.text.length; }
+
+  add(data) {
+    this.text += data;
+    if (this.text.length <= this.cap * 1.25) return;
+    const cut = this.#cleanCut(this.text.length - this.cap);
+    this.modes = modesAfter(this.text.slice(0, cut), this.modes);
+    this.text = this.text.slice(cut);
+    this.start += cut;
+  }
+  // The start of a line at or after `at`, or of a control sequence when there is no line near: never the middle of one.
+  #cleanCut(at) {
+    const line = this.text.indexOf("\n", at);
+    if (line >= 0 && line - at < 65_536) return line + 1;
+    const esc = this.text.indexOf("\x1b", at);
+    return esc >= 0 && esc - at < 65_536 ? esc : at;
+  }
+  slice(from, to = this.end) { return this.text.slice(Math.max(0, from - this.start), Math.max(0, to - this.start)); }
+
+  // Where to start drawing for someone who has nothing yet, with at most `max` characters: { at, before } (before: what
+  // switches the screen into the state the text from `at` expects).
+  tail(max = Infinity) {
+    const cut = this.text.length <= max ? 0 : this.#cleanCut(this.text.length - max);
+    return { at: this.start + cut, before: modeCodes(cut ? modesAfter(this.text.slice(0, cut), this.modes) : this.modes) };
+  }
+  save() { return { start: this.start, text: this.text, modes: this.modes }; }
+}
+
+module.exports = { Tape, modesAfter, modeCodes, CAP };

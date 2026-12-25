@@ -1,0 +1,30 @@
+// Keep this computer awake while Orbit works: a choice of this computer (it doesn't follow the account), off unless
+// switched on. Orbit's server knows whether work runs; the desktop app asks every half minute (GET /api/awake) and holds
+// the computer awake through the system (desktop/electron/main.cjs). The screen may still turn off, and closing a
+// laptop's lid still puts it to sleep.
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+export const AWAKE_MODES = ["off", "plugged", "always"];
+const SOON_MS = 6 * 3_600_000;  // a five-hour limit is worth staying awake for, a weekly one isn't
+const ASKED_MS = 2 * 60_000;
+
+export class Awake {
+  // working(): whether work runs now. nextStart(): when waiting work goes on by itself (ms), or null.
+  constructor({ file, working, nextStart = () => null, now = () => Date.now() }) { Object.assign(this, { file, working, nextStart, now, askedAt: 0 }); }
+  mode() { const m = readJsonFile(this.file, {}).mode; return AWAKE_MODES.includes(m) ? m : "off"; }
+  set(mode) {
+    if (!AWAKE_MODES.includes(mode)) throw Object.assign(new Error("Choose Off, When plugged in, or Always."), { status: 400 });
+    writeFileSafe(this.file, JSON.stringify({ mode }));
+    return this.view();
+  }
+  // The desktop app's question. battery: whether the computer runs on its battery.
+  ask({ battery = false } = {}) {
+    this.askedAt = this.now();
+    const mode = this.mode();
+    if (mode === "off" || (mode === "plugged" && battery)) return { on: false };
+    const next = this.nextStart();
+    return { on: Boolean(this.working()) || (next !== null && next - this.now() < SOON_MS) };
+  }
+  // `available`: an app that can do it is there (older ones, and Orbit in a browser, never ask).
+  view() { return { mode: this.mode(), available: this.now() - this.askedAt < ASKED_MS }; }
+}

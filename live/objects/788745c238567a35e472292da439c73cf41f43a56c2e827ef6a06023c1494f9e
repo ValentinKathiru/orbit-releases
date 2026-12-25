@@ -1,0 +1,518 @@
+"""Orbit's MLX server: mlx_lm's OpenAI-compatible server, run the way Orbit runs llama-server.
+
+Apple Silicon only in real use (MLX also runs on Linux CPUs, which the tests use). Started by mlx-engine.mjs with
+the pinned mlx-lm version (MLX_PIN there), so the parts of mlx_lm.server used here don't move under it.
+
+What Orbit adds on top of mlx_lm.server:
+- Every request but /health needs `Authorization: Bearer <ORBIT_MLX_KEY>`, and only localhost pages get CORS, so
+  web pages can't use the model (same rule as llama-server's --api-key).
+- A context size, like llama-server's -c: a prompt longer than it is refused with the same words llama-server uses,
+  and a reply stops at it, so Orbit's context handling works the same on both engines and memory stays bounded.
+- llama-server's `timings` on the last chunk of every reply (reading and writing speed, drafted and accepted
+  tokens), which the engine uses to learn how fast the model is on this computer.
+- N-gram drafting (prompt lookup): the next tokens are guessed from text already in the context (a file being
+  rewritten, code being edited, a tool call repeating earlier arguments) and checked by the model in one pass. No
+  extra model, no extra memory, and every token is still the model's own choice, so the output is unchanged.
+- Memory that stays inside what Orbit planned for (mlx.mjs mlxPlan): long prompts are read in smaller pieces the longer
+  they are, other chats' caches make room before a reply starts, and MLX waits for finished work instead of allocating
+  past the plan.
+- The 8-bit chat cache only where the model can use it: mlx_lm fails past the first 8K tokens on models with sliding
+  windows, compressed caches or attention heads whose width isn't a multiple of 64.
+- /props: what the running model can do (images, drafting) and the memory it uses, for the engine.
+"""
+import argparse
+import hmac
+import json
+import logging
+import os
+import sys
+import threading
+import time
+
+import mlx.core as mx
+from mlx_lm import server as S
+from mlx_lm.generate import generate_step, stream_generate as _stream_generate
+from mlx_lm.models.cache import KVCache, LRUPromptCache, can_trim_prompt_cache, make_prompt_cache, trim_prompt_cache
+
+KEY = os.environ.get("ORBIT_MLX_KEY", "")
+ARGS = None
+_local = threading.local()  # per request (an HTTP handler thread): its timings
+_gen = threading.local()  # in the generation thread: the whole prompt of the request being served, its draft counts
+
+
+class ContextFull(Exception):
+    pass
+
+
+# ---------- memory ----------
+
+HEADS = 0  # attention heads of the loaded model
+MIN_STEP, MAX_STEP = 128, 2048  # tokens read at once (MIN_STEP: also WORK_STEP in mlx.mjs)
+
+
+def prefill_step(total, heads, work_bytes):
+    """How many tokens of a `total`-token prompt to read at once. With an 8-bit cache mlx_lm works out attention as
+    a whole table, heads x tokens read at once x tokens so far, at 16 bits, and holds two of them; two layers can be in
+    flight. At the usual 2048 tokens an 8B model needs 6 GB for that at 24K tokens, more than the model itself."""
+    if not work_bytes or not heads or not total:
+        return MAX_STEP
+    fits = work_bytes // (2 * 2 * 2 * heads * total)
+    return int(max(MIN_STEP, min(MAX_STEP, fits // 64 * 64)))
+
+
+def quantize_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
+    """mlx_lm's maybe_quantize_kv_cache, for the plain caches only: a sliding window's can't be quantized (mlx_lm
+    raises NotImplementedError), and stays small anyway."""
+    if kv_bits is None:
+        return
+    for i, c in enumerate(prompt_cache):
+        if type(c) is KVCache and c.offset >= quantized_kv_start:
+            prompt_cache[i] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
+
+
+def pick_kv_group(model, bits):
+    """The group size this model's cache can be quantized with, found by trying it on two tokens, or None when it has
+    to stay at 16 bits."""
+    if bits is None:
+        return None
+    for group in (64, 32):
+        try:
+            cache = make_prompt_cache(model)
+            two = mx.array([[1, 2]], mx.uint32)
+            model(two, cache=cache)
+            mx.eval([c.state for c in cache])
+            quantize_cache(cache, 1, group, bits)
+            mx.eval(model(two, cache=cache), [c.state for c in cache])
+            return group
+        except Exception as e:
+            logging.info("orbit-mlx: no %d-bit cache in groups of %d (%s)", bits, group, str(e)[:120])
+    return None
+
+
+# ---------- n-gram drafting ----------
+
+def lookup_draft(history, index, n_min, n_max, k):
+    """Up to `k` tokens that followed the last n tokens of `history` the most recent time they appeared before,
+    trying the longest n first. `index` maps an n-gram (tuple) to the position just after its latest occurrence,
+    and is kept up to date by the caller."""
+    for n in range(n_max, n_min - 1, -1):
+        if len(history) <= n:
+            continue
+        at = index.get(tuple(history[-n:]))
+        if at is None or at >= len(history):
+            continue
+        return history[at:at + k]
+    return []
+
+
+def index_add(index, history, start, n_min, n_max):
+    """Index every n-gram ending at positions start..len(history)-1 (excluding the last token, whose follower is
+    not known yet), so a lookup of the newest n-gram finds the previous occurrence."""
+    for end in range(max(start, 1), len(history)):
+        for n in range(n_min, n_max + 1):
+            if end - n < 0:
+                break
+            index[tuple(history[end - n:end])] = end
+
+
+def ngram_generate_step(prompt, model, stream=None, *, history=None, counts=None, max_draft=10, n_min=2, n_max=4,
+                        max_tokens=256, sampler=None, logits_processors=None, prompt_cache=None, prefill_step_size=2048,
+                        prompt_progress_callback=None, kv_bits=None, kv_group_size=64, quantized_kv_start=5000):
+    """Like mlx_lm's speculative_generate_step, with drafts looked up in the context instead of written by a draft
+    model. Yields (token, logprobs, from_draft). `prompt` is what is left to read after the reused cache; `history`
+    is the whole prompt (tokens), so text read in earlier turns can be drafted from too. `counts` gets [drafted,
+    accepted] added to it. The cache must be trimmable (rejected draft tokens are taken back out of it)."""
+    from mlx_lm.generate import maybe_quantize_kv_cache
+
+    sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
+    cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    rest = prompt.tolist()
+    hist = list(history) if history and len(history) >= len(rest) and list(history[len(history) - len(rest):]) == rest else list(rest)
+    index = {}
+    index_add(index, hist, 0, n_min, n_max)
+    counts = counts if counts is not None else [0, 0]
+
+    def quantize():
+        maybe_quantize_kv_cache(cache, quantized_kv_start=quantized_kv_start, kv_group_size=kv_group_size, kv_bits=kv_bits)
+
+    def sample(context, logits):
+        if logits_processors:
+            tokens = mx.array(context[-1024:], mx.uint32)
+            for proc in logits_processors:
+                logits = proc(tokens, logits)
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        return sampler(logprobs), logprobs
+
+    def verify(y, draft):
+        # One pass over the last token and the draft: the model's own choice after each of them.
+        logits = model(y[None], cache=cache)[:, -(len(draft) + 1):, :]
+        quantize()
+        if not logits_processors:
+            return sample(None, logits.squeeze(0))
+        out_y, out_lp = [], []
+        for i in range(len(draft) + 1):
+            t, lp = sample(hist + draft[:i], logits[:, i, :])
+            out_y.append(t)
+            out_lp.append(lp)
+        return mx.concatenate(out_y, axis=0), mx.concatenate(out_lp, axis=0)
+
+    y = prompt.astype(mx.uint32)
+    total = y.size
+    with mx.stream(stream if stream is not None else mx.default_stream(mx.default_device())):
+        # Read the prompt in pieces, all but its last token (the first step reads that one).
+        done = 0
+        while y.size > 1:
+            n = min(prefill_step_size, y.size - 1)
+            model(y[:n][None], cache=cache)
+            quantize()
+            mx.eval([c.state for c in cache])
+            y = y[n:]
+            done += n
+            if prompt_progress_callback:
+                prompt_progress_callback(done, total)
+            mx.clear_cache()
+        # Whatever way generation ends (a stop token, max_tokens, the caller closing it), the cache must hold exactly
+        # the prompt and the tokens yielded, as plain generation leaves it, because the server stores it for reuse
+        # by the next request. `over`: draft tokens in the cache past the last token yielded; `y`: not in it yet.
+        ntoks, over = 0, 0
+        # How many tokens to draft adapts to how well drafts do: doubling while they are taken whole, back to what
+        # was taken after a miss, and a pause after several misses in a row (prose rarely repeats; checking drafts
+        # that fail costs time).
+        k, misses, pause = min(4, max_draft), 0, 0
+        try:
+            while max_tokens < 0 or ntoks < max_tokens:
+                room = k if max_tokens < 0 else min(k, max_tokens - ntoks - 1)
+                draft = lookup_draft(hist, index, n_min, n_max, room) if room > 0 and pause <= 0 else []
+                pause -= 1
+                tokens, logprobs = verify(mx.concatenate([y, mx.array(draft, mx.uint32)]) if draft else y, draft)
+                mx.eval(tokens)
+                tokens = tokens.tolist()
+                n = 0
+                while n < len(draft) and tokens[n] == draft[n]:
+                    n += 1
+                counts[0] += len(draft)
+                counts[1] += n
+                if draft:
+                    if n == len(draft):
+                        k, misses = min(max_draft, k * 2), 0
+                    else:
+                        k = max(1, n + 1)
+                        misses = misses + 1 if n == 0 else 0
+                        if misses >= 3:
+                            pause, misses = 16, 0
+                # Rejected draft tokens were read into the cache: take them back out.
+                if len(draft) > n:
+                    trim_prompt_cache(cache, len(draft) - n)
+                y = None
+                for i in range(n + 1):
+                    over = n - i - 1 if i < n else 0
+                    if i == n:
+                        y = mx.array([tokens[n]], mx.uint32)
+                    ntoks += 1
+                    start = len(hist)
+                    hist.append(tokens[i])
+                    index_add(index, hist, start, n_min, n_max)
+                    yield tokens[i], logprobs[i], i < n
+                    if 0 <= max_tokens <= ntoks:
+                        return
+                over = 0
+        finally:
+            if over > 0:
+                trim_prompt_cache(cache, over)
+            if y is not None:
+                model(y[None], cache=cache)
+                quantize()
+                mx.eval([c.state for c in cache])
+
+
+def stream_generate(model, tokenizer, prompt, max_tokens=256, draft_model=None, **kwargs):
+    """mlx_lm's stream_generate, with n-gram drafting when there is no draft model and the cache can be rewound
+    (models whose cache can't be, such as hybrid ones with recurrent layers, are served without it)."""
+    cache = kwargs.get("prompt_cache")
+    if ARGS is not None:
+        whole = getattr(_gen, "prompt", None)
+        kwargs["prefill_step_size"] = min(ARGS.prefill_step_size, prefill_step(max(len(whole or []), len(prompt)), HEADS, ARGS.work_bytes))
+    use_ngram = (ARGS is not None and ARGS.ngram > 0 and draft_model is None and kwargs.get("input_embeddings") is None
+                 and cache is not None and can_trim_prompt_cache(cache))
+    if not use_ngram:
+        yield from _stream_generate(model, tokenizer, prompt, max_tokens=max_tokens, draft_model=draft_model, **kwargs)
+        return
+    history = getattr(_gen, "prompt", None)
+    counts = getattr(_gen, "drafts", None)
+
+    def step(p, m, stream, **kw):
+        kw.pop("max_kv_size", None)
+        kw.pop("input_embeddings", None)
+        for tok, lp, _ in ngram_generate_step(p, m, stream, history=history, counts=counts, max_draft=ARGS.ngram, **kw):
+            yield tok, lp
+
+    # stream_generate looks generate_step up when it starts: hand it the drafting one (generation runs on one thread).
+    G = sys.modules["mlx_lm.generate"]  # (the package's `generate` attribute is the function)
+    saved = G.generate_step
+    G.generate_step = step
+    try:
+        kwargs.pop("num_draft_tokens", None)
+        yield from _stream_generate(model, tokenizer, prompt, max_tokens=max_tokens, draft_model=None, **kwargs)
+    finally:
+        G.generate_step = saved
+
+
+# ---------- server pieces ----------
+
+class OrbitProvider(S.ModelProvider):
+    def _load(self, *a, **kw):
+        super()._load(*a, **kw)
+        # One request at a time, like llama-server -np 1: drafting needs the single-request path, and Orbit never
+        # runs two replies on one local model at once.
+        self.is_batchable = False
+
+
+class OrbitGenerator(S.ResponseGenerator):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._drafts = {}  # id(response queue) -> [drafted, accepted] of that request
+
+    def _tokenize(self, tokenizer, request, args):
+        out = super()._tokenize(tokenizer, request, args)
+        n = len(out[0])
+        if ARGS.ctx and n >= ARGS.ctx:
+            raise ContextFull(f"the request exceeds the available context size ({n} tokens, context size ({ARGS.ctx} tokens))")
+        if ARGS.ctx:
+            room = ARGS.ctx - n
+            args.max_tokens = room if args.max_tokens is None or args.max_tokens < 0 else min(args.max_tokens, room)
+        return out
+
+    def _serve_single(self, request, stream):
+        _gen.drafts = self._drafts.get(id(request[0]), [0, 0])
+        _gen.prompt = None
+        return super()._serve_single(request, stream)
+
+    # mlx_lm's generate(), plus Orbit's timings and a refusal the HTTP side can tell apart.
+    def generate(self, request, generation_args, progress_callback=None):
+        t0 = time.perf_counter()
+        queue = S.Queue()
+        counts = self._drafts[id(queue)] = [0, 0]
+        _local.refused = None
+        if not self.generation_available():
+            raise RuntimeError("generation thread died")
+        self.requests.put((queue, request, generation_args))
+        ctx = self._await_response(queue)
+        if isinstance(ctx, Exception):
+            self._drafts.pop(id(queue), None)
+            if isinstance(ctx, ContextFull):
+                _local.refused = ctx
+            raise ctx
+        timings = _local.timings = {"cache_n": 0, "prompt_n": 0, "prompt_ms": 0.0,
+                                    "prompt_per_second": 0.0, "predicted_n": 0, "predicted_ms": 0.0, "predicted_per_second": 0.0}
+
+        def responses():
+            first = None
+            try:
+                while True:
+                    r = self._await_response(queue)
+                    if r is None:
+                        break
+                    if isinstance(r, Exception):
+                        raise r
+                    if isinstance(r, tuple):
+                        if progress_callback is not None:
+                            progress_callback(*r)
+                        continue
+                    now = time.perf_counter()
+                    if first is None:
+                        first = now
+                        # (known once the prompt is read: the context is handed over before the cache is looked up)
+                        cached = max(ctx.prompt_cache_count, 0)
+                        timings["cache_n"], timings["prompt_n"] = cached, max(len(ctx.prompt) - cached, 0)
+                        timings["prompt_ms"] = (now - t0) * 1000
+                        if timings["prompt_n"]:
+                            timings["prompt_per_second"] = timings["prompt_n"] / max(now - t0, 1e-6)
+                    timings["predicted_n"] += 1
+                    if timings["predicted_n"] > 1:
+                        timings["predicted_ms"] = (now - first) * 1000
+                        timings["predicted_per_second"] = (timings["predicted_n"] - 1) / max(now - first, 1e-6)
+                    if counts[0]:
+                        timings["draft_n"], timings["draft_n_accepted"] = counts[0], counts[1]
+                    yield r
+            finally:
+                self._drafts.pop(id(queue), None)
+        return ctx, responses()
+
+
+class OrbitPromptCache(LRUPromptCache):
+    """mlx_lm's prompt cache, but a chat's cache is handed over, not copied: mlx_lm copies the whole KV cache for
+    every request, which doubles the memory a long chat needs. A cache that only shares a beginning with the request
+    (another chat with the same instructions) is still copied, so that chat keeps its own."""
+
+    def _take(self, model, tokens):
+        entry = self._trie.pop(model, tokens)
+        self._n_bytes -= entry.nbytes
+        self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+        self._lru.remove(model, tokens)
+        return entry.prompt_cache
+
+    def fetch_nearest_cache(self, model, tokens):
+        out = self._fetch(model, tokens)
+        # This chat's cache grows outside the store while it is answered: the other chats' make room for it now, or the
+        # two together would pass the memory planned for caches.
+        if ARGS.kv_token_bytes:
+            n = len(tokens) + 4096
+            n = min(n, ARGS.ctx) if ARGS.ctx else n
+            self.trim_to(n_bytes=max(0, self.max_bytes - n * ARGS.kv_token_bytes))
+        return out
+
+    def _fetch(self, model, tokens):
+        _gen.prompt = list(tokens)  # the whole prompt, for drafting
+        found = self._trie.search(model, tokens)
+        if found.exact is not None:
+            entry = self._trie.get(found.model, found.exact)
+            if not can_trim_prompt_cache(entry.prompt_cache) or len(tokens) < 2:
+                return super().fetch_nearest_cache(model, tokens)
+            # Keep the last token to read, so there is something to answer from.
+            cache = self._take(found.model, found.exact)
+            trim_prompt_cache(cache, 1)
+            return cache, tokens[-1:]
+        short = len(found.shorter) if found.shorter is not None else 0
+        if found.longer is not None and found.common_prefix > short:
+            entry = self._trie.get(found.model, found.longer)
+            if can_trim_prompt_cache(entry.prompt_cache) and found.common_prefix * 2 >= len(found.longer):
+                cache = self._take(found.model, found.longer)
+                prefix = min(len(tokens) - 1, found.common_prefix)
+                trim_prompt_cache(cache, len(found.longer) - prefix)
+                return cache, tokens[prefix:]
+            return super().fetch_nearest_cache(model, tokens)
+        if short > 0:
+            return self._take(found.model, found.shorter), tokens[short:]
+        return None, tokens
+
+
+class OrbitHandler(S.APIHandler):
+    def _authorized(self):
+        got = self.headers.get("Authorization", "")
+        return not KEY or hmac.compare_digest(got.encode(), f"Bearer {KEY}".encode())
+
+    def _json(self, code, body):
+        data = json.dumps(body).encode()
+        self._set_completion_headers(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def _set_completion_headers(self, status_code=200):
+        # mlx_lm answers a request it could not start with 404; a prompt longer than the context is a bad request,
+        # as llama-server says.
+        if status_code == 404 and getattr(_local, "refused", None) is not None:
+            status_code = 400
+            _local.refused = None
+        super()._set_completion_headers(status_code)
+
+    def do_GET(self):
+        healthy = self.response_generator.is_healthy
+        if self.path == "/health":
+            return self._json(200 if healthy else 503, {"status": "ok" if healthy else "unavailable"})
+        if not self._authorized():
+            return self._json(401, {"error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}})
+        if self.path.startswith("/v1/models"):
+            return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "owned_by": "orbit"}]})
+        if self.path == "/props":
+            p = self.response_generator.model_provider
+            return self._json(200, {"n_ctx": ARGS.ctx, "images": p.processor is not None, "ngram": ARGS.ngram > 0,
+                                    "draft": p.draft_model is not None, "model": ARGS.alias, "mlx_lm": S.__version__,
+                                    "kv_bits": p.cli_args.kv_bits, "memory": {"active": mx.get_active_memory(), "peak": mx.get_peak_memory(), "limit": ARGS.memory_bytes}})
+        return self._json(404, {"error": {"code": 404, "message": "Not Found", "type": "not_found_error"}})
+
+    def do_POST(self):
+        if not self._authorized():
+            return self._json(401, {"error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}})
+        return super().do_POST()
+
+    def validate_model_parameters(self):
+        # One model per server: whatever id the request names, it is the loaded one (and the one a reply names).
+        self.requested_model = "default_model"
+        self.requested_draft_model = "default_model"
+        self.adapter = None
+        if isinstance(self.temperature, int):
+            self.temperature = float(self.temperature)
+        return super().validate_model_parameters()
+
+    def generate_response(self, text, finish_reason, *a, **kw):
+        out = super().generate_response(text, finish_reason, *a, **kw)
+        out["model"] = ARGS.alias
+        if finish_reason is not None and getattr(_local, "timings", None):
+            out["timings"] = dict(_local.timings)
+        return out
+
+    def completion_usage_response(self, *a, **kw):
+        out = super().completion_usage_response(*a, **kw)
+        out["model"] = ARGS.alias
+        return out
+
+    def log_message(self, fmt, *args):
+        logging.debug(fmt, *args)
+
+
+def main(argv=None):
+    global ARGS, HEADS
+    p = argparse.ArgumentParser(description="Orbit's MLX server")
+    p.add_argument("--model", required=True)
+    p.add_argument("--alias", required=True, help="the model id Orbit uses")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--ctx", type=int, default=0, help="context size in tokens (0: unlimited)")
+    p.add_argument("--ngram", type=int, default=10, help="most tokens to draft by lookup (0: off)")
+    p.add_argument("--draft-model", default=None)
+    p.add_argument("--num-draft-tokens", type=int, default=3)
+    p.add_argument("--kv-bits", type=int, default=None)
+    p.add_argument("--quantized-kv-start", type=int, default=0)
+    p.add_argument("--prompt-cache-size", type=int, default=4)
+    p.add_argument("--prompt-cache-bytes", type=int, default=1 << 62)
+    p.add_argument("--kv-token-bytes", type=int, default=0, help="cache bytes per token of context")
+    p.add_argument("--work-bytes", type=int, default=0, help="memory for reading a prompt (0: no limit)")
+    p.add_argument("--memory-bytes", type=int, default=0, help="memory planned for all of it (0: MLX's own limit)")
+    p.add_argument("--prefill-step-size", type=int, default=MAX_STEP)
+    p.add_argument("--max-tokens", type=int, default=-1)
+    p.add_argument("--log-level", default="INFO")
+    ARGS = p.parse_args(argv)
+    logging.basicConfig(level=getattr(logging, ARGS.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
+    # Same settings mlx_lm.server takes, filled with Orbit's.
+    cli = argparse.Namespace(model=ARGS.model, adapter_path=None, host=ARGS.host, port=ARGS.port,
+                             allowed_origins=["http://localhost", "http://127.0.0.1"], draft_model=ARGS.draft_model,
+                             num_draft_tokens=ARGS.num_draft_tokens, trust_remote_code=False, log_level=ARGS.log_level,
+                             chat_template="", use_default_chat_template=False, temp=0.0, top_p=1.0, top_k=0, min_p=0.0,
+                             max_tokens=ARGS.max_tokens if ARGS.max_tokens > 0 else (ARGS.ctx or 32768),
+                             chat_template_args={}, decode_concurrency=1, prompt_concurrency=1,
+                             prefill_step_size=ARGS.prefill_step_size, prompt_cache_size=ARGS.prompt_cache_size,
+                             prompt_cache_bytes=ARGS.prompt_cache_bytes, kv_bits=ARGS.kv_bits, kv_group_size=64,
+                             quantized_kv_start=ARGS.quantized_kv_start, pipeline=False)
+    S.stream_generate = stream_generate
+    try:
+        S.maybe_set_recommended_wired_limit()
+    except Exception:
+        pass
+    provider = OrbitProvider(cli)
+    # Load before listening, so "healthy" means the model is in memory (llama-server answers 503 while loading).
+    t0 = time.time()
+    provider.load("default_model", None, "default_model")
+    try:
+        with open(os.path.join(ARGS.model, "config.json"), encoding="utf-8") as f:
+            config = json.load(f)
+        HEADS = int((config.get("text_config") or {}).get("num_attention_heads") or config.get("num_attention_heads") or 0)
+    except (OSError, ValueError, TypeError):
+        HEADS = 0
+    group = pick_kv_group(provider.model, ARGS.kv_bits)
+    cli.kv_bits, cli.kv_group_size = (ARGS.kv_bits, group) if group else (None, 64)
+    sys.modules["mlx_lm.generate"].maybe_quantize_kv_cache = quantize_cache
+    if ARGS.memory_bytes:
+        mx.set_memory_limit(ARGS.memory_bytes)
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    logging.info("orbit-mlx: loaded %s in %.1fs (images: %s, %s)", ARGS.alias, time.time() - t0, provider.processor is not None,
+                 f"{ARGS.kv_bits}-bit cache in groups of {group}" if group else "16-bit cache")
+    cache = OrbitPromptCache(ARGS.prompt_cache_size, ARGS.prompt_cache_bytes)
+    gen = OrbitGenerator(provider, cache)
+    S._run_http_server(ARGS.host, ARGS.port, gen, handler_class=OrbitHandler)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

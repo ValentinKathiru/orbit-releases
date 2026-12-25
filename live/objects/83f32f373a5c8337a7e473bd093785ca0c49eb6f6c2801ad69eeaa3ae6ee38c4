@@ -1,0 +1,113 @@
+// Finds private details in text and hides them from an online model: [EMAIL_1] goes out instead of the address, and is
+// turned back in what the model answers and in what it asks tools to do. It works on patterns (addresses with an @, phone and
+// card numbers, keys) and on the person's own list of words, so it misses what has no pattern: a name, a street, a story
+// that says who someone is. The interface says so next to the switch.
+
+const luhn = (digits) => { let sum = 0; for (let i = 0; i < digits.length; i += 1) { let d = Number(digits[digits.length - 1 - i]); if (i % 2) { d *= 2; if (d > 9) d -= 9; } sum += d; } return sum % 10 === 0; };
+const ibanOk = (text) => { const s = text.replace(/\s/g, "").toUpperCase(); if (s.length < 15 || s.length > 34) return false; let r = 0; for (const c of s.slice(4) + s.slice(0, 4)) for (const d of String(parseInt(c, 36))) r = (r * 10 + Number(d)) % 97; return r === 1; };
+const publicIp = (ip) => { const p = ip.split(".").map(Number); return p.every((n) => n <= 255) && !(p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224 || (p[0] === 192 && p[1] === 168) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 169 && p[1] === 254)); };
+
+// Order matters: a longer, surer pattern takes its text before a looser one looks at it.
+const PATTERNS = [
+  ["KEY", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g],
+  ["KEY", /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abpors]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g],
+  ["EMAIL", /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g],
+  ["BANK", /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b/g, ibanOk],
+  ["CARD", /(?<![\d.-])\d(?:[ -]?\d){12,18}(?![\d.-]?\d)/g, (t) => { const d = t.replace(/\D/g, ""); return /^(?:3[47]|3[068]|4|5[1-5]|2[2-7]|6)/.test(d) && luhn(d); }],
+  ["ID", /(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])/g],
+  ["PHONE", /(?<![\w.+-])\+\d{1,3}[ .-]?(?:\(\d{1,4}\)[ .-]?)?\d{1,4}(?:[ .-]?\d{2,4}){2,4}(?![\w-])/g, (t) => { const n = t.replace(/\D/g, "").length; return n >= 9 && n <= 15; }],
+  ["PHONE", /(?<![\w.+-])(?:\(\d{3}\) ?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w-]|\.\d)/g],
+  ["IP", /(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])/g, publicIp],
+];
+const KINDS = ["KEY", "EMAIL", "BANK", "CARD", "ID", "PHONE", "IP", "PRIVATE"];
+const TOKEN = new RegExp(`\\[(?:${KINDS.join("|")})_\\d+\\]`, "g");
+const PARTIAL = /\[(?:[A-Z]{0,7}|[A-Z]{2,7}_\d{0,6})$/; // the start of a placeholder at the end of a piece of a stream
+
+// The person's own words: names, a company, a street. One per line, longest first so "Ana Maria" goes before "Ana".
+export const cleanWords = (list) => [...new Set((Array.isArray(list) ? list : String(list ?? "").split("\n")).map((w) => String(w).trim()).filter((w) => w.length >= 2 && w.length <= 200))].slice(0, 500);
+export function wordPattern(words) {
+  const list = cleanWords(words).sort((a, b) => b.length - a.length).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
+  return list.length ? new RegExp(`(?<![\\p{L}\\p{N}])(?:${list.join("|")})(?![\\p{L}\\p{N}])`, "giu") : null;
+}
+
+function replaceDetails(text, words, swap) {
+  let out = text;
+  if (words) {
+    // A word inside an address, number or key is hidden with all of it: on its own it would break the pattern and the rest
+    // ("nora@" of an address at the person's company) would go out.
+    const whole = [];
+    for (const [, re, ok] of PATTERNS) for (const m of text.matchAll(re)) if (!ok || ok(m[0])) whole.push([m.index, m.index + m[0].length]);
+    out = out.replace(words, (m, at) => (whole.some(([from, to]) => at >= from && at + m.length <= to) ? m : swap("PRIVATE", m)));
+  }
+  for (const [kind, re, ok] of PATTERNS) out = out.replace(re, (m) => (ok && !ok(m) ? m : swap(kind, m)));
+  return out;
+}
+
+// One chat's hidden details: the same detail is always the same placeholder, so the model can follow who is who and
+// what was sent before stays word for word the same (prompt caches keep working). `saved` is this chat's list so far.
+export class Hidden {
+  constructor(saved = {}, words = []) {
+    this.values = saved; // placeholder -> the detail
+    this.names = new Map(Object.entries(saved).map(([k, v]) => [v, k]));
+    this.words = wordPattern(words);
+    this.counts = {};
+    for (const k of Object.keys(saved)) { const [, kind, n] = /^\[(\w+?)_(\d+)\]$/.exec(k) ?? []; if (kind) this.counts[kind] = Math.max(this.counts[kind] ?? 0, Number(n)); }
+  }
+  get size() { return this.names.size; }
+
+  hide(text) {
+    if (typeof text !== "string" || text.length < 2) return text;
+    return replaceDetails(text, this.words, (kind, value) => {
+      let name = this.names.get(value);
+      if (!name) { this.counts[kind] = (this.counts[kind] ?? 0) + 1; name = `[${kind}_${this.counts[kind]}]`; this.names.set(value, name); this.values[name] = value; }
+      return name;
+    });
+  }
+  show(text) { return typeof text === "string" ? text.replace(TOKEN, (t) => this.values[t] ?? t) : text; }
+  // Inside JSON that is still text (a tool call's arguments).
+  showJson(text) { return text.replace(TOKEN, (t) => (this.values[t] === undefined ? t : JSON.stringify(this.values[t]).slice(1, -1))); }
+
+  // A request body with every detail hidden. Left alone: pictures and files as data, ids, and a model's own thinking, which
+  // is signed and was written about placeholders in the first place.
+  body(body) {
+    // What a tool was asked to do is the person's data whatever its fields are called; around it, some fields are the format's.
+    const all = (v) => (typeof v === "string" ? this.hide(v) : Array.isArray(v) ? v.map(all) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, all(x)])) : v);
+    const walk = (v, key) => {
+      if (key === "input") return all(v);
+      if (typeof v === "string") {
+        if (key === "arguments") { try { return JSON.stringify(all(JSON.parse(v))); } catch { return this.hide(v); } }
+        return key === "data" || key === "url" && v.startsWith("data:") || SKIP.has(key) ? v : this.hide(v);
+      }
+      if (Array.isArray(v)) return v.map((x) => walk(x, key));
+      if (!v || typeof v !== "object" || v.type === "thinking" || v.type === "redacted_thinking") return v;
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, k)]));
+    };
+    const out = { ...body };
+    for (const part of ["messages", "system"]) if (out[part]) out[part] = walk(out[part], part);
+    return out;
+  }
+
+  // The reply's events with the details back in. A placeholder can arrive cut in two, so the end of a piece waits when it
+  // could be the start of one.
+  async *events(events) {
+    let held = null; // { event, text }
+    const field = (e) => (e.type === "tool" ? "argsDelta" : "delta");
+    const back = (e, text) => ({ ...e, [field(e)]: e.type === "tool" ? this.showJson(text) : this.show(text) });
+    for await (const e of events) {
+      const text = ["text", "content", "thinking", "tool"].includes(e.type);
+      if (held && (!text || e.type !== held.event.type || e.key !== held.event.key)) { yield back({ ...held.event, name: "" }, held.text); held = null; }
+      if (!text) { yield e; continue; }
+      const all = (held?.text ?? "") + (e[field(e)] ?? ""), cut = PARTIAL.exec(all)?.index ?? all.length;
+      held = cut < all.length ? { event: e, text: all.slice(cut) } : null;
+      yield back(e, all.slice(0, cut));
+    }
+    if (held) yield back({ ...held.event, name: "" }, held.text);
+  }
+}
+const SKIP = new Set(["id", "tool_call_id", "tool_use_id", "type", "role", "name", "signature", "media_type", "mime_type"]);
+
+// A web search without the details in it: taken out, not replaced, because a placeholder would only confuse the search.
+export function searchWithout(query, words = []) {
+  const plain = replaceDetails(String(query ?? ""), wordPattern(words), () => " ").replace(/\s+/g, " ").replace(/\s+([,.;:?!])/g, "$1").trim();
+  return { query: plain, changed: plain !== String(query ?? "").replace(/\s+/g, " ").trim() };
+}

@@ -1,0 +1,114 @@
+// Settings > Agents: the few agent settings a person changes, in plain words. Every other agent control lives on the
+// developer page (#/agents/manage), linked at the bottom.
+import { $, $$, api, esc, examplePath, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modelLabel } from "./state.js";
+import { pickAnyModel } from "./pickers.js";
+import { chooseFolderDialog, modal } from "./overlays.js";
+
+const agentsPaneHtml = (card, head) => head("Agents", "Orbit can work on its own: give it a job to do in the background or on a schedule.")
+  + '<div id="set-agents"><div class="empty"><span class="spin"></span>Checking your agents…</div></div>';
+
+// Jobs run on Orbit's own engine (/api/jobs): no download, any model, each run is a normal thread.
+const STATUS = { scheduled: ["ok", "On"], paused: ["off", "Paused"], running: ["ok", "Running now"], waiting_for_limit: ["warn", "Waiting for a usage limit"], waiting_for_approval: ["warn", "Needs you"], done: ["off", "Done"], failed: ["bad", "Failed"] };
+const when = (iso) => iso ? new Date(iso).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+
+function jobRowHtml(j, computers = []) {
+  const [dot, label] = STATUS[j.status] ?? ["off", j.status];
+  const last = j.runs?.[0];
+  const bits = [`<span class="cap-dot ${dot}"></span>${label}`, j.schedule ? esc(j.schedule.text) : "once", j.nextRun && j.enabled ? `next ${esc(when(j.nextRun))}` : "",
+    j.on ? `on ${esc(j.on.name)}${j.on.online ? "" : " (off)"}` : "", j.runOn && j.runOn !== j.on?.name ? `last run on ${esc(j.runOn)}` : "",
+    last?.status === "failed" ? '<span class="cap-err">last run failed</span>' : ""].filter(Boolean).join(" · ");
+  return `<div class="cap-row"><span class="cap-ico">${icon(j.kind === "code" ? "code" : "clock", 16)}</span><div class="cap-text"><b>${esc(j.name)}</b><span>${esc(j.prompt.slice(0, 160))}</span><small>${bits}</small></div><div class="job-acts">
+    ${computers.length && !j.cwd && j.schedule ? computerSelect(computers, j.homeId, `data-job-home="${esc(j.id)}"`) : ""}
+    ${j.threadId ? `<a class="btn sm ghost" href="#/t/${encodeURIComponent(`local:${j.threadId}`)}">Open last run</a>` : ""}
+    <button class="btn sm" data-job="${esc(j.id)}" data-act="run" ${j.status === "running" || j.status === "waiting_for_approval" ? "disabled" : ""}>Run now</button>
+    ${j.schedule ? `<button class="btn sm" data-job="${esc(j.id)}" data-act="${j.enabled ? "pause" : "resume"}">${j.enabled ? "Pause" : "Turn on"}</button>` : ""}
+    <button class="icon-btn" data-job="${esc(j.id)}" data-act="delete" aria-label="Delete job" title="Delete">${icon("trash", 15)}</button></div></div>`;
+}
+
+// Which computer runs a job. Another one steps in when it is off.
+const computerSelect = (computers, chosen, attrs) => `<select ${attrs} aria-label="Computer that runs it" title="If this computer is off at the time, another one runs it">${computers.map((c) => `<option value="${esc(c.id)}" ${c.id === chosen ? "selected" : ""}>${esc(c.here ? "This computer" : c.name)}</option>`).join("")}</select>`;
+
+function newJobDialog(done) {
+  let model = null;
+  api("/api/jobs").then(({ computers = [] }) => {
+    const slot = $("#job-where");
+    if (slot && computers.length) slot.innerHTML = `<label class="field">Computer</label>${computerSelect(computers, computers.find((c) => c.here)?.id, 'id="job-home"')}<p class="muted small">If it's off at the time, another of your computers runs the job. A job with a folder always runs on this computer.</p>`;
+  }, () => {});
+  modal({ title: "New job",
+    body: `<label class="field">What should it do?</label><textarea id="job-prompt" rows="4" style="width:100%" placeholder="Summarize what changed in my notes folder this week."></textarea>
+      <label class="field">When?</label><input id="job-when" style="width:100%" placeholder="every Monday at 9:00, weekdays at 8:30, every 2 hours, or leave empty to run once now">
+      <label class="field">Name</label><input id="job-name" style="width:100%" placeholder="Optional, like Weekly notes summary">
+      <label class="field">Folder to work in</label><div class="row"><input id="job-cwd" style="flex:1" placeholder="Optional. With a folder it works like Code: ${esc(examplePath("notes"))}"><button class="btn sm" id="job-pick">Choose…</button></div>
+      <label class="field">Model</label><button class="btn sm" id="job-model">${icon("cpu", 14)}Same as new chats</button><div id="job-where"></div>`,
+    confirm: "Save job",
+    onConfirm: async () => {
+      const prompt = $("#job-prompt").value.trim();
+      if (!prompt) throw new Error("Say what the job should do.");
+      const job = await api("/api/jobs", { prompt, schedule: $("#job-when").value.trim() || null, name: $("#job-name").value.trim() || null, cwd: $("#job-cwd").value.trim() || null, model, home: ($("#job-cwd").value.trim() ? null : $("#job-home")?.value) || null });
+      toast(job.schedule ? `Saved. Next run ${when(job.nextRun)}.` : "Started. It runs in the background.");
+      done();
+    } });
+  $("#job-pick").onclick = () => chooseFolderDialog({ title: "Which folder should it work in?", confirm: "Use this folder", onPick: (path) => { $("#job-cwd").value = path; } });
+  const button = $("#job-model"); // the click event forgets its button before a model is picked
+  button.onclick = () => pickAnyModel(button, { scope: "code", current: model, onPick: (value) => {
+    if (!value) return;
+    const i = value.indexOf("/"); model = value.startsWith("lmstudio/") ? value.slice(i + 1) : `${value.slice(0, i)}:${value.slice(i + 1)}`;
+    button.innerHTML = `${icon("cpu", 14)}${esc(modelLabel(value))}`;
+  } });
+}
+
+// Telegram on Orbit's own engine (/api/channels): the bot token stays in the Keychain; only paired chats are answered.
+function phoneCardHtml(card, row, ch) {
+  const t = ch?.telegram;
+  if (!t) return card("Phone", "", '<div class="cap-empty">Couldn\'t read the phone settings right now.</div>');
+  if (!t.connected) return card("Phone", "Talk to Orbit from Telegram. In Telegram, message @BotFather, send /newbot, and paste the token it gives you here.",
+    `<div class="row"><input id="tg-token" type="password" autocomplete="off" placeholder="Bot token, like 123456:ABC…" style="flex:1"><button class="btn sm primary" id="tg-connect">Connect</button></div>`);
+  const chats = t.chats.map((c) => `<div class="cap-row"><span class="cap-ico">${icon("message", 16)}</span><div class="cap-text"><b>${esc(c.name)}</b><small>Paired${c.threadId ? ` · <a href="#/t/${encodeURIComponent(`local:${c.threadId}`)}">open conversation</a>` : ""}</small></div><div class="job-acts"><button class="btn sm" data-unpair="${esc(String(c.id))}">Unpair</button></div></div>`).join("");
+  return card("Phone", `Connected to Telegram as @${esc(t.bot)}${t.running ? "" : " (not listening right now)"}. Orbit answers only chats you pair, and asks there before risky actions.`,
+    `${chats ? `<div class="cap-list">${chats}</div>` : ""}${row("Pair a chat", `Open <a href="https://t.me/${encodeURIComponent(t.bot)}" target="_blank" rel="noopener">@${esc(t.bot)}</a> in Telegram and send this code. It works once.`, `<code class="pair-code">${esc(t.pairCode)}</code>`)}`,
+    `<span class="grow"></span><button class="btn sm ghost" id="tg-off">Disconnect</button>`);
+}
+
+async function wireAgentsPane(root, { card, row }) {
+  const box = $("#set-agents", root);
+  if (!box) return;
+  let poll = null;
+  const paint = async () => {
+    if (!box.isConnected) return;
+    clearTimeout(poll);
+    const [{ jobs, computers }, install, ch] = await Promise.all([api("/api/jobs").catch(() => ({ jobs: null })), api("/api/hermes/install").catch(() => ({})), api("/api/channels").catch(() => null)]);
+    box.innerHTML = card("Jobs", "Work Orbit does on its own, once in the background or on a schedule, like a Monday summary. Each run opens as a thread you can read, and anything that needs your OK waits for you.",
+        jobs == null ? '<div class="cap-empty">Couldn\'t read the jobs right now.</div>'
+          : jobs.length ? `<div class="cap-list">${jobs.map((j) => jobRowHtml(j, computers)).join("")}</div>` : '<div class="cap-empty">No jobs yet.</div>',
+        `<span class="grow"></span><button class="btn sm primary" id="job-new">${icon("plus", 14)}New job</button>`)
+      + phoneCardHtml(card, row, ch)
+      + card("Tools and skills", "", row("What jobs can use", "Jobs use the tools and skills you turn on for Chat, or for Code when they work in a folder.", '<a class="btn sm" href="#/settings/tools">Open Skills and tools</a>'))
+      + (install.installed ? card("Hermes agents", "", row("Developer controls", "The older Hermes agent engine is still installed. Its controls stay here until everything has moved to Orbit's engine.", '<a class="btn sm ghost" href="#/agents/manage">Open</a>')) : "");
+    $("#job-new", box).onclick = () => newJobDialog(paint);
+    const tgConnect = $("#tg-connect", box);
+    if (tgConnect) tgConnect.onclick = async () => {
+      const input = $("#tg-token", box); tgConnect.disabled = true;
+      try { await api("/api/channels/telegram", { token: input.value }); input.value = ""; toast("Connected. Now pair your chat with the code."); paint(); }
+      catch (error) { fail(error); tgConnect.disabled = false; }
+    };
+    const tgOff = $("#tg-off", box);
+    if (tgOff) tgOff.onclick = () => modal({ title: "Disconnect Telegram?", body: "<p>Orbit stops answering the bot and forgets its token. Conversations stay in Orbit.</p>", confirm: "Disconnect",
+      onConfirm: () => api("/api/channels/telegram/disconnect", {}).then(paint) });
+    $$("[data-unpair]", box).forEach((b) => (b.onclick = () => api("/api/channels/unpair", { chatId: Number(b.dataset.unpair) }).then(paint, fail)));
+    $$("[data-job]", box).forEach((b) => (b.onclick = () => {
+      const id = b.dataset.job, a = b.dataset.act;
+      const path = a === "run" ? "/api/jobs/run" : a === "delete" ? "/api/jobs/remove" : "/api/jobs/update";
+      const act = () => api(path, a === "pause" || a === "resume" ? { id, enabled: a === "resume" } : { id })
+        .then((r) => { if (a === "run") toast(r?.there ? "Started on the computer it belongs to." : "Started. It runs in the background."); setTimeout(paint, a === "run" ? 600 : 0); }, fail);
+      if (a !== "delete") return act();
+      modal({ title: "Delete this job?", body: "<p>It will stop running. Threads from earlier runs stay. This can't be undone.</p>", confirm: "Delete", onConfirm: act });
+    }));
+    $$("[data-job-home]", box).forEach((sel) => (sel.onchange = () => api("/api/jobs/update", { id: sel.dataset.jobHome, home: sel.value }).then(paint, (error) => { fail(error); paint(); })));
+    if (jobs?.some((j) => j.status === "running" || j.status === "waiting_for_approval")) poll = setTimeout(paint, 4000);
+  };
+  paint();
+}
+
+export { agentsPaneHtml, newJobDialog, wireAgentsPane };

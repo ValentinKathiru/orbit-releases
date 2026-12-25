@@ -1,0 +1,71 @@
+// When a provider's usage limit lifts, read from its answer: status, headers and error body. Only a time the provider
+// itself gives counts; none given means null, never a guess.
+//
+// Seen in the wild: Retry-After (seconds or a date); Anthropic's unified plan headers (epoch seconds); a ChatGPT plan's
+// resets_at / resets_in_seconds; a proxy whose accounts are all resting (reset_seconds, reset_time "3h2m"); OpenRouter's
+// X-RateLimit-Reset (epoch milliseconds, inside the body); "try again in 7m12s" in words; Google's daily quotas, which
+// start again at midnight Pacific.
+export const SHORT_WAIT_MS = 60_000; // up to here it is a busy moment: the ordinary retries cover it
+
+const UNIT = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000, ms: 1 };
+const span = (text) => {
+  const s = String(text ?? "").trim();
+  if (!/^(\d+(?:\.\d+)?\s*(ms|d|h|m|s)\s*)+$/i.test(s)) return null;
+  return [...s.matchAll(/(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi)].reduce((n, [, v, u]) => n + Number(v) * UNIT[u.toLowerCase()], 0);
+};
+// An absolute time: epoch seconds, epoch milliseconds, or a date.
+const moment = (v) => {
+  if (v == null || v === "" || typeof v === "boolean") return null;
+  const n = Number(v);
+  if (Number.isFinite(n)) return n > 1e12 ? n : n > 1e9 ? n * 1000 : null;
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? at : null;
+};
+const after = (v, now, unit = 1000) => { if (v == null || v === "") return null; const n = Number(v); return Number.isFinite(n) ? now + n * unit : span(v) === null ? null : now + span(v); };
+
+const FIELDS = {
+  resets_at: moment, reset_at: moment, "x-ratelimit-reset": moment,
+  resets_in_seconds: after, reset_seconds: after, reset_after_seconds: after, retry_after_seconds: after, retry_after: after, "retry-after": after,
+  reset_time: (v, now) => moment(v) ?? after(v, now), retrydelay: after,
+};
+function* entries(value, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 6) return;
+  for (const [k, v] of Object.entries(value)) { if (v && typeof v === "object") yield* entries(v, depth + 1); else yield [k.toLowerCase(), v]; }
+}
+
+// The next midnight in California, where Google's daily quotas are counted.
+function pacificMidnight(now) {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" }).formatToParts(now);
+  const [h, m, s] = ["hour", "minute", "second"].map((t) => Number(parts.find((p) => p.type === t).value));
+  return now + 86_400_000 - (h * 3600 + m * 60 + s) * 1000;
+}
+
+// Milliseconds since 1970, or null.
+export function limitReset({ headers = null, body = "", now = Date.now() } = {}) {
+  let json = body;
+  if (typeof body === "string") { try { json = JSON.parse(body); } catch { json = null; } }
+  const text = typeof body === "string" ? body : JSON.stringify(body ?? "");
+  const found = [...entries(json)];
+  if (found.some(([k, v]) => k === "quotaid" && /PerDay/i.test(String(v)))) return pacificMidnight(now);
+  const times = [];
+  for (const name of Object.keys(FIELDS)) for (const [k, v] of found) if (k === name) times.push(FIELDS[name](v, now));
+  const h = (name) => headers?.get?.(name) ?? null;
+  const wait = h("retry-after");
+  times.push(after(wait, now) ?? moment(wait), moment(h("anthropic-ratelimit-unified-reset")));
+  const words = /(?:try again|retry|resets?) in ((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i.exec(text);
+  if (words) times.push(after(words[1].trim(), now));
+  return times.find((t) => Number.isFinite(t) && t > now) ?? null;
+}
+
+// Whether an error in the middle of a reply is about a limit at all (there is no status to go by).
+export const aboutLimit = (text) => /usage.?limit|rate.?limit|quota|too many requests|cooling down|cooldown/i.test(String(text ?? ""));
+
+// The accounts behind the local endpoint, as the Usage panel knows them (billing.mjs): when every one of them has a
+// window that is full, the first to come free. null when one still has room or a reading is missing.
+export function accountsReset(accounts, now = Date.now()) {
+  const free = (accounts ?? []).filter((a) => !a.disabled).map((a) => {
+    const full = (a.windows ?? []).filter((w) => w.usedPercent >= 100);
+    return full.length && full.every((w) => w.resetAt > now) ? Math.max(...full.map((w) => w.resetAt)) : null;
+  });
+  return free.length && free.every(Boolean) ? Math.min(...free) : null;
+}

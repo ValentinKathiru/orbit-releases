@@ -1,0 +1,203 @@
+// Running a project's tests, and setting a project up from its lockfile, on the computer the person chooses
+// (docs/link.md, "Tests and setup on a chosen computer"). What runs is a terminal on that computer (terminals.mjs), so it
+// goes on when the connection drops or an Orbit restarts, and its result is there afterwards.
+//
+// Tests on another computer run on exactly the code of this one: its commit, what isn't pushed and what isn't committed go
+// along, sealed, into a copy that computer keeps for test runs (`.orbit-worktrees/<project>-tests`). The person's own folder
+// there is never touched. Dependencies are installed there from the lockfile first, and again only when it changed.
+// Secrets files (.env) are that computer's own: copied from its folder of the project, never sent.
+//
+// Messages: run.part { id, i, n, part } (kept by the relay until delivered), then requests over remote-terminals.mjs:
+// run { id, what, ... } starts, run.job { id } says how far it is.
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { isFolder, setupHash, setupSteps, testCommand } from "../project-setup.mjs";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const CHUNK = 256 * 1024;
+const SLOTS = 3;                 // test runs of one project at the same time on one computer
+const PARTS_WAIT_MS = 3 * 60_000;
+const KEEP_MS = 3600_000;
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+const short = (t, n = 200) => { t = String(t ?? "").trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
+
+// One command line from several, for the shell of this system: each step in its folder, stopping at the first that fails.
+// marker: written once the setup is through, so it isn't done again until the lockfile changes.
+export function commandLine({ top, steps = [], marker = null, hash = "", then = null, cwd = top }, platform = process.platform) {
+  const win = platform === "win32", q = (s) => (win ? `'${String(s).replace(/'/g, "''")}'` : `'${String(s).replace(/'/g, "'\\''")}'`);
+  const parts = [];
+  for (const s of steps) parts.push(`cd ${q(join(top, s.dir))}`, s.command);
+  if (steps.length && marker) parts.push(win ? `Set-Content -NoNewline -LiteralPath ${q(marker)} -Value ${q(hash)}` : `printf %s ${q(hash)} > ${q(marker)}`);
+  if (then) parts.push(`cd ${q(cwd)}`, then);
+  return parts.join(" && ");
+}
+
+export class ProjectRun {
+  // remote: RemoteTerminals; workspaces: Workspaces; envFiles: EnvFiles; barred(folder): why a folder may not be used with
+  // other computers, or null; dir: link folder; setupDir: where it is noted what was set up (outside the encrypted data
+  // folder: written by the command itself, also while Orbit is closed).
+  constructor({ relay, terminals, remote, workspaces, envFiles = null, barred = () => null, dir, setupDir, log = () => {}, platform = process.platform }) {
+    Object.assign(this, { relay, terminals, remote, workspaces, envFiles, barred, setupDir, log, platform });
+    this.jobs = new Map();   // id -> job (running on this computer)
+    this.parts = new Map();  // from:id -> { n, got, at }
+    this.taken = new Set();  // copies being got ready
+    this.file = join(dir, "runs.json");
+    this.saved = readJsonFile(this.file); // project -> { command, device } as last used
+    relay?.on("message", (m) => { if (m.kind === "run.part") this.#part(m); });
+    remote?.handle("run", (a, from) => this.#fromThere(a, from));
+    remote?.handle("run.job", (a) => this.job(null, String(a.id)));
+  }
+
+  // ---------- for the window ----------
+  // What can be run in a folder, and what was chosen last time.
+  async plan(cwd) {
+    await this.workspaces.bringBack?.(cwd);
+    if (!isFolder(cwd)) throw fail(404, "That folder isn't on this computer.");
+    const place = await this.workspaces.describe(cwd), top = place?.top ?? cwd;
+    const found = testCommand(cwd, top, { platform: this.platform }), last = this.saved[this.#key(place, cwd)] ?? {};
+    return { name: basename(top), git: place?.kind === "repo", tests: last.command ?? found?.command ?? null, found: found?.command ?? null, device: last.device ?? null,
+      setup: setupSteps(top, { platform: this.platform }).map(({ dir, lockfile, command, there }) => ({ dir, lockfile, command, there })), stays: this.barred(cwd) };
+  }
+  #key(place, cwd) { return place?.kind === "repo" ? place.key : cwd; }
+
+  // what: "tests" or "setup". device: another computer's id, or null for this one. command: the tests as the person typed
+  // them (null: what the project says). again: set up even if nothing changed. Returns { device, job }.
+  async start({ cwd, what, device = null, command = null, again = false }) {
+    if (!["tests", "setup"].includes(what)) throw fail(400, "Unknown kind of run.");
+    await this.workspaces.bringBack?.(cwd);
+    if (!isFolder(cwd)) throw fail(404, "That folder isn't on this computer.");
+    command = String(command ?? "").replace(/\s*\r?\n\s*/g, " ").trim() || null;
+    const place = await this.workspaces.describe(cwd), top = place?.top ?? cwd, plan = await this.plan(cwd);
+    if (what === "tests") {
+      if (!command && !plan.tests) throw fail(400, "Orbit found no tests in this project. Type the command that runs them.", "no_tests");
+      this.#remember(this.#key(place, cwd), { command: command && command !== plan.found ? command : null, device });
+      command ??= plan.tests;
+    }
+    const typed = what === "tests" && command !== plan.found ? command : null; // else that computer reads it from the project itself: Windows and Mac may differ
+    if (!device) return { device: null, job: this.#begin({ what, command: typed, again, from: null }, () => ({ top, cwd, own: true })) };
+    if (plan.stays) throw fail(403, plan.stays, "stays_here");
+    if (!place) throw fail(400, "Orbit can't find this folder on your other computers. Move the project into your home folder, or use Git.");
+    const id = randomUUID(), { top: _, ...where } = place;
+    const names = place.kind === "repo" && this.envFiles ? await this.envFiles.scan(top).catch(() => []) : [];
+    if (what === "tests" && place.kind === "repo") {
+      const text = JSON.stringify(await this.workspaces.pack(place)), n = Math.ceil(text.length / CHUNK);
+      const c = (this.relay.presence?.() ?? []).find((p) => p.id === device);
+      if (!c?.online) throw fail(409, `${c?.name ?? "That computer"} is off, asleep or not connected.`, "computer_off");
+      await this.remote.ask(device, "list"); // it lets this computer run things, before any code goes there
+      for (let i = 0; i < n; i += 1) {
+        const r = await this.relay.send("run.part", { id, i, n, part: text.slice(i * CHUNK, (i + 1) * CHUNK) }, { to: [device] });
+        if (r?.sent === false && !r.queued) throw fail(502, `The code couldn't be sent (${r.error ?? "no connection"}). Try again.`);
+      }
+    }
+    return { device, job: await this.remote.ask(device, "run", { id, what, command: typed, again, place: where, secrets: names }) };
+  }
+  // How far a run is: { id, what, state: "preparing" | "running" | "ready" | "failed", step, terminal, note, error }. ready:
+  // nothing to do, the project is set up already.
+  async job(device, id) {
+    if (device) return this.remote.ask(device, "run.job", { id });
+    const j = this.jobs.get(id);
+    if (!j) throw fail(404, "That run isn't known any more. Orbit restarted while it was getting ready; start it again.", "no_job");
+    return { ...j };
+  }
+  #remember(key, { command, device }) {
+    this.saved = { ...this.saved, [key]: { ...(command ? { command } : {}), ...(device ? { device } : {}) } };
+    try { mkdirSync(dirname(this.file), { recursive: true }); writeFileSafe(this.file, JSON.stringify(this.saved)); } catch (error) { this.log(`runs: not remembered: ${error.message}`); }
+  }
+
+  // ---------- on the computer it runs on ----------
+  // place() -> { top, cwd, own (the person's own folder), copy (a test copy), note } gets the folder ready.
+  #begin({ id = randomUUID(), what, command, again, from }, place) {
+    if (this.jobs.has(id)) return { ...this.jobs.get(id) };
+    for (const [k, j] of this.jobs) if (Date.now() - j.at > KEEP_MS) this.jobs.delete(k);
+    const job = { id, what, state: "preparing", step: "Getting ready", terminal: null, note: null, error: null, at: Date.now() };
+    this.jobs.set(id, job);
+    (async () => {
+      const at = await place(job);
+      try {
+        const command2 = await this.#compose(at, { what, command, again });
+        if (command2.ready) { Object.assign(job, { state: "ready", step: null, note: at.note ?? null }); return; }
+        const t = await this.terminals.open({ cwd: at.cwd, command: command2.line, shown: command2.shown, ...(what === "tests" ? { env: { CI: "true" } } : {}), // CI: test tools run once instead of watching
+          meta: { kind: what, title: `${what === "tests" ? "Tests" : "Setup"} · ${at.name ?? basename(at.top)}`, ...(from ? { from } : {}) } });
+        Object.assign(job, { state: "running", step: null, terminal: t.id, note: at.note ?? null });
+      } finally { if (at.copy) this.taken.delete(at.copy); }
+    })().catch((error) => { this.log(`run: ${error.message}`); Object.assign(job, { state: "failed", step: null, error: short(error.message, 400) }); });
+    return { ...job };
+  }
+
+  async #compose(at, { what, command, again }) {
+    const steps = setupSteps(at.top, { platform: this.platform }), hash = steps.length ? setupHash(at.top, steps) : "";
+    const marker = join(this.setupDir, createHash("sha256").update(at.top).digest("hex").slice(0, 32));
+    let done = null; try { done = readFileSync(marker, "utf8").trim(); } catch { /* never set up by Orbit */ }
+    const there = steps.every((s) => s.there), same = there && done === hash;
+    if (what === "setup") {
+      if (!steps.length) throw fail(400, "This project has no lockfile Orbit knows, so there is nothing to install from.", "no_lockfile");
+      if (same && !again) return { ready: true };
+    }
+    // For tests in the person's own folder only what is missing is installed: what they installed themselves stays.
+    const todo = what === "setup" ? steps : at.own ? steps.filter((s) => !s.there) : same ? [] : steps;
+    const whole = todo.length === steps.length;
+    if (todo.length && whole) { mkdirSync(this.setupDir, { recursive: true }); rmSync(marker, { force: true }); }
+    const tests = what === "tests" ? command ?? testCommand(at.cwd, at.top, { platform: this.platform }) : null;
+    if (what === "tests" && !tests) throw fail(400, "Orbit found no tests in this project.", "no_tests");
+    const line = commandLine({ top: at.top, steps: todo, marker: whole ? marker : null, hash, then: tests?.command ?? tests, cwd: tests?.dir ?? at.cwd }, this.platform);
+    const shown = [...todo.map((s) => (s.dir ? `cd ${s.dir} && ${s.command}` : s.command)), ...(tests ? [tests.command ?? tests] : [])].join(" && ");
+    return { line, shown };
+  }
+
+  #part(m) {
+    const d = m.data ?? {}, peer = (this.relay.presence?.() ?? []).find((p) => p.id === m.from);
+    if (!peer || peer.viewer || !this.remote.shared()) return;
+    for (const [k, p] of this.parts) if (Date.now() - p.at > KEEP_MS / 6) this.parts.delete(k);
+    const key = `${m.from}:${d.id}`, n = Number(d.n), i = Number(d.i);
+    if (!Number.isInteger(n) || !Number.isInteger(i) || n < 1 || n > 200 || i < 0 || i >= n) return;
+    const p = this.parts.get(key) ?? { n, got: [], at: Date.now() };
+    p.got[i] = String(d.part ?? ""); this.parts.set(key, p);
+  }
+  async #code(key) {
+    for (const end = Date.now() + PARTS_WAIT_MS; ;) {
+      const p = this.parts.get(key);
+      if (p && p.got.filter((x) => x !== undefined).length === p.n) { this.parts.delete(key); return JSON.parse(p.got.join("")); }
+      if (Date.now() > end) throw new Error("The code didn't arrive. Try again.");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  #fromThere({ id, what, command, again, place, secrets = [] }, from) {
+    if (!["tests", "setup"].includes(what) || !place) throw fail(400, "Unknown kind of run.");
+    return this.#begin({ id: String(id), what, command: command ? String(command) : null, again: Boolean(again), from: from.name ?? "another computer" }, async (job) => {
+      if (place.kind !== "repo") {
+        const cwd = this.workspaces.mapDir(place);
+        if (!cwd || !isFolder(cwd) || (place.rel && cwd === this.workspaces.roots[place.root])) throw fail(404, "That folder isn't on this computer yet. Continue one of its chats here first, and its files come along.");
+        this.remote.check(cwd);
+        await this.workspaces.folders?.bring(cwd).catch((error) => this.log(`run: files: ${error.message}`));
+        return { top: cwd, cwd, own: true };
+      }
+      job.step = "Finding the project";
+      const clone = await this.workspaces.findClone(place).catch((error) => { throw fail(404, /no remote|https:\/\/ address/.test(error.message) ? "This project isn't on that computer, and it has no online address (like GitHub) to get it from. Clone it there first." : `This project isn't on that computer yet, and getting it didn't work: ${error.message}`); });
+      this.remote.check(clone);
+      const name = basename(clone);
+      if (what === "setup") return { top: clone, cwd: clone, own: true, note: await this.#missing(clone, secrets) };
+      job.step = "Getting the code";
+      const state = await this.#code(`${from.id}:${id}`);
+      const slot = Array.from({ length: SLOTS }, (_, i) => `${name}-tests${i ? `-${i + 1}` : ""}`).map((n) => ({ n, dir: join(dirname(clone), ".orbit-worktrees", n) })).find((s) => !this.taken.has(s.dir) && !this.terminals.busyIn(s.dir));
+      if (!slot) throw fail(409, `${SLOTS} test runs of this project are going on here already. Wait for one to finish, or stop it.`);
+      this.taken.add(slot.dir);
+      try {
+        const top = await this.workspaces.unpack(clone, slot.n, place, state);
+        for (const path of await this.envFiles?.scan(clone).catch(() => []) ?? []) {
+          const to = this.workspaces.placeFor(top, path);
+          if (to) { mkdirSync(dirname(to), { recursive: true }); copyFileSync(join(clone, ...path.split("/")), to); }
+        }
+        const cwd = this.workspaces.within(top, place.rel);
+        const left = state.left?.length ? `${state.left.length} large new file${state.left.length === 1 ? "" : "s"} stayed behind: ${state.left.slice(0, 3).join(", ")}.` : null;
+        return { top, cwd: isFolder(cwd) ? cwd : top, name, copy: slot.dir, note: [left, await this.#missing(top, secrets)].filter(Boolean).join(" ") || null };
+      } catch (error) { this.taken.delete(slot.dir); throw error; }
+    });
+  }
+  // Secrets files the project has on the other computer but not here: a common reason for something to fail only here.
+  async #missing(top, secrets) {
+    const gone = (Array.isArray(secrets) ? secrets : []).map(String).filter((p) => { const at = this.workspaces.placeFor(top, p); return at && !existsSync(at); });
+    return gone.length ? `Missing there: ${gone.slice(0, 4).join(", ")}. Git leaves ${gone.length === 1 ? "this file" : "these files"} out; "About this chat" can sync ${gone.length === 1 ? "it" : "them"}.` : null;
+  }
+}

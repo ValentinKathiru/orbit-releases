@@ -1,0 +1,258 @@
+// Terminals on this computer (docs/link.md, "Terminals"). They live in a process of their own (terminal-host/host.cjs), so
+// Orbit's server restarting for an update or after a crash doesn't end them: it connects again and has everything they
+// printed. Windows here, and the person's other computers (remote-terminals.mjs), watch through this class. Test runs and
+// project setups are terminals too, with a command (project-run.mjs), so they go on through a lost connection as well.
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { connect } from "node:net";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { chainsForPowerShell } from "../engine/spawn.mjs";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const { Tape } = createRequire(import.meta.url)("../terminal-host/tape.cjs");
+const HOST = join(import.meta.dirname, "..", "terminal-host");
+const CHUNK = 48 * 1024; // characters in one piece to a watcher
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const inside = (root, path) => { const r = relative(root, path); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+
+// The environment a terminal starts with: the person's own, without what Orbit set for itself. Orbit's bundled node and npm
+// come last on the path, so the person's own are used when there are any.
+export function terminalEnv(env = process.env, { platform = process.platform, desktop = Boolean(env.ORBIT_DESKTOP) } = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && !/^(ORBIT_|PI_LAB_|WORKBENCH_|ELECTRON_|NODE_OPTIONS$|NODE_CHANNEL|npm_|CHROME_DESKTOP$)/.test(k)) out[k] = String(v);
+  const key = Object.keys(out).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  if (desktop && out[key]) { const [own, ...rest] = out[key].split(platform === "win32" ? ";" : delimiter); out[key] = [...rest, own].join(platform === "win32" ? ";" : delimiter); }
+  out.TERM_PROGRAM = "Orbit"; out.COLORTERM = "truecolor";
+  if (platform !== "win32" && !/UTF-?8/i.test(out.LC_ALL ?? out.LC_CTYPE ?? out.LANG ?? "")) out.LC_CTYPE = platform === "darwin" ? "UTF-8" : "C.UTF-8";
+  return out;
+}
+
+// The person's shell, or the same shell running one command. As a login shell, so tools installed for the terminal (nvm,
+// Homebrew, cargo) are found although Orbit was started from the Dock.
+export function shellFor(command = null, { platform = process.platform, env = process.env } = {}) {
+  if (platform === "win32") {
+    const file = join(env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const utf8 = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}";
+    // PowerShell answers 1 for any program that failed, unless told to pass its exit code on.
+    return { file, args: command === null ? ["-NoLogo", "-NoExit", "-Command", utf8] : ["-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", `${utf8}; $global:LASTEXITCODE = 0; ${chainsForPowerShell(command)}; exit $global:LASTEXITCODE`] };
+  }
+  let file = env.SHELL;
+  if (!file) try { file = userInfo().shell; } catch { /* no entry for this user */ }
+  if (!file || !existsSync(file) || /\/(nologin|false)$/.test(file)) file = ["/bin/zsh", "/bin/bash", "/bin/sh"].find((f) => existsSync(f)) ?? "/bin/sh";
+  const known = /\/(zsh|bash|fish)$/.test(file);
+  return { file, args: command === null ? ["-l"] : known ? ["-l", "-i", "-c", command] : ["-c", command] };
+}
+
+export class Terminals extends EventEmitter {
+  // dir: a folder of this user's outside the encrypted data folder (~/.orbit/terminals). hostEnv: more for the host's
+  // environment (tests).
+  constructor({ dir, log = () => {}, hostEnv = {}, platform = process.platform }) {
+    super();
+    this.setMaxListeners(0);
+    Object.assign(this, { dir, log, hostEnv, platform });
+    this.stateFile = join(dir, "host.json");
+    this.map = new Map();     // id -> { id, meta, cols, rows, pid, at, exit, ended, tape }
+    this.waiting = new Map(); // rid or terminal id -> { resolve, reject }
+    this.socket = null; this.connecting = null; this.closed = false;
+  }
+
+  // ---------- the process that holds them ----------
+  // A copy of the host's files named by their contents: an update can replace or remove the ones it came from.
+  #place() {
+    const files = [];
+    const walk = (d, rel = "") => { for (const n of readdirSync(d).sort()) { const p = join(d, n), r = rel ? `${rel}/${n}` : n; if (statSync(p).isDirectory()) { if (rel !== "node-pty/prebuilds" || n === `${process.platform}-${process.arch}`) walk(p, r); } else files.push(r); } };
+    walk(HOST);
+    const h = createHash("sha256");
+    for (const f of files) h.update(f).update("\0").update(readFileSync(join(HOST, f)));
+    const to = join(this.dir, `host-${h.digest("hex").slice(0, 16)}`);
+    if (!existsSync(join(to, "host.cjs"))) {
+      const tmp = `${to}.${process.pid}.tmp`;
+      rmSync(tmp, { recursive: true, force: true });
+      for (const f of files) { mkdirSync(dirname(join(tmp, f)), { recursive: true }); cpSync(join(HOST, f), join(tmp, f)); }
+      const helper = join(tmp, "node-pty", "prebuilds", `${process.platform}-${process.arch}`, "spawn-helper");
+      if (existsSync(helper)) chmodSync(helper, 0o755); // a live update writes files without this
+      try { renameSync(tmp, to); } catch (error) { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(join(to, "host.cjs"))) throw error; }
+      // Older copies go, except one a running host may still use (Windows refuses anyway).
+      for (const n of readdirSync(this.dir)) if (/^host-[0-9a-f]{16}$/.test(n) && join(this.dir, n) !== to) try { rmSync(join(this.dir, n), { recursive: true, force: true }); } catch { /* in use */ }
+    }
+    return to;
+  }
+
+  // Connects to the host, if there is one. Called when Orbit starts, so terminals from before are there.
+  async resume() { try { await this.#connect(false); } catch { /* none running */ } return this; }
+
+  #connect(start = true) {
+    if (this.socket) return Promise.resolve();
+    if (this.closed) return Promise.reject(fail(503, "Orbit is closing."));
+    if (this.connecting) return start ? this.connecting.catch(() => this.#connect(true)) : this.connecting;
+    const state = readJsonFile(this.stateFile);
+    this.connecting = (state.token ? this.#join(state) : Promise.reject(new Error("no host")))
+      .catch((error) => { if (!start) throw error; return this.#start(); })
+      .finally(() => { this.connecting = null; });
+    this.connecting.catch(() => {});
+    return this.connecting;
+  }
+  async #start() {
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const at = this.#place(), name = randomBytes(8).toString("hex");
+    const socket = this.platform === "win32" ? `\\\\.\\pipe\\orbit-terminals-${name}` : join(mkdtempSync(join(tmpdir(), "orbit-t-")), "s"); // a folder only this user can open; short, sockets allow ~100 characters
+    const state = { token: randomBytes(24).toString("base64url"), socket };
+    writeFileSafe(this.stateFile, JSON.stringify(state), { mode: 0o600 });
+    const child = spawn(process.execPath, [join(at, "host.cjs"), this.stateFile], { cwd: homedir(), detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, ...this.hostEnv } });
+    let ended = null;
+    child.once("error", (error) => { ended = error; }); child.once("exit", (code) => { ended ??= new Error(`it stopped (${code})`); });
+    child.unref();
+    for (const end = Date.now() + 15_000; ;) {
+      try { return await this.#join(state); }
+      catch (error) { if (ended || Date.now() > end) { this.log(`terminals: not started: ${(ended ?? error).message}`); throw fail(500, "The terminal couldn't start on this computer. Try again."); } }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+  }
+  #join({ token, socket }) {
+    return new Promise((ok, no) => {
+      const s = connect(socket);
+      let buffer = "", known = false;
+      s.setEncoding("utf8");
+      s.unref(); // waiting for output is no reason for a program to stay (tests)
+      const late = setTimeout(() => s.destroy(new Error("no answer")), 5000);
+      s.on("connect", () => s.write(`${JSON.stringify({ t: "hello", token })}\n`));
+      s.on("error", no);
+      s.on("close", () => { clearTimeout(late); no(new Error("closed")); if (known) this.#gone(s); });
+      s.on("data", (d) => {
+        buffer += d;
+        let from = 0;
+        for (let nl; (nl = buffer.indexOf("\n", from)) >= 0; from = nl + 1) {
+          const m = JSON.parse(buffer.slice(from, nl));
+          if (!known) {
+            if (m.t !== "hello") return s.destroy();
+            known = true; clearTimeout(late); this.socket = s;
+            this.map = new Map(m.terminals.map((t) => [t.id, { ...t, tape: new Tape(t.tape) }]));
+            this.emit("list"); ok();
+          } else this.#receive(m);
+        }
+        buffer = buffer.slice(from);
+      });
+    });
+  }
+  #gone(s) {
+    if (this.socket !== s) return;
+    this.socket = null;
+    for (const w of this.waiting.values()) w.reject(fail(503, "The terminal stopped on this computer.", "gone"));
+    this.waiting.clear();
+    const ids = [...this.map.keys()];
+    if (this.closed) return;
+    // The host ended (its last terminal was closed), or only the connection broke: look once.
+    this.#connect(false).catch(() => { this.map.clear(); for (const id of ids) this.emit("gone", id); this.emit("list"); });
+  }
+  #receive(m) {
+    const t = this.map.get(m.id), answer = (k) => { const w = this.waiting.get(k); this.waiting.delete(k); return w; };
+    switch (m.t) {
+      case "opened": if (m.tape) this.map.set(m.id, { ...m, t: undefined, tape: new Tape(m.tape) }); answer(m.id)?.resolve(); this.emit("list"); return;
+      case "failed": this.log(`terminals: ${m.code}: ${m.error}`); answer(m.id)?.reject(fail(m.code === "too_many" ? 409 : 500, m.code === "no_pty" ? "Terminals don't work on this computer: its system is too old, or something blocked Orbit's terminal part." : m.code === "start" ? "The shell couldn't start in that folder." : m.error, m.code)); return;
+      case "ack": answer(m.rid)?.resolve(m.gone ? { gone: true } : { at: m.at }); return;
+      case "out": if (t) { t.tape.add(m.data); this.emit("out", m.id); } return;
+      case "size": if (t) { t.cols = m.cols; t.rows = m.rows; this.emit("out", m.id); } return;
+      case "exit": if (t) { t.exit = m.exit; t.ended = m.ended; this.emit("out", m.id); this.emit("exit", this.view(t)); this.emit("list"); } return;
+      case "gone": this.map.delete(m.id); this.emit("gone", m.id); this.emit("list"); return;
+      default:
+    }
+  }
+  #ask(key, m) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { if (this.waiting.delete(key)) reject(fail(504, "The terminal didn't answer.")); }, 10_000);
+      const end = (fn) => (v) => { clearTimeout(timer); fn(v); };
+      this.waiting.set(key, { resolve: end(resolve), reject: end(reject) });
+      this.socket.write(`${JSON.stringify(m)}\n`);
+    });
+  }
+  // Orbit's server is ending: the terminals go on, and it finds them again.
+  leave() { this.closed = true; this.socket?.destroy(); this.socket = null; }
+
+  // ---------- the terminals ----------
+  view(t) { const { id, meta, cols, rows, at, exit, ended } = t; return { id, ...meta, cols, rows, at, exit, ended, running: !exit }; }
+  list() { return [...this.map.values()].map((t) => this.view(t)).sort((a, b) => a.at - b.at); }
+  get(id) { const t = this.map.get(String(id)); return t ? this.view(t) : null; }
+
+  // A shell in `cwd`, or one command there. meta: { title, kind: "shell" | "tests" | "setup", from (the computer it was
+  // opened from), ... } travels with it. shown: the command as the person knows it, printed first. id: chosen by the
+  // caller, so asking twice opens one.
+  async open({ id = randomUUID(), cwd = homedir(), command = null, shown = null, env = {}, cols = 100, rows = 30, meta = {} } = {}) {
+    let dir = null; try { dir = statSync(cwd).isDirectory() ? cwd : null; } catch { /* below */ }
+    if (!dir) throw fail(404, "That folder isn't on this computer.", "no_folder");
+    await this.#connect();
+    const { file, args } = shellFor(command, { platform: this.platform });
+    const full = { kind: "shell", title: command === null ? basename(dir) || dir : shown ?? command, ...meta, cwd: dir };
+    await this.#ask(id, { t: "open", id, file, args, cwd: dir, cols, rows, env: { ...terminalEnv(), ...env }, meta: full, ...(shown ? { banner: `\x1b[2m$ ${shown.replace(/[\x00-\x1f]/g, " ")}\x1b[0m\r\n` } : {}) });
+    return this.get(id);
+  }
+  // Typed text. client and at (how many characters that window sent before) make sending it again harmless. Returns { at }:
+  // how many of that window's characters have arrived.
+  async input(id, { client, at, data }) {
+    if (!this.map.has(id) || !this.socket) throw fail(410, "This terminal is closed.", "gone");
+    const rid = randomUUID(), r = await this.#ask(rid, { t: "in", id, rid, client, at, data: String(data).slice(0, 256 * 1024) });
+    if (r.gone) throw fail(410, "This terminal has ended.", "gone");
+    return r;
+  }
+  resize(id, cols, rows) { this.socket?.write(`${JSON.stringify({ t: "size", id, cols, rows })}\n`); return { ok: true }; }
+  close(id) { if (this.map.has(id)) this.socket?.write(`${JSON.stringify({ t: "close", id })}\n`); return { ok: true }; }
+
+  // A terminal or a run is alive in this folder or below it.
+  busyIn(folder) { const top = real(folder); return [...this.map.values()].some((t) => !t.exit && t.meta.cwd && inside(top, real(t.meta.cwd))); }
+
+  // Everything from position `from` on (null: the recent part), in pieces, as they come. push(message) gets { at, data } and,
+  // when it changed, { reset, before } (start with a clear screen), { cols, rows }, { exit }, { gone }. Returns a feed.
+  feed(id, options) { return new Feed(this, String(id), options); }
+}
+
+// One watcher's place in a terminal's text. It is sent at most `window` characters more than it said it has, so a slow line
+// or a chatty program never piles anything up: it catches up from the text itself, or skips to the recent part.
+export class Feed {
+  constructor(terminals, id, { from = null, recent = Infinity, window = 256 * 1024, push }) {
+    Object.assign(this, { terminals, id, recent, window, push });
+    const t = terminals.map.get(id);
+    if (!t) throw fail(410, "This terminal is closed.", "gone");
+    const known = Number.isInteger(from) && from >= t.tape.start && from <= t.tape.end;
+    this.sent = this.acked = known ? from : null; // null: starts with a clear screen
+    this.onOut = (which) => { if (which === id) this.pump(); };
+    this.onGone = (which) => { if (which === id) { this.stop(); push({ gone: true }); } };
+    this.onList = () => this.pump(); // the server connected to its terminals again
+    terminals.on("out", this.onOut); terminals.on("gone", this.onGone); terminals.on("list", this.onList);
+    this.pump();
+  }
+  get end() { return this.terminals.map.get(this.id)?.tape.end ?? 0; }
+  pump() {
+    if (this.stopped) return;
+    const t = this.terminals.map.get(this.id);
+    if (!t) return;
+    for (;;) {
+      let extra = null;
+      if (this.sent === null || this.sent < t.tape.start || this.sent > t.tape.end) {
+        const { at, before } = t.tape.tail(this.recent);
+        this.sent = this.acked = at;
+        extra = { reset: true, before, upto: t.tape.end }; // up to there it is a replay, not something happening now
+      }
+      const size = `${t.cols}x${t.rows}`;
+      if (size !== this.size) { this.size = size; extra = { ...extra, cols: t.cols, rows: t.rows }; }
+      const room = this.sent - this.acked < this.window;
+      const data = room ? t.tape.slice(this.sent, this.sent + CHUNK) : "";
+      const at = this.sent, exit = t.exit && at + data.length === t.tape.end && !this.told ? t.exit : null;
+      if (!data && !extra && !exit) return;
+      this.sent += data.length;
+      if (exit) this.told = true;
+      this.push({ at, data, ...extra, ...(exit ? { exit } : {}) });
+    }
+  }
+  // The watcher has everything up to `at`. again: it is missing what was sent after that.
+  ack(at, { again = false } = {}) {
+    if (this.stopped || !Number.isInteger(at) || this.sent === null) return;
+    if (at > this.acked && at <= this.sent) this.acked = at;
+    if (again && at <= this.sent) { this.sent = this.acked = at; this.told = false; this.size = null; }
+    this.pump();
+  }
+  stop() { this.stopped = true; this.terminals.off("out", this.onOut); this.terminals.off("gone", this.onGone); this.terminals.off("list", this.onList); }
+}

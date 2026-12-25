@@ -1,0 +1,274 @@
+// Terminals (link/terminals.mjs): shells and runs on this computer and on the person's others, in one page. They go on when
+// this page, Orbit or the connection goes away; opening one again shows its text from where it was. Also the dialogs that
+// run a project's tests or its setup on a chosen computer (link/project-run.mjs).
+import { $, $$, IS_MAC, api, debounce, emptyState, esc, fail, pageStays, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { showMenu } from "./menus.js";
+import { topbar } from "./router.js";
+
+const href = (device, id) => `#/terminal/${encodeURIComponent(device ?? "here")}/${encodeURIComponent(id)}`;
+// What the person can do something about is said as it is; the rest goes the usual way.
+const tell = (error) => { if ((error.status && error.status < 500) || error.code) toast(error.message, "error", { plain: true }); else fail(error); };
+
+let parts = null; // xterm.js, loaded when first needed
+const loadParts = () => (parts ??= (async () => {
+  const add = (el) => new Promise((ok, no) => { el.onload = ok; el.onerror = () => no(new Error("The terminal didn't load. Restart Orbit and try again.")); document.head.append(el); });
+  const script = (src) => add(Object.assign(document.createElement("script"), { src }));
+  await Promise.all([add(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "/vendor/xterm/xterm.css" })), script("/vendor/xterm/xterm.js"), script("/vendor/xterm/addon-fit.js")]);
+})().catch((error) => { parts = null; throw error; }));
+
+const isDark = (color) => { const [r, g, b] = (color.match(/[\d.]+/g) ?? [0, 0, 0]).map(Number); return 0.3 * r + 0.59 * g + 0.11 * b < 128; };
+const LIGHT = { black: "#24292f", red: "#b42318", green: "#1a7f37", yellow: "#8a5a00", blue: "#0a5fc2", magenta: "#8250df", cyan: "#106b75", white: "#57606a", brightBlack: "#6e7781", brightRed: "#a40e26", brightGreen: "#116329", brightYellow: "#744b00", brightBlue: "#0550ae", brightMagenta: "#6639ba", brightCyan: "#0b5a63", brightWhite: "#24292f" };
+function themeOf(box) {
+  const css = getComputedStyle(box), dark = isDark(css.backgroundColor);
+  return { background: css.backgroundColor, foreground: css.color, cursor: css.color, selectionBackground: dark ? "rgba(255,255,255,.22)" : "rgba(0,0,0,.16)", ...(dark ? {} : LIGHT) };
+}
+
+const outcome = (t) => {
+  if (!t.exit) return ["running", "Running"];
+  const ok = t.exit.code === 0 && !t.exit.signal;
+  if (t.kind === "tests") return ok ? ["ok", "Passed"] : ["bad", "Failed"];
+  if (t.kind === "setup") return ok ? ["ok", "Done"] : ["bad", "Failed"];
+  return ["ended", "Ended"];
+};
+const label = (t) => t.title || "Terminal";
+
+// ---------- one terminal on the page ----------
+// Shows terminal `id` in `box`. onState({ online, gone, refused, exit }) tells the page about it. Returns { stop, focus }.
+function attach(box, { device, id, onState }) {
+  const term = new window.Terminal({ fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono") || "monospace", fontSize: 13, lineHeight: 1.2, scrollback: 20_000, theme: themeOf(box), macOptionIsMeta: true });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit); term.open(box);
+  const client = crypto.randomUUID();
+  let have = null, upto = 0, source = null, retry = null, stopped = false, online = false, over = false, size = "";
+  let sent = 0, queue = "", sending = false;
+
+  // Everything typed goes once and in order: the same piece is sent again until it's known to have arrived.
+  const type = async () => {
+    if (sending) return;
+    sending = true;
+    while (queue && !stopped && !over) {
+      const data = queue.slice(0, 32_000);
+      try { await api("/api/terminals/input", { device, id, client, at: sent, data }); sent += data.length; queue = queue.slice(data.length); }
+      catch (error) { if ([403, 404, 410].includes(error.status)) { queue = ""; break; } await new Promise((r) => setTimeout(r, 800)); }
+    }
+    sending = false;
+  };
+  // Cut off: what is typed would arrive unseen, maybe much later, so it isn't taken. Nor is what xterm answers by itself to
+  // questions in text that is only being shown again.
+  term.onData((data) => { if (!online || over || (have ?? 0) < upto || replaying) return; queue += data; type(); });
+  let replaying = 0;
+  term.attachCustomKeyEventHandler((e) => {
+    if (IS_MAC || e.type !== "keydown" || !e.ctrlKey || e.altKey) return true;
+    const key = e.key.toLowerCase();
+    if (key === "v") return false; // the browser pastes
+    if (key === "c" && (e.shiftKey || term.hasSelection())) { e.preventDefault(); navigator.clipboard?.writeText(term.getSelection()).catch(() => {}); term.clearSelection(); return false; }
+    return true;
+  });
+  // The window used last decides the size; the others show that size.
+  const claim = () => {
+    if (stopped || !box.isConnected) return;
+    if (over) { fit.fit(); return; } // it has ended: the size is this window's own affair
+    const d = fit.proposeDimensions();
+    if (!d?.cols || !d.rows || d.cols < 10 || d.rows < 3 || `${d.cols}x${d.rows}` === size) return;
+    api("/api/terminals/resize", { device, id, cols: d.cols, rows: d.rows }).catch(() => {});
+  };
+  const later = debounce(claim, 120);
+  const shape = new ResizeObserver(later); shape.observe(box);
+  term.textarea?.addEventListener("focus", claim);
+  const colors = new MutationObserver(() => { term.options.theme = themeOf(box); }); colors.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
+
+  const state = (s) => { if (!stopped) onState(s); };
+  const got = (m) => {
+    if (m.online !== undefined) { online = m.online; state({ online }); if (online) claim(); return; }
+    if (m.gone || m.refused) { over = true; source?.close(); state(m); return; }
+    if (m.cols) { size = `${m.cols}x${m.rows}`; term.resize(m.cols, m.rows); }
+    if (m.reset) { term.reset(); upto = m.upto ?? 0; if (m.before) term.write(m.before); }
+    if (m.data) {
+      const old = m.at < upto;
+      if (old) replaying += 1;
+      term.write(m.data, old ? () => { replaying -= 1; } : undefined);
+    }
+    have = m.at + (m.data?.length ?? 0);
+    if (m.exit) { over = true; term.options.disableStdin = true; term.options.cursorBlink = false; source?.close(); state({ exit: m.exit }); claim(); }
+  };
+  const listen = () => {
+    if (stopped || over) return;
+    source = new EventSource(`/api/terminals/stream?id=${encodeURIComponent(id)}${device ? `&device=${encodeURIComponent(device)}` : ""}${have === null ? "" : `&from=${have}`}`);
+    source.onmessage = (e) => got(JSON.parse(e.data));
+    source.onerror = () => { source.close(); if (online) { online = false; state({ online }); } clearTimeout(retry); retry = setTimeout(listen, 1000); };
+  };
+  listen();
+  return { focus: () => term.focus(), stop() { stopped = true; source?.close(); clearTimeout(retry); shape.disconnect(); colors.disconnect(); term.dispose(); } };
+}
+
+// ---------- the page ----------
+function TerminalView({ device = null, id = null }) {
+  topbar(`<div class="crumbs"><span class="title">Terminal</span></div><span class="spacer"></span><button class="btn sm primary" id="term-new">${icon("plus", 14)}New terminal</button>`);
+  $("#view").innerHTML = `<div class="term-page"><div class="term-tabs" id="term-tabs" role="tablist" aria-label="Terminals"></div><div class="term-bar" id="term-bar"></div><div class="term-box" id="term-box"></div></div>`;
+  const here = pageStays();
+  let list = [], computers = [], shown = null, live = null, now = {}, timer = null, closing = new Set();
+  const nameOf = (d) => computers.find((c) => c.id === (d ?? null))?.name ?? "Another computer";
+  const key = (t) => `${t.device ?? ""}:${t.id}`;
+  const current = () => list.find((t) => shown && key(t) === key(shown));
+
+  const load = async () => {
+    const own = await api("/api/terminals");
+    computers = own.computers;
+    const others = await Promise.all(computers.filter((c) => !c.me && c.online).map((c) => api(`/api/terminals?device=${encodeURIComponent(c.id)}`)
+      .then((r) => r.terminals.map((t) => ({ ...t, device: c.id })), (error) => (error.status === 403 ? [] : list.filter((t) => t.device === c.id))))); // didn't answer just now: as last seen
+    // One on a computer that is off now stays while it is open here.
+    const kept = list.filter((t) => t.device && shown && key(t) === key(shown) && !computers.some((c) => c.id === t.device && c.online));
+    list = [...own.terminals.map((t) => ({ ...t, device: null })), ...others.flat(), ...kept].filter((t) => !closing.has(key(t)));
+  };
+  const paint = () => {
+    if (!here()) return;
+    const many = list.some((t) => t.device);
+    $("#term-tabs").innerHTML = list.map((t) => {
+      const [cls, word] = outcome(t), on = shown && key(t) === key(shown);
+      return `<div class="term-tab ${on ? "on" : ""}"><a href="${href(t.device, t.id)}" role="tab" aria-selected="${Boolean(on)}" title="${esc(`${label(t)}\n${t.cwd} on ${nameOf(t.device)}`)}"><i class="term-dot ${cls}" role="img" aria-label="${word}"></i><span>${esc(label(t))}</span>${many ? `<small>${esc(nameOf(t.device))}</small>` : ""}</a><button class="term-x" data-close="${esc(key(t))}" aria-label="Close ${esc(label(t))}" title="Close">${icon("x", 12)}</button></div>`;
+    }).join("");
+    $$("[data-close]").forEach((b) => { b.onclick = () => close(list.find((t) => key(t) === b.dataset.close)); });
+    $(".term-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const t = current(), bar = $("#term-bar");
+    bar.hidden = !t;
+    if (!t) return;
+    const [cls, word] = outcome(t);
+    const said = now.gone ? "Closed" : now.refused ? now.refused : t.exit ? `${word}${t.exit.code ? ` with code ${t.exit.code}` : ""}` : now.online === false ? `Reconnecting to ${nameOf(t.device)}… it goes on there` : t.kind === "shell" ? "" : word;
+    bar.innerHTML = `<span class="term-where">${icon("laptop", 14)}${esc(nameOf(t.device))}<span class="faint">${esc(t.cwd)}</span></span><span class="spacer"></span>${said ? `<span class="term-said ${now.online === false && !t.exit ? "wait" : cls}">${esc(said)}</span>` : ""}`;
+  };
+  const show = async (t) => {
+    live?.stop(); live = null; shown = t; now = {};
+    const box = $("#term-box"); box.innerHTML = "";
+    if (!t) {
+      paint();
+      box.innerHTML = emptyState("terminal", "No terminals open", "A terminal goes on when you close Orbit or lose the connection. You can open it again from here or from your other computers.");
+      return;
+    }
+    paint();
+    try { await loadParts(); } catch (error) { fail(error); return; }
+    if (!here() || shown !== t) return;
+    live = attach(box, { device: t.device, id: t.id, onState: (s) => {
+      now = { ...now, ...s };
+      if (s.exit) { const row = current(); if (row) row.exit = s.exit; }
+      paint();
+    } });
+    live.focus();
+  };
+  const go = (t) => { history.replaceState(null, "", t ? href(t.device, t.id) : "#/terminal"); show(t); };
+  const close = (t) => {
+    if (!t) return;
+    const end = async () => {
+      closing.add(key(t));
+      await api("/api/terminals/close", { device: t.device, id: t.id }).catch((error) => { closing.delete(key(t)); throw error; });
+      const at = list.findIndex((x) => key(x) === key(t));
+      list = list.filter((x) => key(x) !== key(t));
+      if (shown && key(shown) === key(t)) go(list[Math.min(at, list.length - 1)] ?? null); else paint();
+    };
+    if (t.exit) end().catch(tell);
+    else modal({ title: "Close this terminal?", danger: true, confirm: "Close", body: `<p>What runs in it on ${esc(nameOf(t.device))} stops.</p>`, onConfirm: end });
+  };
+  const start = async (to) => {
+    const t = await openTerminal({ device: to, go: false }).catch(tell);
+    if (!t || !here()) return;
+    list.push(t); go(t);
+  };
+  $("#term-new").onclick = (e) => {
+    e.stopPropagation(); // the page's own click handler closes menus
+    if (computers.length < 2) return start(null);
+    const r = e.currentTarget.getBoundingClientRect();
+    return showMenu(r.right - 220, r.bottom + 4, computers.map((c) => ({ icon: "laptop", label: c.me ? `${c.name} (this one)` : c.online ? c.name : `${c.name} (off)`, disabled: !c.online, run: () => start(c.id) })));
+  };
+  const tick = async () => { try { await load(); } catch { /* Orbit is restarting: next time */ } if (!here()) return; paint(); timer = setTimeout(tick, 4000); };
+  (async () => {
+    try { await load(); } catch (error) { if (here()) fail(error); }
+    if (!here()) return;
+    const want = id && (list.find((t) => t.id === id && t.device === device) ?? { id, device, title: "Terminal", cwd: "", kind: "shell" });
+    if (want && !list.includes(want)) list.push(want);
+    await show(want || list.at(-1) || null);
+    timer = setTimeout(tick, 4000);
+  })();
+  return { unmount() { clearTimeout(timer); live?.stop(); } };
+}
+
+// A new shell on a computer (null: this one), and the page with it.
+async function openTerminal({ device = null, cwd = null, go = true } = {}) {
+  const t = await api("/api/terminals/open", { device, cwd, id: crypto.randomUUID() });
+  if (go) location.hash = href(device, t.id);
+  return { ...t, device };
+}
+
+// ---------- tests and setup on a chosen computer ----------
+const LAST = { tests: "Tests", setup: "Setup" };
+// Tells the person how a run went when they are somewhere else in Orbit by then.
+async function follow({ device, id, what, name, where }) {
+  for (let misses = 0; misses < 200;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    let t;
+    try { t = (await api(`/api/terminals${device ? `?device=${encodeURIComponent(device)}` : ""}`)).terminals.find((x) => x.id === id); } catch { misses += 1; continue; }
+    if (!t) return;
+    if (!t.exit) continue;
+    if (location.hash === href(device, id)) return;
+    const ok = t.exit.code === 0;
+    toast(what === "tests" ? `Tests ${ok ? "passed" : "failed"} in ${name}, on ${where}` : `${name} ${ok ? "is set up" : "couldn't be set up"} on ${where}`, "", { action: { label: "Show", run: () => { location.hash = href(device, id); } }, ms: 10_000 });
+    return;
+  }
+}
+async function runDialog(what, cwd) {
+  let plan, computers;
+  try { [plan, { computers }] = await Promise.all([api(`/api/runs/plan?cwd=${encodeURIComponent(cwd)}`), api("/api/terminals")]); } catch (error) { tell(error); return; }
+  const tests = what === "tests", last = computers.find((c) => c.id === plan.device && c.online)?.id ?? null;
+  const options = computers.map((c) => `<option value="${esc(c.id ?? "")}" ${c.id === last ? "selected" : ""} ${c.online && (c.me || !plan.stays) ? "" : "disabled"}>${esc(c.name)}${c.me ? " (this one)" : c.online ? "" : " (off)"}</option>`).join("");
+  const m = modal({ title: tests ? `Run ${plan.name}'s tests` : `Set up ${plan.name}`, confirm: tests ? "Run tests" : "Set up",
+    body: `${computers.length > 1 ? `<label class="acct-label" for="run-on">Computer</label><select id="run-on" class="run-field">${options}</select>` : ""}
+      ${tests ? `<label class="acct-label" for="run-cmd">Command</label><input id="run-cmd" class="run-field mono" spellcheck="false" autocomplete="off" value="${esc(plan.tests ?? "")}" placeholder="npm test">`
+        : plan.setup.length ? `<p class="run-steps-t">From the project's lockfiles:</p><ul class="run-steps">${plan.setup.map((s) => `<li><code>${esc(s.command)}</code><span class="faint">${esc(s.dir ? `${s.dir}/${s.lockfile}` : s.lockfile)}</span></li>`).join("")}</ul>`
+          : `<p>Orbit found no lockfile in this project, so there is nothing to install from.</p>`}
+      <p class="muted run-note" id="run-note" role="status"></p>`,
+    onConfirm: async () => { await begin(false); } });
+  const note = $("#run-note", m.el), on = $("#run-on", m.el), cmd = $("#run-cmd", m.el), ok = $("[data-ok]", m.el);
+  const device = () => on?.value || null, where = () => computers.find((c) => c.id === device())?.name ?? "this computer";
+  const hint = () => {
+    note.className = "muted run-note";
+    note.textContent = plan.stays && computers.length > 1 ? plan.stays : !device() ? (tests && plan.setup.some((s) => !s.there) ? "What the project needs is installed first." : "")
+      : tests ? (plan.git ? `Runs your code as it is now, in a copy of its own on ${where()}. What it needs is installed there first.` : `Runs in this folder on ${where()}, with your latest files.`)
+        : `If the project isn't on ${where()} yet, it's fetched first.`;
+  };
+  hint(); if (on) on.onchange = hint;
+  if (!tests && !plan.setup.length) ok.disabled = true;
+  if (cmd) { cmd.focus(); cmd.setSelectionRange(cmd.value.length, cmd.value.length); }
+  // The dialog stays until it runs, and says what is being done; closed earlier, the run goes on.
+  async function begin(again) {
+    const to = device(), name = plan.name, there = where(), open = () => m.el.isConnected;
+    const say = (text, bad = false) => { note.className = `run-note ${bad ? "bad" : "muted"}`; note.textContent = text; };
+    say(to && tests && plan.git ? `Sending your code to ${there}…` : "Starting…");
+    const wrong = (error) => { if (open()) say(error.message, true); else tell(error); };
+    let job;
+    try {
+      ({ job } = await api("/api/runs", { cwd, what, device: to, command: cmd?.value ?? null, again }));
+      for (let misses = 0; job.state === "preparing";) {
+        if (open()) say(`${job.step ?? "Getting ready"} on ${there}…`);
+        await new Promise((r) => setTimeout(r, 600));
+        try { job = await api(`/api/runs/job?id=${encodeURIComponent(job.id)}${to ? `&device=${encodeURIComponent(to)}` : ""}`); misses = 0; }
+        catch (error) { if (error.status === 404 || !error.status || error.status < 400 || (misses += 1) > 60) throw error; } // a computer out of reach for a moment
+      }
+    } catch (error) { wrong(error); ok.disabled = false; return stay(); }
+    if (job.state === "ready") {
+      if (!open()) { toast(`${name} is set up on ${there} already`); return undefined; }
+      say(`${name} is set up on ${there} already: nothing changed since.`);
+      ok.textContent = "Install again"; ok.disabled = false; ok.onclick = async () => { ok.disabled = true; await begin(true); };
+      return stay();
+    }
+    follow({ device: to, id: job.terminal, what, name, where: there });
+    if (job.note) toast(job.note, "", { ms: 12_000, close: true });
+    if (open()) { m.close(); location.hash = href(to, job.terminal); } else toast(`${LAST[what]} started on ${there}`, "", { action: { label: "Show", run: () => { location.hash = href(to, job.terminal); } } });
+    return undefined;
+  }
+  // The dialog closes by itself after its button; not when there is something to read or to try again.
+  const stay = () => new Promise(() => {});
+}
+const runTests = (cwd) => runDialog("tests", cwd), setUp = (cwd) => runDialog("setup", cwd);
+const terminalIn = (cwd) => openTerminal({ cwd }).catch(tell);
+
+export { TerminalView, openTerminal, runTests, setUp, tell, terminalIn };

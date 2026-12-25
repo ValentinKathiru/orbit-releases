@@ -1,0 +1,151 @@
+// The process that holds Orbit's terminals (docs/link.md, "Terminals"). It is separate from Orbit's server on purpose: the
+// server restarts for updates and after a crash, and shells, builds and test runs must not end with it. The server
+// connects over a private local socket, gets everything printed so far, and carries on. No connection to anything else.
+//
+// Runs from a copy of its folder in ~/.orbit/terminals (link/terminals.mjs puts it there), so an update can replace or
+// remove the files it was started from. Ends by itself: a minute after its last terminal is closed, or when Orbit has been
+// gone for 15 minutes (its terminals are closed then: nothing keeps running unseen).
+//
+//   node host.cjs <state file>      { token, socket } in, readable by this user only
+//
+// One JSON message per line. First from the server: hello { token }. Then open, in, size, close; back come hello (every
+// terminal with its text), opened, failed, out, ack, size, exit, gone.
+"use strict";
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const { timingSafeEqual } = require("node:crypto");
+const { Tape } = require("./tape.cjs");
+
+const VERSION = 1;
+const GRACE_MS = Number(process.env.ORBIT_TERMINAL_GRACE_MS) || 15 * 60_000;
+const IDLE_MS = Number(process.env.ORBIT_TERMINAL_IDLE_MS) || 60_000;
+const ENDED_MS = 24 * 3600_000; // an ended terminal nobody closed is forgotten after this
+const BEHIND = 8 * 1024 * 1024; // unread bytes on the way to the server before the programs are made to wait
+const MAX = 40;
+
+const stateFile = process.argv[2];
+const { token, socket } = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+process.chdir(os.homedir()); // never holds on to a folder someone wants to remove
+for (const k of ["ORBIT_TERMINAL_GRACE_MS", "ORBIT_TERMINAL_IDLE_MS"]) delete process.env[k];
+
+let pty = null, ptyError = null;
+try { pty = require("./node-pty/lib/index.js"); } catch (error) { ptyError = error; }
+
+const terminals = new Map(); // id -> { id, meta, cols, rows, tape, proc, exit, at, ended, inputs: Map(client -> characters taken) }
+const clients = new Set();
+let aloneSince = Date.now(), emptySince = Date.now(), paused = false;
+
+const same = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && timingSafeEqual(x, y); };
+const tell = (c, m) => { if (!c.destroyed) c.write(`${JSON.stringify(m)}\n`); };
+const all = (m) => { const line = `${JSON.stringify(m)}\n`; for (const c of clients) if (!c.destroyed) c.write(line); };
+const view = (t) => ({ id: t.id, meta: t.meta, cols: t.cols, rows: t.rows, pid: t.proc?.pid ?? null, at: t.at, exit: t.exit, ended: t.ended, tape: t.tape.save() });
+
+// A server that can't keep up holds the programs back instead of filling the memory. With no server they run on.
+function pace() {
+  const behind = [...clients].some((c) => c.writableLength > BEHIND);
+  if (behind === paused) return;
+  paused = behind;
+  for (const t of terminals.values()) if (!t.exit) try { if (behind) t.proc.pause(); else t.proc.resume(); } catch { /* just ended */ }
+}
+
+function open(c, m) {
+  const id = String(m.id);
+  if (terminals.has(id)) return tell(c, { t: "opened", id });
+  if (!pty) return tell(c, { t: "failed", id, code: "no_pty", error: String(ptyError?.message ?? ptyError).split("\n")[0].slice(0, 300) });
+  if ([...terminals.values()].filter((t) => !t.exit).length >= MAX) return tell(c, { t: "failed", id, code: "too_many", error: `${MAX} terminals are open already. Close one first.` });
+  const cols = size(m.cols, 80), rows = size(m.rows, 24);
+  const t = { id, meta: m.meta ?? {}, cols, rows, tape: new Tape(), proc: null, exit: null, at: Date.now(), ended: null, inputs: new Map() };
+  const add = (data) => { const at = t.tape.end; t.tape.add(data); all({ t: "out", id, at, data }); pace(); };
+  try { t.proc = pty.spawn(m.file, m.args ?? [], { name: "xterm-256color", cols, rows, cwd: m.cwd, env: m.env }); }
+  catch (error) { return tell(c, { t: "failed", id, code: "start", error: String(error.message).slice(0, 300) }); }
+  terminals.set(id, t);
+  all({ t: "opened", ...view(t) });
+  if (m.banner) add(m.banner);
+  t.proc.onData(add);
+  t.proc.onExit(({ exitCode, signal }) => {
+    t.exit = { code: signal ? null : exitCode, signal: signal || null }; t.ended = Date.now();
+    all({ t: "exit", id, exit: t.exit, ended: t.ended });
+    if (t.closing) forget(id);
+  });
+}
+const size = (n, otherwise) => { n = Math.round(Number(n)); return n >= 2 && n <= 1000 ? n : otherwise; };
+
+function forget(id) { if (terminals.delete(id)) { all({ t: "gone", id }); if (!terminals.size) emptySince = Date.now(); } }
+function close(id) {
+  const t = terminals.get(id);
+  if (!t) return;
+  if (t.exit) return forget(id);
+  t.closing = true;
+  const { pid } = t.proc;
+  try { t.proc.kill(); } catch { /* ended meanwhile */ } // SIGHUP, as when a terminal's window is closed
+  if (process.platform !== "win32") setTimeout(() => { if (!t.exit) try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }, 3000).unref();
+  setTimeout(() => forget(id), 5000).unref();
+}
+
+function receive(c, m) {
+  const t = terminals.get(String(m.id ?? ""));
+  switch (m.t) {
+    case "open": return open(c, m);
+    case "in": {
+      // Each window counts what it sends, so something sent again after a lost answer is typed once.
+      if (!t || t.exit) return tell(c, { t: "ack", rid: m.rid, gone: true });
+      const client = String(m.client), have = t.inputs.get(client) ?? 0, at = Number(m.at) || 0, data = String(m.data ?? "");
+      if (at <= have && at + data.length > have) {
+        t.proc.write(data.slice(have - at));
+        t.inputs.delete(client); t.inputs.set(client, at + data.length);
+        if (t.inputs.size > 500) t.inputs.delete(t.inputs.keys().next().value);
+      }
+      return tell(c, { t: "ack", rid: m.rid, at: t.inputs.get(client) ?? 0 });
+    }
+    case "size": {
+      const cols = size(m.cols, t?.cols), rows = size(m.rows, t?.rows);
+      if (!t || t.exit || (cols === t.cols && rows === t.rows)) return;
+      try { t.proc.resize(cols, rows); } catch { return; } // just ended
+      t.cols = cols; t.rows = rows;
+      return all({ t: "size", id: t.id, cols, rows });
+    }
+    case "close": return close(String(m.id));
+    default: // a newer server's message: not known here
+  }
+}
+
+const server = net.createServer((c) => {
+  let buffer = "", known = false;
+  c.setEncoding("utf8");
+  const hurry = setTimeout(() => { if (!known) c.destroy(); }, 5000);
+  c.on("error", () => {});
+  c.on("drain", pace);
+  c.on("close", () => { clearTimeout(hurry); if (clients.delete(c) && !clients.size) aloneSince = Date.now(); pace(); });
+  c.on("data", (d) => {
+    buffer += d;
+    if (!known && buffer.length > 4096) return c.destroy();
+    for (let nl; (nl = buffer.indexOf("\n")) >= 0;) {
+      const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1);
+      let m; try { m = JSON.parse(line); } catch { return c.destroy(); }
+      if (known) { receive(c, m); continue; }
+      if (m.t !== "hello" || !same(m.token, token)) return c.destroy();
+      known = true; clearTimeout(hurry); clients.add(c);
+      tell(c, { t: "hello", v: VERSION, pid: process.pid, terminals: [...terminals.values()].map(view) });
+    }
+  });
+});
+
+function leave() {
+  for (const t of terminals.values()) if (!t.exit) { try { t.proc.kill(); } catch { /* gone */ } if (process.platform !== "win32") try { process.kill(-t.proc.pid, "SIGHUP"); } catch { /* gone */ } }
+  try { if (JSON.parse(fs.readFileSync(stateFile, "utf8")).token === token) fs.rmSync(stateFile, { force: true }); } catch { /* another one's by now */ }
+  if (process.platform !== "win32") try { fs.rmSync(socket, { force: true }); fs.rmdirSync(require("node:path").dirname(socket)); } catch { /* tidied already */ }
+  setTimeout(() => process.exit(0), 300);
+}
+server.on("error", () => process.exit(1));
+server.listen(socket, () => { if (process.platform !== "win32") try { fs.chmodSync(socket, 0o600); } catch { /* its folder is private anyway */ } });
+setInterval(() => {
+  const now = Date.now();
+  for (const t of [...terminals.values()]) if (t.ended && now - t.ended > ENDED_MS) forget(t.id);
+  if ((!clients.size && now - aloneSince > GRACE_MS) || (!terminals.size && now - emptySince > IDLE_MS)) leave();
+}, Math.min(5000, GRACE_MS, IDLE_MS));
+for (const s of ["SIGTERM", "SIGINT"]) process.on(s, leave);
+process.on("SIGHUP", () => {}); // the window it was started from closing is no reason to end
+process.on("uncaughtException", (error) => { // one terminal's trouble (a socket closing at the wrong moment) must not end the others
+  try { fs.appendFileSync(`${stateFile}.log`, `${new Date().toISOString()} ${error.stack}\n`); } catch { /* nowhere to say it */ }
+});

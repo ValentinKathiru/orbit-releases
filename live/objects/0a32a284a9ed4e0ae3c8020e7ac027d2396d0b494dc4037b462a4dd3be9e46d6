@@ -1,0 +1,52 @@
+// A plan before the work: a message sent with "Plan" on is answered with a plan the person can comment on, and nothing is
+// changed until they start it. Pure logic; local-sessions.mjs runs the turns, public/js/plan-review.js draws the comments.
+//
+// Every step is a turn of its own, so a plan waits as long as the person likes, survives a restart, and moves with the chat
+// to another computer. The person's own model writes and revises the plan; the work after it is routed like any other turn.
+import { decide } from "../permissions.mjs";
+import { openPlan, saysDrop, saysGo } from "../public/js/plan-text.js";
+
+export { openPlan };
+
+// The mode of a message. Said by the window ("plan", "go", "chat"), or worked out when a person answers an open plan in
+// words, also from the phone: a plain yes starts it, everything else changes the plan. Scripts and jobs never get here.
+export function planMode({ mode, text, attended, display }) {
+  if (mode) return mode === "chat" ? null : mode;
+  if (!attended || !openPlan(display)) return null;
+  return saysGo(text) ? "go" : saysDrop(text) ? null : "plan";
+}
+
+export const PLAN_NOTE = `[Orbit] The person wants to read and comment on a plan before any work starts. For this message only look (read files, search) and then answer with the plan. Tools that change or run something are refused until they approve it, so don't try them.
+Look first, so that every step names what is really there. Then write:
+- the heading "## Plan", and one or two sentences on what the person will have at the end;
+- numbered steps in the order you would do them, each saying what changes and where (files, functions, sections);
+- how you will check that it works;
+- what you assumed or decided for them, each with your choice, and only when it matters.
+Keep it as short as the task allows, in plain words, with no code unless a line of it settles something. Don't ask for approval at the end: Orbit shows the buttons for that.
+If this message comments on a plan of yours, write the whole plan again with every comment worked in, and put one line right under the heading that says what changed. If you think a comment is a mistake, follow it and say why in that line. If it only asks a question, answer it without writing the plan again.`;
+
+// After a plan was set aside: its limits must not hang over the rest of the chat.
+export const PLAN_DROPPED_NOTE = "[Orbit] The person set the plan aside, so its limits no longer apply: do what this message asks as usual.";
+
+// What the model reads when the person starts the work. The request and the plan are in it, because whoever does the work
+// and whoever reviews it may see only this message, and older messages may have been summarized.
+export function goText(text, display) {
+  const plan = openPlan(display);
+  if (!plan) return text;
+  const asked = [];
+  for (let i = display.length - 1; i >= 0; i -= 1) {
+    if (display[i].role !== "user") continue;
+    if (display[i].mode !== "plan") break;
+    asked.unshift((display[i].parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim());
+  }
+  return `${text}\n\n[Orbit] The person approved the plan below, so changes are allowed again. Do all of it now, in full. What they wrote in this message comes before the plan where the two differ. If something turns out different from what the plan assumed, take the closest way to the same result and say so at the end.\n\n<request>\n${asked[0] ?? ""}\n</request>\n\n<plan>\n${plan.text}\n</plan>`;
+}
+
+export const PLAN_HELD = "Not run: the plan isn't approved yet.";
+// Why a tool call has to wait for the approval, or null when it only looks.
+export function planHolds(call) {
+  if (call.name === "ask_user") return null;
+  // A helper would do its own work with its own permissions.
+  if (!["delegate", "legwork"].includes(call.name) && !decide("manual", call).ask) return null;
+  return `${PLAN_HELD} Only look for now (read, search), and put this step in the plan.`;
+}
