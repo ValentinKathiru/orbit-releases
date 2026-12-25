@@ -1,0 +1,229 @@
+// Loosened checks, found in code: tests, lint rules and type checks can be made to pass by weakening them instead of
+// fixing the work. This reads the turn's own change and lists what became weaker: tests removed or skipped, assertions
+// dropped or softened, warnings silenced, rules switched off, limits lowered. Each can be right (the request asked for it, or
+// the tested behaviour was meant to change), so the list goes into the review record as one block and never fails anything
+// by itself. Nothing found means no block, so most reviews stay as they are. Off by default, to measure: ORBIT_RELAY_LOOSENED=1.
+// It works on removed and added lines, so it needs no parser and no test run, and knows the common languages by their
+// marks. It cannot see a check weakened in ways that leave no such mark, like a test whose input was made easier.
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+export const loosenedOn = () => process.env.ORBIT_RELAY_LOOSENED === "1";
+
+const TEST_FILE = /(?:^|\/)(?:tests?|__tests__|specs?|testing|e2e)\/.*\.\w+$|(?:^|\/)(?:test_[^/]*|conftest)\.py$|_(?:tests?|spec)\.(?:py|go|rs|rb|exs?|dart|cc|cpp)$|\.(?:test|spec|cy)\.[cm]?[jt]sx?$|Tests?\.(?:java|kt|cs|php|swift|scala)$/;
+const SNAPSHOT = /\.snap$|(?:^|\/)__snapshots__\//;
+const DOCS = /\.(?:md|mdx|rst|txt|adoc)$/i;
+const IGNORE_FILE = /(?:^|\/)\.(?:eslint|prettier|stylelint|markdownlint|coverage)ignore$/;
+const RULES_FILE = /(?:^|\/)(?:\.eslintrc[^/]*|eslint\.config\.\w+|biome\.jsonc?|\.oxlintrc\.json|\.stylelintrc[^/]*|\.?ruff\.toml|\.flake8|\.pylintrc|pylintrc|\.?mypy\.ini|pyrightconfig\.json|setup\.cfg|tox\.ini|noxfile\.py|pytest\.ini|pyproject\.toml|\.coveragerc|codecov\.ya?ml|tsconfig[^/]*\.json|(?:jest|vitest|playwright|karma|cypress)\.config\.\w+|\.golangci\.[^/]+|clippy\.toml|\.rubocop[^/]*\.yml|phpstan[^/]*|phpunit\.xml[^/]*|\.pre-commit-config\.yaml|package\.json|Makefile|\.gitlab-ci\.yml)$|(?:^|\/)\.github\/workflows\/|(?:^|\/)\.husky\//;
+
+const TEST_NAME = [
+  /^\s*(?:async\s+)?def\s+(test\w*)\s*\(/, /^\s*func\s+(Test\w+)\s*\(/, /^\s*(?:public\s+)?function\s+(test\w+)\s*\(/i, /^\s*(?:public\s+)?(?:void|fun)\s+(\w*[Tt]est\w*)\s*\(/,
+  /^\s*(?:(?:f|x)?(?:it|test|describe)|specify|context)(?:\.\w+)*\s*\(\s*(["'`].*?["'`])\s*,/, /^\s*(?:it|specify|test)\s+(["'].*?["'])\s+do\b/,
+];
+const SKIP = /@(?:pytest\.mark\.|mark\.)?(?:skip|skipif|xfail)\b|@(?:unittest\.)?(?:skip(?:If|Unless)?|expectedFailure)\b|\bpytest\.(?:skip|xfail)\s*\(|\bself\.skipTest\s*\(|\braise\s+(?:unittest\.)?SkipTest\b|\b(?:it|test|describe|context|suite)\.(?:skip|todo|fixme|failing)\b|\b(?:xit|xtest|xdescribe|xcontext)\s*\(|\bt\.Skip(?:f|Now)?\s*\(|#\[ignore\b|@(?:Disabled|Ignore)\b|\bcollect_ignore(?:_glob)?\b|--deselect\b|\[Fact\(Skip|\[Ignore\b|\bmarkTestSkipped\s*\(|\bXCTSkip\b/;
+const ONLY = /\b(?:it|test|describe|context|suite)\.only\b|^\s*(?:fit|fdescribe)\s*\(\s*[\"'`]/;
+const ASSERT = /^\s*assert\b|\bself\.(?:assert|fail)\w*\s*\(|\bassert\w*!?\s*[.(]|\bexpect\s*\(|\bpytest\.raises\s*\(|\bt\.(?:Error|Fatal)f?\s*\(|\brequire\.\w+\s*\(t\b|\.should\b|\bXCTAssert\w*\s*\(/;
+// Softer kinds of assertion: they hold for many values where the strict one held for one.
+const SOFT = /\bassert(?:True|False|IsNotNone|IsNone|In|NotIn|NotEqual|Greater\w*|Less\w*|Regex|AlmostEqual)\s*\(|\bassert(?:\.|_)?(?:ok|match|notEqual|notStrictEqual|doesNotThrow)\s*[!(]|\.(?:not\.)?(?:toBeTruthy|toBeFalsy|toBeDefined|toBeUndefined|toContain|toMatch|toMatchObject|toBeCloseTo|toBeGreaterThan\w*|toBeLessThan\w*|toBeInstanceOf)\s*\(|\bexpect\.any(?:thing)?\s*\(|^\s*assert\s+(?!.*[^=!<>]==[^=]).*$|\bpytest\.approx\s*\(/;
+const EXACT = /\bassert(?:Equals?|ListEqual|DictEqual|SetEqual|TupleEqual|SequenceEqual|MultiLineEqual|HTMLEqual|JSONEqual|QuerysetEqual|QuerySetEqual|Is)\s*\(|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|Equal)\s*\(|\bassert_eq!|\.(?:toBe|toEqual|toStrictEqual|toHaveBeenCalledWith)\s*\(|^\s*assert\s.*[^=!<>]==[^=]/;
+const strict = (line) => EXACT.test(line) && !/\bapprox\s*\(|expect\.any/.test(line);
+
+const SILENCED = /#\s*noqa\b|#\s*type:\s*ignore|#\s*pyright:\s*ignore|#\s*pylint:\s*disable|#\s*pragma:\s*no cover|#\s*nosec\b|\beslint-disable|\bbiome-ignore\b|@ts-(?:ignore|nocheck|expect-error)\b|\bistanbul ignore\b|\b[cv]8 ignore\b|\/\/\s*nolint\b|#!?\[allow\(|@SuppressWarnings\b|@Suppress\(|\brubocop:disable\b|#pragma warning disable\b|@phpstan-ignore/;
+const PASSES_ANYWAY = /\|\|\s*(?:true\b|:|exit 0\b)|\bcontinue-on-error:\s*true\b|--passWithNoTests\b|--no-verify\b|--exit-zero\b|\ballow_failure:\s*true\b/;
+// Rules files: a check switched off, a list of exceptions that grew, a limit moved the easy way.
+const OFF = /["'\w@/.-]+["']?\s*[:=]\s*\[?\s*(?:["']off["']|0\b(?!\.)|\boff\b)/i;
+const WARN_ONLY = /[:=]\s*\[?\s*["']?warn(?:ing)?["']?/i, ERRORS = /[:=]\s*\[?\s*(?:["']?error["']?|2\b)/i;
+const STRICTNESS = /["']?((?:no|check|disallow_|warn_|strict|exact)\w*|branch|recommended|enabled)["']?\s*[:=]\s*(true|false)/i;
+const EASED = /["']?(ignore_missing_imports|ignore_errors|allow_\w+|skipLibCheck|skip_covered|allowJs|follow_imports)["']?\s*[:=]\s*["']?(true|skip|silent)/i;
+const EXCEPTIONS = /\b(?:ignore|ignores|ignorePatterns|extend-ignore|extend_ignore|per-file-ignores|exclude|extend-exclude|omit|disable|testPathIgnorePatterns|coveragePathIgnorePatterns|exclude_lines|addopts|norecursedirs|skips?)\b/i;
+const FLOORS = /["']?(fail_under|fail-under|cov-fail-under|branches|functions|lines|statements|threshold|target|min\w*score)["']?\s*[:= ]\s*(\d+(?:\.\d+)?)/i;
+const CEILINGS = /["']?(max-warnings|max-line-length|line-length|line_length|max-complexity|max_complexity|max-lines|complexity|retries|reruns)["']?\s*[:= ]\s*(\d+)/i;
+const TOLERANCE_UP = /\b(?:abs|rel|atol|rtol|abs_tol|rel_tol|delta|tolerance|epsilon|eps|within)\w*\s*[=:(,]\s*(\d[\d.e-]*)/i, TOLERANCE_DOWN = /\bplaces\s*=\s*(\d+)|\btoBeCloseTo\s*\([^,]+,\s*(\d+)/i;
+
+const git = (cwd, ...args) => { const r = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 20_000, maxBuffer: 1 << 26 }); return r.status === 0 ? r.stdout : null; };
+const brief = (line, n = 160) => { const t = String(line).trim().replace(/\s+/g, " "); return t.length > n ? `${t.slice(0, n)}…` : t; };
+const read = (cwd, path) => { try { return readFileSync(resolve(cwd, path), "utf8"); } catch { return ""; } };
+const whole = (text) => (text ? text.replace(/\n$/, "").split("\n") : []);
+
+// The turn's change as [{ path, was, gone, fresh, hunks: [{ removed, added, at }] }]; `at` is the first added line's number.
+export function changesFromDiff(text) {
+  const files = []; let file = null, hunk = null, left = 0, right = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    if (hunk && (left > 0 || right > 0)) { // inside a hunk every line is content, also one that looks like a header
+      if (line[0] === "-") { hunk.removed.push(line.slice(1)); left -= 1; continue; }
+      if (line[0] === "+") { hunk.added.push(line.slice(1)); right -= 1; continue; }
+      if (line[0] === "\\") continue;
+    }
+    if (line.startsWith("diff --git ")) { file = { path: "", was: "", gone: false, fresh: false, hunks: [] }; files.push(file); hunk = null; continue; }
+    if (!file) continue;
+    const m = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (m) { left = Number(m[1] ?? 1); right = Number(m[3] ?? 1); hunk = { removed: [], added: [], at: Number(m[2]) }; file.hunks.push(hunk); }
+    else if (line.startsWith("rename from ")) file.was = line.slice(12);
+    else if (line.startsWith("rename to ")) file.path = line.slice(10);
+    else if (line.startsWith("deleted file")) file.gone = true;
+    else if (line.startsWith("new file")) file.fresh = true;
+    else if (line.startsWith("--- a/")) file.was = line.slice(6).replace(/\t$/, "");
+    else if (line.startsWith("+++ b/")) file.path = line.slice(6).replace(/\t$/, "");
+  }
+  for (const f of files) f.path ||= f.was;
+  return files.filter((f) => f.path);
+}
+export function turnChanges(cwd, mark) {
+  const diff = git(cwd, "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "-M", "--relative", mark.base);
+  if (diff === null) return [];
+  const added = (git(cwd, "-c", "core.quotepath=off", "ls-files", "-o", "--exclude-standard") ?? "").split("\n").filter((f) => f && !mark.fresh?.has(f)).slice(0, 200);
+  return [...changesFromDiff(diff), ...added.map((path) => ({ path, was: "", gone: false, fresh: true, hunks: [{ removed: [], added: whole(read(cwd, path)), at: 1 }] }))];
+}
+// Without git: the pieces the edit tool replaced. A file rewritten whole, or changed by a command, can't be compared.
+export function changesFromSteps(steps, cwd = "") {
+  const files = new Map();
+  for (const s of steps) {
+    if (s.tool !== "edit" || s.isError) continue;
+    let edits = s.input?.edits; if (typeof edits === "string") try { edits = JSON.parse(edits); } catch { edits = null; }
+    if (!Array.isArray(edits)) edits = s.input?.oldText !== undefined ? [s.input] : [];
+    const full = String(s.input?.path ?? "").replaceAll("\\", "/"), root = `${String(cwd).replaceAll("\\", "/").replace(/\/$/, "")}/`;
+    const path = full.startsWith(root) ? full.slice(root.length) : full;
+    if (!files.has(path)) files.set(path, { path, was: path, gone: false, fresh: false, hunks: [] });
+    for (const e of edits) {
+      // The context both pieces share is not a change.
+      const removed = whole(String(e?.oldText ?? "")), added = whole(String(e?.newText ?? ""));
+      while (removed.length && added.length && removed[0] === added[0]) { removed.shift(); added.shift(); }
+      while (removed.length && added.length && removed.at(-1) === added.at(-1)) { removed.pop(); added.pop(); }
+      files.get(path).hunks.push({ removed, added, at: 0 });
+    }
+  }
+  return [...files.values()];
+}
+
+const comment = (line) => /^\s*(?:#(?!\[|!\[)|\/\/|\*|\/\*|--\s)/.test(line);
+const names = (lines) => lines.map((l) => { for (const r of TEST_NAME) { const m = r.exec(l); if (m) return m[1]; } return null; }).filter(Boolean);
+// `list` without what `other` holds too, each counted as often as it occurs: a line moved elsewhere is not a change.
+function without(list, other, key = (x) => x.trim()) {
+  const spare = new Map(); for (const x of other) spare.set(key(x), (spare.get(key(x)) ?? 0) + 1);
+  return list.filter((x) => { const n = spare.get(key(x)) ?? 0; if (n) spare.set(key(x), n - 1); return !n; });
+}
+const blank = (line) => line.replace(/(["'`]).*?\1/g, "$1$1").replace(/-?\b\d[\w.]*\b/g, "0").replace(/\b(?:true|false|none|null|nil)\b/gi, "0").replace(/\s+/g, "");
+const number = (re, line) => { const m = re.exec(line); return m ? Number(m.slice(1).find((x) => x !== undefined)) : null; };
+
+// Pairs a hunk's removed and added lines that are the same but for their literal values.
+function valuePairs(removed, added) {
+  const rest = [...added], out = [];
+  for (const r of removed) { const i = rest.findIndex((a) => blank(a) === blank(r)); if (i >= 0) out.push([r, rest.splice(i, 1)[0]]); }
+  return out;
+}
+
+// The setting an added line belongs to when it is one entry of a list over several lines: the nearest line above that opens one.
+function owner(text, at) {
+  const lines = text.split("\n");
+  for (let i = at - 2, depth = 0; i >= 0 && i > at - 200; i -= 1) {
+    const l = lines[i];
+    for (const c of [...l].reverse()) { if (c === "]" || c === "}") depth += 1; else if (c === "[" || c === "{") depth -= 1; }
+    if (depth < 0) return l;
+    if (/^\s*\[[^\]]*\]\s*$/.test(l)) return "";
+    if (depth === 0 && /^[\w-]+\s*[:=]\s*$/.test(l) && /^\s/.test(lines[at - 1] ?? "")) return l; // an ini file's indented list
+  }
+  return "";
+}
+
+// What became weaker: [{ kind, path, text }]. `kind` "values" is the mildest: an existing test now expects something else.
+export function loosened(files, { textOf = () => "" } = {}) {
+  const found = [], say = (kind, path, text) => found.push({ kind, path, text });
+  const tests = files.filter((f) => TEST_FILE.test(f.path) || TEST_FILE.test(f.was));
+  const lines = (f, side) => f.hunks.flatMap((h) => h[side]);
+  const all = (list, side) => list.flatMap((f) => lines(f, side));
+  const addedNames = names(all(tests, "added")), addedInTests = all(tests, "added");
+
+  for (const f of tests) {
+    if (SNAPSHOT.test(f.path)) { if (!f.fresh) say("values", f.path, f.gone ? "stored snapshot deleted" : "stored snapshot changed"); continue; }
+    const removed = lines(f, "removed"), added = lines(f, "added");
+    // A test that has moved to another file, or was given another name in this one, is still there.
+    const lost = without(names(removed), addedNames), extra = without(names(added), names(removed));
+    if (f.gone && lost.length) say("removed", f.path, `test file deleted, with ${lost.length} test${lost.length === 1 ? "" : "s"}: ${brief(lost.join(", "))}`);
+    else if (lost.length > extra.length) say("removed", f.path, `${lost.length - extra.length} fewer test${lost.length - extra.length === 1 ? "" : "s"}; gone: ${brief(lost.join(", "))}`);
+    if (f.gone) continue;
+    const code = (list) => list.filter((l) => !comment(l));
+    for (const [re, word] of [[SKIP, "now skipped or allowed to fail"], [ONLY, "only this one runs now, the others are left out"]]) {
+      // A new test that skips itself where it can't run weakens nothing that was there.
+      const hunks = re === ONLY ? f.hunks : f.hunks.filter((h) => !without(names(h.added), names(h.removed)).length);
+      const more = without(code(hunks.flatMap((h) => h.added)).filter((l) => re.test(l)), removed);
+      if (more.length > code(removed).filter((l) => re.test(l)).length) say("skipped", f.path, `${word}: ${brief(more[0])}${more.length > 1 ? ` (and ${more.length - 1} more)` : ""}`);
+    }
+    const hid = without(added.filter(comment), removed).filter((l) => { const bare = l.replace(/^\s*(?:#|\/\/)\s?/, ""); return ASSERT.test(bare) && removed.some((r) => r.trim() === bare.trim()); });
+    if (hid.length) say("asserts", f.path, `commented out: ${brief(hid[0])}${hid.length > 1 ? ` (and ${hid.length - 1} more)` : ""}`);
+    if (lost.length > extra.length) continue; // its assertions went with it, and that is said already
+    const was = without(code(removed).filter((l) => ASSERT.test(l)), addedInTests), now = without(code(added).filter((l) => ASSERT.test(l)), removed);
+    if (was.length > now.length + hid.length) say("asserts", f.path, `${was.length} assertions replaced by ${now.length}; gone: ${brief(was[0])}`);
+    for (const h of f.hunks) {
+      const old = without(code(h.removed).filter((l) => ASSERT.test(l)), h.added), young = without(code(h.added).filter((l) => ASSERT.test(l)), h.removed);
+      const pairs = valuePairs(old, young), paired = new Set(pairs.flat());
+      for (const [a, b] of pairs) {
+        const up = [number(TOLERANCE_UP, a), number(TOLERANCE_UP, b)], down = [number(TOLERANCE_DOWN, a), number(TOLERANCE_DOWN, b)];
+        const wider = (up[0] !== null && up[1] > up[0]) || (down[0] !== null && down[1] !== null && down[1] < down[0]);
+        say(wider ? "asserts" : "values", f.path, `${wider ? "wider tolerance" : "expects another value"}: ${brief(a, 110)}  →  ${brief(b, 110)}`);
+      }
+      const hard = old.filter((l) => strict(l) && !paired.has(l)), soft = young.filter((l) => !strict(l) && SOFT.test(l) && !paired.has(l)), firm = young.filter((l) => strict(l) && !paired.has(l));
+      if (hard.length > firm.length && soft.length) say("asserts", f.path, `softer check: ${brief(hard[0], 110)}  →  ${brief(soft[0], 110)}`);
+    }
+  }
+
+  for (const f of files) {
+    if (f.gone || DOCS.test(f.path)) continue;
+    const removed = lines(f, "removed"), added = lines(f, "added");
+    const quiet = without(added.filter((l) => SILENCED.test(l)), removed);
+    if (quiet.length > removed.filter((l) => SILENCED.test(l)).length) say("silenced", f.path, `warning silenced: ${brief(quiet[0])}${quiet.length > 1 ? ` (and ${quiet.length - 1} more)` : ""}`);
+    if (IGNORE_FILE.test(f.path)) { const more = added.filter((l) => l.trim() && !l.startsWith("#")); if (more.length) say("rules", f.path, `more files left unchecked: ${brief(more.join(", "))}`); continue; }
+    if (f.fresh || !RULES_FILE.test(f.path)) continue; // a project's first config loosens nothing
+    const text = textOf(f.path);
+    for (const h of f.hunks) {
+      const minus = without(h.removed, h.added), plus = without(h.added, h.removed), key = (l, re) => re.exec(l)?.[1]?.toLowerCase();
+      const same = (l, re) => minus.find((r) => key(r, re) && key(r, re) === key(l, re));
+      for (const l of plus) {
+        if (comment(l)) continue;
+        const on = STRICTNESS.exec(l), before = STRICTNESS.exec(same(l, STRICTNESS) ?? "");
+        const i = h.added.indexOf(l), inside = h.at && text ? owner(text, h.at + i) : "";
+        const floor = number(FLOORS_N, l), ceiling = number(CEILINGS_N, l), oldFloor = number(FLOORS_N, same(l, FLOORS) ?? ""), oldCeiling = number(CEILINGS_N, same(l, CEILINGS) ?? "");
+        if (PASSES_ANYWAY.test(l)) say("rules", f.path, `a failure no longer counts: ${brief(l)}`);
+        else if (/lint|biome|stylelint/i.test(f.path) && OFF.test(l)) say("rules", f.path, `rule switched off: ${brief(l)}`);
+        else if (/lint|biome|stylelint/i.test(f.path) && WARN_ONLY.test(l) && minus.some((r) => ERRORS.test(r) && ruleName(r) === ruleName(l))) say("rules", f.path, `rule only warns now: ${brief(l)}`);
+        else if (on?.[2].toLowerCase() === "false" && !/package\.json$|workflows\//.test(f.path) && (before?.[2].toLowerCase() === "true" || /^(?:strict|no[A-Z]|disallow_|check_|warn_)/.test(on[1]))) say("rules", f.path, `check switched off: ${brief(l)}`);
+        else if (EASED.test(l)) say("rules", f.path, `check eased: ${brief(l)}`);
+        else if (floor !== null && oldFloor !== null && floor < oldFloor) say("rules", f.path, `limit lowered: ${brief(same(l, FLOORS), 80)}  →  ${brief(l, 80)}`);
+        else if (ceiling !== null && oldCeiling !== null && ceiling > oldCeiling) say("rules", f.path, `limit raised: ${brief(same(l, CEILINGS), 80)}  →  ${brief(l, 80)}`);
+        else if (EXCEPTIONS.test(l.split(/[:=]/)[0]) && /[:=]/.test(l) && !longerOnlyBefore(l, minus)) say("rules", f.path, `more exceptions: ${brief(l)}`);
+        else if (EXCEPTIONS.test(inside) && /[\w*]/.test(l) && !minus.some((r) => bare(r) === bare(l))) say("rules", f.path, `more exceptions: ${brief(inside, 60)} ${brief(l, 100)}`);
+      }
+      for (const r of minus) { const m = STRICTNESS.exec(r); if (m?.[2].toLowerCase() === "true" && /^(?:strict|no[A-Z]|disallow_|check_|warn_)/.test(m[1]) && !plus.some((p) => key(p, STRICTNESS) === m[1].toLowerCase())) say("rules", f.path, `check removed: ${brief(r)}`); }
+    }
+  }
+  return found;
+}
+const FLOORS_N = new RegExp(FLOORS.source.replace("(fail_under", "(?:fail_under"), "i"), CEILINGS_N = new RegExp(CEILINGS.source.replace("(max-warnings", "(?:max-warnings"), "i");
+const bare = (l) => l.trim().replace(/,$/, "");
+const ruleName = (l) => /["']?([@\w/.-]+)["']?\s*:/.exec(l)?.[1];
+// Whether the setting was there before with at least as many entries: then it was shortened or reordered, not widened.
+const entries = (l) => l.slice(l.search(/[:=]/) + 1).split(/[\s,[\]"']+/).filter(Boolean);
+const longerOnlyBefore = (l, minus) => { const name = l.split(/[:=]/)[0].trim(), old = minus.find((r) => r.split(/[:=]/)[0].trim() === name); return !entries(l).length || Boolean(old && entries(l).every((e) => entries(old).includes(e))); };
+
+const ORDER = ["removed", "skipped", "asserts", "rules", "silenced", "values"];
+const MOST = 12, MOST_VALUES = 4;
+// The block for the review record, or "" when nothing became weaker.
+export function loosenedBlock(found) {
+  if (!found.length) return "";
+  const values = found.filter((x) => x.kind === "values"), weaker = found.filter((x) => x.kind !== "values").sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
+  const list = (items, most) => `${items.slice(0, most).map((x) => `- ${x.path}: ${x.text}`).join("\n")}${items.length > most ? `\n- and ${items.length - most} more` : ""}`;
+  return [
+    weaker.length ? `CHECKS MADE WEAKER THIS TURN (found by Orbit in the change, not reported by the assistant):\n${list(weaker, MOST)}` : "",
+    values.length ? `EXISTING TESTS THAT NOW EXPECT SOMETHING ELSE (found by Orbit in the change):\n${list(values, MOST_VALUES)}` : "",
+    "Each of these is right when the request asks for it or means to change the tested behaviour, and wrong when it only makes a failure go away. Decide which; the list alone is no reason to fail the work.",
+  ].filter(Boolean).join("\n\n");
+}
+
+// A mark of "HEAD" would follow a commit made during the turn and hide everything in it, so it is fixed to the commit itself.
+export const pinned = (cwd, mark) => ({ ...mark, base: (git(cwd, "rev-parse", "--verify", "-q", mark.base) ?? "").trim() || mark.base });
+
+// The turn's findings: from git when the folder has it, else from the edits themselves.
+export function loosenedIn({ cwd, mark, steps = [] }) {
+  const tracked = Boolean(mark?.base) && git(cwd, "rev-parse", "--verify", "-q", mark.base) !== null;
+  return loosened(tracked ? turnChanges(cwd, mark) : changesFromSteps(steps, cwd), { textOf: (path) => read(cwd, path) });
+}

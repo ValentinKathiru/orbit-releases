@@ -1,0 +1,68 @@
+// Repeated steps, noticed in code: a model that makes the same call and gets the same result again and again is not
+// getting anywhere, and it pays for the whole conversation every time. What counts is the call AND its result: running the
+// tests after every edit is the same command, but the edit between, or a different result, makes it work and not a loop.
+// A loop is a cycle of one to three steps with nothing else in between. After THREE rounds the model is told; after FIVE it
+// loses the turn (a worker's goes to the lead; anyone else is asked for the answer). Off by default, to measure: ORBIT_REPEAT_STOP=1.
+import { createHash } from "node:crypto";
+
+export const repeatsOn = () => process.env.ORBIT_REPEAT_STOP === "1";
+export const REPEATS = { tell: 3, stop: 5, cycle: 3 };
+
+// Asking again is the point of these: a background command's output, a wait, a status.
+const WAITS = (name, input) => /(?:^|_)(?:output|wait|status|poll)(?:_|$)/i.test(name) || /(?:^|[\s;&|(])(?:sleep|wait|Start-Sleep|timeout\s+\/t)\b/.test(String(input?.command ?? ""));
+
+// What differs between two runs of the very same thing: clocks, durations, addresses, process ids, temporary names.
+// Other numbers stay, since "3 failed" after "4 failed" is progress.
+export const steady = (text) => String(text ?? "")
+  .replace(/\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?)?/g, "<time>")
+  .replace(/\b\d\d:\d\d:\d\d(?:[.,]\d+)?\b/g, "<time>")
+  .replace(/\b\d+(?:\.\d+)?\s?(?:ms|µs|us|ns|s|secs?|seconds?|minutes?)\b/gi, "<span>")
+  .replace(/\bduration_ms:? \d+(?:\.\d+)?/g, "<span>")
+  .replace(/\b0x[0-9a-f]{4,}\b/gi, "<address>")
+  .replace(/\bpid[ =:]*\d+/gi, "<pid>")
+  .replace(/((?:\/tmp|\/var\/folders|\\Temp)[/\\])[^\s:'"]+/g, "$1<name>");
+
+const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+const digest = (...parts) => { const h = createHash("sha1"); for (const p of parts) h.update(p).update("\0"); return h.digest("base64"); };
+
+export class Repeats {
+  constructor(limits = {}) { this.limits = { ...REPEATS, ...limits }; this.reset(); }
+  reset() { this.steps = []; this.told = false; this.due = null; }
+
+  // One finished step. `images`: a new picture under the same words is a new result.
+  add({ name, input = {}, output = "", images = null }) {
+    if (WAITS(name, input)) return;
+    const { tell, stop, cycle } = this.limits;
+    this.steps.push({ name, input, id: digest(name, JSON.stringify(sorted(input)), steady(output), ...(images ?? []).map((i) => JSON.stringify(i))) });
+    if (this.steps.length > cycle * stop) this.steps.shift();
+    const found = this.#loop();
+    if (!found) { this.told = false; this.due = null; return; }
+    if (found.rounds >= stop && this.told) this.due = { action: "stop", ...found };
+    else if (found.rounds >= tell && !this.told) this.due = { action: "tell", ...found };
+  }
+
+  // The shortest cycle the newest steps go round in, with how many whole rounds of it there are; null below `tell`.
+  #loop() {
+    const { tell, cycle } = this.limits, ids = this.steps.map((s) => s.id);
+    for (let size = 1; size <= cycle; size += 1) {
+      let same = 0;
+      while (same + size < ids.length && ids.at(-1 - same) === ids.at(-1 - same - size)) same += 1;
+      const rounds = Math.floor(same / size) + 1;
+      if (rounds >= tell) return { size, rounds, steps: this.steps.slice(-size).map(({ name, input }) => ({ name, input })) };
+    }
+    return null;
+  }
+
+  // What to do now, once: { action: "tell" | "stop", size, rounds, steps } or null. Asked after every reply's calls.
+  take() {
+    const due = this.due; this.due = null;
+    if (due?.action === "tell") this.told = true;
+    return due;
+  }
+}
+
+const shown = ({ name, input }) => { const what = String(input?.command ?? input?.path ?? input?.pattern ?? input?.query ?? JSON.stringify(input ?? {})).replace(/\s+/g, " ").trim(); return `${name}: ${what.length > 160 ? `${what.slice(0, 160)}…` : what}`; };
+export const repeatPrompt = ({ rounds, steps }) => `[Orbit] You have now done this ${rounds} times in a row and got the same result each time:
+${steps.map((s) => `- ${shown(s)}`).join("\n")}
+Doing it again will not change anything. Say to yourself what that result rules out, then do something different: read the code or message it points to, test another explanation, or, if the request is already met or can't be met here, give the final answer and say plainly what is and isn't done.`;
+export const REPEAT_STOP_PROMPT = "[Orbit] You kept repeating the same steps with the same results, so no more tools are available for this reply. Answer the user's request now from what you have done. Say plainly what works, what doesn't, and what you could not find out.";
