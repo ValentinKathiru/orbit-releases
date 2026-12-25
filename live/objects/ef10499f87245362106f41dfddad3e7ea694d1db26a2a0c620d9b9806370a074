@@ -1,0 +1,93 @@
+// The fast path: small, everyday coding turns cost the lead nothing unless something stays open.
+// Most of a short turn's cost was the lead deciding who does it and then reading the result. Here the worker starts at once
+// when local facts say the turn is small. Its result goes out without the lead only on evidence: files changed, a command
+// ran cleanly after the last change, and a check by the worker model finds nothing the answer leaves open. The worker gets one
+// try at what that check names; anything still open goes to the lead's review, as every turn did before.
+// ORBIT_RELAY_FAST=0 turns it off. ORBIT_RELAY_FAST_AUDIT is the share still sent to the lead (default 0.1).
+import { appendFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { exitStatus } from "../outcomes.mjs";
+
+export const fastOn = () => process.env.ORBIT_RELAY_FAST !== "0";
+export const FAST = { maxFiles: 300, maxChars: 1500 };
+export const audited = (rate = process.env.ORBIT_RELAY_FAST_AUDIT, roll = Math.random) => roll() < (rate === undefined || rate === "" ? 0.1 : Number(rate) || 0);
+
+const SKIP = /^(?:\.|node_modules$|__pycache__$|venv$|dist$|build$)/;
+// ORBIT_RELAY_FAST_FILES raises the limit, to measure it on larger projects.
+export const fastFiles = () => Number(process.env.ORBIT_RELAY_FAST_FILES) || FAST.maxFiles;
+// Whether the folder holds at most `max` files. Stops counting as soon as it doesn't.
+export function smallFolder(cwd, max = FAST.maxFiles) {
+  let files = 0; const todo = [cwd];
+  try {
+    while (todo.length) for (const e of readdirSync(todo.pop(), { withFileTypes: true, recursive: false })) {
+      if (SKIP.test(e.name)) continue;
+      if (e.isDirectory()) { if (todo.push(join(e.parentPath ?? e.path, e.name)) > max) return false; }
+      else if ((files += 1) > max) return false;
+    }
+  } catch { return false; }
+  return true;
+}
+// Asks for something people look at: the lead's routing gives such a turn its design (relay.mjs, PAGE), so it isn't skipped.
+const FOR_EYES = /\b(?:web ?pages?|web ?sites?|home ?pages?|landing|dashboards?|screens?|mock-?ups?|slides?|slide ?decks?|presentations?|posters?|flyers?|infographics?|ui|ux|user interface|front-?end|layouts?|css|html|tailwind|styling|restyle|redesign|portfolio|sign-?up form|log-?in form|contact form)\b|\b(?:a|the|this|my|our|new)\s+(?:(?!(?:first|second|last|next|previous|current|same|single|whole)\b)\w+\s+)?page\b(?!\s+(?:of|size|number|token|count|cursor)\b)/i;
+// A short request in a small folder is only likely to be easy when the work is code. A question over data files or documents
+// can be one line long and still turn on what a manual leaves open, which is what the lead's brief is for.
+const CODE = /\.(?:py|ipynb|[cm]?[jt]sx?|rb|go|rs|java|kts?|scala|cs|fs|c|cc|cpp|cxx|h|hpp|m|mm|swift|php|pl|lua|r|jl|exs?|erl|hs|clj|dart|sql|sh|bash|zsh|ps1|vue|svelte)$/i;
+const namesCode = (request) => String(request ?? "").split(/[\s`"'(),;:]+/).some((w) => CODE.test(w.replace(/[.?!]+$/, "")));
+export function hasCode(cwd) {
+  const todo = [cwd];
+  try {
+    while (todo.length) for (const e of readdirSync(todo.pop(), { withFileTypes: true })) {
+      if (SKIP.test(e.name)) continue;
+      if (e.isDirectory()) todo.push(join(e.parentPath ?? e.path, e.name)); else if (CODE.test(e.name)) return true;
+    }
+  } catch { /* unreadable: not known to be code */ }
+  return false;
+}
+// The turn before went to the worker and held up, or there was none: a short "now make the tests pass" after a turn the
+// lead kept, or that failed, is as hard as that turn was. A long conversation isn't cheap for the worker to read either.
+export const FAST_CONTEXT = 30000;
+const easyBefore = (last) => !last || (last.choice === "worker" && last.passed === true);
+export const fastTurn = ({ request, cwd, images = false, last = null, contextTokens = 0 }) => !images && String(request ?? "").length <= FAST.maxChars
+  && !FOR_EYES.test(String(request ?? "")) && easyBefore(last) && contextTokens <= FAST_CONTEXT && smallFolder(cwd, fastFiles()) && (namesCode(request) || hasCode(cwd));
+
+// What people look at is judged by looking at it, which is the lead's job.
+const LOOKED_AT = /\.(?:html?|css|scss|[jt]sx|vue|svelte|svg|pptx|docx|pdf)$/i;
+// True when the turn changed files and a command ran cleanly after the last change.
+export function proved(steps) {
+  const edits = steps.map((s, i) => ((s.tool === "edit" || s.tool === "write") && !s.isError ? i : -1)).filter((i) => i >= 0);
+  if (!edits.length || edits.some((i) => LOOKED_AT.test(steps[i].input?.path ?? ""))) return false;
+  const after = steps.slice(edits.at(-1) + 1).filter((s) => s.tool === "bash");
+  return after.length > 0 && exitStatus(after.at(-1).output, after.at(-1).isError) === 0;
+}
+
+export const OPEN_SYSTEM = `You check an assistant's finished work for a user, from a record: the request, each action with the end of its output, the change, and the final answer. Decide one thing: does the result leave something open that this user would expect it to handle?
+Look at:
+- anything the answer itself says it left out, chose narrowly, assumed, or didn't check,
+- inputs of the same kind as the request's own examples that the change would get wrong (work two or three through the code),
+- each explicit requirement of the request.
+What is the same kind counts even when the request didn't list it; a new feature nobody asked for does not.
+Reply with exactly one line:
+NONE
+or
+OPEN: <what is not handled, with an input and the result it should give>`;
+export function parseOpen(raw) {
+  const text = String(raw ?? "").trim(), m = /^\W*(NONE|OPEN)\b[:.\s-]*/i.exec(text);
+  if (!m) return null; // unreadable: the lead looks at it
+  return m[1].toUpperCase() === "NONE" ? "" : text.slice(m[0].length).trim() || null;
+}
+export async function openPoints({ url, headers, model, record, effort = "low", fetchImpl = fetch, signal, onUsage = null }) {
+  try {
+    const limit = AbortSignal.timeout(45000);
+    const send = (extra) => fetchImpl(url, { method: "POST", headers, signal: signal ? AbortSignal.any([signal, limit]) : limit,
+      body: JSON.stringify({ model, stream: false, ...extra, messages: [{ role: "system", content: OPEN_SYSTEM }, { role: "user", content: record }] }) });
+    let res = await send({ max_tokens: 8000, reasoning_effort: effort });
+    if (res.status === 400 || res.status === 422) res = await send({ max_completion_tokens: 8000 });
+    if (!res.ok) return null;
+    const data = await res.json(), text = data?.choices?.[0]?.message?.content ?? "";
+    if (onUsage) try { onUsage(data?.usage ?? null); } catch { /* counting never breaks a turn */ }
+    if (process.env.ORBIT_RELAY_LOG) try { appendFileSync(process.env.ORBIT_RELAY_LOG, `${JSON.stringify({ at: new Date().toISOString(), model, open: text, usage: data?.usage ?? null })}\n`); } catch {}
+    return parseOpen(text);
+  } catch { return null; }
+}
+export const closePrompt = (open) => `[Orbit] Before this goes out, one thing looks open: ${open}
+If the request's purpose covers it, handle it now, check it, and make sure what already worked still does. If it doesn't, change nothing. Then give the complete final answer to the original request, written fresh, without mentioning this note.`;
