@@ -1,0 +1,151 @@
+// The sidebar: Code projects and threads.
+import { $, $$, ago, api, esc, fail, morph, store, toast, undoToast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, codeProjects, home, kindIcon, kindOf, projectName, refresh, threadHref, threadStatus } from "./state.js";
+import { route } from "./router.js";
+import { isChatThread, renderChatSidebar } from "./chat.js";
+
+// ================= sidebar =================
+// Drag a thread onto a project to move it there. It keeps its history and continues in that folder.
+let dragWired = false;
+function wireDrag() {
+  if (dragWired) return; dragWired = true;
+  const box = $("#side-projects");
+  box.addEventListener("dragstart", (e) => {
+    const head = e.target.closest("[data-drag-proj]");
+    if (head && !e.target.closest("[data-drag-file]")) {
+      e.dataTransfer.setData("text/orbit-project", head.dataset.dragProj); e.dataTransfer.effectAllowed = "move";
+      document.body.classList.add("dragging-project"); return;
+    }
+    const row = e.target.closest("[data-drag-file]"); if (!row) return;
+    e.dataTransfer.setData("text/orbit-thread", row.dataset.dragFile); e.dataTransfer.effectAllowed = "move";
+    document.body.classList.add("dragging-thread");
+  });
+  const clearMarks = () => $$(".proj.drop-on, .proj.drop-before, .proj.drop-after").forEach((x) => x.classList.remove("drop-on", "drop-before", "drop-after"));
+  box.addEventListener("dragend", () => { document.body.classList.remove("dragging-thread", "dragging-project"); clearMarks(); });
+  box.addEventListener("dragover", (e) => {
+    const proj = e.target.closest(".proj"); if (!proj) return;
+    if (e.dataTransfer.types.includes("text/orbit-project")) {
+      e.preventDefault(); e.dataTransfer.dropEffect = "move";
+      const r = proj.getBoundingClientRect(), after = e.clientY > r.top + Math.min(r.height, 34) / 2;
+      clearMarks(); proj.classList.add(after ? "drop-after" : "drop-before"); return;
+    }
+    if (!e.dataTransfer.types.includes("text/orbit-thread")) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = "move";
+    $$(".proj.drop-on").forEach((x) => x !== proj && x.classList.remove("drop-on")); proj.classList.add("drop-on");
+  });
+  box.addEventListener("dragleave", (e) => { const proj = e.target.closest(".proj"); if (proj && !proj.contains(e.relatedTarget)) proj.classList.remove("drop-on"); });
+  box.addEventListener("drop", async (e) => {
+    const proj = e.target.closest(".proj");
+    const moving = e.dataTransfer.getData("text/orbit-project");
+    if (moving) {
+      const after = proj?.classList.contains("drop-after");
+      clearMarks(); e.preventDefault();
+      if (!proj || proj.dataset.proj === moving) return;
+      const order = $$("#side-projects .proj").map((x) => x.dataset.proj).filter((x) => x !== moving);
+      const before = codeProjects().filter((p) => !p.hidden).map((p) => p.path);
+      order.splice(order.indexOf(proj.dataset.proj) + (after ? 1 : 0), 0, moving);
+      try { await api("/api/projects/order", { paths: order }); undoToast("Project moved", () => api("/api/projects/order", { paths: before }).then(refresh)); await refresh(); } catch (error) { fail(error); }
+      return;
+    }
+    const file = e.dataTransfer.getData("text/orbit-thread");
+    clearMarks();
+    if (!proj || !file) return;
+    e.preventDefault();
+    await moveThread(file, proj.dataset.proj);
+  });
+}
+function renderSidebar() {
+  wireDrag();
+  const route = location.hash;
+  $$(".nav-btn[data-route]").forEach((b) => b.classList.toggle("active", b.dataset.route === route || (b.dataset.route !== "#/" && route.startsWith(b.dataset.route + "/"))));
+  markSections();
+  if (S.section === "chat") { renderChatSidebar(); return; }
+  if (S.section === "agents") { renderAgentsSidebar(); return; }
+  renderCodeSidebar();
+}
+const isAgentThread = (t) => t.engine === "hermes" || Boolean(t.origin);
+// A dot on a section you are not in when something there waits for your approval.
+function markSections() {
+  const waiting = new Set(S.data.threads.filter((t) => t.pendingApprovals && !t.archived).map((t) => (isAgentThread(t) ? "agents" : isChatThread(t) ? "chat" : "code")));
+  $$("#section-switch [data-section]").forEach((b) => {
+    const on = waiting.has(b.dataset.section) && b.dataset.section !== S.section;
+    b.classList.toggle("waiting", on);
+    if (on) b.setAttribute("aria-description", "Something here needs you"); else b.removeAttribute("aria-description");
+  });
+}
+// Agents: the agent conversations, newest first.
+function renderAgentsSidebar() {
+  const route = location.hash;
+  // A team and a piece of work are opened from the overview, so it stays lit while you read one.
+  if (/^#\/agents\/(teams|activity)\//.test(route)) $('.nav-btn[data-route="#/agents/overview"]')?.classList.add("active");
+  const list = S.data.threads.filter((t) => !t.archived && isAgentThread(t)).sort((a, b) => (b.mtime || 0) - (a.mtime || 0)).slice(0, 40);
+  morph($("#side-projects"), list.length ? `<div class="side-label"><span>Agent work</span></div>${list.map((t) => `
+    <div class="trow ${route === threadHref(t) ? "active" : ""}" data-href="${esc(threadHref(t))}" data-ctx-thread="${esc(t.file || "")}" ${t.file && !t.file.startsWith("local:") ? `draggable="true" data-drag-file="${esc(t.file)}"` : ""} title="${esc(t.title)}">
+      <span class="sdot ${threadStatus(t)}"></span><span class="tt">${esc(t.title)}</span><span class="when">${ago(t.mtime)}</span></div>`).join("")}`
+    : `<div class="side-empty">${icon("agents", 18)}<span>Jobs, helpers and phone conversations show up here.</span></div>`);
+}
+function renderCodeSidebar() {
+  const byProject = new Map();
+  for (const t of S.data.threads) {
+    if (t.archived || isChatThread(t) || isAgentThread(t)) continue;
+    const key = t.project || S.general;
+    if (!byProject.has(key)) byProject.set(key, []);
+    byProject.get(key).push(t);
+  }
+  const projects = codeProjects().filter((p) => !p.hidden);
+  const hiddenCount = codeProjects().length - projects.length;
+  const route = location.hash;
+  // Surface anything running outside a collapsed project so live work is never hidden.
+  const running = S.data.threads.filter((t) => { const s = threadStatus(t); return !t.archived && !isChatThread(t) && !isAgentThread(t) && (s === "working" || s === "attention"); });
+  const runningHtml = running.length ? `<div class="side-label"><span>Active now</span><span class="faint">${running.length}</span></div>${running.map((t) => `
+    <div class="trow live-row ${route === threadHref(t) ? "active" : ""}" data-href="${esc(threadHref(t))}" data-ctx-thread="${esc(t.file || "")}" title="${esc(t.title)} · ${esc(t.project || "")}">
+      <span class="sdot ${threadStatus(t)}"></span><span class="tt">${esc(t.title)}</span><span class="when">${threadStatus(t) === "attention" ? "needs you" : "running"}</span></div>`).join("")}` : "";
+  const projectRow = (p) => {
+    const threads = byProject.get(p.path) || [];
+    const open = S.expanded.has(p.path);
+    const attention = threads.some((t) => threadStatus(t) === "attention");
+    const working = threads.some((t) => threadStatus(t) === "working");
+    const active = route === `#/p/${encodeURIComponent(p.path)}`;
+    threads.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+    const rows = threads.slice(0, 6).map((t) => `
+      <div data-ctx-thread="${esc(t.file || "")}" ${t.file && !t.file.startsWith("local:") ? `draggable="true" data-drag-file="${esc(t.file)}"` : ""} class="trow ${route === threadHref(t) || (S.thread && S.thread.file && S.thread.file === t.file) || (S.thread && t.liveId && S.thread.liveId === t.liveId) ? "active" : ""}" data-href="${esc(threadHref(t))}" title="${esc(t.title)}">
+        <span class="sdot ${threadStatus(t)}"></span><span class="tt">${esc(t.title)}</span>${t.pinned ? `<span class="pin-mark" title="Pinned">${icon("pin", 12)}</span>` : `<span class="when">${ago(t.mtime)}</span>`}${t.file ? `<button class="row-more" data-row-more title="More: rename, pin, move, archive" aria-label="More options for ${esc(t.title)}">${icon("more", 14)}</button>` : ""}</div>`).join("");
+    return `<div class="proj ${open ? "open" : ""}" data-proj="${esc(p.path)}">
+      <div class="proj-head ${active ? "active" : ""}" data-toggle="${esc(p.path)}" data-ctx-project="${esc(p.path)}" draggable="true" data-drag-proj="${esc(p.path)}" title="Drag to reorder. Right-click for more.">
+        <span class="chev">${icon("chevron", 14)}</span><span class="kind">${kindIcon(p, 16)}</span><span class="pname" title="${esc(home(p.path))}">${esc(p.name)}</span>
+        ${attention ? '<span class="sdot attention"></span>' : working ? '<span class="sdot working"></span>' : ""}
+        ${p.exists ? "" : '<span class="missing" title="This folder no longer exists">missing</span>'}
+        <button class="row-more" data-row-more title="More: rename, pin, hide" aria-label="More options for ${esc(p.name)}">${icon("more", 14)}</button>
+      </div>
+      <div class="proj-threads">
+        ${rows || '<div class="trow more">No chats yet</div>'}
+        <div class="trow more" data-href="#/p/${encodeURIComponent(p.path)}">${threads.length > 6 ? `All ${threads.length} chats…` : "Open project…"}</div>
+      </div></div>`;
+  };
+  // Pinned first, then by kind. Group headings only appear once there is more than one group.
+  const groups = [["pinned", "Pinned", projects.filter((p) => p.pinned)],
+    ["engineering", "Engineering", projects.filter((p) => !p.pinned && kindOf(p) === "engineering")],
+    ["business", "Business", projects.filter((p) => !p.pinned && kindOf(p) === "business")]].filter(([, , list]) => list.length);
+  const collapsed = new Set(store.get("collapsedGroups", []));
+  const html = groups.map(([key, label, list]) => groups.length < 2 ? list.map(projectRow).join("")
+    : `<div class="side-group ${collapsed.has(key) ? "closed" : ""}"><button class="side-group-h" data-group="${key}"><span class="chev">${icon("chevron", 12)}</span>${label}<span class="n">${list.length}</span></button>
+      <div class="side-group-b">${list.map(projectRow).join("")}</div></div>`).join("");
+  const hiddenHtml = hiddenCount ? `<button class="trow more side-hidden" id="btn-hidden-projects">${icon("archive", 13)}${hiddenCount} hidden project${hiddenCount === 1 ? "" : "s"}</button>` : "";
+  morph($("#side-projects"), `${runningHtml}<div class="side-label"><span>Projects</span><button class="icon-btn" id="btn-add-project" title="Add a project folder">${icon("plus", 16)}</button></div>${html || `<div class="side-empty">${icon("folder", 18)}<span>Add a code folder to get started.</span></div>`}${hiddenHtml}`);
+}
+
+async function moveThread(file, project) {
+  const t = S.data.threads.find((x) => x.file === file);
+  if (!t || t.project === project) return;
+  if (t.status === "working" || t.status === "running") { toast("Wait until it finishes, then move it."); return; }
+  try {
+    const from = t.project;
+    await api("/api/thread-meta", { file, project });
+    S.expanded.add(project);
+    undoToast(`Moved to ${projectName(project)}. It continues in that folder.`, () => api("/api/thread-meta", { file, project: from }).then(refresh));
+    await refresh();
+  } catch (error) { fail(error); }
+}
+
+export { moveThread, renderSidebar };

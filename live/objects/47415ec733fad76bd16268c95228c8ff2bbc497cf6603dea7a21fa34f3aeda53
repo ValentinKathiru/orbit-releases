@@ -1,0 +1,70 @@
+// The plain words shown for each kind of tool step. No page code here, so it can be tested on its own.
+const host = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return String(url || ""); } };
+const baseName = (p) => String(p || "").split(/[\\/]/).pop();
+// Plain-English labels for the Chat engine's tools. phase: preparing (model still writing the call) | running | done.
+const python = (i, ph) => ({ verb: ph === "preparing" ? "Writing Python" : ph === "running" ? "Running Python" : "Ran Python", target: pyPurpose(i.code), icon: "code" });
+const FRIENDLY_TOOLS = {
+  python,
+  run_python: python,
+  search: (i) => ({ verb: "Searched the web", target: i.query || "", icon: "globe" }),
+  fetch_content: (i) => ({ verb: "Read page", target: host(i.url), icon: "globe" }),
+  read_document: (i) => ({ verb: "Read", target: baseName(i.path), icon: "file" }),
+  document_info: (i) => ({ verb: "Looked at", target: baseName(i.path), icon: "file" }),
+  find_files: (i) => ({ verb: "Looked for files", target: i.pattern || i.folder || "", icon: "search" }),
+  search_documents: (i) => ({ verb: "Searched documents", target: i.query || "", icon: "search" }),
+  create_document: (i, ph) => ({ verb: ph === "preparing" ? "Writing document" : "Created", target: baseName(i.path), icon: "file" }),
+  edit_document: (i) => ({ verb: "Edited", target: baseName(i.path), icon: "edit" }),
+  write_spreadsheet: (i, ph) => ({ verb: ph === "preparing" ? "Writing spreadsheet" : "Wrote spreadsheet", target: baseName(i.path), icon: "table" }),
+  create_presentation: (i, ph) => ({ verb: ph === "preparing" ? "Writing slides" : "Created slides", target: baseName(i.path), icon: "stack" }),
+  convert_document: (i) => ({ verb: "Converted", target: `${baseName(i.path)}${i.to ? ` to ${String(i.to).toUpperCase()}` : ""}`, icon: "file" }),
+  pdf_tools: (i) => ({ verb: "PDF", target: `${i.action || ""} ${baseName(i.path || (i.paths || [])[0])}`.trim(), icon: "file" }),
+  manage_files: (i) => ({ verb: { copy: "Copied", move: "Moved", rename: "Renamed", delete: "Deleted", mkdir: "Made folder" }[i.action] || "Files", target: baseName(i.path), icon: "folder" }),
+  open_file: (i) => ({ verb: "Opened", target: baseName(i.path), icon: "external" }),
+  project: (i) => ({ verb: "Project", target: `${i.action || ""} ${i.name || ""}`.trim(), icon: "folder" }),
+  create_entities: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  add_observations: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  create_relations: () => ({ verb: "Saved to memory", target: "", icon: "brain" }),
+  search_nodes: (i) => ({ verb: "Checked memory", target: i.query || "", icon: "brain" }),
+  open_nodes: () => ({ verb: "Checked memory", target: "", icon: "brain" }),
+  read_graph: () => ({ verb: "Checked memory", target: "", icon: "brain" }),
+  delete_entities: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  delete_observations: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  delete_relations: () => ({ verb: "Removed from memory", target: "", icon: "brain" }),
+  search_past_chats: (i) => ({ verb: "Searched past chats", target: i.query || "", icon: "search" }),
+  read_past_chat: () => ({ verb: "Opened an earlier chat", target: "", icon: "message" }),
+  spreadsheet: (i, ph) => ({ verb: i.action === "edit" ? (ph === "done" ? "Changed spreadsheet" : "Changing spreadsheet") : i.action === "check" ? "Checked spreadsheet" : "Read spreadsheet", target: baseName(i.path), icon: "table" }),
+  delegate: (i, ph) => ({ verb: ph === "done" ? "Asked a helper" : "Helper working", target: String(i.task || "").split("\n")[0], icon: "message" }),
+  ask_user: (i, ph) => ({ verb: ph === "done" ? "Asked you first" : ph === "running" ? "Has a question for you" : "Writing a question", target: i.questions?.[0]?.question || "", icon: "message" }),
+  read_skill: (i) => ({ verb: "Read skill", target: i.name || i.skill || "", icon: "file" }),
+  load_tools: () => ({ verb: "Looked up more tools", target: "", icon: "tool" }),
+  papers: (i) => ({ verb: "Searched papers", target: i.query || i.id || "", icon: "search" }),
+  sec_filings: (i) => ({ verb: "Searched SEC filings", target: i.query || i.company || i.ticker || "", icon: "search" }),
+  code_map: (i) => ({ verb: "Mapped the code", target: i.path || "", icon: "search" }),
+  code_search: (i) => ({ verb: "Searched the code", target: i.query || "", icon: "search" }),
+  output: () => ({ verb: "Checked a running command", target: "", icon: "terminal" }),
+  search_project_files: (i) => ({ verb: "Searched project files", target: i.query || "", icon: "search" }),
+};
+// A short description of what a Python snippet does: its first comment, else the file it saves, else its first statement.
+function pyPurpose(code) {
+  const src = String(code || "");
+  if (!src.trim()) return "";
+  const comment = src.match(/^\s*#\s*(.{4,90})$/m)?.[1];
+  if (comment && !/^!|coding[:=]/.test(comment)) return comment.trim();
+  const saved = src.match(/(?:savefig|open|to_excel|to_csv|save)\(\s*(?:r?f?["'])([^"']+\.(?:png|jpe?g|svg|html?|csv|xlsx|docx|pdf|md|txt|json))/i)?.[1];
+  if (saved) return `saves ${baseName(saved)}`;
+  const line = src.split("\n").map((l) => l.trim()).find((l) => l && !/^(import|from)\s/.test(l) && !l.startsWith("#"));
+  return line ? line.slice(0, 90) : "";
+}
+// A connected tool's own name in plain words: "mcp__linear__list_issues" and "listIssues" read "List issues".
+function plainToolName(name) {
+  const words = String(name || "").split("__").pop().replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[._-]+/g, " ").trim().toLowerCase();
+  return words ? words[0].toUpperCase() + words.slice(1) : "Tool";
+}
+// How a step ended: "ok", "failed", or, when the person ended it themselves, "declined" or "stopped".
+function stepOutcome(result) {
+  if (result?.status !== "error") return "ok";
+  if (/^The user declined this action/.test(result.text || "")) return "declined";
+  return /^Stopped by the user/.test(result.text || "") ? "stopped" : "failed";
+}
+
+export { host, baseName, FRIENDLY_TOOLS, plainToolName, stepOutcome };

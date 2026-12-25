@@ -1,0 +1,34 @@
+// The card for questions Orbit asks before it starts (engine/questions.mjs): the suggestion is picked already, so one
+// click accepts everything; a typed answer wins over the picked one.
+import { $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+
+function questionCardHtml(req) {
+  const id = esc(req.id), minutes = Math.max(1, Math.round((req.waitMs || 600000) / 60000));
+  const fields = (req.questions || []).map((q, i) => `<fieldset class="ap-question" data-ask-q="${i}"><legend>${esc(q.question)}</legend>
+    ${q.options.length > 1 ? `<div class="ap-choices">${q.options.map((o, n) => `<label><input type="radio" name="ask-${id}-${i}" value="${esc(o)}" ${n === 0 ? "checked" : ""}><span>${esc(o)}${n === 0 ? ' <em>Suggested</em>' : ""}</span></label>`).join("")}</div>` : ""}
+    <input type="text" class="ask-own" data-ask-own autocomplete="off" aria-label="Your own answer: ${esc(q.question)}" placeholder="${q.options.length > 1 ? "Or write your own answer" : q.suggested ? `Suggested: ${esc(q.suggested)}` : "Your answer"}"></fieldset>`).join("");
+  return `<form data-ap-form="${id}"><div class="ap-t">${icon("message", 16)}${esc(req.title || "A question before Orbit goes on")}</div>${fields}
+    <div class="row"><button type="submit" class="btn primary sm" data-ap="${id}" data-answer="submit">Send answer${(req.questions || []).length > 1 ? "s" : ""}</button><button type="button" class="btn sm" data-ap="${id}" data-answer="__cancel">Skip, you decide</button><span class="spacer"></span><button type="button" class="btn ghost sm" data-ask-off="${id}">Don't ask me questions</button></div>
+    <p class="ask-note">With no answer in ${minutes} minute${minutes === 1 ? "" : "s"}, Orbit goes ahead with its suggestions.</p></form>`;
+}
+function readQuestionCard(card, questions = []) {
+  return questions.map((q, i) => {
+    const field = card && $(`[data-ask-q="${i}"]`, card);
+    if (!field) return q.suggested;
+    return $("[data-ask-own]", field).value.trim() || $("input[type=radio]:checked", field)?.value || q.suggested;
+  });
+}
+// The line that stays in the conversation.
+const questionOutcome = (answer) => ({ skipped: "You skipped the questions. Orbit is going ahead with its suggestions.", timeout: "No answer in time, so Orbit went ahead with its suggestions.", message: "You answered with a message.", dismissed: "Not answered" }[answer] ?? `You answered: ${answer}`);
+
+// Off for good, and this card is skipped too.
+async function stopAsking(button) {
+  try {
+    await api("/api/capabilities/builtin", { id: "ask_user", on: false });
+    toast("Orbit won't ask questions first any more. Turn it back on in Settings, under Permissions.");
+    $$('[data-answer="__cancel"]', button.closest("form"))[0]?.click();
+  } catch (error) { fail(error); }
+}
+
+export { questionCardHtml, questionOutcome, readQuestionCard, stopAsking };
