@@ -1,0 +1,173 @@
+// Phone channels on Orbit's own loop (replaces Hermes' messaging gateway). Telegram first: the person makes a bot with
+// @BotFather, pastes its token in Settings > Agents, and pairs their own Telegram chat with a one-time code shown in
+// Orbit. Only paired chats are answered. Each paired chat talks to one Orbit thread; approvals are asked in the chat
+// ("reply yes or no") and can also be answered in Orbit.
+import { randomInt } from "node:crypto";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const SERVICE = "orbit-channel-telegram";
+const MAX_TG = 4000; // Telegram allows 4096 characters per message
+const PAIR_TRIES = 5;
+
+export class Channels {
+  constructor({ file, engine, keychain = null, fetchImpl = fetch, log = () => {}, defaults = () => ({}) }) {
+    Object.assign(this, { file, engine, keychain, fetch: fetchImpl, log, defaults });
+    this.state = readJsonFile(file);
+    this.tg = { running: false, offset: 0, abort: null, pending: new Map() }; // chatId -> approvals waiting for an answer, the first one asked in the chat
+  }
+
+  #save() {
+    const { telegram = {} } = this.state;
+    writeFileSafe(this.file, JSON.stringify({ telegram: { ...telegram, token: telegram.token ? telegram.token : undefined } }, null, 2), { mode: 0o600 });
+  }
+
+  #token() {
+    const t = this.state.telegram ?? {};
+    if (t.token) return t.token; // only when no keychain was available
+    if (!t.connected || !this.keychain) return null;
+    try { return this.keychain.get(SERVICE) || null; } catch { return null; }
+  }
+
+  async #api(method, body = {}, token = this.#token(), signal) {
+    const r = await this.fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw Object.assign(new Error(j.description || `Telegram said ${r.status}`), { status: r.status === 401 || r.status === 404 ? 400 : 502 });
+    return j.result;
+  }
+
+  status() {
+    const t = this.state.telegram ?? {};
+    return { telegram: { connected: Boolean(t.connected), bot: t.bot ?? null, pairCode: t.connected ? t.pairCode : null, running: this.tg.running,
+      chats: (t.chats ?? []).map((c) => ({ id: c.id, name: c.name, threadId: t.threads?.[c.id] ?? null })) } };
+  }
+
+  async connectTelegram(rawToken) {
+    const token = String(rawToken ?? "").trim();
+    if (!/^\d+:[\w-]{30,}$/.test(token)) throw Object.assign(new Error("That doesn't look like a bot token. Copy the whole token @BotFather sent, like 123456:ABC..."), { status: 400 });
+    const me = await this.#api("getMe", {}, token);
+    this.stop();
+    const t = { connected: true, bot: me.username, pairCode: String(randomInt(100000, 1000000)), pairTries: 0, chats: [], threads: {} };
+    if (this.keychain) this.keychain.set(SERVICE, token); else t.token = token;
+    this.state.telegram = t;
+    this.#save();
+    this.start();
+    return this.status();
+  }
+
+  disconnectTelegram() {
+    this.stop();
+    try { this.keychain?.remove(SERVICE); } catch {}
+    this.state.telegram = {};
+    this.#save();
+    return this.status();
+  }
+
+  unpair(chatId) {
+    const t = this.state.telegram ?? {};
+    t.chats = (t.chats ?? []).filter((c) => c.id !== chatId);
+    delete t.threads?.[chatId];
+    this.#save();
+    return this.status();
+  }
+
+  start() {
+    if (this.tg.running || !this.#token()) return;
+    this.tg.running = true;
+    this.#loop().catch((e) => this.log(`telegram: ${e.message}`)).finally(() => { this.tg.running = false; });
+  }
+
+  stop() { this.tg.running = false; this.tg.abort?.abort(); }
+
+  async #loop() {
+    let backoff = 1000;
+    while (this.tg.running) {
+      this.tg.abort = new AbortController();
+      try {
+        const updates = await this.#api("getUpdates", { offset: this.tg.offset, timeout: 25, allowed_updates: ["message"] }, this.#token(), this.tg.abort.signal);
+        backoff = 1000;
+        for (const u of updates) {
+          this.tg.offset = u.update_id + 1;
+          if (u.message) this.#onMessage(u.message).catch((e) => this.log(`telegram message: ${e.message}`));
+        }
+      } catch (e) {
+        if (!this.tg.running) return;
+        this.log(`telegram poll: ${e.message}`);
+        await new Promise((r) => setTimeout(r, backoff)); backoff = Math.min(backoff * 2, 60000);
+      }
+    }
+  }
+
+  async #send(chatId, text) {
+    const body = String(text ?? "").trim() || "(no reply)";
+    for (let i = 0; i < body.length; i += MAX_TG) await this.#api("sendMessage", { chat_id: chatId, text: body.slice(i, i + MAX_TG) });
+  }
+
+  async #onMessage(m) {
+    const t = this.state.telegram ?? {};
+    const chatId = m.chat?.id, text = String(m.text ?? "").trim();
+    if (!chatId || m.chat.type !== "private" || !text) return;
+    const paired = (t.chats ?? []).some((c) => c.id === chatId);
+    if (!paired) {
+      const code = text.replace(/^\/start\s*/, "").trim();
+      if (code && code === t.pairCode) {
+        (t.chats ??= []).push({ id: chatId, name: [m.from?.first_name, m.from?.username && `@${m.from.username}`].filter(Boolean).join(" ") || String(chatId) });
+        t.pairCode = String(randomInt(100000, 1000000)); t.pairTries = 0; // one code, one chat
+        this.#save();
+        return this.#send(chatId, "Paired with Orbit. Send a message to start. /new starts a fresh conversation.");
+      }
+      if (code) { t.pairTries = (t.pairTries ?? 0) + 1; if (t.pairTries >= PAIR_TRIES) { t.pairCode = String(randomInt(100000, 1000000)); t.pairTries = 0; } this.#save(); }
+      return this.#send(chatId, "This bot is private. To pair, send the code shown in Orbit under Settings › Agents › Phone.");
+    }
+    const pending = this.tg.pending.get(chatId)?.[0], said = /^(?:(y|yes|ok|okay|approve)|no|n|deny)[.!]*$/i.exec(text);
+    if (pending && said) {
+      try { this.engine.local.respondUi(pending.threadId, pending.request.id, { confirmed: Boolean(said[1]) }); } catch { this.#settled(chatId, pending.request.id); return this.#send(chatId, "That request was already answered."); }
+      return;
+    }
+    if (text === "/new") { delete t.threads[chatId]; this.#save(); return this.#send(chatId, "Started fresh. What should I do?"); }
+    await this.#prompt(chatId, text);
+  }
+
+  async #prompt(chatId, text) {
+    const t = this.state.telegram;
+    let s = t.threads?.[chatId] ? this.engine.get(t.threads[chatId]) : null;
+    if (!s && t.threads?.[chatId]) { try { s = this.engine.start({ engine: "local", resumeFile: `local:${t.threads[chatId]}` }); } catch { s = null; } }
+    if (!s) {
+      const d = this.defaults();
+      s = this.engine.start({ engine: "local", origin: "phone", kind: d.cwd ? "code" : "chat", cwd: d.cwd, model: d.model, name: "From Telegram" });
+      (t.threads ??= {})[chatId] = s.id; this.#save();
+    }
+    await s.ready;
+    this.#watch(chatId, s);
+    if (s.running) { await this.engine.prompt(s.id, { message: text, behavior: "steer" }); return; } // lands at the next step
+    this.#api("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+    const from = s.display.length, since = s.events.length;
+    await this.engine.prompt(s.id, { message: text, attended: false });
+    await s.running;
+    const replies = s.display.slice(from).filter((m) => m.role === "assistant").map((m) => (m.parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n")).filter((x) => x.trim());
+    if (!["error", "refused", "aborted"].includes(s.lastStatus)) return this.#send(chatId, replies.at(-1) ?? "Done.");
+    const why = s.lastStatus === "aborted" ? "It was stopped." : s.events.slice(since).findLast((e) => e.type === "notice" && e.text)?.text ?? "Open Orbit to see what went wrong.";
+    await this.#send(chatId, [replies.at(-1), `This didn't finish. ${why}`].filter(Boolean).join("\n\n"));
+  }
+
+  // The approvals of a thread, and of the helpers it started, are asked in the chat one at a time: a yes or no can only
+  // mean the one asked last. One that is answered in Orbit, or ends with its turn, no longer waits for a reply here.
+  #watch(chatId, s) {
+    if (s.telegramWatch) return;
+    s.telegramWatch = this.engine.local.watchRequests(s.id, (threadId, e) => {
+      if (e.type === "ui_resolved") return this.#settled(chatId, e.id);
+      if (!(this.state.telegram?.chats ?? []).some((c) => c.id === chatId)) return; // unpaired meanwhile
+      const waiting = this.tg.pending.get(chatId) ?? [];
+      this.tg.pending.set(chatId, [...waiting, { threadId, request: e.request }]);
+      if (!waiting.length) this.#ask(chatId);
+    });
+  }
+  #ask(chatId) {
+    const { title, message, reason } = this.tg.pending.get(chatId)[0].request;
+    this.#send(chatId, `${[title, message, reason].filter(Boolean).join("\n")}\n\nReply yes or no.`).catch((e) => this.log(`telegram approval: ${e.message}`));
+  }
+  #settled(chatId, requestId) {
+    const waiting = this.tg.pending.get(chatId) ?? [], rest = waiting.filter((p) => p.request.id !== requestId);
+    if (rest.length) this.tg.pending.set(chatId, rest); else this.tg.pending.delete(chatId);
+    if (rest.length && rest[0] !== waiting[0]) this.#ask(chatId);
+  }
+}

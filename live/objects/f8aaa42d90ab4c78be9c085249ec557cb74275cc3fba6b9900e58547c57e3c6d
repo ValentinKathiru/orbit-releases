@@ -1,0 +1,130 @@
+// Modal dialogs and folder pickers.
+import { $, $$, api, esc, examplePath, fail, focusBack, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, kindIcon, refresh } from "./state.js";
+import { popover } from "./pickers.js";
+import { wipeApprovalFields } from "./thread.js";
+
+// ================= overlays =================
+// `also` is a second choice beside the main button: { label, run }.
+function modal({ title, body, confirm, onConfirm, wide, danger, onClose, also }) {
+  const overlay = document.createElement("div"), opener = document.activeElement;
+  overlay.className = "overlay";
+  overlay.innerHTML = `<div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1"><div class="modal-h"><h3>${esc(title)}</h3><button class="icon-btn" data-x title="Close (Esc)" aria-label="Close">✕</button></div><div class="modal-b">${body}</div>${confirm ? `<div class="modal-f"><button class="btn" data-x>Cancel</button>${also ? `<button class="btn" data-also>${esc(also.label)}</button>` : ""}<button class="btn primary ${danger ? "danger" : ""}" data-ok>${esc(confirm)}</button></div>` : ""}</div>`;
+  document.body.append(overlay);
+  const close = () => { if (!overlay.isConnected) return; onClose?.(); wipeApprovalFields(overlay); overlay.remove(); document.removeEventListener("keydown", onKey); giveBack(opener); };
+  const onKey = (e) => {
+    if ($$(".overlay").at(-1) !== overlay) return; // a dialog opened over this one has the keyboard
+    if (e.key === "Escape") close();
+    if (e.key === "Tab" && !S.popover) keepInside(e, overlay);
+    // Enter in a one-line box does what the dialog's button does; a list or box with its own use of Enter prevents it.
+    const line = overlay.contains(e.target) && e.target.matches?.("input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range])");
+    if (e.key === "Enter" && confirm && !e.defaultPrevented && !e.isComposing && (line || e.metaKey || e.ctrlKey)) $("[data-ok]", overlay).click();
+  };
+  document.addEventListener("keydown", onKey);
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+  $$("[data-x]", overlay).forEach((b) => (b.onclick = close));
+  const ok = $("[data-ok]", overlay);
+  if (ok) ok.onclick = async () => { ok.disabled = true; try { await onConfirm(); close(); } catch (error) { fail(error); ok.disabled = false; } };
+  const other = $("[data-also]", overlay);
+  if (other) other.onclick = async () => { other.disabled = true; try { await also.run(); close(); } catch (error) { fail(error); other.disabled = false; } };
+  // Start in the first box to fill in, else on the button (Cancel where the button destroys something).
+  const field = $$(".modal-b input, .modal-b textarea, .modal-b select", overlay).find((x) => !x.disabled && x.offsetParent && !["checkbox", "radio", "file", "range", "hidden"].includes(x.type));
+  (field ?? (danger ? $(".modal-f [data-x]", overlay) : ok) ?? $(".modal", overlay)).focus({ preventScroll: true });
+  return { close, el: overlay };
+}
+// Tab goes round inside a dialog instead of wandering off to the page behind it.
+function keepInside(e, overlay) {
+  const stops = $$('a[href], button, input, select, textarea, summary, [tabindex="0"]', overlay).filter((x) => !x.disabled && x.offsetParent);
+  const at = document.activeElement, first = stops[0], last = stops.at(-1);
+  if (!first) { e.preventDefault(); return; }
+  if (!overlay.contains(at) || (e.shiftKey ? at === first || at.matches(".modal") : at === last)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+}
+// After a dialog, the keyboard goes back to what opened it, unless something else took it meanwhile.
+function giveBack(opener) {
+  if (!document.activeElement || document.activeElement === document.body) focusBack(opener);
+}
+
+// Hidden projects stay reachable from the sidebar: pick one to unhide it and open it.
+function hiddenProjectsMenu(anchor) {
+  popover(anchor, {
+    width: 320,
+    render: () => S.data.projects.filter((p) => p.hidden).map((p) => `<div class="op" data-value="${esc(p.path)}"><span class="check">${kindIcon(p, 14)}</span>${esc(p.name)}<span class="d">${p.threads} chat${p.threads === 1 ? "" : "s"} · show again</span></div>`).join("") || '<div class="empty">No hidden projects.</div>',
+    onPick: async (path) => {
+      await api("/api/projects", { path, hidden: false }).catch(fail);
+      await refresh();
+      location.hash = `#/p/${encodeURIComponent(path)}`;
+    },
+  });
+}
+// The desktop app has the system's own folder picker; a browser window, the phone and older apps get Orbit's list of folders.
+const systemPicker = () => window.orbitShell?.pickFolder;
+function addProjectDialog(onAdded) {
+  const native = systemPicker();
+  let current = null, kind = "engineering";
+  const m = modal({
+    title: "Add a project folder",
+    body: `<p class="muted" style="margin:0 0 4px;font-size:13px">Any folder works: a code repo, or a folder of documents for business work. Or <a href="#" id="fs-clone">clone a repository</a> from GitHub, GitLab and others.</p>
+      <div class="row" style="margin-top:10px"><input id="fs-path" placeholder="${esc(examplePath("code", "project"))}" style="flex:1"><button class="btn sm" id="fs-go">${native ? "Choose…" : "Go"}</button></div>
+      ${native ? "" : '<div class="fsbox" id="fs-box"></div>'}
+      <label class="field">What kind of work?</label><span class="seg" id="fs-kind"><button data-k="engineering" class="on">${icon("code", 15)}Engineering</button><button data-k="business">${icon("briefcase", 15)}Business</button></span>`,
+    confirm: "Add this folder",
+    onConfirm: async () => {
+      const path = $("#fs-path").value.trim() || current;
+      if (!path) throw new Error("Choose a folder.");
+      const res = await api("/api/projects", { path, kind, pinned: false });
+      S.expanded.add(res.path); store.set("expanded", [...S.expanded]);
+      await refresh();
+      toast(`Added ${res.path.split(/[\\/]/).filter(Boolean).pop()}`);
+      if (onAdded) onAdded(res.path); else location.hash = `#/p/${encodeURIComponent(res.path)}`;
+    },
+  });
+  $("#fs-clone").onclick = (e) => { e.preventDefault(); m.close(); import("./repos-settings.js").then(({ cloneRepoDialog }) => cloneRepoDialog({ onCloned: onAdded })); };
+  $$("#fs-kind button").forEach((b) => (b.onclick = () => { kind = b.dataset.k; $$("#fs-kind button").forEach((x) => x.classList.toggle("on", x === b)); }));
+  if (native) {
+    const choose = $("#fs-go"), box = $("#fs-path");
+    choose.onclick = async () => {
+      choose.disabled = true;
+      try { const path = await native({ title: "Choose a project folder", button: "Choose", start: box.value.trim() || undefined }); if (path) box.value = path; } catch (error) { fail(error); }
+      choose.disabled = false;
+    };
+    choose.focus();
+    return m;
+  }
+  const go = async (path, fallback) => {
+    try {
+      const d = await api(`/api/fs?path=${encodeURIComponent(path || "")}`);
+      current = d.path; $("#fs-path").value = d.path;
+      $("#fs-box").innerHTML = `${d.parent ? `<div class="fsrow" tabindex="0" role="button" data-p="${esc(d.parent)}">↰ <span class="muted">Up</span></div>` : ""}${d.entries.map((e) => `<div class="fsrow" tabindex="0" role="button" data-p="${esc(e.path)}">${icon(e.git ? "code" : "folder", 16)}${esc(e.name)}${e.git ? ' <span class="pill" style="margin-left:auto">git</span>' : ""}</div>`).join("") || '<div class="empty">No subfolders.</div>'}`;
+      $$("#fs-box .fsrow").forEach((r) => (r.onclick = () => go(r.dataset.p)));
+    } catch (error) { if (fallback != null) go(fallback); else fail(error); }
+  };
+  $("#fs-go").onclick = () => go($("#fs-path").value.trim());
+  $("#fs-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); go($("#fs-path").value.trim()); } };
+  go(S.home + "/Documents", ""); // not every computer has a Documents folder
+  return m;
+}
+
+// Pick a folder on this computer, for any caller: the system's own picker, or the list "Add a project folder" shows.
+function chooseFolderDialog({ title = "Choose a folder", note = "", confirm = "Choose", start, onPick }) {
+  const native = systemPicker();
+  if (native) return native({ title, button: confirm, start }).then((path) => (path ? onPick(path) : undefined)).catch(fail);
+  let current = null;
+  const m = modal({ title, confirm,
+    body: `${note ? `<p class="muted" style="margin:0 0 4px;font-size:13px">${note}</p>` : ""}<div class="row" style="margin-top:10px"><input id="cf-path" placeholder="${esc(examplePath("Documents"))}" style="flex:1"><button class="btn sm" id="cf-go">Go</button></div><div class="fsbox" id="cf-box"></div>`,
+    onConfirm: async () => { const path = $("#cf-path").value.trim() || current; if (!path) throw new Error("Choose a folder."); await onPick(path); } });
+  const go = async (path, fallback) => {
+    try {
+      const d = await api(`/api/fs?path=${encodeURIComponent(path || "")}`);
+      current = d.path; $("#cf-path").value = d.path;
+      $("#cf-box").innerHTML = `${d.parent ? `<div class="fsrow" tabindex="0" role="button" data-p="${esc(d.parent)}">↰ <span class="muted">Up</span></div>` : ""}${d.entries.map((e) => `<div class="fsrow" tabindex="0" role="button" data-p="${esc(e.path)}">${icon("folder", 16)}${esc(e.name)}</div>`).join("") || '<div class="empty">No folders inside.</div>'}`;
+      $$("#cf-box .fsrow").forEach((r) => (r.onclick = () => go(r.dataset.p)));
+    } catch (error) { if (fallback != null) go(fallback); else fail(error); }
+  };
+  $("#cf-go").onclick = () => go($("#cf-path").value.trim());
+  $("#cf-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); go($("#cf-path").value.trim()); } };
+  go(start || S.home + "/Documents", "");
+  return m;
+}
+
+export { addProjectDialog, chooseFolderDialog, giveBack, hiddenProjectsMenu, modal };

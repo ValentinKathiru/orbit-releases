@@ -1,0 +1,168 @@
+// Settings > Beta and feedback, the "Send feedback" dialog, the tester agreement, and Settings > Developer. What an
+// account sees comes from the account service with every look at the account (cloud/beta.mjs): S.beta is null when signed
+// out, or when the service doesn't know the beta yet, and then none of this shows.
+import { $, $$, ago, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { S } from "./state.js";
+import { currentTheme } from "./settings.js";
+
+const PLATFORM = /mac/i.test(navigator.platform) ? "mac" : /win/i.test(navigator.platform) ? "windows" : "linux";
+const KINDS = [["problem", "Problem"], ["idea", "Idea"], ["praise", "Something good"]];
+const KIND_LABEL = Object.fromEntries(KINDS);
+const STATUS_LABEL = { new: "Sent", planned: "Planned", done: "Done", closed: "Closed" };
+const DETAIL_LABEL = { app: "Orbit", build: "Build", channel: "Updates", os: "Computer", screen: "Screen", window: "Window", theme: "Theme", errors: "Recent errors" };
+
+// People who already get early versions (testers, developers, internal) have nothing to ask for.
+const canAsk = () => Boolean(S.beta?.open && S.accountType === "user");
+// Which of the two sections this account has, for the menu in Settings.
+const hasSection = { beta: () => Boolean(S.beta && (canAsk() || S.beta.joined || S.beta.feedback || S.beta.agreement)), developer: () => S.accountType === "developer" };
+function paintSections() {
+  for (const [id, has] of Object.entries(hasSection)) $$(`[data-section="${id}"]`).forEach((a) => a.classList.toggle("hidden", !has()));
+  $(".s-nav a.on")?.scrollIntoView({ block: "nearest" }); // the open section may only now be in the list
+  $("#btn-feedback")?.classList.toggle("hidden", !S.beta?.feedback);
+}
+
+// main.js calls this whenever the account was looked at.
+let asked = false;
+function noteAccount(status) {
+  const before = JSON.stringify([S.beta, S.accountType]);
+  S.beta = status?.signedIn ? status.beta ?? null : null;
+  S.accountType = status?.signedIn ? status.type : null;
+  if (before === JSON.stringify([S.beta, S.accountType])) return;
+  paintSections();
+  const pane = $("#beta-pane");
+  if (pane) paintBeta(pane);
+  if (S.beta?.agreement && !S.beta.agreed && !asked && !document.hidden && !document.querySelector(".overlay, .ob-overlay")) { asked = true; agreementDialog(); }
+}
+async function change(path, input = {}) {
+  const status = await api(path, input);
+  dispatchEvent(new CustomEvent("orbit:account", { detail: status }));
+  return status;
+}
+
+// ---------- the tester agreement ----------
+function agreementDialog() {
+  const a = S.beta?.agreement;
+  if (!a) return;
+  modal({ title: S.beta.agreed ? a.title : "Welcome to the Orbit beta",
+    body: `${S.beta.agreed ? "" : "<p>You get new features and updates before everyone else, once you agree to this:</p>"}<ul class="beta-points">${a.points.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>`,
+    ...(S.beta.agreed ? {} : { confirm: "I agree", onConfirm: async () => { await change("/api/beta/agree", { version: a.version }); toast("Thank you. Beta features are on."); } }) });
+}
+
+// ---------- feedback ----------
+const shrink = (file) => new Promise((resolve, reject) => {
+  const url = URL.createObjectURL(file), img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.naturalWidth * scale)); c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    resolve(c.toDataURL("image/jpeg", 0.85));
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("That file isn't a picture Orbit can read.")); };
+  img.src = url;
+});
+
+function feedbackDialog() {
+  if (!S.beta?.feedback) return;
+  let kind = "problem", shot = null, details = null;
+  const m = modal({ title: "Send feedback", confirm: "Send",
+    body: `<span class="seg" id="fb-kind" role="group" aria-label="What kind of feedback">${KINDS.map(([id, label]) => `<button type="button" data-k="${id}" class="${id === kind ? "on" : ""}" aria-pressed="${id === kind}">${label}</button>`).join("")}</span>
+      <textarea id="fb-text" class="fb-text" rows="6" maxlength="4000" aria-label="Your feedback" placeholder="What happened, and what did you expect?"></textarea>
+      <div class="fb-shot"><button type="button" class="btn sm" id="fb-pick">${icon("file", 14)}Add a picture</button><input type="file" id="fb-file" accept="image/*" hidden><span class="s-hint" id="fb-shot-note">Or paste one.</span></div>
+      <div id="fb-preview"></div>
+      <label class="fb-details"><input type="checkbox" class="switch" id="fb-details" checked><span><b>Include these details</b><span id="fb-list" class="s-hint">Loading…</span></span></label>
+      <p class="s-hint">Only what you see here is sent, to the Orbit team, with your account. Chats and files are never added.</p>`,
+    onConfirm: async () => {
+      const text = $("#fb-text", m.el).value.trim();
+      if (text.length < 3) throw new Error("Write a few words first.");
+      await api("/api/feedback", { kind, text, shot, details: $("#fb-details", m.el).checked ? details : null });
+      toast("Thank you. Your feedback was sent.");
+      const list = $("#beta-mine"); if (list) paintMine(list);
+    } });
+  const el = m.el, preview = $("#fb-preview", el);
+  $$("#fb-kind button", el).forEach((b) => (b.onclick = () => {
+    kind = b.dataset.k; $$("#fb-kind button", el).forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); });
+    $("#fb-text", el).placeholder = { problem: "What happened, and what did you expect?", idea: "What would you like Orbit to do?", praise: "What do you like?" }[kind];
+  }));
+  const setShot = (data) => {
+    shot = data; preview.replaceChildren();
+    $("#fb-shot-note", el).textContent = data ? "" : "Or paste one.";
+    if (!data) return;
+    const img = Object.assign(new Image(), { src: data, alt: "The picture you are sending" }), off = Object.assign(document.createElement("button"), { type: "button", className: "btn sm", textContent: "Remove picture" });
+    off.onclick = () => setShot(null);
+    preview.append(img, off);
+  };
+  const take = async (file) => { if (!file) return; try { setShot(await shrink(file)); } catch (error) { toast(error.message, "error"); } };
+  $("#fb-pick", el).onclick = () => $("#fb-file", el).click();
+  $("#fb-file", el).onchange = (e) => { take(e.target.files[0]); e.target.value = ""; };
+  el.addEventListener("paste", (e) => { const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith("image/")); if (file) { e.preventDefault(); take(file); } });
+  api("/api/feedback/details").then((d) => {
+    details = { ...d, screen: `${screen.width} × ${screen.height}`, window: `${innerWidth} × ${innerHeight}`, theme: currentTheme() };
+    $("#fb-list", el).textContent = Object.entries(details).filter(([, v]) => v).map(([k, v]) => `${DETAIL_LABEL[k] ?? k}: ${v}`).join(" · ");
+  }).catch(() => { $("#fb-details", el).checked = false; $("#fb-details", el).disabled = true; $("#fb-list", el).textContent = "Not available right now."; });
+  $("#fb-text", el).focus();
+}
+
+async function paintMine(box) {
+  let list;
+  try { ({ feedback: list } = await api("/api/feedback")); } catch (error) { box.innerHTML = `<p class="s-empty"><span>${esc(error.message)}</span></p>`; return; }
+  if (!box.isConnected) return;
+  box.innerHTML = list.length ? list.map((f) => `<div class="fb-item"><div class="fb-head"><b>${esc(KIND_LABEL[f.kind] ?? f.kind)}</b><span class="pill">${esc(STATUS_LABEL[f.status] ?? f.status)}</span><span class="s-hint">${esc(ago(f.created))}${f.shot ? " · with a picture" : ""}</span><span class="spacer"></span><button class="btn sm ghost" data-del="${esc(f.id)}">Delete</button></div>
+    <p>${esc(f.text)}</p>${f.reply ? `<p class="fb-reply"><b>Orbit team:</b> ${esc(f.reply)}</p>` : ""}</div>`).join("") : '<p class="s-empty"><span>Nothing sent yet.</span></p>';
+  $$("[data-del]", box).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await api("/api/feedback/delete", { id: b.dataset.del }); toast("Deleted from Orbit's server too"); } catch (error) { fail(error); } paintMine(box); }));
+}
+
+// ---------- Settings > Beta and feedback ----------
+const betaPaneHtml = (head) => `${head("Beta and feedback", "Try new features early, and tell the Orbit team what you think.")}<div id="beta-pane"></div>`;
+const card = (title, body, footer = "") => `<section class="s-card">${title ? `<header><h3>${title}</h3></header>` : ""}<div class="s-card-b">${body}</div>${footer ? `<footer>${footer}</footer>` : ""}</section>`;
+const row = (label, note, control) => `<div class="set-row"><div class="set-text"><b>${label}</b><span>${note}</span></div><div class="set-control">${control}</div></div>`;
+function paintBeta(box) {
+  const b = S.beta;
+  if (!hasSection.beta()) { box.innerHTML = card("", '<p class="s-empty"><b>Nothing here right now</b><span>The beta isn’t taking new testers.</span></p>'); return; }
+  const tester = Boolean(b.agreement);
+  let beta = "";
+  if (tester) beta = row("You are an Orbit tester", b.agreed ? "You get new features and updates early, and Orbit Plus is free while you test." : "Agree to the tester agreement to get new features and updates early.", `<button class="btn sm ${b.agreed ? "" : "primary"}" id="beta-terms">${b.agreed ? "See the agreement" : "Read and agree"}</button>`)
+    + (b.agreed ? row("Which updates you get", "Early versions, or only released ones.", '<a class="btn sm" href="#/settings/updates">Software update</a>') : "")
+    + row("Leave the beta", "You go back to released features. Orbit Plus from the beta ends.", '<button class="btn sm" id="beta-leave">Leave</button>');
+  else if (b.joined) beta = row("You asked to join the beta", "Orbit turns it on here when you are let in.", '<button class="btn sm" id="beta-leave">Take it back</button>');
+  else if (canAsk()) beta = row("Join the beta", "Get new features first and help shape them. Orbit lets people in a few at a time.", '<button class="btn sm primary" id="beta-join">Join the beta</button>');
+  box.innerHTML = (beta ? card("Beta", beta) : "")
+    + (b.feedback ? card("Feedback", row("Send feedback", "A problem, an idea, or something you like.", `<button class="btn sm ${beta.includes("primary") ? "" : "primary"}" id="beta-feedback">Send feedback</button>`)) + card("What you sent", '<div id="beta-mine"><p class="s-empty"><span>Loading…</span></p></div>') : "");
+  const on = (id, fn) => { const el = $(`#${id}`, box); if (el) el.onclick = fn; };
+  on("beta-terms", agreementDialog);
+  on("beta-feedback", feedbackDialog);
+  on("beta-join", () => {
+    const m = modal({ title: "Join the beta", confirm: "Ask to join", body: `<p>The Orbit team looks at each request. When you are let in, you agree to a short tester agreement first.</p>
+      <label class="field" for="beta-about">What do you use Orbit for? (optional)</label><textarea id="beta-about" class="fb-text" rows="3" maxlength="500"></textarea><p class="s-hint">Your account’s email, the kind of computer you use and what you write here are kept on the list.</p>`,
+    onConfirm: async () => { await change("/api/beta/join", { platform: PLATFORM, about: $("#beta-about", m.el).value }); toast("You're on the list"); } });
+  });
+  on("beta-leave", () => (tester
+    ? modal({ title: "Leave the beta?", danger: true, confirm: "Leave the beta", body: "<p>Beta features turn off. If your Orbit Plus comes from the beta, it ends too. Your chats and files stay.</p>", onConfirm: async () => { await change("/api/beta/leave"); toast("You left the beta"); } })
+    : change("/api/beta/leave").then(() => toast("Your request was removed")).catch(fail)));
+  const mine = $("#beta-mine", box); if (mine) paintMine(mine);
+}
+
+// ---------- Settings > Developer ----------
+const developerPaneHtml = (head) => `${head("Developer", "For people building Orbit. Changes here count on this computer only.")}
+  ${card("Features", '<div id="dev-flags"><p class="s-empty"><span>Loading…</span></p></div>', '<span class="s-hint grow">Reload after a change so every screen sees it.</span><button class="btn sm" id="dev-reset">Reset all</button><button class="btn sm" id="dev-reload">Reload</button>')}
+  ${card("This Orbit", '<div id="dev-about"></div>')}`;
+async function wireDeveloperPane(root) {
+  const box = $("#dev-flags", root);
+  $("#dev-reload", root).onclick = () => location.reload();
+  $("#dev-reset", root).onclick = () => api("/api/dev/flag", { reset: true }).then(() => { toast("Back to what your account has"); paint(); }).catch(fail);
+  async function paint() {
+    let d;
+    try { d = await api("/api/dev"); } catch (error) { if (box.isConnected) { box.innerHTML = `<p class="s-empty"><span>${esc(error.message)}</span></p>`; $("#dev-about", root).closest(".s-card").classList.add("hidden"); } return; }
+    if (!box.isConnected) return;
+    box.innerHTML = d.flags.length ? d.flags.map((f) => `<div class="set-row"><div class="set-text"><b><code>${esc(f.key)}</code></b><span>${esc([f.note, `stage ${f.stage}`, f.plus ? "needs Orbit Plus" : "", f.percent < 100 ? `${f.percent}%` : "", `your account: ${f.account ? "on" : "off"}`].filter(Boolean).join(" · "))}</span></div>
+      <div class="set-control"><span class="seg" role="group" aria-label="${esc(f.key)}">${[["", "Account"], ["on", "On"], ["off", "Off"]].map(([v, label]) => { const now = (f.override === null ? "" : f.override ? "on" : "off") === v; return `<button data-key="${esc(f.key)}" data-v="${v}" class="${now ? "on" : ""}" aria-pressed="${now}">${label}</button>`; }).join("")}</span></div></div>`).join("")
+      : '<p class="s-empty"><span>No feature flags yet. They are made in Admin, under Features.</span></p>';
+    $$("[data-key]", box).forEach((b) => (b.onclick = () => api("/api/dev/flag", { key: b.dataset.key, on: b.dataset.v ? b.dataset.v === "on" : null }).then(paint).catch(fail)));
+    $("#dev-about", root).innerHTML = `<dl class="up-about">${[["App", d.version ?? "Development copy"], ["Code", d.commit], ["Build", d.build], ["Update channel", d.channel]].filter(([, v]) => v).map(([label, v]) => `<div><dt>${label}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>`;
+  }
+  await paint();
+}
+
+export { betaPaneHtml, developerPaneHtml, feedbackDialog, hasSection, noteAccount, paintBeta, wireDeveloperPane };

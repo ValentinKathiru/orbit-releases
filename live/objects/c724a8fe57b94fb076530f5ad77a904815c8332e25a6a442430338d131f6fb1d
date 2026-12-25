@@ -1,0 +1,249 @@
+// Small helpers: DOM lookup, escaping, formatting, local storage, API calls, toasts, the morph() DOM patcher.
+import { icon } from "./icons.js";
+import { SUPPORT_EMAIL, classifyError, errorTitle, isExpected, newRef, supportMailto } from "./error-codes.js";
+
+// ================= utilities =================
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
+const short = (n) => { n = Number(n) || 0; return n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n); };
+const money = (n) => { n = Number(n) || 0; return n === 0 ? "$0" : n < 0.001 ? "<$0.001" : n < 0.1 ? "$" + n.toFixed(3) : "$" + n.toFixed(2); };
+const secs = (ms) => { const s = (ms || 0) / 1000; return s < 60 ? s.toFixed(0) + "s" : s < 3600 ? Math.round(s / 60) + "m" : (s / 3600).toFixed(1) + "h"; };
+// Precise elapsed for short spans: 1.4s, 43s, 3m 12s, 1h 04m.
+function elapsed(ms) {
+  if (ms == null || !isFinite(ms) || ms < 0) return "";
+  const s = ms / 1000;
+  if (s < 10) return s.toFixed(1) + "s";
+  if (s < 60) return Math.round(s) + "s";
+  if (s < 3600) { const m = Math.floor(s / 60); const r = Math.round(s % 60); return r ? `${m}m ${r}s` : `${m}m`; }
+  const h = Math.floor(s / 3600); const m = Math.round((s % 3600) / 60); return m ? `${h}h ${String(m).padStart(2, "0")}m` : `${h}h`;
+}
+// Running clock for something still in progress, refreshed by the ticker.
+function elapsedLive(fromMs) {
+  if (!fromMs) return "";
+  return elapsed(Date.now() - fromMs);
+}
+const ago = (ts) => {
+  if (!ts) return "";
+  const t = typeof ts === "number" ? ts : Date.parse(ts);
+  const s = (Date.now() - t) / 1000;
+  if (s < 45) return "now"; if (s < 3600) return Math.max(1, Math.floor(s / 60)) + "m"; if (s < 86400) return Math.floor(s / 3600) + "h";
+  if (s < 86400 * 7) return Math.floor(s / 86400) + "d";
+  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+};
+// The same time inside a sentence: "just now", "5m ago", "on Dec 3".
+const agoText = (ts) => { const t = ago(ts); return !t ? "" : t === "now" ? "just now" : /^\d+[mhd]$/.test(t) ? `${t} ago` : `on ${t}`; };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("pi." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("pi." + k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
+};
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  let unreadable = false;
+  const data = await res.json().catch(() => { unreadable = true; return { error: res.statusText }; });
+  if (res.status === 401 && data?.code === "locked") showLocked();
+  if (!res.ok || (data && data.error)) {
+    // The server's error keeps its Orbit code, ref and machine code, so fail() can show and track it (error-codes.js).
+    const message = unreadable && res.ok ? `unreadable answer from ${String(path).split("?")[0]}` : typeof data?.error === "string" ? data.error : data?.error?.message || res.statusText;
+    const error = Object.assign(new Error(message), { status: res.status, route: `${body === undefined ? "GET" : "POST"} ${String(path).split("?")[0]}`,
+      ...(data?.code != null ? { code: data.code } : {}), ...(data?.errorCode ? { errorCode: data.errorCode } : {}), ...(data?.ref ? { ref: data.ref } : {}), ...(data?.reported ? { reported: true } : {}) });
+    // Failures that are bugs, not answers ("that name is taken"), are tracked even when the caller handles them
+    // without showing anything: a server error it didn't report itself, an API that doesn't exist, an unreadable answer.
+    if (res.status >= 500 || error.errorCode === "ORB-APP-02" || (unreadable && res.ok)) reportShown(error, { where: "ui-api" });
+    throw error;
+  }
+  return data;
+}
+// The server needs this launch's token (see http-guard.mjs). Opened without it, say how to get in, once.
+function showLocked() {
+  if (document.getElementById("locked")) return;
+  const el = document.createElement("div");
+  el.id = "locked"; el.className = "locked";
+  el.innerHTML = '<div class="locked-card"><h1>Open Orbit from the app</h1><p>For your privacy, Orbit only works in the window the Orbit app opens. Close this tab and open Orbit again.</p><p class="locked-hint">Started Orbit from a terminal? Use the link it printed.</p></div>';
+  document.body.append(el);
+}
+// toast("Archived", "", { action: { label: "Undo", run } }) shows a button and stays a little longer.
+function toast(message, kind = "", { action, details, plain = false, ms = null, close = false } = {}) {
+  // An error toast carries its code (unless `plain`): plain-string errors are classified and reported here.
+  if (kind === "error" && !details && !plain) { const e = { message: String(message ?? "") }; const d = describeError(e); reportShown(e); message = d.message; details = errorDetails(d); }
+  const el = document.createElement("div");
+  el.className = `toast ${kind}${details ? " has-details" : ""}`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  const text = document.createElement("span"); text.className = "toast-text"; text.textContent = message; el.append(text);
+  if (details) el.append(details);
+  if (action) {
+    const b = document.createElement("button");
+    b.className = "toast-action"; b.textContent = action.label || "Undo";
+    b.onclick = async () => { el.remove(); try { await action.run(); } catch (error) { fail(error); } };
+    el.append(b);
+  }
+  if (close) {
+    const x = document.createElement("button");
+    x.className = "toast-action toast-close"; x.textContent = "\u00d7"; x.title = "Dismiss"; x.setAttribute("aria-label", "Dismiss");
+    x.onclick = () => el.remove();
+    el.append(x);
+  }
+  $("#toasts").append(el);
+  // Errors with a code stay long enough to read and copy, and never vanish under the pointer.
+  let left = ms ?? (details ? 14000 : kind === "error" ? 6000 : action ? 7000 : 3200), started = Date.now(), timer;
+  if (Number.isFinite(left)) { // ms: Infinity keeps the toast until it is acted on or removed
+    const arm = () => { started = Date.now(); timer = setTimeout(() => el.remove(), left); };
+    el.addEventListener("mouseenter", () => { clearTimeout(timer); left = Math.max(2500, left - (Date.now() - started)); });
+    el.addEventListener("mouseleave", arm);
+    arm();
+  }
+  return el;
+}
+const undoToast = (message, run) => toast(message, "", { action: { label: "Undo", run } });
+// ---------- errors people see (error-codes.js) ----------
+// Every error shown carries its Orbit code and a ref, and a way to reach support. Each one is also reported (scrubbed,
+// through Orbit's server, which drops it when the person turned reports off) unless the server already reported it.
+
+// error -> { code, ref, message }: what to show. The server's code and ref win; otherwise classify here.
+function describeError(error) {
+  const e = typeof error === "object" && error ? error : { message: String(error ?? "") };
+  const { code, message } = classifyError(e);
+  if (!e.ref) { try { e.ref = newRef(); } catch { e.ref = null; } }
+  e.errorCode = code;
+  return { code, ref: e.ref, message, title: errorTitle(code) };
+}
+// Report an error the window showed. Safe to call twice for the same error: it is sent once.
+function reportShown(error, extra = {}) {
+  const e = typeof error === "object" && error ? error : { message: String(error ?? "") };
+  if (e.reported) return;
+  const { code, ref } = describeError(e);
+  e.reported = true;
+  // Straight to fetch, not api(): a failure to report must never show another error.
+  fetch("/api/errors/report", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+    message: e.message, stack: e.stack, name: e.name, code: typeof e.code === "string" ? e.code : undefined, status: e.status,
+    errorCode: code, ref, route: e.route, where: extra.where }) }).catch(() => {});
+}
+// The code/ref line and the support line, as a DOM node (toasts) or HTML (inline errors, chat).
+function errorDetails({ code, ref }) {
+  const box = document.createElement("div"); box.className = "err-details";
+  box.innerHTML = errorFooterHtml({ code, ref });
+  wireErrorDetails(box);
+  return box;
+}
+function errorFooterHtml({ code, ref }) {
+  const id = ref ? `${code} · ref ${ref}` : code;
+  return `<span class="err-id"><code>${esc(id)}</code><button type="button" class="err-copy" data-copy="${esc(id)}" title="Copy the code" aria-label="Copy the error code">${icon("copy", 12)}</button></span>`
+    + `<span class="err-support">Keeps happening? <a href="${esc(supportMailto({ code, ref }))}" target="_blank" rel="noopener">Email ${esc(SUPPORT_EMAIL)}</a></span>`;
+}
+function wireErrorDetails(root) {
+  for (const b of $$(".err-copy", root)) {
+    if (b.dataset.wired) continue; b.dataset.wired = "1";
+    b.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try { await navigator.clipboard.writeText(b.dataset.copy); b.classList.add("done"); setTimeout(() => b.classList.remove("done"), 1200); } catch { /* clipboard blocked */ }
+    });
+  }
+}
+// One inline error, for forms and panels: message, then code, ref and support. Reports it too.
+function errorHtml(error) {
+  const d = describeError(error);
+  reportShown(error);
+  return `<div class="inline-error" role="alert"><span class="ie-text">${esc(d.message)}</span><div class="err-details">${errorFooterHtml(d)}</div></div>`;
+}
+// Toast an error: plain words, the code and ref, the support line. Reported once.
+// What only the person can fix (no model connected yet, a code typed wrong) is said plainly, with the way to fix it when
+// there is one, and no code or support line.
+const fail = (error) => {
+  const d = describeError(error);
+  if (d.code === "ORB-MODEL-08") { toast("Connect a model first, so Orbit has something to answer with.", "", { action: { label: "Connect a model", run: () => { location.hash = "#/settings/models/add"; } } }); return; }
+  reportShown(error);
+  if (isExpected(d.code)) { toast(d.message, "error", { plain: true }); return; }
+  toast(d.message, "error", { details: errorDetails(d) });
+};
+// Copy buttons in errorHtml() blocks anywhere in the page.
+document.addEventListener("click", (ev) => { const b = ev.target.closest?.(".err-copy:not([data-wired])"); if (b) { wireErrorDetails(b.parentElement); b.click(); } });
+
+// Errors nobody caught in the window: tracked quietly (no toast), at most 10 per page load.
+let windowErrors = 0;
+const quietReport = (error) => {
+  if (windowErrors++ >= 10) return;
+  const e = error instanceof Error ? error : Object.assign(new Error(String(error?.message ?? error ?? "unknown")), {});
+  if (/ResizeObserver loop|AbortError|The user aborted/i.test(`${e.name} ${e.message}`)) return;
+  reportShown(Object.assign(e, { errorCode: "ORB-APP-06" }), { where: "ui-crash" });
+};
+window.addEventListener("error", (ev) => { if (ev.error || ev.message) quietReport(ev.error ?? ev.message); });
+window.addEventListener("unhandledrejection", (ev) => quietReport(ev.reason));
+// A calm, centered "nothing here yet" block: icon, one line of title, one of guidance, optional action.
+// The top of every main page: its name, one line on what it is for, and at most one action on the right.
+const pageHead = (title, sub = "", action = "") => `<div class="page-head"><div><h1>${esc(title)}</h1>${sub ? `<p class="sub">${sub}</p>` : ""}</div>${action ? `<div class="page-head-acts">${action}</div>` : ""}</div>`;
+const emptyState = (ic, title, text, action = "") => `<div class="empty-state"><span class="es-ico">${icon(ic, 22)}</span><b>${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ""}${action}</div>`;
+// Give the keyboard back to `el`. A row's own button only shows while its row has the keyboard, so the row goes first.
+function focusBack(el) {
+  if (!el?.isConnected) return;
+  el.focus({ preventScroll: true });
+  if (document.activeElement === el) return;
+  el.closest('[tabindex="0"]')?.focus({ preventScroll: true });
+  el.focus({ preventScroll: true });
+}
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+// Patch `root` to match `html`, keeping every node that did not change. Re-renders while a reply streams
+// (every ~60ms) then leave spinners, hover, focus, text selection, open <details> and loaded images alone
+// instead of rebuilding the whole turn (which restarted animations and flickered).
+function morph(root, html) {
+  if (!root) return;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  morphChildren(root, tpl.content);
+}
+// The same for a list of rows that come, go and change places. Nodes are matched by position, so the keyboard would end up
+// on another row or on none: it follows its own row instead.
+function morphRows(root, html) {
+  const at = document.activeElement, row = root?.contains(at) ? at.closest("[data-href], [data-toggle], [data-group]") : null;
+  const name = (el) => `${el.dataset.toggle ?? el.dataset.group ?? el.dataset.href}${el.classList.contains("live-row") ? " live" : ""}`;
+  const was = row && name(row), onMore = row && at.matches("[data-row-more]");
+  morph(root, html);
+  if (!was) return;
+  const now = $$("[data-href], [data-toggle], [data-group]", root).find((el) => name(el) === was), to = now && onMore ? $("[data-row-more]", now) : now;
+  if (to && to !== document.activeElement) focusBack(to);
+}
+const morphScratch = document.createElement("div");
+const morphKey = (n) => n.nodeType === 1 ? n.id || n.dataset?.g || n.dataset?.turn || n.dataset?.uid || n.dataset?.apCard || "" : "";
+function morphChildren(from, to) {
+  const before = [...from.childNodes], after = [...to.childNodes];
+  after.forEach((next, i) => {
+    const old = before[i];
+    if (!old) { from.append(next); return; }
+    if (old.nodeType !== next.nodeType || old.nodeName !== next.nodeName || morphKey(old) !== morphKey(next)) { from.replaceChild(next, old); return; }
+    if (old.nodeType !== 1) { if (old.nodeValue !== next.nodeValue) old.nodeValue = next.nodeValue; return; }
+    if (old.classList.contains("editing") || old.isEqualNode(next)) return; // an inline edit in progress stays as typed
+    for (const { name, value } of [...next.attributes]) if (name !== "style" && old.getAttribute(name) !== value) old.setAttribute(name, value);
+    for (const { name } of [...old.attributes]) if (name !== "style" && !next.hasAttribute(name)) old.removeAttribute(name);
+    if (old.style && (next.hasAttribute("style") || old.hasAttribute("style"))) {
+      // Inline styles follow the new markup, except the animation phase syncAnimations gave this node.
+      morphScratch.setAttribute("style", next.getAttribute("style") || "");
+      if (old.style.animationDelay) morphScratch.style.animationDelay = old.style.animationDelay;
+      if (morphScratch.style.cssText !== old.style.cssText) old.style.cssText = morphScratch.style.cssText;
+    }
+    morphChildren(old, next);
+  });
+  for (let i = before.length - 1; i >= after.length; i -= 1) before[i].remove();
+}
+// Spinners and pulses share one clock: a node a re-render re-creates resumes at the same angle/opacity as the
+// one it replaced, instead of snapping back to the start (the "glitching" blue spinner). Every synced animation
+// lasts a divisor of 2.4s, so one negative delay lines them all up.
+const SYNCED_ANIM = ".spin,.pulse,.sdot,.caret";
+function syncAnimations(node) {
+  const offset = `${-(performance.now() % 2400)}ms`;
+  if (node.matches(SYNCED_ANIM)) node.style.animationDelay = offset;
+  for (const el of node.querySelectorAll(SYNCED_ANIM)) el.style.animationDelay = offset;
+}
+
+
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const THIS_COMPUTER = IS_MAC ? "this Mac" : "this computer";
+// An example folder written the way this computer writes them.
+const examplePath = (...parts) => (/Win/.test(navigator.platform || navigator.userAgent) ? ["C:\\Users\\you", ...parts].join("\\") : [IS_MAC ? "/Users/you" : "/home/you", ...parts].join("/"));
+const MOD = IS_MAC ? "⌘" : "Ctrl+", ALT = IS_MAC ? "⌥" : "Alt+";
+const keys = (text) => String(text).replace(/⌘/g, MOD).replace(/⌥/g, ALT).replace(/⇧/g, IS_MAC ? "⇧" : "Shift+");
+
+// Call right after a page is drawn. The answer says whether that page is still the one on screen: an answer from the
+// server can come after the person has moved on, and must not touch the page they are on now.
+const pageStays = () => { const page = document.querySelector("#view").firstElementChild; return () => Boolean(page?.isConnected); };
+
+export { pageStays, $, $$, IS_MAC, THIS_COMPUTER, examplePath, undoToast, ago, agoText, focusBack, api, debounce, describeError, elapsed, elapsedLive, emptyState, errorFooterHtml, errorHtml, esc, fail, fmt, reportShown, wireErrorDetails, keys, money, morph, morphRows, pageHead, secs, short, store, syncAnimations, toast };

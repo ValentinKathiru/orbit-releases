@@ -1,0 +1,306 @@
+// Checks after every edit: when Code's write or edit changes a source file, Orbit runs the project's own checker on it
+// and adds only the problems the change introduced to the tool's result ("1 new problem: src/a.ts:41 ..."). The model
+// learns at once that an edit broke the types or the syntax, instead of finding out three steps later, or never.
+//
+// Same for every model: it is plain code next to the tools. It costs nothing when the edit is clean.
+// - Which checker: the project's own, found from its files and installed tools (tsc, eslint, ruff, pyright, go vet,
+//   cargo check); else a syntax check that needs nothing (JSON, node --check, python -m py_compile, YAML via ruby/python
+//   when present). A checker that is not installed is skipped, never installed.
+// - "New" problems: the checker runs on the file as it was before the change too (once per file and thread, cached),
+//   and problems are compared by rule and message, not line number, so moved lines don't count as new.
+// - Time limit: a slow checker is stopped (default 25 s) and the edit result says nothing; edits never wait long.
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, extname, join, relative, resolve } from "node:path";
+import { spawnCommand } from "./spawn.mjs";
+
+const TIMEOUT_MS = Number(process.env.ORBIT_CHECK_TIMEOUT_MS) || 25_000;
+const MAX_SHOWN = 8;
+
+const exists = (p) => { try { return existsSync(p); } catch { return false; } };
+
+// The nearest folder at or above `dir` (inside `root`) that holds one of `names`.
+export function findUp(dir, names, root) {
+  let d = resolve(dir);
+  const top = resolve(root ?? "/");
+  for (;;) {
+    for (const n of names) if (exists(join(d, n))) return d;
+    if (d === top) return null;
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+const whichCache = new Map();
+function which(cmd, env = process.env) {
+  const key = `${cmd}|${env.PATH ?? env.Path ?? ""}`;
+  if (whichCache.has(key)) return whichCache.get(key);
+  let found = null;
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""] /* npm puts a Unix script without an ending next to each .cmd */;
+  for (const dir of String(env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean)) {
+    for (const e of exts) { const p = join(dir, cmd + e); if (exists(p)) { found = p; break; } }
+    if (found) break;
+  }
+  whichCache.set(key, found);
+  return found;
+}
+const localBin = (projectDir, cmd) => {
+  if (!projectDir) return null;
+  for (const e of process.platform === "win32" ? [".cmd", ""] : [""]) { const p = join(projectDir, "node_modules", ".bin", cmd + e); if (exists(p)) return p; }
+  return null;
+};
+
+function run(cmd, args, cwd, { timeoutMs = TIMEOUT_MS, input = null, env = process.env } = {}) {
+  return new Promise((done) => {
+    let out = "", timedOut = false;
+    let child;
+    try { child = spawnCommand(cmd, args, { cwd, env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" } }); } catch (e) { return done({ ok: false, out: String(e.message), code: -1 }); }
+    const t = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch { /* gone */ } }, timeoutMs);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (d) => { if (out.length < 4 << 20) out += d; });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (d) => { if (out.length < 4 << 20) out += d; });
+    child.stdin?.on("error", () => {}); // a checker that quit early: its exit code says so
+    if (input != null) { child.stdin?.end(input); }
+    child.on("error", (e) => { clearTimeout(t); done({ ok: false, out: String(e.message), code: -1, failed: true }); });
+    child.on("close", (code) => { clearTimeout(t); done({ ok: !timedOut, timedOut, out, code }); });
+  });
+}
+
+// ---------- parsers: output -> [{ file, line, col, rule, message }] ----------
+
+// file(line,col): error TS2339: message      (tsc)
+// file:line:col: message                     (go vet, many others)
+// file:line:col - error TS2339: message      (tsc --pretty false variants)
+export function parseLines(out) {
+  const problems = [];
+  for (const raw of String(out).split("\n")) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+    let m = line.match(/^(.+?)\((\d+),(\d+)\):\s*(?:error|warning)\s+([A-Z]+\d+):\s*(.+)$/);
+    if (m) { problems.push({ file: m[1], line: +m[2], col: +m[3], rule: m[4], message: m[5] }); continue; }
+    m = line.match(/^(.+?):(\d+):(\d+):\s*(?:(?:error|E)\b:?\s*)?(?:([A-Z]+\d+|[a-z-]+\/[a-z-]+)\s+)?(.+)$/);
+    if (m && !/^\s*(at|from)\s/.test(line) && !/^https?$/.test(m[1])) { problems.push({ file: m[1], line: +m[2], col: +m[3], rule: m[4] ?? "", message: m[5] }); continue; }
+  }
+  return problems;
+}
+
+// eslint --format json
+function parseEslint(out) {
+  try {
+    const rows = JSON.parse(out.slice(out.indexOf("[")));
+    return rows.flatMap((r) => (r.messages ?? []).filter((m) => m.severity === 2 || m.fatal).map((m) => ({ file: r.filePath, line: m.line ?? 0, col: m.column ?? 0, rule: m.ruleId ?? "syntax", message: m.message })));
+  } catch { return null; }
+}
+
+// ruff check --output-format json
+function parseRuff(out) {
+  try { return JSON.parse(out).map((r) => ({ file: r.filename, line: r.location?.row ?? 0, col: r.location?.column ?? 0, rule: r.code ?? "syntax", message: r.message })); } catch { return null; }
+}
+
+// pyright --outputjson
+function parsePyright(out) {
+  try { return (JSON.parse(out).generalDiagnostics ?? []).filter((d) => d.severity === "error").map((d) => ({ file: d.file, line: (d.range?.start?.line ?? 0) + 1, col: (d.range?.start?.character ?? 0) + 1, rule: d.rule ?? "", message: d.message })); } catch { return null; }
+}
+
+// cargo check --message-format short:  src/main.rs:3:5: error[E0425]: cannot find value `x` in this scope
+function parseCargo(out) {
+  return String(out).split("\n").map((l) => l.match(/^(.+?):(\d+):(\d+):\s*error(?:\[(E\d+)\])?:\s*(.+)$/)).filter(Boolean).map((m) => ({ file: m[1], line: +m[2], col: +m[3], rule: m[4] ?? "", message: m[5] }));
+}
+
+// ---------- checkers ----------
+
+// Each: { id, applies(ext), find(file, root) -> context | null, run(ctx, file) -> problems[] | null (null: could not check) }
+const JS_EXT = new Set([".js", ".mjs", ".cjs", ".jsx"]);
+const TS_EXT = new Set([".ts", ".tsx", ".mts", ".cts"]);
+const PY_EXT = new Set([".py", ".pyi"]);
+
+export const CHECKERS = [
+  {
+    id: "tsc", applies: (ext) => TS_EXT.has(ext) || JS_EXT.has(ext),
+    find(file, root, env) {
+      const dir = findUp(dirname(file), ["tsconfig.json"], root);
+      if (!dir) return null;
+      if (JS_EXT.has(extname(file)) && !/"(allowJs|checkJs)"\s*:\s*true/.test(readSafe(join(dir, "tsconfig.json")))) return null;
+      const bin = localBin(findUp(dir, ["node_modules"], root), "tsc") ?? which("tsc", env);
+      return bin ? { dir, bin } : null;
+    },
+    async run({ dir, bin, scratch }, file) {
+      const info = join(scratch, `tsc-${Buffer.from(dir).toString("base64url").slice(-40)}.tsbuildinfo`);
+      const r = await run(bin, ["--noEmit", "--pretty", "false", "-p", dir, "--incremental", "--tsBuildInfoFile", info], dir);
+      if (!r.ok) return null;
+      return parseLines(r.out).map((p) => ({ ...p, file: resolve(dir, p.file) })).filter((p) => p.file === file);
+    },
+  },
+  {
+    id: "eslint", applies: (ext) => TS_EXT.has(ext) || JS_EXT.has(ext),
+    find(file, root) {
+      const dir = findUp(dirname(file), ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml"], root);
+      const bin = dir && localBin(findUp(dir, ["node_modules"], root), "eslint");
+      return bin ? { dir, bin } : null;
+    },
+    async run({ dir, bin }, file) {
+      const r = await run(bin, ["--format", "json", "--no-warn-ignored", file], dir);
+      return r.ok ? parseEslint(r.out) : null;
+    },
+  },
+  {
+    id: "pyright", applies: (ext) => PY_EXT.has(ext),
+    find(file, root, env) {
+      const dir = findUp(dirname(file), ["pyrightconfig.json"], root) ?? (/\[tool\.pyright\]/.test(readSafe(join(findUp(dirname(file), ["pyproject.toml"], root) ?? "/nonexistent", "pyproject.toml"))) ? findUp(dirname(file), ["pyproject.toml"], root) : null);
+      const bin = dir && which("pyright", env);
+      return bin ? { dir, bin } : null;
+    },
+    async run({ dir, bin }, file) {
+      const r = await run(bin, ["--outputjson", file], dir);
+      return r.ok ? parsePyright(r.out) : null;
+    },
+  },
+  {
+    id: "ruff", applies: (ext) => PY_EXT.has(ext),
+    find(file, root, env) {
+      const bin = which("ruff", env);
+      if (!bin) return null;
+      const dir = findUp(dirname(file), ["ruff.toml", ".ruff.toml", "pyproject.toml"], root) ?? dirname(file);
+      return { dir, bin };
+    },
+    async run({ dir, bin }, file) {
+      // Only errors that break code (syntax, undefined names, bad imports), not style.
+      const r = await run(bin, ["check", "--output-format", "json", "--select", "E9,F63,F7,F82,F821,F401", "--no-cache", file], dir);
+      return r.ok ? parseRuff(r.out) : null;
+    },
+  },
+  {
+    id: "go vet", applies: (ext) => ext === ".go",
+    find(file, root, env) { const dir = findUp(dirname(file), ["go.mod"], root); const bin = dir && which("go", env); return bin ? { dir, bin } : null; },
+    async run({ dir, bin }, file) {
+      const pkg = `./${relative(dir, dirname(file)).split("\\").join("/") || "."}`;
+      const r = await run(bin, ["vet", pkg], dir);
+      if (!r.ok) return null;
+      return parseLines(r.out).map((p) => ({ ...p, file: resolve(dir, p.file.replace(/^\.\//, "")) })).filter((p) => p.file === file || basename(p.file) === basename(file));
+    },
+  },
+  {
+    id: "cargo check", applies: (ext) => ext === ".rs",
+    find(file, root, env) { const dir = findUp(dirname(file), ["Cargo.toml"], root); const bin = dir && which("cargo", env); return bin ? { dir, bin } : null; },
+    async run({ dir, bin }, file) {
+      const r = await run(bin, ["check", "--quiet", "--message-format", "short"], dir, { timeoutMs: Math.max(TIMEOUT_MS, 60_000) });
+      if (!r.ok) return null;
+      return parseCargo(r.out).map((p) => ({ ...p, file: resolve(dir, p.file) })).filter((p) => p.file === file);
+    },
+  },
+  // Syntax checks that need nothing but what is almost always there.
+  {
+    id: "syntax check", applies: (ext) => [".json", ".js", ".mjs", ".cjs", ".py"].includes(ext),
+    find(file, root, env) {
+      const ext = extname(file);
+      if (ext === ".json") return { kind: "json" };
+      if (JS_EXT.has(ext) && ext !== ".jsx") return { kind: "node", bin: process.execPath };
+      if (ext === ".py") { const bin = process.platform === "win32" ? which("python", env) ?? which("python3", env) : which("python3", env) ?? which("python", env); /* on Windows, python3 is only the Store's placeholder */ return bin ? { kind: "python", bin } : null; }
+      return null;
+    },
+    async run(ctx, file) {
+      if (ctx.kind === "json") {
+        if (/(^|[\\/])(tsconfig|jsconfig|devcontainer)[^\\/]*\.json$|\.jsonc$|[\\/]\.vscode[\\/]/.test(file)) return [];
+        try { JSON.parse(readFileSync(file, "utf8")); return []; } catch (e) {
+          const at = /position (\d+)/.exec(e.message)?.[1];
+          const line = at ? readFileSync(file, "utf8").slice(0, Number(at)).split("\n").length : 0;
+          return [{ file, line, col: 0, rule: "json", message: e.message.replace(/^Unexpected/, "Unexpected").replace(/ in JSON at position \d+.*$/, "") }];
+        }
+      }
+      if (ctx.kind === "node") {
+        const r = await run(ctx.bin, ["--check", file], dirname(file), { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+        if (!r.ok) return null;
+        if (r.code === 0) return [];
+        const m = r.out.match(/:(\d+)\n[\s\S]*?\n(SyntaxError: .+)/);
+        return [{ file, line: m ? +m[1] : 0, col: 0, rule: "syntax", message: (m?.[2] ?? r.out.split("\n").find((l) => /Error/.test(l)) ?? "syntax error").trim() }];
+      }
+      if (ctx.kind === "python") {
+        const code = "import ast,sys\ntry:\n ast.parse(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1])\nexcept SyntaxError as e:\n print(f'{e.lineno}:{e.offset}:{e.msg}')";
+        const r = await run(ctx.bin, ["-c", code, file], dirname(file));
+        if (!r.ok) return null;
+        const m = r.out.trim().match(/^(\d+):(\d+|None):(.+)$/m);
+        return m ? [{ file, line: +m[1], col: Number(m[2]) || 0, rule: "syntax", message: `SyntaxError: ${m[3]}` }] : [];
+      }
+      return null;
+    },
+  },
+];
+
+function readSafe(p) { try { return readFileSync(p, "utf8"); } catch { return ""; } }
+
+// The checkers for one file, best first: the project's own type checker / linter, then the syntax check when there is
+// no full checker for the file.
+export function checkersFor(file, root, env = process.env) {
+  const ext = extname(file).toLowerCase();
+  const out = [];
+  for (const c of CHECKERS) {
+    if (!c.applies(ext)) continue;
+    if (c.id === "syntax check" && out.length) continue;
+    const ctx = c.find(file, root, env);
+    if (ctx) out.push({ checker: c, ctx });
+  }
+  return out;
+}
+
+const key = (p) => `${p.rule}|${String(p.message).replace(/\s+/g, " ").replace(/'[^']*'|"[^"]*"/g, (q) => q).trim()}`;
+
+// Problems in `after` that `before` did not have, compared by rule and message (a multiset), not by line.
+export function newProblems(before, after) {
+  const seen = new Map();
+  for (const p of before) seen.set(key(p), (seen.get(key(p)) ?? 0) + 1);
+  const out = [];
+  for (const p of after) {
+    const k = key(p);
+    const n = seen.get(k) ?? 0;
+    if (n > 0) seen.set(k, n - 1); else out.push(p);
+  }
+  return out;
+}
+
+export function formatProblems(problems, cwd, checkerIds) {
+  if (!problems.length) return "";
+  const shown = problems.slice(0, MAX_SHOWN).map((p) => `  ${relative(cwd, p.file) || p.file}:${p.line}${p.col ? `:${p.col}` : ""} ${p.rule ? `${p.rule} ` : ""}${String(p.message).split("\n")[0].slice(0, 300)}`);
+  return `\n\n${checkerIds.join(" + ")} found ${problems.length} problem${problems.length === 1 ? "" : "s"} in this file that it did not have before this thread changed it:\n${shown.join("\n")}${problems.length > MAX_SHOWN ? `\n  [${problems.length - MAX_SHOWN} more]` : ""}`;
+}
+
+// One per Code thread. Remembers, per file, the problems it had before this thread first changed it.
+export class EditChecks {
+  constructor({ root, scratch = join(tmpdir(), "orbit-checks"), env = process.env, enabled = process.env.ORBIT_EDIT_CHECKS !== "off" } = {}) {
+    Object.assign(this, { root, scratch, env, enabled });
+    this.baseline = new Map(); // file -> Promise<problems[] | null>
+  }
+
+  // Call (and await) before the change, with the file's path: checks the file as it is now, once per file and thread,
+  // so later results can say what the thread's changes added.
+  async before(file) {
+    if (!this.enabled) return;
+    if (!this.baseline.has(file)) this.baseline.set(file, exists(file) ? this.#check(file).catch(() => null) : Promise.resolve({ problems: [], ran: [], created: true }));
+    await this.baseline.get(file);
+  }
+
+  async #check(file) {
+    const list = checkersFor(file, this.root, this.env);
+    if (!list.length) return null;
+    mkdirSync(this.scratch, { recursive: true });
+    const results = await Promise.all(list.map(({ checker, ctx }) => checker.run({ ...ctx, scratch: this.scratch }, file).catch(() => null)));
+    const ran = list.map((x, i) => (results[i] ? x.checker.id : null)).filter(Boolean);
+    if (!ran.length) return null;
+    return { problems: results.flatMap((r, i) => (r ?? []).map((p) => ({ ...p, by: list[i].checker.id }))), ran };
+  }
+
+  // Call after the change succeeded. Returns text to append to the tool result ("" when nothing new or no checker).
+  async after(file, cwd) {
+    if (!this.enabled) return "";
+    try {
+      if (!statSync(file).isFile() || statSync(file).size > 2 << 20) return "";
+      const base = await this.baseline.get(file);
+      const now = await this.#check(file);
+      if (!now || !base) return "";
+      // Only checkers that also ran before the change can say what is new: one that timed out then knows nothing of it.
+      const ran = base.created ? now.ran : now.ran.filter((id) => base.ran.includes(id));
+      const fresh = newProblems(base.problems, now.problems.filter((p) => ran.includes(p.by)));
+      return formatProblems(fresh, cwd, ran);
+    } catch { return ""; }
+  }
+}

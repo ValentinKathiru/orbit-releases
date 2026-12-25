@@ -1,0 +1,296 @@
+// Orbit engine transport: one request shape in, one event stream out, for every provider.
+//
+// The agent loop (local-sessions.mjs) keeps its history in the OpenAI chat format and reads a provider-neutral event
+// stream: { type: "text" | "thinking", delta }, { type: "tool", key, id, name, argsDelta }, { type: "usage", usage },
+// { type: "finish", reason }, { type: "blocks", blocks }. Two wire formats feed it:
+//
+// - OpenAI-style /chat/completions (local llama.cpp, LM Studio, OpenRouter, most providers).
+// - Anthropic's Messages API (/v1/messages), used when the provider entry says the model speaks it. Native requests get
+//   adaptive thinking with an effort level (a fixed thinking budget is spent in full on every step), prompt-cache
+//   breakpoints that the cache actually honours, cache read/write counts in usage, and the assistant's raw content
+//   blocks (thinking with its signature, text, tool_use) so the next request can send them back unchanged, as the API
+//   requires during tool use.
+//
+// Which transport a model uses depends only on the provider's API, never on what the model is called: every model gets
+// the same tools, prompts and loop.
+
+const THINK_ORDER = ["low", "medium", "high", "xhigh", "max"];
+// Orbit thinking levels -> Anthropic effort. "off" is the lowest effort: current models cannot switch thinking off,
+// and adaptive thinking at low effort barely thinks on easy steps.
+export const ANTHROPIC_EFFORT = { off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+
+// Normalized usage: fresh input, cache reads and writes, output; `context` is what the prompt occupied.
+export function normalizeUsage(u, api = "openai") {
+  if (!u) return null;
+  if (api === "anthropic") {
+    const input = u.input_tokens ?? 0, cacheRead = u.cache_read_input_tokens ?? 0, cacheWrite = u.cache_creation_input_tokens ?? 0, output = u.output_tokens ?? 0;
+    return { input, cacheRead, cacheWrite, output, context: input + cacheRead + cacheWrite, total: input + cacheRead + cacheWrite + output };
+  }
+  const cached = u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0;
+  const prompt = u.prompt_tokens ?? 0, output = u.completion_tokens ?? 0;
+  return { input: Math.max(0, prompt - cached), cacheRead: cached, cacheWrite: u.cache_creation_input_tokens ?? 0, output, context: prompt, total: u.total_tokens ?? prompt + output };
+}
+
+// ---------- SSE ----------
+
+// The stream closed without the model saying it was done: a proxy, host or network cut it off politely. What came is
+// only part of the reply.
+export class CutOffError extends Error {
+  constructor() { super("The reply was cut off before it was finished."); this.name = "CutOffError"; this.kind = "cutoff"; }
+}
+
+async function* sseLines(body) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let i;
+    while ((i = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, i).trim();
+      buffer = buffer.slice(i + 1);
+      if (line.startsWith("data:")) yield line.slice(5).trim();
+    }
+  }
+  if (buffer.trim().startsWith("data:")) yield buffer.trim().slice(5).trim();
+}
+
+// ---------- OpenAI-style ----------
+
+const isJson = (text) => { try { JSON.parse(text); return true; } catch { return false; } };
+
+export async function* openaiEvents(body, { onTimings } = {}) {
+  let done = false;
+  // Which call a piece belongs to is its index. Some servers leave it out or give every call the same one: then a new call
+  // is a piece that names a tool and has another id, or comes after complete arguments. (An id alone says nothing: some
+  // servers make a new one for every piece.)
+  const open = new Map(); // index -> { key, id, args, named } of the call being sent there
+  let calls = 0;
+  const callAt = (tc) => {
+    const index = tc.index ?? 0, name = tc.function?.name, now = open.get(index);
+    const next = now?.named && name && (tc.id && now.id ? tc.id !== now.id : isJson(now.args));
+    const call = now && !next ? now : { key: calls++, id: tc.id ?? null, args: "", named: false };
+    call.args += tc.function?.arguments ?? ""; call.named ||= Boolean(name);
+    open.set(index, call);
+    return call.key;
+  };
+  for await (const data of sseLines(body)) {
+    if (data === "[DONE]") done = true;
+    if (!data || data === "[DONE]") continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    if (event.error) throw Object.assign(new Error(event.error.message ?? JSON.stringify(event.error)), { status: Number(event.error.code) || undefined, body: event.error });
+    if (event.usage) yield { type: "usage", usage: normalizeUsage(event.usage) };
+    if (event.timings) onTimings?.(event.timings);
+    const choice = event.choices?.[0];
+    if (!choice) continue;
+    if (choice.finish_reason) { done = true; yield { type: "finish", reason: choice.finish_reason === "content_filter" ? "refusal" : choice.finish_reason }; }
+    const d = choice.delta ?? {};
+    const reasoning = d.reasoning_content ?? d.reasoning ?? "";
+    if (reasoning) yield { type: "thinking", delta: reasoning };
+    if (d.content) yield { type: "content", delta: d.content };
+    for (const tc of d.tool_calls ?? []) yield { type: "tool", key: callAt(tc), id: tc.id ?? null, name: tc.function?.name ?? "", argsDelta: tc.function?.arguments ?? "" };
+  }
+  if (!done) throw new CutOffError();
+}
+
+// Some templates leave the thinking in the answer, between <think> tags at its start. The network may cut a tag anywhere,
+// so what could still become one waits for the next piece. Once the answer has begun, a tag in it is only text: an answer
+// can be about these tags. Returns read(chunk, last), which gives [{ type: "thinking" | "text", delta }].
+export function thinkingApart() {
+  let inside = false, answering = false, held = "";
+  return (chunk, last = false) => {
+    const out = [];
+    let rest = held + chunk; held = "";
+    while (rest) {
+      if (answering) { out.push({ type: "text", delta: rest }); break; }
+      if (!inside) {
+        const lead = rest.trimStart();
+        if (lead.startsWith("<think>")) { rest = lead.slice(7); inside = true; continue; }
+        if (!last && "<think>".startsWith(lead)) { held = rest; break; }
+        answering = true;
+        continue;
+      }
+      const end = rest.indexOf("</think>");
+      let keep = 0;
+      if (end < 0 && !last) for (let n = 7; n && !keep; n -= 1) if (rest.endsWith("</think>".slice(0, n))) keep = n;
+      const delta = rest.slice(0, end < 0 ? rest.length - keep : end);
+      if (delta) out.push({ type: "thinking", delta });
+      if (end < 0) { held = rest.slice(rest.length - keep); break; }
+      rest = rest.slice(end + 8); inside = false;
+    }
+    return out;
+  };
+}
+
+// ---------- Anthropic Messages ----------
+
+const textOf = (content) => (typeof content === "string" ? content : Array.isArray(content) ? content.filter((p) => p.type === "text").map((p) => p.text).join("\n") : "");
+
+function userBlocks(content) {
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
+  const out = [];
+  for (const p of content ?? []) {
+    if (p.type === "text" && p.text) out.push({ type: "text", text: p.text });
+    else if (p.type === "image_url") {
+      const m = /^data:([^;]+);base64,(.*)$/s.exec(p.image_url?.url ?? "");
+      if (m) out.push({ type: "image", source: { type: "base64", media_type: m[1], data: m[2] } });
+      else if (p.image_url?.url) out.push({ type: "image", source: { type: "url", url: p.image_url.url } });
+    }
+  }
+  return out;
+}
+
+// OpenAI-format history -> { system, messages } for /v1/messages. Assistant turns that came from this API carry their
+// raw blocks (`_blocks`) and are sent back exactly as received; others are rebuilt from text and tool calls. Tool
+// results join the next user turn, as the API expects them all in one user message.
+export function toAnthropic(history) {
+  const system = [];
+  const messages = [];
+  const push = (role, blocks) => {
+    if (!blocks.length) return;
+    const last = messages[messages.length - 1];
+    if (last?.role === role) last.content.push(...blocks);
+    else messages.push({ role, content: [...blocks] });
+  };
+  for (const m of history) {
+    if (m.role === "system") { const t = textOf(m.content); if (t) system.push({ type: "text", text: t }); continue; }
+    if (m.role === "tool") {
+      const images = (m._images ?? []).map((im) => ({ type: "image", source: { type: "base64", media_type: im.mimeType, data: im.data } }));
+      const text = String(m.content ?? "") || "(no output)";
+      push("user", [{ type: "tool_result", tool_use_id: m.tool_call_id, content: images.length ? [{ type: "text", text }, ...images] : text, ...(m._isError ? { is_error: true } : {}) }]);
+      continue;
+    }
+    if (m.role === "user") {
+      const blocks = userBlocks(m.content);
+      // Results first, then the new text, in one user message.
+      push("user", blocks.length ? blocks : [{ type: "text", text: "(empty message)" }]);
+      continue;
+    }
+    if (m.role === "assistant") {
+      if (Array.isArray(m._blocks) && m._blocks.length) { push("assistant", m._blocks.map((b) => ({ ...b }))); continue; }
+      const blocks = [];
+      const text = textOf(m.content ?? "");
+      if (text.trim()) blocks.push({ type: "text", text });
+      for (const c of m.tool_calls ?? []) {
+        let input = {};
+        try { input = JSON.parse(c.function?.arguments || "{}"); } catch { input = {}; }
+        blocks.push({ type: "tool_use", id: c.id, name: c.function?.name, input });
+      }
+      push("assistant", blocks.length ? blocks : [{ type: "text", text: "(no reply)" }]);
+    }
+  }
+  // The API wants the conversation to start with the user.
+  if (messages[0]?.role === "assistant") messages.unshift({ role: "user", content: [{ type: "text", text: "(continuing)" }] });
+  return { system, messages };
+}
+
+// Up to four cache breakpoints: the tools, the system prompt, and the newest message (so the next call reads
+// everything before it from cache). Order of the prefix is tools -> system -> messages.
+// Cache lifetime: Anthropic bills a 1-hour cache write at 2x the input price and a 5-minute one at 1.25x (a marker
+// without a ttl can become 1 hour behind a proxy). Calls inside one turn are seconds apart, so what a turn adds after
+// the person's message (tool calls and their output, often most of the tokens) gets 5 minutes. When `keep` is set
+// (a person may come back after a pause), everything up to and including the person's newest message gets 1 hour,
+// so a reply after a coffee break still reads the conversation from cache; only that message and the answer before
+// it are written at the 1-hour price. Unattended threads (jobs, helpers) use 5 minutes throughout.
+export function markCache({ tools, system, messages }, { keep = true } = {}) {
+  const turnStart = messages.findLastIndex((m) => m.role === "user" && m.content.some((b) => b.type === "text" || b.type === "image"));
+  const pick = (at, types) => (at >= 0 && messages[at] ? [...messages[at].content].reverse().find((b) => types.includes(b.type)) : null);
+  const n = messages.length;
+  const marks = [];
+  if (tools?.length) marks.push([tools[tools.length - 1], -1]);
+  if (system?.length) marks.push([system[system.length - 1], -1]);
+  if (keep && turnStart < n - 1) marks.push([pick(turnStart, ["text", "image"]), turnStart]);
+  // An earlier breakpoint on the previous user turn keeps a long tool loop cached even when the newest block is small.
+  if (n > 2 && messages[n - 3].role === "user") marks.push([pick(n - 3, ["text", "tool_result"]), n - 3, "spare"]);
+  marks.push([pick(n - 1, ["text", "tool_result", "image", "tool_use"]), n - 1]);
+  let use = marks.filter(([block], i) => block && marks.findIndex(([x]) => x === block) === i);
+  if (use.length > 4) use = use.filter((m) => m[2] !== "spare"); // the API takes four
+  // 1-hour entries come first: everything up to the person's message, then the turn's own work.
+  // On a thread's first turn nobody has come back yet: only the tools and system prompt (shared by every thread) get an
+  // hour; the conversation does once the person has returned for a second turn.
+  const returned = messages.slice(0, Math.max(turnStart, 0)).some((m) => m.role === "user" && m.content.some((x) => x.type === "text" || x.type === "image"));
+  for (const [block, at] of use) block.cache_control = { type: "ephemeral", ttl: keep && at <= turnStart && (at < 0 || returned) ? "1h" : "5m" };
+}
+
+export function anthropicTools(tools) {
+  return (tools ?? []).map((t) => ({ name: t.function.name, description: t.function.description ?? "", input_schema: t.function.parameters ?? { type: "object", properties: {} } }));
+}
+
+// The request body. `adaptive` is true for models with adaptive thinking (Claude 4.6 and later); older ones think with a
+// budget or not at all.
+export function anthropicBody({ model, history, tools, thinking = "default", maxTokens = 32000, adaptive = true, cache = true, keepCache = true }) {
+  const { system, messages } = toAnthropic(history);
+  const wireTools = anthropicTools(tools);
+  if (cache) markCache({ tools: wireTools, system, messages }, { keep: keepCache });
+  const body = { model, max_tokens: maxTokens, stream: true, messages };
+  if (system.length) body.system = system;
+  if (wireTools.length) body.tools = wireTools;
+  if (adaptive) {
+    body.thinking = { type: "adaptive", display: "summarized" };
+    const effort = ANTHROPIC_EFFORT[thinking];
+    if (effort) body.output_config = { effort };
+  } else if (thinking && thinking !== "off" && thinking !== "default") {
+    const budget = { minimal: 1024, low: 2048, medium: 8000, high: 16000, xhigh: 24000, max: 31000 }[thinking] ?? 8000;
+    body.max_tokens = Math.max(maxTokens, budget + 4000);
+    body.thinking = { type: "enabled", budget_tokens: budget };
+  }
+  return body;
+}
+
+// A lower thinking level, for a helper call or a relay worker (never below "low").
+export function lowerLevel(level) {
+  const i = THINK_ORDER.indexOf(ANTHROPIC_EFFORT[level] ?? "medium");
+  return THINK_ORDER[Math.max(0, i - 1)];
+}
+
+export async function* anthropicEvents(body) {
+  const blocks = []; // raw content blocks, rebuilt from the stream
+  const json = new Map(); // block index -> partial tool input
+  let usage = {}, done = false;
+  for await (const data of sseLines(body)) {
+    if (!data) continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    switch (event.type) {
+      case "message_start": usage = { ...(event.message?.usage ?? {}) }; break;
+      case "content_block_start": {
+        const b = { ...event.content_block };
+        if (b.type === "tool_use") { b.input = {}; json.set(event.index, ""); yield { type: "tool", key: event.index, id: b.id, name: b.name, argsDelta: "" }; }
+        if (b.type === "thinking") b.thinking = b.thinking ?? "";
+        if (b.type === "text") b.text = b.text ?? "";
+        blocks[event.index] = b;
+        break;
+      }
+      case "content_block_delta": {
+        const b = blocks[event.index];
+        const d = event.delta ?? {};
+        if (!b) break;
+        if (d.type === "text_delta") { b.text += d.text; yield { type: "text", delta: d.text }; }
+        else if (d.type === "thinking_delta") { b.thinking += d.thinking; yield { type: "thinking", delta: d.thinking }; }
+        else if (d.type === "signature_delta") b.signature = (b.signature ?? "") + d.signature;
+        else if (d.type === "input_json_delta") { json.set(event.index, json.get(event.index) + d.partial_json); yield { type: "tool", key: event.index, id: b.id, name: "", argsDelta: d.partial_json }; }
+        break;
+      }
+      case "content_block_stop": {
+        const b = blocks[event.index];
+        if (b?.type === "tool_use") { try { b.input = JSON.parse(json.get(event.index) || "{}"); } catch { b.input = {}; } }
+        break;
+      }
+      case "message_delta":
+        if (event.usage) usage = { ...usage, ...event.usage };
+        if (event.delta?.stop_reason) done = true;
+        if (event.delta?.stop_reason) yield { type: "finish", reason: mapStop(event.delta.stop_reason), raw: event.delta.stop_reason, details: event.delta.stop_details ?? null };
+        break;
+      case "message_stop": done = true; break;
+      case "error": throw Object.assign(new Error(event.error?.message ?? JSON.stringify(event.error)), { body: event.error });
+      default: break;
+    }
+  }
+  if (!done) throw new CutOffError();
+  yield { type: "usage", usage: normalizeUsage(usage, "anthropic") };
+  yield { type: "blocks", blocks: blocks.filter((b) => b && (b.type !== "text" || b.text)) }; // it sends empty text, but refuses to take it back
+}
+
+function mapStop(reason) {
+  return { end_turn: "stop", tool_use: "tool_calls", max_tokens: "length", model_context_window_exceeded: "length", stop_sequence: "stop", refusal: "refusal", pause_turn: "pause" }[reason] ?? reason;
+}

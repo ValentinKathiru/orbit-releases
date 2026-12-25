@@ -1,0 +1,204 @@
+// Lab > Usage: where the tokens and the money went, and what could be done about it. The numbers and which tips apply
+// come from the server (usage-history.mjs); this file draws and words them.
+import { $, $$, ago, api, emptyState, esc, fail, fmt, money, pageHead, pageStays, short, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { logo } from "./logos.js";
+import { S, loadProviders, modelLabel, providerLabel } from "./state.js";
+import { modal } from "./overlays.js";
+
+const SLOTS = 7; // models with a colour of their own; the rest share a grey "Other"
+const PERIOD_NAMES = { 7: "7 days", 30: "30 days", 90: "90 days", 365: "12 months" };
+const KINDS = { chat: "Chat", code: "Code", research: "Research", agents: "Agents", lab: "Lab comparisons" };
+const BREAKDOWNS = [["model", "Models"], ["provider", "Accounts"], ["chat", "Chats"], ["project", "Projects"], ["kind", "Type"]];
+const LISTS = { model: "models", provider: "providers", chat: "chats", project: "projects", kind: "kinds" };
+
+const dollars = (n) => (n >= 1000 ? `$${Math.round(n).toLocaleString("en-US")}` : n >= 0.1 || !n ? `$${n.toFixed(2)}` : money(n));
+const percent = (x) => (x > 0 && x < 0.01 ? "<1%" : `${Math.round(x * 100)}%`);
+const count = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
+const dateOf = (key) => { const [y, m, d] = key.split("-").map(Number); return new Date(y, m - 1, d); };
+const dayText = (key, opts = { month: "short", day: "numeric" }) => dateOf(key).toLocaleDateString(undefined, opts);
+
+// The same model through two accounts has one name, so those also say which account.
+let twins = new Set();
+const plainName = (key) => (key === "unknown" ? "Model not recorded" : modelLabel(key));
+const modelName = (key) => (twins.has(key) && key.includes(":") ? `${plainName(key)} (${providerLabel(key.slice(0, key.indexOf(":")))})` : plainName(key));
+function findTwins(keys) {
+  const names = new Map();
+  for (const k of keys) names.set(plainName(k), [...(names.get(plainName(k)) ?? []), k]);
+  twins = new Set([...names.values()].filter((list) => list.length > 1).flat());
+}
+const accountName = (x) => (x.key === "local" ? "Your computers" : x.key === "unknown" ? "Account not recorded" : x.label ?? providerLabel(x.key));
+const NAME = {
+  model: (x) => modelName(x.key), provider: accountName, kind: (x) => KINDS[x.key] ?? x.key,
+  chat: (x) => (x.key === "deleted" ? "Chats no longer here" : x.title || "Untitled chat"),
+  project: (x) => (x.key === "none" ? "No project" : x.key === "deleted" ? "Chats no longer here" : x.name ?? x.key),
+};
+
+// Round steps for the axis: 0, then up to four lines at 1, 2, 2.5 or 5 times a power of ten.
+function axisTicks(max) {
+  if (!(max > 0)) return [0, 1];
+  const rough = max / 4, unit = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * unit).find((s) => s >= rough);
+  return Array.from({ length: Math.ceil(max / step - 1e-9) + 1 }, (_, i) => i * step);
+}
+
+function tipHtml(t) {
+  const open = t.file ? `<a class="btn sm" href="#/t/${encodeURIComponent(t.file)}">Open the chat</a>` : "";
+  const chat = `<b>${esc(t.title || "Untitled chat")}</b>`;
+  const words = {
+    "plan-has-it": () => ["Use your plan for this model", `You used ${dollars(t.cost)} of ${esc(modelName(t.model))} through an API key. ${esc(t.plan)} has the same model, and you already pay for that plan.`, ""],
+    "relay-off": () => ["Turn on Relay", "Relay is Orbit's own way of getting your work done for less, with the same quality. It's off right now.", '<a class="btn sm" href="#/settings/saving">Open the setting</a>'],
+    "long-chat": () => ["Start fresh when the topic changes", `${chat} has grown long: each step reads about ${short(t.each)} tokens again. It made up ${percent(t.share)} of this period.`, open],
+    "short-questions": () => ["Try a lighter model for short questions", `${count(t.count, "short answer")} from ${esc(modelName(t.model))} came to ${dollars(t.cost)}. The same tokens on ${esc(modelName(t.other))} would be about ${dollars(t.would)}.`,
+      `<a class="btn sm" href="#/lab/compare/${encodeURIComponent(t.model)}/${encodeURIComponent(t.other)}">Compare the two</a>`],
+    "big-day": () => [`${dayText(t.day, { weekday: "long", month: "short", day: "numeric" })} stood out`, `It came to ${dollars(t.cost)}, about ${Math.round(t.times)} times a usual day.${t.title ? ` ${percent(t.share)} of it was ${chat}.` : ""}`, open],
+  }[t.id];
+  if (!words) return "";
+  const [title, text, action] = words();
+  return `<div class="lab-tip"><span class="lab-tip-i">${icon("spark", 15)}</span><div><b>${title}</b><p>${text}</p>${action}</div></div>`;
+}
+
+function chartHtml(d, measure, slotOf) {
+  const value = (x) => (measure === "cost" ? x.cost : x.tokens), show = measure === "cost" ? dollars : short;
+  const max = Math.max(...d.buckets.map(value)), ticks = axisTicks(max), top = ticks.at(-1);
+  const every = Math.ceil(d.buckets.length / 8);
+  const label = measure === "cost" ? (v) => (v === 0 ? "$0" : top < 5 ? `$${v.toFixed(2)}` : `$${fmt(v)}`) : short;
+  const columns = d.buckets.map((b, i) => {
+    const parts = Array(SLOTS + 1).fill(0);
+    for (const [k, v] of Object.entries(b.models)) parts[slotOf(k)] += value(v);
+    const name = d.step === 7 ? `Week of ${dayText(b.day)}` : dayText(b.day, { weekday: "short", month: "short", day: "numeric" });
+    return `<div class="lab-col" tabindex="0" data-i="${i}" aria-label="${esc(`${name}: ${show(value(b))}`)}"><div class="lab-stack" style="height:${((value(b) / top) * 100).toFixed(2)}%">${parts
+      .map((v, s) => (v > 0 ? `<i class="s${s}${v / top < 0.02 ? " thin" : ""}" style="flex:${v / (value(b) || 1)}"></i>` : "")).reverse().join("")}</div>${(d.buckets.length - 1 - i) % every === 0 ? `<span class="lab-x${((d.buckets.length - 1 - i) / every) % 2 ? " alt" : ""}">${esc(dayText(b.day))}</span>` : ""}</div>`;
+  }).join("");
+  return `<div class="lab-chart"><div class="lab-grid" aria-hidden="true">${ticks.map((t) => `<div style="bottom:${(t / top) * 100}%"><span>${label(t)}</span></div>`).join("")}</div><div class="lab-cols">${columns}</div></div>`;
+}
+
+const daysTable = (d) => `<div class="lab-scroll"><table class="t"><thead><tr><th>${d.step === 7 ? "Week of" : "Day"}</th><th class="num">Replies</th><th class="num">Tokens</th><th class="num">List price</th></tr></thead><tbody>${[...d.buckets].reverse()
+  .map((b) => `<tr><td>${esc(dayText(b.day, { weekday: "short", month: "short", day: "numeric" }))}</td><td class="num">${fmt(b.turns)}</td><td class="num">${short(b.tokens)}</td><td class="num">${dollars(b.cost)}</td></tr>`).join("")}</tbody></table></div>`;
+
+// The two totals at the top of the chart. Each is also the switch for what the chart and the list below measure.
+function totalsHtml(d, measure, unpriced) {
+  const t = d.total, p = d.previous, replies = count(t.turns, "reply", "replies");
+  const change = (now, was, enough) => {
+    if (!p || was < enough || Math.abs(now / was - 1) < 0.05) return "";
+    const more = now > was;
+    return `<em class="${more ? "" : "down"}" title="Compared with the ${PERIOD_NAMES[d.days]} before">${icon("up", 11)}${percent(Math.abs(now / was - 1))} ${more ? "more" : "less"}</em>`;
+  };
+  const tile = (key, name, value, badge, note) => `<button data-measure="${key}" aria-pressed="${measure === key}" ${unpriced && key === "cost" ? "disabled" : ""}><span>${name}</span><b>${value}${badge}</b><small>${note}</small></button>`;
+  return `<div class="lab-totals" role="group" aria-label="What to measure">
+    ${tile("cost", "Money, at list prices", unpriced ? "No price" : dollars(t.cost), change(t.cost, p?.cost, 0.5), t.saved > 0 ? `Orbit saved you another ${dollars(t.saved)}` : replies)}
+    ${tile("tokens", "Tokens", short(t.tokens), change(t.tokens, p?.tokens, 10_000), replies)}</div>`;
+}
+
+// Who paid for it: one bar for the whole, and only the parts that apply.
+function paidHtml(d, measure) {
+  const t = d.total;
+  if (measure !== "cost" || !t.cost) return "";
+  const parts = [["Paid with API keys", t.paid, "p0"], ["Covered by your plans", t.plan, "p1"], ["Other endpoints", t.unknown, "p2"]].filter(([, v]) => v > 0);
+  return `<div class="lab-paid">${parts.length > 1 ? `<div class="lab-mix-bar">${parts.map(([, v, c]) => `<i class="${c}" style="flex:${v / t.cost}"></i>`).join("")}</div>` : ""}
+    <div>${parts.map(([name, v, c]) => `<span>${parts.length > 1 ? `<i class="lab-dot ${c}"></i>` : ""}${name} <b>${dollars(v)}</b></span>`).join("")}${t.local ? `<span>${icon("cpu", 13)}On your computers <b>${short(t.local)} tokens, free</b></span>` : ""}</div></div>`;
+}
+
+function mixHtml(t) {
+  const parts = [["Read again", t.reread, "Earlier parts of a chat, sent again with each step. Most providers charge much less for these."],
+    ["Read for the first time", t.fresh, "Your messages, files, web pages and tool results."], ["Written by the model", t.written, "Answers, code and thinking. Usually the dearest per token."]];
+  const all = t.reread + t.fresh + t.written || 1;
+  return `<div class="lab-mix"><div class="lab-mix-bar">${parts.map(([, v], i) => (v > 0 ? `<i class="p${i}" style="flex:${v / all}"></i>` : "")).join("")}</div>
+    <div class="lab-mix-parts">${parts.map(([name, v, note], i) => `<div><b><i class="lab-dot p${i}"></i>${name} <span class="num">${percent(v / all)}</span></b><p>${note}</p></div>`).join("")}</div></div>`;
+}
+
+function rowsHtml(d, by, measure, slotOf, all) {
+  const value = (x) => (measure === "cost" ? x.cost : x.tokens);
+  const list = [...d[LISTS[by]]].sort((a, b) => value(b) - value(a)), sum = value(d.total) || 1, most = Math.max(1e-9, ...list.map(value));
+  const shown = all ? list : list.slice(0, 8);
+  const lead = (x) => (by === "model" ? `<i class="lab-dot s${slotOf(x.key)}"></i>` : by === "provider" ? (x.key === "local" ? icon("cpu", 15) : logo(x.kind === "custom" ? "" : x.kind, 15, accountName(x))) : "");
+  const note = (x) => (by === "provider" ? { paid: "Paid by the token", plan: "Your plan", local: "Free", unknown: "" }[x.billing] : by === "chat" ? (x.key === "deleted" ? "Deleted, or on another computer" : `${x.model ? `${modelLabel(x.model)} · ` : ""}${ago(x.last)}${/[mhd]$/.test(ago(x.last)) ? " ago" : ""}`) : "");
+  return `<div class="lab-rows">${shown.map((x) => { const free = measure === "cost" && !x.cost; return `<button class="lab-row" data-pick="${esc(x.key)}" title="Show only this" style="--w:${((value(x) / most) * 100).toFixed(1)}%${by === "model" ? `;--c:var(--s${slotOf(x.key)})` : ""}">
+      <span class="lab-row-n">${lead(x)}<span>${esc(NAME[by](x))}</span>${note(x) ? `<small>${esc(note(x))}</small>` : ""}</span>
+      <span class="lab-row-r">${count(x.turns, "reply", "replies")}</span>
+      <span class="lab-row-v"><b>${free ? (x.local ? "Free" : "No price") : measure === "cost" ? dollars(x.cost) : short(x.tokens)}</b><small>${percent(value(x) / sum)}</small></span></button>`; }).join("")}</div>
+    ${list.length > shown.length ? `<button class="ua-all" data-all>Show ${list.length - shown.length} more</button>` : ""}`;
+}
+
+function UsageLab(page) {
+  const saved = store.get("labUsage", {});
+  const st = { days: PERIOD_NAMES[saved.days] ? saved.days : 30, measure: saved.measure === "tokens" ? "tokens" : "cost", by: "model", filter: null, all: false, table: false };
+  let d = null, asked = 0;
+  page.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+  const here = pageStays();
+
+  async function load() {
+    const mine = ++asked;
+    try {
+      if (!S.providers.length) await loadProviders(); // for the accounts' names, when the page is opened first
+      const got = await api(`/api/lab/usage?days=${st.days}${st.filter ? `&by=${st.filter.by}&key=${encodeURIComponent(st.filter.key)}` : ""}`);
+      if (!here() || mine !== asked) return;
+      d = got; findTwins(d.order); paint();
+    } catch (error) { if (here()) fail(error); }
+  }
+  function paint() {
+    const periods = `<span class="seg" role="group" aria-label="Period">${Object.entries(PERIOD_NAMES).map(([k, l]) => `<button data-days="${k}" aria-pressed="${Number(k) === st.days}" class="${Number(k) === st.days ? "on" : ""}">${l}</button>`).join("")}</span>`;
+    const head = pageHead("Usage", "Where your tokens and money go, and what you could do about it.", d.turnsEver ? periods : "");
+    if (!d.turnsEver) { page.innerHTML = head + emptyState("lab", "Nothing to show yet", "Once you've used Orbit a little, this page shows which chats, projects and models use the most.", '<a class="btn sm primary" href="#/">Start a chat</a>'); return; }
+    const unpriced = d.total.cost === 0 && d.total.tokens > 0, measure = unpriced ? "tokens" : st.measure;
+    const slots = new Map(d.order.slice(0, SLOTS).map((k, i) => [k, i])), slotOf = (k) => slots.get(k) ?? SLOTS;
+    const seen = [...new Set(d.models.map((m) => slotOf(m.key)))].sort((a, b) => a - b);
+    const legend = seen.length > 1 || seen[0] === SLOTS ? `<div class="lab-legend">${seen.map((s) => `<span><i class="lab-dot s${s}"></i>${esc(s === SLOTS ? "Other models" : modelName(d.order[s]))}</span>`).join("")}</div>` : "";
+    page.innerHTML = `${head}
+      ${st.filter ? `<div class="lab-bar"><button class="btn sm lab-only" data-clear-filter title="Show everything again">Only ${esc(st.filter.name)}${icon("x", 12)}</button></div>` : ""}
+      ${!d.total.turns ? emptyState("lab", "Nothing in this period", st.filter ? "Choose a longer period, or show everything again." : "Choose a longer period to see earlier use.") : `
+      <section class="card lab-main">${totalsHtml(d, measure, unpriced)}
+        <div class="lab-main-b"><header><h2>${d.step === 7 ? "By week" : "By day"}</h2><button class="btn sm ghost" data-table aria-pressed="${st.table}">${icon("table", 14)}${st.table ? "Show the chart" : "Show as a table"}</button></header>
+        ${st.table ? daysTable(d) : chartHtml(d, measure, slotOf) + legend}</div>
+        ${paidHtml(d, measure)}</section>
+      ${d.tips.length ? `<section class="lab-tips"><h2>What you could do</h2><div class="card">${d.tips.map(tipHtml).join("")}</div></section>` : ""}
+      <div class="lab-two"><section class="card lab-card"><header><h2>Where it went</h2><span class="seg sm" role="group" aria-label="Group by">${BREAKDOWNS.map(([k, l]) => `<button data-by="${k}" aria-pressed="${k === st.by}" class="${k === st.by ? "on" : ""}">${l}</button>`).join("")}</span></header>
+        ${rowsHtml(d, st.by, measure, slotOf, st.all)}</section>
+      <section class="card lab-card"><header><h2>What the tokens were</h2></header>${mixHtml(d.total)}</section></div>`}
+      <p class="lab-foot">Counted on this computer since ${esc(new Date(d.since).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))}, at public list prices, so a bill can differ. A reply counts under the model you picked for the chat. Only numbers are kept, never your words. <button class="lab-link" data-clear>Clear usage history</button></p>`;
+    wire(measure, slotOf);
+  }
+  function wire(measure, slotOf) {
+    const keep = () => store.set("labUsage", { days: st.days, measure: st.measure });
+    $$("[data-days]", page).forEach((b) => (b.onclick = async () => { st.days = Number(b.dataset.days); keep(); await load(); $(`[data-days="${st.days}"]`, page)?.focus(); }));
+    $$("[data-measure]", page).forEach((b) => (b.onclick = () => { st.measure = b.dataset.measure; keep(); paint(); $(`[data-measure="${st.measure}"]`, page)?.focus(); }));
+    $$("[data-by]", page).forEach((b) => (b.onclick = () => { st.by = b.dataset.by; st.all = false; paint(); $(`[data-by="${st.by}"]`, page)?.focus(); }));
+    $$("[data-pick]", page).forEach((b) => (b.onclick = () => {
+      const x = d[LISTS[st.by]].find((v) => v.key === b.dataset.pick);
+      st.filter = { by: st.by, key: x.key, name: NAME[st.by](x) }; st.all = false;
+      // What is left to split: a model by its chats, anything else by its models.
+      st.by = st.by === "model" ? "chat" : "model";
+      $("#view").scrollTop = 0; load();
+    }));
+    const on = (s, run) => { const b = $(s, page); if (b) b.onclick = run; };
+    on("[data-clear-filter]", () => { st.filter = null; st.by = "model"; load(); });
+    on("[data-all]", () => { st.all = true; paint(); });
+    on("[data-table]", () => { st.table = !st.table; paint(); $("[data-table]", page)?.focus(); });
+    on("[data-clear]", () => modal({ title: "Clear usage history?", confirm: "Clear", danger: true, body: "<p>This page starts counting again from now. Your chats and what Orbit saved you stay as they are.</p>",
+      onConfirm: async () => { await api("/api/lab/usage/clear", {}); toast("Usage history cleared"); st.filter = null; load(); } }));
+    hover(measure, slotOf);
+  }
+  // Each day's numbers, on hover or with the keyboard.
+  function hover(measure, slotOf) {
+    const chart = $(".lab-chart", page); if (!chart) return;
+    const box = document.createElement("div"); box.className = "lab-hover"; box.hidden = true; chart.append(box);
+    const value = (x) => (measure === "cost" ? x.cost : x.tokens), show = measure === "cost" ? dollars : short;
+    const at = (col) => {
+      if (!col) { box.hidden = true; return; }
+      const b = d.buckets[col.dataset.i], list = Object.entries(b.models).sort((x, y) => value(y[1]) - value(x[1]));
+      box.innerHTML = `<b>${esc(d.step === 7 ? `Week of ${dayText(b.day)}` : dayText(b.day, { weekday: "long", month: "short", day: "numeric" }))}</b>
+        ${list.slice(0, 6).map(([k, v]) => `<div><span><i class="lab-dot s${slotOf(k)}"></i>${esc(modelName(k))}</span><span>${show(value(v))}</span></div>`).join("")}${list.length > 6 ? `<div><span>${list.length - 6} more</span></div>` : ""}
+        <div class="sum"><span>${count(b.turns, "reply", "replies")}</span><span>${show(value(b))}</span></div>`;
+      box.hidden = false;
+      const x = col.offsetLeft + col.parentElement.offsetLeft + col.offsetWidth / 2;
+      box.style.left = `${Math.max(0, Math.min(chart.clientWidth - box.offsetWidth, x > chart.clientWidth / 2 ? x - box.offsetWidth - 14 : x + 14))}px`;
+    };
+    chart.onmousemove = (e) => at(e.target.closest(".lab-col"));
+    chart.onmouseleave = () => at(null);
+    chart.onfocusin = (e) => at(e.target.closest(".lab-col"));
+    chart.onfocusout = () => at(null);
+  }
+  load();
+}
+
+export { UsageLab, axisTicks, dollars };

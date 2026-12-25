@@ -1,0 +1,403 @@
+// Themes, settings dialog, command palette, new thread.
+import { paintPrivacy, privacyCardsHtml } from "./privacy-controls.js";
+import { THIS_COMPUTER, IS_MAC, $, $$, ago, api, esc, fail, keys, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { initMermaid, mermaidCache, rerenderRich } from "./markdown.js";
+import { S, codeProjects, loadProviders, engineAvailability, home, kindIcon, modelLabel, projectName, refresh, threadHref } from "./state.js";
+import { modelShort, newestFew } from "./model-names.js";
+import { updatesPaneHtml, wireUpdatesPane } from "./updates-settings.js";
+import { pickLocalModel, pickModel } from "./pickers.js";
+import { isChatThread } from "./chat.js";
+import { HERMES_GROUPS, HERMES_NAV } from "./hermes-controls.js";
+import { parseRoute, route, topbar } from "./router.js";
+import { newTaskDialog } from "./tasks.js";
+import { addProjectDialog, giveBack, modal } from "./overlays.js";
+import { routingSettingsHtml, wireRoutingSettings } from "./meters.js";
+import { connectedListHtml, mountConnect, openWelcome, wireConnectedList } from "./connect.js";
+import { toolsPaneHtml, wireToolsPane } from "./tools-settings.js";
+import { agentsPaneHtml, wireAgentsPane } from "./agents-settings.js";
+import { errorsCardHtml, learnCardHtml, paintErrors, paintLearn, paintStats, paintVault, statsCardHtml, vaultCardHtml } from "./privacy-settings.js";
+import { paintTelemetry, telemetryCardHtml } from "./telemetry.js";
+import { paintTeam, teamPaneHtml } from "./team-settings.js";
+import { accountCardHtml, devicesPaneHtml, paintAccount, paintDevices } from "./account-settings.js";
+import { isLocalApp, localPaneHtml, wireLocalPane } from "./local-settings.js";
+import { permissionsPaneHtml, wirePermissionsPane } from "./permissions-settings.js";
+import { cloneRepoDialog, reposPaneHtml, wireReposPane } from "./repos-settings.js";
+import { betaPaneHtml, developerPaneHtml, feedbackDialog, hasSection, paintBeta, wireDeveloperPane } from "./beta-settings.js";
+import { previewPaneHtml, wirePreviewPane } from "./preview-settings.js";
+
+// ---------- themes ----------
+// Each theme is a set of CSS tokens in app.css ([data-theme=…]); swatches are [sidebar, background, accent].
+const THEMES = [
+  { id: "arc", name: "Quant Arc", note: "Night-sky navy with the arc gradient", sw: ["#090d15", "#070a11", "#4d7fff"] },
+  { id: "system", name: "System", note: "Light or dark with your OS", sw: ["#efefeb", "#131416", "#3b5bdb"] },
+  { id: "light", name: "Light", note: "Clean and bright", sw: ["#efefeb", "#f7f7f5", "#3b5bdb"] },
+  { id: "dark", name: "Dark", note: "Neutral graphite", sw: ["#16171a", "#131416", "#7b93ff"] },
+  { id: "forest", name: "Forest", note: "Deep green chrome, calm dark canvas", sw: ["#0e3b2d", "#1a1d21", "#4cc38a"] },
+  { id: "midnight", name: "Midnight", note: "Ink navy", sw: ["#0b1220", "#0f1524", "#7aa2ff"] },
+  { id: "aubergine", name: "Aubergine", note: "Plum chrome, dark canvas", sw: ["#3f0e40", "#1a1d21", "#e2a0d8"] },
+  { id: "sand", name: "Sand", note: "Warm paper light", sw: ["#ece3d2", "#f7f2e8", "#a35a2a"] },
+];
+const DEFAULT_THEME = "arc";
+function currentTheme() { try { return localStorage.getItem("pi.theme") || DEFAULT_THEME; } catch { return DEFAULT_THEME; } }
+function applyTheme(id, { save = true } = {}) {
+  if (save) api("/api/prefs", { theme: id }).catch(() => {});
+  if (id === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = id;
+  try { localStorage.setItem("pi.theme", id); } catch { /* storage unavailable */ }
+  if (window.mermaid) { initMermaid(); mermaidCache.clear(); rerenderRich(); }
+}
+const themeCards = (active) => `<div class="themes">${THEMES.map((th) => `<button class="theme-card ${th.id === active ? "on" : ""}" data-theme-id="${th.id}">
+  <span class="tc-preview"><span style="background:${th.sw[0]}"></span><span style="background:${th.sw[1]}"><i style="background:${th.sw[2]}"></i></span></span>
+  <span class="tc-name">${esc(th.name)}</span><span class="tc-note">${esc(th.note)}</span></button>`).join("")}</div>`;
+function wireThemeCards(root) {
+  $$("[data-theme-id]", root).forEach((b) => (b.onclick = () => {
+    applyTheme(b.dataset.themeId);
+    $$("[data-theme-id]", root).forEach((x) => x.classList.toggle("on", x === b));
+  }));
+}
+
+// Every keyboard shortcut, in one place: the help sheet (press ?) and Settings show this list.
+const SHORTCUTS = [
+  [["⌘", "K"], "Search and jump anywhere"],
+  [["⌘", "⇧", "O"], "New chat"],
+  [["⌘", "1"], "Go to Chat"], [["⌘", "2"], "Go to Code"], [["⌘", "3"], "Go to Agents"],
+  [["⌘", "⇧", "S"], "See all sessions"],
+  [["⌘", ","], "Settings"],
+  [["/"], "Jump to the message box"],
+  [["?"], "Show these shortcuts"],
+  [["Esc"], "Close a menu, or stop Orbit while it works"],
+  [["↵"], "Send. While it works: add to what it is doing"],
+  [["⌘", "↵"], "Stop and send now"], [["⌥", "↵"], "Send after it finishes"],
+  [["Double-click"], "Rename a chat or project in the sidebar"],
+  [["Drag"], "Move a chat onto a project, or reorder projects"],
+  [["Right-click"], `More options for a chat or project (hold ${IS_MAC ? "⌥" : "Alt"} for technical ones)`],
+];
+const shortcutRows = (k) => SHORTCUTS.map(([combo, what]) => `<span>${combo.map((c) => (c.length > 2 ? `<kbd>${c}</kbd>` : k(c))).join(" ")}</span><span>${what}</span>`).join("");
+function shortcutsDialog() {
+  const k = (c) => `<kbd>${IS_MAC ? c : c.replace("⌘", "Ctrl").replace("⌥", "Alt").replace("⇧", "Shift")}</kbd>`;
+  modal({ title: "Keyboard shortcuts", body: `<div class="kv set-keys">${shortcutRows(k)}</div>` });
+}
+// ---------- Settings: a full page (#/settings/<section>) ----------
+// Sections on the left, in groups a person would look for; each section is a header plus cards.
+const SETTINGS_GROUPS = [
+  ["You", [["profile", "Profile", "user"], ["devices", "Devices", "laptop"], ["team", "Team", "briefcase"], ["privacy", "Privacy and data", "shield"]]],
+  ["Models", [["models", "Online models", "cloud"], ["local", "Local models", "cpu"], ["saving", "Saving tokens", "relay"]]],
+  ["Work", [["tools", "Skills and tools", "tool"], ["repos", "Repositories", "branch"], ["permissions", "Permissions", "lock"], ["agents", "Agents", "agents"]]],
+  ["App", [["general", "General", "sliders"], ["appearance", "Appearance", "palette"], ["files", "Files and preview", "file"], ["keyboard", "Keyboard", "keyboard"], ["updates", "Software update", "refresh"], ["beta", "Beta and feedback", "message"], ["developer", "Developer", "code"]]],
+];
+const SETTINGS_TABS = SETTINGS_GROUPS.flatMap(([, tabs]) => tabs);
+const MOVED_TABS = { advanced: "saving", about: "updates" }; // sections that were folded into another one, for old links
+const AVATAR_COLORS = ["#4d7fff", "#7c5cff", "#e0559a", "#f08a24", "#1f9d6b", "#0ea5b7", "#64748b"];
+const initials = (name) => (String(name || "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 2) || "?").toUpperCase();
+const avatar = (p, size = 56) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:${esc(p.color || AVATAR_COLORS[0])}">${esc(initials(p.name))}</span>`;
+let profileCache = null;
+async function loadProfile() { try { profileCache = (await api("/api/prefs")).profile || {}; } catch { profileCache = profileCache || {}; } return profileCache; }
+const profileName = () => profileCache?.name || "";
+
+// Kept as a function for old callers: it now opens the page.
+function settingsDialog(tab) {
+  location.hash = `#/settings/${typeof tab === "string" ? tab : "profile"}`;
+}
+
+function SettingsView(r) {
+  const wanted = MOVED_TABS[r.tab] ?? r.tab;
+  const tab = SETTINGS_TABS.some(([id]) => id === wanted) ? wanted : "profile";
+  const theme = currentTheme();
+  const rich = store.get("richFormatting", true);
+  const card = (title, note, body, footer = "") => `<section class="s-card">${title ? `<header><h3>${title}</h3>${note ? `<p>${note}</p>` : ""}</header>` : ""}<div class="s-card-b">${body}</div>${footer ? `<footer>${footer}</footer>` : ""}</section>`;
+  const row = (label, note, control) => `<div class="set-row"><div class="set-text"><b>${label}</b>${note ? `<span>${note}</span>` : ""}</div><div class="set-control">${control}</div></div>`;
+  const chatModel = S.draft.localModel || S.localDefault;
+  const codeModel = S.draft.model || (S.defaultModel ? `${S.defaultModel.provider}/${S.defaultModel.model}` : null);
+  const k = (key) => `<kbd>${keys(key).replace("+", "")}</kbd>`;
+  const p = profileCache || {};
+  const head = (title, sub) => `<div class="s-head"><h2>${title}</h2><p>${sub}</p></div>`;
+  const panes = {
+    profile: head("Profile", "Your name, your Orbit account and how you sign in.")
+      + card("", "", `<div class="s-profile">${avatar(p, 64)}<div class="s-profile-f">
+          <label class="s-label" for="set-name">Your name</label>
+          <input id="set-name" value="${esc(p.name || "")}" placeholder="What should Orbit call you?" autocomplete="off" maxlength="60">
+          <span class="s-hint">Orbit uses it to greet you.</span>
+          <span class="s-label" style="margin-top:12px">Color</span>
+          <div class="s-swatches">${AVATAR_COLORS.map((c) => `<button class="sw ${c === (p.color || AVATAR_COLORS[0]) ? "on" : ""}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`).join("")}</div>
+        </div></div>`, `<span class="s-hint grow" id="set-profile-status"></span><button class="btn sm primary" id="set-profile-save">Save</button>`)
+      + accountCardHtml(card),
+    general: head("General", "What Orbit uses when you start something new.")
+      + card("New chats and code", "", row("Model for new chats", "You can still change it in any chat.", `<button class="btn sm" id="set-chat-model">${icon("cpu", 14)}${esc(chatModel ? modelShort(chatModel) : "Choose")}</button>`)
+        + row("Model for new code work", "Used when you start work in Code.", `<button class="btn sm" id="set-code-model">${icon("cpu", 14)}${esc(codeModel ? modelLabel(codeModel) : "Choose")}</button>`))
+      + card("Answers", "", row("Avoid long dashes", "Rewrites the long dash (—) as a comma or colon. Code is never changed.", '<input type="checkbox" class="switch" id="set-nodash" aria-label="Avoid long dashes">')
+        + row("Richer answers", "Math, diagrams, callouts, highlights and colored text.", `<input type="checkbox" class="switch" id="set-rich" aria-label="Richer answers" ${rich ? "checked" : ""}>`))
+      + card("Long work", "", row("Carry on after a usage limit", "When a provider's limit stops a chat, Orbit goes on by itself once the limit resets.", '<input type="checkbox" class="switch" id="set-after-limit" aria-label="Carry on after a usage limit">')
+        + `<div id="set-awake-row" class="hidden">${row("Keep this computer awake", "While Orbit works or waits a few hours for a limit. The screen can still turn off, and closing a laptop still puts it to sleep.", '<select id="set-awake" aria-label="Keep this computer awake"><option value="off">Off</option><option value="plugged">When plugged in</option><option value="always">Always</option></select>')}</div>`)
+      + card("", "", row("Tell me when Orbit needs me", "A notification when Orbit waits for your answer or approval.", `<button class="btn sm" id="set-notify">${"Notification" in window && Notification.permission === "granted" ? "On ✓" : "Turn on"}</button>`)
+        + row("Welcome tour", "Go through the first-run setup again.", '<button class="btn sm" id="set-welcome">Start</button>')),
+    devices: devicesPaneHtml(card, head),
+    team: teamPaneHtml(card, head),
+    models: head("Online models", "The accounts, keys and endpoints Orbit can use. Connect as many as you like.")
+      + card("Connected", "", '<div id="set-providers"></div>',
+        `<span class="s-hint grow" id="set-prov-hint"></span><button class="btn sm primary" id="set-add-provider">${icon("plus", 14)}Connect an account</button>`)
+      + `<div id="set-connect-card" class="s-card hidden"><header><h3>Connect an account</h3><p>Pick the easiest way for you.</p></header><div class="s-card-b" id="set-connect"></div></div>`
+      + card("", "", row("Usage", "How much of each plan is used. Also shown at the bottom of the sidebar.", '<button class="btn sm" id="set-usage">Show usage</button>')),
+    local: localPaneHtml(card, head, row),
+    repos: reposPaneHtml(card, head),
+    appearance: head("Appearance", "Pick how Orbit looks.") + card("Theme", "", themeCards(theme)),
+    files: previewPaneHtml(card, head),
+    tools: toolsPaneHtml(card, head),
+    permissions: permissionsPaneHtml(card, head),
+    agents: agentsPaneHtml(card, head),
+    keyboard: head("Keyboard", "Shortcuts for getting around quickly. Press ? anywhere to see them.") + card("", "", `<div class="kv set-keys">${shortcutRows(k)}</div>`),
+    updates: updatesPaneHtml(card, head),
+    beta: betaPaneHtml(head),
+    developer: developerPaneHtml(head),
+    privacy: head("Privacy and data", `Your chats and files stay on ${THIS_COMPUTER} unless you use something online. The line under the message box says where each chat goes.`)
+      + card("", "", row("Memory", "What Orbit remembers about you, and whether chats can look at past chats.", '<a class="btn sm" href="#/memory">Open Memory</a>')
+        + row("Where Code history is kept", "Choose Shared if you also use the Pi app in a terminal and want to see the same history there.", `<span class="seg" id="set-storage"><button data-k="lab" class="${S.settings.storage === "lab" ? "on" : ""}">Inside Orbit</button><button data-k="pi" class="${S.settings.storage === "pi" ? "on" : ""}">Shared</button></span>`))
+      + privacyCardsHtml(card)
+      + vaultCardHtml(card)
+      + learnCardHtml(card)
+      + telemetryCardHtml
+      + statsCardHtml(card)
+      + errorsCardHtml(card),
+    saving: head("Saving tokens", "Get the same work done for less.")
+      + card("Relay", "", row("Use Relay", "Orbit's own way of getting your work done for less, with the same quality. To turn it off for one chat, click Relay under its message box.", '<input type="checkbox" class="switch" id="set-relay" aria-label="Use Relay">')
+        + row("Models Relay may use", "Auto lets Orbit decide. Or choose from the models you've connected.", '<span class="seg" id="set-relay-pick"><button data-k="auto" class="on">Auto</button><button data-k="pick">Choose</button></span>')
+        + '<div class="relay-models hidden" id="set-relay-list"></div>')
+      + card("Cheapest seller", "", `<div id="routing-box">${routingSettingsHtml()}</div>`)
+      + card("", "", row("Lab", "See where your usage goes, how each model does for you and what Orbit has learned, and compare answers side by side.", '<a class="btn sm" href="#/lab">Open the Lab</a>')),
+  };
+  const sectionLabel = SETTINGS_TABS.find(([id]) => id === tab)[1];
+  topbar(`<div class="crumbs"><span class="up">Settings</span><span class="sep">/</span><span class="title">${sectionLabel}</span></div>`);
+  $("#view").innerHTML = `<div class="page s-page"><div class="s-layout"><nav class="s-nav" aria-label="Settings sections">${SETTINGS_GROUPS.map(([group, tabs]) => `<div class="s-nav-g"><h4>${group}</h4>${tabs.map(([id, label, ic]) => `<a href="#/settings/${id}" data-section="${id}" class="${id === tab ? "on" : ""} ${sectionOn[id]?.() ?? true ? "" : "hidden"}" ${id === tab ? 'aria-current="page"' : ""}>${icon(ic, 16)}<span>${label}</span>${id === "team" && teamInvites ? `<span class="pill accent" title="An invite is waiting">${teamInvites}</span>` : ""}</a>`).join("")}</div>`).join("")}
+    <div class="s-nav-g ${S.admin ? "" : "hidden"}" data-admin-only><h4>Orbit team</h4><a href="#/admin">${icon("key", 16)}<span>Admin</span></a></div></nav>
+    <div class="s-body">${panes[tab]}</div></div></div>`;
+  const root = $("#view");
+  // The sections scroll sideways in a narrow window and down in a low one: the open one is brought into sight.
+  const nav = $(".s-nav", root), open = $(".s-nav a.on", root);
+  if (open) nav.scrollLeft += open.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - open.offsetWidth) / 2;
+  const below = open ? open.getBoundingClientRect().bottom - nav.getBoundingClientRect().bottom + 24 : 0;
+  if (below > 0) nav.scrollTop += below;
+  // Profile
+  let color = p.color || AVATAR_COLORS[0];
+  $$(".sw", root).forEach((b) => (b.onclick = () => { color = b.dataset.color; $$(".sw", root).forEach((x) => x.classList.toggle("on", x === b)); $(".s-profile .avatar", root).style.background = color; }));
+  const nameInput = $("#set-name", root);
+  if (nameInput) {
+    nameInput.oninput = () => { $(".s-profile .avatar", root).textContent = initials(nameInput.value); };
+    const save = async () => {
+      try { const prefs = await api("/api/prefs", { profile: { name: nameInput.value, color } }); profileCache = prefs.profile || {}; api("/api/link/name", { name: nameInput.value }).catch(() => {}); toast("Profile saved"); paintSidebarProfile(); SettingsView(r); }
+      catch (error) { fail(error); }
+    };
+    $("#set-profile-save", root).onclick = save;
+    nameInput.onkeydown = (e) => { if (e.key === "Enter") save(); };
+  }
+  // General
+  const nd = $("#set-nodash", root);
+  if (nd) { api("/api/memory").then((m) => { nd.checked = m.settings?.noEmDash !== false; }).catch(() => {}); nd.onchange = (e) => api("/api/memory/settings", { noEmDash: e.target.checked }).catch(fail); }
+  const al = $("#set-after-limit", root);
+  if (al) { api("/api/memory").then((m) => { al.checked = m.settings?.resumeAfterLimit !== false; }).catch(() => {}); al.onchange = (e) => api("/api/memory/settings", { resumeAfterLimit: e.target.checked }).catch(fail); }
+  const aw = $("#set-awake", root);
+  if (aw) { // only where the desktop app can do it
+    api("/api/awake/setting").then((a) => { aw.value = a.mode; $("#set-awake-row", root).classList.toggle("hidden", !a.available); }).catch(() => {});
+    aw.onchange = () => api("/api/awake/setting", { mode: aw.value }).catch(fail);
+  }
+  const rl = $("#set-relay", root);
+  if (rl) { api("/api/memory").then((m) => { rl.checked = m.settings?.relay !== false; }).catch(() => {}); rl.onchange = (e) => api("/api/memory/settings", { relay: e.target.checked }).then(() => toast(e.target.checked ? "Relay is on" : "Relay is off")).catch(fail); }
+  const rp = $("#set-relay-pick", root);
+  if (rp) relayModelsControl(rp, $("#set-relay-list", root));
+  const rc = $("#set-rich", root); if (rc) rc.onchange = (e) => store.set("richFormatting", e.target.checked);
+  if (tab === "files") wirePreviewPane(root);
+  const cm = $("#set-chat-model", root);
+  if (cm) cm.onclick = (e) => { const btn = e.currentTarget; pickLocalModel(btn, S.draft.localModel, (value) => { S.draft.localModel = value; store.set("localModel", value); btn.innerHTML = `${icon("cpu", 14)}${esc(modelShort(value))}`; }); };
+  const km = $("#set-code-model", root);
+  if (km) km.onclick = (e) => { const btn = e.currentTarget; pickModel(btn, S.draft.model, (value) => { S.draft.model = value; store.set("model", value); const shown = value || codeModel; btn.innerHTML = `${icon("cpu", 14)}${esc(shown ? modelLabel(shown) : "Choose")}`; }); };
+  const nt = $("#set-notify", root); if (nt) nt.onclick = async (e) => { if ("Notification" in window) { const r2 = await Notification.requestPermission(); e.target.textContent = r2 === "granted" ? "On ✓" : "Blocked by the browser"; } };
+  // Online models
+  const provBox = $("#set-providers", root);
+  if (provBox) {
+    const repaint = () => {
+      if (!provBox.isConnected) return;
+      const online = S.providers.filter((p) => !isLocalApp(p)), n = online.reduce((sum, p) => sum + p.models, 0);
+      provBox.innerHTML = online.length ? connectedListHtml(online) : '<p class="s-empty"><b>Nothing connected yet</b><span>Sign in with ChatGPT or OpenRouter, or paste an API key.</span></p>';
+      wireConnectedList(provBox, repaint);
+      $("#set-prov-hint", root).innerHTML = `${n ? `${n} online model${n === 1 ? "" : "s"}. ` : ""}The ones that run on this computer are in <a href="#/settings/local">Local models</a>.`;
+    };
+    repaint();
+    loadProviders().then(repaint);
+    let mounted = false;
+    $("#set-add-provider", root).onclick = () => {
+      const c = $("#set-connect-card", root);
+      c.classList.remove("hidden");
+      if (!mounted) { mounted = true; mountConnect($("#set-connect", root), { onAdded: () => { c.classList.add("hidden"); mounted = false; SettingsView(r); } }); }
+      c.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    if (r.sub === "add") $("#set-add-provider", root).click();
+  }
+  const wt = $("#set-welcome", root); if (wt) wt.onclick = () => openWelcome();
+  const us = $("#set-usage", root); if (us) us.onclick = () => $("#usage-widget > *")?.click();
+  if ($(".themes", root)) wireThemeCards($(".themes", root));
+  if ($("#routing-box", root)) wireRoutingSettings(root);
+  if (tab === "updates") wireUpdatesPane(root);
+  if (tab === "beta") paintBeta($("#beta-pane", root));
+  if (tab === "developer") wireDeveloperPane(root);
+  if (tab === "local") wireLocalPane(root);
+  if (tab === "devices") paintDevices(root, card);
+  checkInvites();
+  if (tab === "team") paintTeam(root, card).then(checkInvites);
+  if (tab === "repos") wireReposPane(root, { route: r });
+  if (tab === "tools") wireToolsPane(root);
+  if (tab === "permissions") wirePermissionsPane(root);
+  if (tab === "agents") wireAgentsPane(root, { card, row });
+  paintPrivacy(root);
+  paintVault(root);
+  paintLearn(root);
+  paintStats(root);
+  paintTelemetry(root, card);
+  paintErrors(root);
+  if (tab === "profile") paintAccount(root, card);
+  $$("#set-storage button", root).forEach((b) => (b.onclick = () => { $$("#set-storage button", root).forEach((x) => x.classList.toggle("on", x === b)); S.settings.storage = b.dataset.k; store.set("storage", b.dataset.k); }));
+  return {};
+}
+
+// Invites to a team that wait for an answer: a dot on Settings and a number on its Team section. Asked of this computer
+// only, which hears it from the account service with everything else about the account.
+let teamInvites = 0, teamsOn = false; // teamsOn: signed in to an account service that has teams
+const sectionOn = { ...hasSection, team: () => teamsOn };
+async function checkInvites() {
+  const s = await api("/api/link").catch(() => null);
+  if (!s) return;
+  teamsOn = Boolean(s.signedIn && s.teams);
+  $('.s-nav a[href="#/settings/team"]')?.classList.toggle("hidden", !teamsOn);
+  const n = teamsOn ? s.teamInvites : 0;
+  if (n === teamInvites) return;
+  teamInvites = n; paintSidebarProfile();
+  $('.s-nav a[href="#/settings/team"] .pill')?.remove();
+}
+checkInvites(); setInterval(checkInvites, 5 * 60_000);
+
+// The little profile chip at the bottom of the sidebar opens your profile.
+function paintSidebarProfile() {
+  const btn = $("#btn-settings"); if (!btn) return;
+  const p = profileCache || {};
+  btn.innerHTML = p.name ? `${avatar(p, 20)}<span class="ellipsis">${esc(p.name)}</span>` : `${icon("settings", 16)}<span>Settings</span>`;
+  btn.title = teamInvites ? "A team invite is waiting in Settings (⌘,)" : p.name ? "Profile and settings (⌘,)" : "Settings (⌘,)";
+  btn.classList.toggle("has-note", Boolean(teamInvites));
+}
+loadProfile().then(paintSidebarProfile);
+window.addEventListener("orbit:profile", () => loadProfile().then(paintSidebarProfile));
+
+function palette() {
+  const overlay = document.createElement("div"), opener = document.activeElement;
+  overlay.className = "overlay";
+  overlay.innerHTML = `<div class="modal palette" role="dialog" aria-modal="true" aria-label="Search"><input placeholder="Search chats, folders, tasks, or actions…" aria-label="Search chats, folders, tasks, or actions"><div class="res" role="listbox"></div></div>`;
+  document.body.append(overlay);
+  const input = $("input", overlay), res = $(".res", overlay);
+  let index = 0, items = [];
+  // `more` ones only show once you type, so the list opens with the everyday ones and your recent chats.
+  const actions = [
+    { icon: icon("compose", 16), label: "New chat", run: () => newThread() },
+    { icon: icon("tasks", 16), label: "Work on a copy of a folder", run: () => newTaskDialog(S.draft.project) },
+    { icon: icon("folder", 16), label: "Add a project folder", run: () => addProjectDialog() },
+    { icon: icon("home", 16), label: "Go to Chat", run: () => (location.hash = "#/") },
+    { icon: icon("code", 16), label: "Go to Code", run: () => (location.hash = "#/code") },
+    { icon: icon("tasks", 16), label: "Sessions", run: () => (location.hash = "#/tasks") },
+    { icon: icon("terminal", 16), label: "Terminal", run: () => (location.hash = "#/terminal") },
+    { icon: icon("agents", 16), label: "Go to Agents", run: () => (location.hash = "#/agents") },
+    ...(engineAvailability("hermes").available ? [
+      ...HERMES_NAV.flatMap(([, ids]) => ids).map((id) => HERMES_GROUPS.find((g) => g.id === id)).filter(Boolean)
+        .map((g) => ({ more: true, icon: icon(g.icon, 16), label: `Agent settings: ${g.name}`, run: () => (location.hash = `#/agents/manage/${g.id}`) })),
+    ] : []),
+    { icon: icon("download", 16), label: "Get a model for this computer", run: () => (location.hash = "#/library") },
+    { more: true, icon: icon("key", 16), label: "Connect a model account", run: () => (location.hash = "#/settings/models/add") },
+    { more: true, icon: icon("branch", 16), label: "Clone a repository", run: () => cloneRepoDialog() },
+    { more: true, icon: icon("branch", 16), label: "Link GitHub, GitLab or another code host", run: () => (location.hash = "#/settings/repos/add") },
+    { more: true, icon: icon("user", 16), label: "Welcome tour", run: () => openWelcome() },
+    { icon: icon("settings", 16), label: "Settings", run: () => settingsDialog() },
+    { more: true, icon: icon("user", 16), label: "Sign out", run: () => import("./auth.js").then((m) => m.signOutFlow()) },
+    ...(S.beta?.feedback ? [{ more: true, icon: icon("message", 16), label: "Send feedback", run: () => feedbackDialog() }] : []),
+    ...SETTINGS_TABS.filter(([id]) => sectionOn[id]?.() ?? true).map(([id, label, ic]) => ({ more: true, icon: icon(ic, 16), label: `Settings: ${label}`, run: () => settingsDialog(id) })),
+    ...(S.admin ? [{ icon: icon("key", 16), label: "Admin", run: () => (location.hash = "#/admin") }] : []),
+    { more: true, icon: icon("lab", 16), label: "Lab: where your usage goes", run: () => (location.hash = "#/lab") },
+    { more: true, icon: icon("lab", 16), label: "Lab: what Orbit has learned", run: () => (location.hash = "#/lab/learning") },
+    { more: true, icon: icon("lab", 16), label: "Lab: compare models", run: () => (location.hash = "#/lab/compare") },
+    ...THEMES.map((th) => ({ more: true, icon: icon("palette", 16), label: `Theme: ${th.name}`, run: () => applyTheme(th.id) })),
+  ];
+  const paint = () => {
+    const q = input.value.trim().toLowerCase();
+    const m = (s) => !q || String(s).toLowerCase().includes(q);
+    const groups = [
+      ["Actions", actions.filter((a) => (q || !a.more) && m(a.label))],
+      ["Projects", codeProjects().filter((p) => m(p.name + " " + p.path)).slice(0, 8).map((p) => ({ icon: kindIcon(p), label: p.name, detail: `${home(p.path)}${p.hidden ? " · hidden" : ""}`, run: async () => { if (p.hidden) { await api("/api/projects", { path: p.path, hidden: false }); refresh(); } location.hash = `#/p/${encodeURIComponent(p.path)}`; } }))],
+      ["Chats", S.data.threads.filter((t) => m(t.title + " " + (t.preview || ""))).slice(0, q ? 20 : 8).map((t) => ({ icon: icon("message", 16), label: t.title, detail: `${isChatThread(t) ? t.chatProject || "Chat" : projectName(t.project)} · ${ago(t.mtime)}`, run: () => (location.hash = threadHref(t)) }))],
+      ["Tasks", S.data.tasks.filter((t) => m(t.prompt)).slice(0, 6).map((t) => ({ icon: icon("tasks", 16), label: t.prompt.split("\n")[0], detail: t.status, run: () => (location.hash = `#/task/${encodeURIComponent(t.id)}`) }))],
+    ].filter(([, list]) => list.length);
+    items = groups.flatMap(([, list]) => list);
+    index = Math.min(index, Math.max(0, items.length - 1));
+    let n = 0;
+    res.innerHTML = groups.map(([g, list]) => `<div class="grp">${g}</div>${list.map((it) => `<div class="it ${n === index ? "on" : ""}" role="option" id="pal-${n}" aria-selected="${n === index}" data-i="${n++}"><span class="ic">${it.icon}</span><span class="ellipsis">${esc(it.label)}</span>${it.detail ? `<span class="d">${esc(it.detail)}</span>` : ""}</div>`).join("")}`).join("") || '<div class="empty">No matches.</div>';
+    input.setAttribute("aria-activedescendant", `pal-${index}`);
+    $$(".it", res).forEach((el) => (el.onclick = () => pick(Number(el.dataset.i))));
+  };
+  const close = () => { overlay.remove(); giveBack(opener); };
+  const pick = (i) => { const it = items[i]; close(); it?.run(); };
+  input.addEventListener("input", () => { index = 0; paint(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { index = (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % Math.max(1, items.length); paint(); $(".it.on", res)?.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+    if (e.key === "Enter") { e.preventDefault(); pick(index); }
+    if (e.key === "Tab") e.preventDefault(); // the list moves with the arrow keys
+    if (e.key === "Escape") { e.stopPropagation(); close(); }
+  });
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+  paint();
+  input.focus();
+}
+
+function newThread() {
+  if (S.section === "chat") {
+    S.draft.chatProject = null;
+    if (location.hash === "#/" || location.hash === "" || location.hash === "#") { S.view?.composer?.focus(); return; }
+    location.hash = "#/";
+    return;
+  }
+  if (S.section === "agents") {
+    S.draft.chatProject = null;
+    location.hash = "#/"; return;
+  }
+  if (S.draft.engine === "hermes") { S.draft.engine = "pi"; store.set("engine", "pi"); }
+  if (location.hash === "#/code") { route(); S.view?.composer?.focus(); return; }
+  const r = parseRoute();
+  if (r.name === "project") { S.view?.composer?.focus(); return; }
+  if (r.name === "thread" && S.thread) { S.draft.engine = S.thread.engine || "pi"; store.set("engine", S.draft.engine); }
+  if (r.name === "thread" && S.thread?.project) S.draft.project = S.thread.project === S.general ? null : S.thread.project;
+  location.hash = "#/code";
+}
+
+export { SettingsView, applyTheme, currentTheme, newThread, palette, profileName, settingsDialog, shortcutsDialog };
+
+// "Models Relay may use": Auto (Orbit decides), or a choice among the user's connected online models. Saved as a
+// list of "provider:id"; an empty list means Auto.
+function relayModelsControl(seg, list) {
+  let all = [], chosen = [];
+  const opened = new Set();
+  const save = () => api("/api/memory/settings", { relayModels: chosen }).catch(fail);
+  const paint = (mode) => {
+    $$("button", seg).forEach((b) => b.classList.toggle("on", b.dataset.k === mode));
+    list.classList.toggle("hidden", mode !== "pick");
+    if (mode !== "pick") return;
+    if (!all.length) { list.innerHTML = '<p class="s-hint">Connect an account first, under Online models.</p>'; return; }
+    const groups = new Map();
+    for (const m of all) { const slug = m.ref.split(":")[0]; if (!groups.has(slug)) groups.set(slug, []); groups.get(slug).push(m); }
+    list.innerHTML = [...groups].map(([slug, models]) => {
+      const { shown, rest } = opened.has(slug) ? { shown: models, rest: [] } : newestFew(models, { keep: (m) => chosen.includes(m.ref) });
+      return `<div class="rm-group"><span class="rm-provider">${esc(models[0].provider)}</span>${shown.map((m) => `<label class="rm-item" title="${esc(m.ref)}"><input type="checkbox" data-ref="${esc(m.ref)}" ${chosen.includes(m.ref) ? "checked" : ""}><span>${esc(m.label)}</span></label>`).join("")}${rest.length || opened.has(slug) ? `<button class="btn sm ghost rm-more" data-more="${esc(slug)}">${rest.length ? `See ${rest.length} more` : "See fewer"}</button>` : ""}</div>`;
+    }).join("")
+      + '<p class="s-hint">Relay only uses the models you tick. With none ticked, it goes back to Auto.</p>';
+    $$("[data-more]", list).forEach((b) => (b.onclick = () => { if (!opened.delete(b.dataset.more)) opened.add(b.dataset.more); paint("pick"); }));
+    $$("input[data-ref]", list).forEach((box) => (box.onchange = () => {
+      chosen = box.checked ? [...chosen, box.dataset.ref] : chosen.filter((ref) => ref !== box.dataset.ref);
+      save().then(() => toast(chosen.length ? `Relay may use ${chosen.length} model${chosen.length === 1 ? "" : "s"}` : "Relay is back on Auto"));
+    }));
+  };
+  api("/api/relay/models").then((r) => { all = (r.models ?? []).map((m) => ({ ...m, label: m.name === m.ref.slice(m.ref.indexOf(":") + 1) ? modelShort(m.name) : m.name })).sort((a, b) => (b.released ?? 0) - (a.released ?? 0)); chosen = (r.chosen ?? []).filter((ref) => all.some((m) => m.ref === ref)); paint(chosen.length ? "pick" : "auto"); }).catch(() => {});
+  $$("button", seg).forEach((b) => (b.onclick = () => {
+    if (b.dataset.k === "auto" && chosen.length) { chosen = []; save().then(() => toast("Relay is back on Auto")); }
+    paint(b.dataset.k);
+  }));
+}

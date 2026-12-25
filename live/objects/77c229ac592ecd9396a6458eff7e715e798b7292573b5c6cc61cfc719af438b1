@@ -1,0 +1,173 @@
+// Tasks views.
+import { $, $$, ago, agoText, api, emptyState, esc, fail, fmt, money, pageHead, secs, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { diffHtml, md, splitPatch } from "./markdown.js";
+import { S, codeProjects, home, kindIcon, modelLabel, projectName, projectOf, refresh, threadHref, threadStatus } from "./state.js";
+import { isChatThread } from "./chat.js";
+import { topbar } from "./router.js";
+import { taskPill } from "./project.js";
+import { renderTranscript } from "./thread-blocks.js";
+import { modal } from "./overlays.js";
+import { showMenu } from "./menus.js";
+
+// ================= sessions =================
+// Every session in one list: chats, code work, agents and work on a copy. Running ones first, each with its
+// project and how long ago it last did something ("Live" while it works).
+const KIND_LABEL = { chat: "Chat", code: "Code", agent: "Agent", copy: "On a copy" };
+function sessionRows(archived) {
+  const rows = S.data.threads.filter((t) => Boolean(t.archived) === archived).map((t) => {
+    const kind = t.engine === "hermes" || t.origin ? "agent" : isChatThread(t) ? "chat" : "code";
+    const status = threadStatus(t);
+    return { kind, file: t.file || "", title: t.title || "Untitled", href: threadHref(t), project: kind === "chat" ? (t.chatProject || null) : t.project === S.general ? null : t.project,
+      model: t.model, at: t.mtime || 0, live: status === "working", needsYou: status === "attention", open: status === "idle" || Boolean(t.liveId) };
+  });
+  for (const task of S.data.tasks.filter((x) => Boolean(x.archived) === archived)) {
+    rows.push({ kind: "copy", title: (task.prompt || "Task").split("\n")[0], href: `#/task/${encodeURIComponent(task.id)}`, project: task.project, model: task.model,
+      at: Date.parse(task.createdAt) || 0, live: task.status === "running", needsYou: task.status === "review", open: task.status === "running", failed: task.status === "failed" });
+  }
+  return rows;
+}
+function TasksView() {
+  let show = store.get("sessionsShow", "running");
+  let kindFilter = "";
+  topbar('<span class="spacer"></span>');
+  $("#view").innerHTML = `<div class="page">${pageHead("Sessions", "Every chat, coding session and job in one list. The ones working right now come first.", '<span class="seg" id="sess-show"><button data-show="running">Active</button><button data-show="all">All</button><button data-show="archived">Archived</button></span>')}
+    <div class="sess-kinds" id="sess-kinds"></div><div class="sess-list" id="sess-list"></div></div>`;
+  $("#sess-show").onclick = (e) => { const b = e.target.closest("[data-show]"); if (!b) return; show = b.dataset.show; store.set("sessionsShow", show); update(); };
+  $("#sess-kinds").onclick = (e) => { const b = e.target.closest("[data-kind]"); if (!b) return; kindFilter = b.dataset.kind; update(); };
+  const when = (r) => (r.live ? '<span class="sess-live"><span class="sdot working"></span>Running</span>' : r.needsYou ? '<span class="attention-text">Needs you</span>' : `<span class="faint">${r.at ? ago(r.at) : ""}</span>`);
+  const update = () => {
+    $$("#sess-show [data-show]").forEach((b) => b.classList.toggle("on", b.dataset.show === show));
+    const all = sessionRows(show === "archived");
+    const pool = show === "running" ? all.filter((r) => r.live || r.needsYou || r.open) : all;
+    const counts = Object.fromEntries(Object.keys(KIND_LABEL).map((k) => [k, pool.filter((r) => r.kind === k).length]));
+    $("#sess-kinds").innerHTML = [["", `All ${pool.length}`], ...Object.entries(KIND_LABEL).filter(([k]) => counts[k]).map(([k, l]) => [k, `${l} ${counts[k]}`])]
+      .map(([k, l]) => `<button class="chip ${kindFilter === k ? "on" : ""}" data-kind="${k}">${esc(l)}</button>`).join("");
+    const rows = pool.filter((r) => !kindFilter || r.kind === kindFilter)
+      .sort((a, b) => Number(b.live) - Number(a.live) || Number(b.needsYou) - Number(a.needsYou) || b.at - a.at).slice(0, 300);
+    $("#sess-list").innerHTML = rows.length ? rows.map((r) => `<div class="sess-row" data-href="${esc(r.href)}" ${r.file ? `data-ctx-thread="${esc(r.file)}"` : ""} tabindex="0" role="link">
+        <span class="sess-kind k-${r.kind}">${esc(KIND_LABEL[r.kind])}</span>
+        <span class="sess-title ellipsis" title="${esc(r.title)}">${esc(r.title)}</span>
+        <span class="sess-proj ellipsis">${r.project ? `${icon("folder", 13)}${esc(r.kind === "chat" ? r.project : projectName(r.project))}` : '<span class="faint">No folder</span>'}</span>
+        <span class="sess-model ellipsis faint">${esc(r.model ? modelLabel(r.model) : "")}</span>
+        <span class="sess-when">${when(r)}</span></div>`).join("")
+      : emptyState("tasks", ...{
+        running: ["Nothing is active right now", "Start a chat or some code work and it shows up here while it is open."],
+        archived: ["Nothing archived", "Sessions you archive are kept here. Right-click one to bring it back."],
+      }[show] ?? ["No sessions yet", "Chats, coding sessions and jobs all show up here."]);
+  };
+  update();
+  return { update };
+}
+function newTaskDialog(project) {
+  const projects = codeProjects().filter((p) => !p.hidden && p.exists && p.path !== S.general);
+  const measured = S.models.filter((m) => m.strategy && m.strategy !== "unusable");
+  modal({
+    title: "New background task",
+    body: `<p class="muted" style="margin:0 0 6px;font-size:13px">Orbit works on a copy of your folder and keeps a list of what it changed. Nothing in your folder changes until you apply it.</p>
+      <label class="field">Project</label><select id="nt-project">${projects.map((p) => `<option value="${esc(p.path)}" ${p.path === project ? "selected" : ""}>${esc(p.name)} · ${esc(home(p.path))}</option>`).join("")}</select>
+      <label class="field">Task</label><textarea id="nt-prompt" rows="5" placeholder="e.g. Add input validation to the signup form and cover it with tests."></textarea>
+      <label class="field">Model</label><select id="nt-model">${measured.map((m) => `<option value="${esc(m.id)}">${esc(m.id)} — ${m.strategy === "effmax" ? "tuned profile" : "measured"}</option>`).join("")}<option value="">Default model</option></select>`,
+    confirm: "Start task",
+    onConfirm: async () => {
+      const prompt = $("#nt-prompt").value.trim();
+      if (!prompt) throw new Error("Describe the task first.");
+      await api("/api/tasks", { project: $("#nt-project").value, prompt, model: $("#nt-model").value || undefined });
+      toast("Task started.");
+      setTimeout(refresh, 800);
+    },
+  });
+  setTimeout(() => $("#nt-prompt")?.focus(), 30);
+}
+
+function TaskView({ id }) {
+  let tab = "changes", detail = null, es = null, output = [], left = false; // left: an answer that comes after leaving must not draw over the next page
+  const load = async () => {
+    try { detail = await api(`/api/task?id=${encodeURIComponent(id)}`); } catch (error) { if (!left) $("#view").innerHTML = `<div class="page"><div class="empty">${esc(error.message)}</div></div>`; return; }
+    if (left) return;
+    if (detail.status === "running") { tab = "output"; if (!es && detail.liveId) stream(detail.liveId); }
+    paint();
+  };
+  const stream = (liveId) => {
+    es = new EventSource(`/api/task-stream?id=${encodeURIComponent(liveId)}`);
+    es.onmessage = (e) => { const p = JSON.parse(e.data); output.push(...p.lines); if (tab === "output") paintBody(); if (p.done) { es.close(); es = null; setTimeout(() => { load(); refresh(); }, 1200); } };
+  };
+  const paint = () => {
+    const d = detail;
+    topbar(`<div class="crumbs"><a href="#/tasks">Sessions</a><span class="sep">/</span><span class="title">${esc(d.prompt.split("\n")[0])}</span></div><span class="spacer"></span>
+      ${d.sessionFile ? '<button class="btn sm ghost" id="tk-continue" title="Keep talking to it, on the same copy">Continue</button>' : ""}
+      ${d.status !== "running" ? `<button class="icon-btn" id="tk-more" title="More" aria-label="More options">${icon("more", 16)}</button>` : ""}
+      ${d.patch && d.project ? '<button class="btn sm primary" id="tk-apply">Apply to project</button>' : ""}`);
+    const files = splitPatch(d.patch);
+    $("#view").innerHTML = `<div class="page narrow">
+      <div style="padding:22px 0 10px"><div class="card" style="white-space:pre-wrap">${esc(d.prompt)}</div>
+      <div class="meta-chips">${taskPill(d.status)}<span>${kindIcon(projectOf(d.project), 13)}${esc(projectName(d.project))}</span><span>${icon("cpu", 13)}${esc(modelLabel(d.model))}</span>${d.tokens ? `<span>${icon("stack", 13)}${fmt(d.tokens)} tokens · ${money(d.cost)}</span>` : ""}${d.elapsedMs ? `<span>${icon("clock", 13)}${secs(d.elapsedMs)}</span>` : ""}<span>${agoText(d.createdAt)}</span>${d.verificationPassed === false ? '<span class="pill bad">Checks failed</span>' : ""}</div></div>
+      <div class="tabs" id="tk-tabs">${[["changes", "Changes", files.length], ["transcript", "Transcript", null], ["deliverables", "Deliverables", d.deliverables.length], ["output", "Output", null]].map(([k, l, n]) => `<button data-t="${k}" class="${tab === k ? "on" : ""}">${l}${n != null ? `<span class="n">${n}</span>` : ""}</button>`).join("")}</div>
+      <div id="tk-body"></div></div>`;
+    $$("#tk-tabs button").forEach((b) => (b.onclick = () => { tab = b.dataset.t; $$("#tk-tabs button").forEach((x) => x.classList.toggle("on", x === b)); paintBody(); }));
+    const cont = $("#tk-continue");
+    if (cont) cont.onclick = async () => {
+      try {
+        const live = await api("/api/threads", { resumeFile: d.sessionFile, cwd: d.run?.workspace || d.workspace });
+        location.hash = `#/l/${live.id}`;
+        setTimeout(refresh, 400);
+      } catch (error) { fail(error); }
+    };
+    const more = $("#tk-more");
+    if (more) more.onclick = () => {
+      const r = more.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 4, [
+        ...(d.status === "review" || d.status === "done" ? [{ icon: "check", label: d.status === "review" ? "Mark reviewed" : "Mark as not reviewed", run: async () => { await api("/api/task/review", { id: d.id, reviewed: d.status === "review" }); await refresh(); load(); } }] : []),
+        { icon: "archive", label: d.archived ? "Unarchive" : "Archive", run: async () => { await api("/api/task/archive", { id: d.id, archived: !d.archived }); toast(d.archived ? "Unarchived" : "Archived"); await refresh(); load(); } },
+      ]);
+    };
+    const apply = $("#tk-apply");
+    if (apply) apply.onclick = async () => {
+      try { await api("/api/task/apply", { id: d.id, checkOnly: true }); } catch (error) { fail(error); return; }
+      modal({
+        title: "Apply changes to your project?",
+        body: `<p style="margin:0 0 10px">This applies the task’s diff (${files.length} file${files.length === 1 ? "" : "s"}) to <code class="mono">${esc(home(d.project))}</code> as uncommitted changes. It applies cleanly. You can review or revert it with git.</p>`,
+        confirm: "Apply changes",
+        onConfirm: async () => { await api("/api/task/apply", { id: d.id }); toast("Changes applied to your project."); await api("/api/task/review", { id: d.id, reviewed: true }); refresh(); load(); },
+      });
+    };
+    paintBody();
+  };
+  const paintBody = () => {
+    const d = detail; const body = $("#tk-body"); if (!body) return;
+    if (tab === "changes") {
+      const files = splitPatch(d.patch);
+      body.innerHTML = files.length ? `<div class="card flush filelist" style="padding:4px;margin-bottom:12px">${files.map((f, i) => `<div class="fi" tabindex="0" role="button" data-fi="${i}"><span class="p">${esc(f.path)}</span><span class="plus">+${f.add}</span><span class="minus">−${f.del}</span></div>`).join("")}</div><div id="tk-diff">${diffHtml(d.patch)}</div>`
+        : `<div class="list"><div class="empty">${d.status === "running" ? "Changes appear when the task finishes." : "This task made no file changes."}</div></div>`;
+      $$("[data-fi]", body).forEach((row) => (row.onclick = () => { $("#tk-diff").innerHTML = diffHtml(files[Number(row.dataset.fi)].text); }));
+    }
+    if (tab === "transcript") {
+      if (!d.sessionFile) { body.innerHTML = '<div class="list"><div class="empty">No transcript recorded yet.</div></div>'; return; }
+      body.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+      api(`/api/thread?file=${encodeURIComponent(d.sessionFile)}`).then((th) => {
+        body.innerHTML = `<div class="transcript">${renderTranscript(th.messages, th.cwd)}</div>`;
+      }).catch((error) => { body.innerHTML = `<div class="empty">${esc(error.message)}</div>`; });
+    }
+    if (tab === "deliverables") {
+      body.innerHTML = d.deliverables.length ? `<div class="list">${d.deliverables.map((f, i) => `<div class="li" data-dv="${i}">${icon("file", 16)}<div class="grow main-t">${esc(f.name)}</div><div class="right"><button class="copy" data-copy="${esc(f.path)}" data-label="Copy path">Copy path</button></div></div>`).join("")}</div><div id="dv-preview" style="margin-top:14px"></div>`
+        : '<div class="list"><div class="empty">No documents or reports were produced.</div></div>';
+      $$("[data-dv]", body).forEach((row) => (row.onclick = async (e) => {
+        if (e.target.closest("[data-copy]")) return;
+        const f = d.deliverables[Number(row.dataset.dv)];
+        if (/\.(pdf|docx|xlsx|pptx|png)$/i.test(f.name)) { $("#dv-preview").innerHTML = `<div class="muted">This kind of file has no preview here. Open it from <code class="mono">${esc(home(f.path))}</code>.</div>`; return; }
+        try { const { text } = await api(`/api/preview?path=${encodeURIComponent(f.path)}`); $("#dv-preview").innerHTML = /\.md$/i.test(f.name) ? `<div class="card md">${md(text)}</div>` : `<pre>${esc(text)}</pre>`; } catch (error) { fail(error); }
+      }));
+    }
+    if (tab === "output") {
+      const lines = output.length ? output : d.output;
+      body.innerHTML = `<pre style="max-height:60vh;min-height:200px">${esc(lines.join("\n") || (d.status === "running" ? "Waiting for output…" : "Output is only kept until Orbit is closed."))}</pre>`;
+      const pre = $("pre", body); pre.scrollTop = pre.scrollHeight;
+    }
+  };
+  $("#view").innerHTML = '<div class="page"><div class="empty"><span class="spin"></span></div></div>';
+  topbar(`<div class="crumbs"><a href="#/tasks">Sessions</a></div>`);
+  load();
+  return { update() { const row = S.data.tasks.find((t) => t.id === id); if (row && detail && row.status !== detail.status) load(); }, unmount() { left = true; es?.close(); } };
+}
+
+export { TaskView, TasksView, newTaskDialog };

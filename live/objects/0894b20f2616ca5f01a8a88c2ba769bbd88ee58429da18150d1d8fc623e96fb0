@@ -1,0 +1,160 @@
+// Project view, task list, git panel.
+import { $, $$, ago, agoText, api, esc, fail, keys, money, pageStays, short, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { diffHtml, splitPatch } from "./markdown.js";
+import { S, home, kindIcon, kindOf, modelLabel, projectName, projectOf, refresh } from "./state.js";
+import { route, topbar } from "./router.js";
+import { Composer, startFromComposer } from "./composer.js";
+import { chatMeta, threadList } from "./home.js";
+import { projectMenu } from "./menus.js";
+import { keepOn } from "./computers.js";
+
+// ================= project =================
+function ProjectView({ path }) {
+  let tab = store.get("projectTab", "threads");
+  let showArchived = false;
+  let selecting = false;
+  const sel = new Set();
+  S.draft.project = path === S.general ? null : path;
+  const mount = () => {
+    const p = projectOf(path) || { path, name: projectName(path), kind: "workspace" };
+    topbar(`<div class="crumbs"><a href="#/code">Home</a><span class="sep">/</span><span class="title" id="proj-title" title="Double-click to rename">${esc(p.name)}</span></div>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="proj-more" title="Rename, pin, hide and more" aria-label="Project options">${icon("more", 16)}</button>`);
+    $("#proj-more").onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); projectMenu(projectOf(path) || p, r.left, r.bottom + 4); };
+    const title = $("#proj-title");
+    title.ondblclick = () => { title.contentEditable = "true"; title.focus(); document.getSelection().selectAllChildren(title); };
+    title.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); title.blur(); } if (e.key === "Escape") { title.textContent = p.name; title.blur(); } };
+    title.onblur = async () => { if (title.contentEditable !== "true") return; title.contentEditable = "false"; const name = title.textContent.trim(); if (name && name !== p.name) { await api("/api/projects", { path, name }).catch(fail); refresh(); } };
+  };
+  mount();
+  const p = projectOf(path);
+  $("#view").innerHTML = `<div class="page narrow">
+    <div style="padding:0 0 16px"><h1 id="proj-name">${esc(p?.name ?? projectName(path))}</h1><div class="muted mono" style="margin-top:2px">${esc(home(path))}</div><div class="proj-stats" id="proj-stats"></div></div>
+    <div id="proj-composer"></div>
+    <div class="tabs" style="margin-top:28px" id="proj-tabs"></div>
+    <div id="proj-body"></div></div>`;
+  const here = pageStays();
+  const composer = Composer({ context: "project", placeholder: `Ask Orbit about ${p?.name ?? "this project"}…`, draftKey: `new:folder:${path}` });
+  composer.onSubmit = startFromComposer;
+  $("#proj-composer").append(composer.el);
+  setTimeout(() => composer.focus(), 30);
+  let git = null, pin = null;
+  api(`/api/link/place?cwd=${encodeURIComponent(path)}`).then((r) => { pin = r.pin; if (pin && here()) paintStats(); }).catch(() => {});
+  const loadGit = async () => { try { git = await api(`/api/git?cwd=${encodeURIComponent(path)}`); } catch { git = { git: false }; } update(); };
+  const paintStats = () => {
+    const cur = projectOf(path);
+    const el = $("#proj-stats");
+    if (!el || !cur) return;
+    const n = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+    el.innerHTML = [
+      `<span class="pill">${kindIcon(cur, 12)}${kindOf(cur) === "business" ? "Business" : "Engineering"}</span>`,
+      cur.pinned ? `<span class="pill">${icon("pin", 12)}Pinned</span>` : "",
+      pin ? `<button class="pill" type="button" id="proj-computer" title="Its chats run there, whichever computer you type on. Click to change.">${icon("monitor", 12)}Runs on ${esc(pin.name)}</button>` : "",
+      cur.hidden ? `<span class="pill warn">Hidden</span>` : "",
+      cur.exists ? "" : `<span class="pill bad">Folder missing</span>`,
+      `<span>${n(cur.threads, "chat")}${cur.archivedThreads ? ` <span class="faint">+${cur.archivedThreads} archived</span>` : ""}</span>`,
+      !cur.tasks && !cur.archivedTasks ? "" : `<span>${n(cur.tasks, "job")} on a copy${cur.archivedTasks ? ` <span class="faint">+${cur.archivedTasks} archived</span>` : ""}</span>`,
+      git?.git ? `<span>${icon("branch", 12)}${esc(git.branch)}</span>` : "",
+      cur.lastActive ? `<span>active ${agoText(cur.lastActive)}</span>` : "",
+    ].filter(Boolean).join("");
+    const kept = $("#proj-computer", el);
+    if (kept) kept.onclick = () => { const r = kept.getBoundingClientRect(); keepOn({ cwd: path }, r.left, r.bottom + 4, { done: () => route() }); };
+  };
+  // Selection mode turns a list into checkboxes for bulk archive / unarchive.
+  const bulkBar = (count, total, archivedView, noun) => `<div class="bulkbar">${selecting
+    ? `<label class="bulk-all"><input type="checkbox" id="sel-all" ${count && count === total ? "checked" : ""}>${count ? `${count} selected` : `Select ${noun}`}</label><span class="spacer"></span>
+       <button class="btn sm" id="bulk-go" ${count ? "" : "disabled"}>${icon("archive", 14)}${archivedView ? "Unarchive" : "Archive"}${count ? ` ${count}` : ""}</button><button class="btn sm ghost" id="sel-cancel">Done</button>`
+    : `<span class="spacer"></span>${total ? `<button class="btn sm ghost" id="sel-start">${icon("check", 14)}Select</button>` : ""}`}</div>`;
+  const selList = (items) => `<div class="list selecting">${items.map((x) => `<label class="li sel"><input type="checkbox" data-sel="${esc(x.key)}" ${sel.has(x.key) ? "checked" : ""}>
+    <div class="grow"><div class="main-t">${esc(x.title)}</div><div class="meta">${esc(x.meta)}</div></div><div class="right">${x.when}</div></label>`).join("")}</div>`;
+  const wireBulk = (keys, run) => {
+    const start = $("#sel-start"); if (start) start.onclick = () => { selecting = true; sel.clear(); update(); };
+    const cancel = $("#sel-cancel"); if (cancel) cancel.onclick = () => { selecting = false; sel.clear(); update(); };
+    const all = $("#sel-all"); if (all) all.onchange = () => { if (all.checked) keys.forEach((k) => sel.add(k)); else sel.clear(); update(); };
+    $$("[data-sel]").forEach((cb) => (cb.onchange = () => { if (cb.checked) sel.add(cb.dataset.sel); else sel.delete(cb.dataset.sel); update(); }));
+    const go = $("#bulk-go");
+    if (go) go.onclick = async () => {
+      const picked = keys.filter((k) => sel.has(k));
+      try { await run(picked); } catch (error) { fail(error); return; }
+      toast(`${showArchived ? "Unarchived" : "Archived"} ${picked.length}`);
+      selecting = false; sel.clear();
+      await refresh();
+      if (!showArchived || picked.length === keys.length) showArchived = false;
+      update();
+    };
+  };
+  const update = () => {
+    if (!here()) return;
+    paintStats();
+    // The menu can rename the project while this page is open.
+    const name = projectOf(path)?.name, title = $("#proj-title");
+    if (name && title && title.contentEditable !== "true" && title.textContent !== name) { title.textContent = name; $("#proj-name").textContent = name; }
+    const threads = S.data.threads.filter((t) => (t.project || S.general) === path);
+    const tasks = S.data.tasks.filter((t) => t.project === path);
+    const tabs = [["threads", "Chats", threads.filter((t) => !t.archived).length], ["tasks", "On a copy", tasks.filter((t) => !t.archived).length], ["changes", "Changes", git?.git ? git.status.length : null]];
+    $("#proj-tabs").innerHTML = tabs.map(([k, label, n]) => `<button data-t="${k}" class="${tab === k ? "on" : ""}">${label}${n != null ? `<span class="n">${n}</span>` : ""}</button>`).join("");
+    $$("#proj-tabs button").forEach((b) => (b.onclick = () => { tab = b.dataset.t; store.set("projectTab", tab); selecting = false; showArchived = false; sel.clear(); update(); }));
+    const body = $("#proj-body");
+    if (tab === "threads") {
+      const archived = threads.filter((t) => t.archived);
+      const visible = threads.filter((t) => !t.archived).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+      const shown = (showArchived ? archived : visible).filter((t) => t.file);
+      body.innerHTML = bulkBar(sel.size, shown.length, showArchived, "chats")
+        + (selecting ? selList(shown.map((t) => ({ key: t.file, title: t.title, meta: chatMeta(t), when: ago(t.mtime) })))
+          : threadList(showArchived ? archived : visible, { showProject: false }))
+        + (archived.length && !selecting ? `<button class="btn sm ghost show-archived" id="toggle-archived">${icon("archive", 14)}${showArchived ? "Back to active chats" : `Archived (${archived.length})`}</button>` : "");
+      const toggle = $("#toggle-archived");
+      if (toggle) toggle.onclick = () => { showArchived = !showArchived; update(); };
+      wireBulk(shown.map((t) => t.file), (files) => api("/api/thread-meta", { files, archived: !showArchived }));
+    }
+    if (tab === "tasks") {
+      const archived = tasks.filter((t) => t.archived);
+      const shown = showArchived ? archived : tasks.filter((t) => !t.archived);
+      const selectable = shown.filter((t) => t.status !== "running");
+      body.innerHTML = bulkBar(sel.size, selectable.length, showArchived, "tasks")
+        + (selecting ? selList(selectable.map((t) => ({ key: t.id, title: t.prompt.split("\n")[0], meta: `${t.status} · ${modelLabel(t.model)}`, when: ago(t.createdAt) }))) : taskList(shown))
+        + (archived.length && !selecting ? `<button class="btn sm ghost show-archived" id="toggle-archived">${icon("archive", 14)}${showArchived ? "Back to active tasks" : `Archived (${archived.length})`}</button>` : "");
+      const toggle = $("#toggle-archived");
+      if (toggle) toggle.onclick = () => { showArchived = !showArchived; update(); };
+      wireBulk(selectable.map((t) => t.id), (ids) => api("/api/task/archive", { ids, archived: !showArchived }));
+    }
+    if (tab === "changes") {
+      if (!git) { body.innerHTML = '<div class="empty">Loading…</div>'; return; }
+      body.innerHTML = git.git ? gitPanel(git) : '<div class="list"><div class="empty">This folder is not tracked with git, so Orbit cannot list changes here. Work done on a copy still works.</div></div>';
+      wireGitPanel(body, git, loadGit);
+    }
+  };
+  update();
+  loadGit();
+  return { update, composer };
+}
+function taskList(tasks) {
+  if (!tasks.length) return '<div class="list"><div class="empty">Nothing done on a copy yet. To start one, open ⋯ in the message box and choose “On a copy”.</div></div>';
+  return `<div class="list">${tasks.map((t) => `<div class="li" data-href="#/task/${encodeURIComponent(t.id)}" tabindex="0" role="link">${taskPill(t.status)}
+    <div class="grow"><div class="main-t">${esc(t.prompt.split("\n")[0])}</div><div class="meta">${esc(modelLabel(t.model))} · ${short(t.tokens)} tokens · ${money(t.cost)}</div></div>
+    <div class="right">${ago(t.createdAt)}</div></div>`).join("")}</div>`;
+}
+const taskPill = (status) => ({ running: '<span class="pill accent"><span class="spin" style="width:9px;height:9px;flex-basis:9px"></span>Running</span>', review: '<span class="pill warn">Review</span>', done: '<span class="pill ok">Done</span>', failed: '<span class="pill bad">Failed</span>', incomplete: '<span class="pill">Incomplete</span>' }[status] || `<span class="pill">${esc(status)}</span>`);
+
+function gitPanel(git, { compact = false } = {}) {
+  const numstat = new Map((git.stat || []).map((s) => [s.path, s]));
+  const files = git.status.map((s) => ({ ...s, ...(numstat.get(s.path) || { add: 0, del: 0 }) }));
+  return `<div class="row spread" style="margin-bottom:10px"><span class="muted" style="font-size:12.5px">On <code class="mono">${esc(git.branch)}</code> · ${files.length ? `${files.length} changed file${files.length > 1 ? "s" : ""}` : "working tree clean"}</span><button class="btn sm ghost" data-git-refresh>${icon("refresh", 14)}Refresh</button></div>
+    ${files.length ? `<div class="filelist ${compact ? "" : "card flush"}" style="${compact ? "" : "padding:4px;margin-bottom:12px"}">${files.map((f, i) => `<div class="fi" tabindex="0" role="button" data-gi="${i}"><span class="code ${esc(f.code.trim()[0] === "?" ? "U" : f.code.trim()[0])}">${esc(f.code.trim()[0] === "?" ? "U" : f.code.trim()[0])}</span><span class="p" title="${esc(f.path)}">${esc(f.path.replace(/\/$/, ""))}</span><span class="plus">+${f.add}</span><span class="minus">−${f.del}</span></div>`).join("")}</div>
+    <div data-git-diff>${git.diff ? diffHtml(git.diff) : `<div class="muted" style="font-size:12.5px">These files can't be shown as text here.</div>`}</div>` : ""}
+    ${!compact && git.log?.length ? `<h2 style="margin-top:20px">Recent commits</h2><div class="list">${git.log.map((c) => `<div class="li" style="cursor:default"><code class="mono faint">${esc(c.hash)}</code><div class="grow ellipsis">${esc(c.subject)}</div><div class="right">${esc(c.when)}</div></div>`).join("")}</div>` : ""}`;
+}
+function wireGitPanel(root, git, reload) {
+  const files = splitPatch(git.diff);
+  $$("[data-gi]", root).forEach((row) => (row.onclick = () => {
+    const f = git.status[Number(row.dataset.gi)];
+    const match = files.find((x) => x.path === f.path);
+    const box = $("[data-git-diff]", root);
+    if (box) box.innerHTML = match ? diffHtml(match.text) : `<div class="muted" style="font-size:12.5px">${esc(f.path)} ${f.path.endsWith("/") ? "is a new folder with many files, so they aren't listed" : "can't be shown as text here"}.</div>`;
+  }));
+  const refreshBtn = $("[data-git-refresh]", root);
+  if (refreshBtn) refreshBtn.onclick = () => (reload ? reload() : S.view?.update?.());
+}
+
+export { ProjectView, gitPanel, taskList, taskPill, wireGitPanel };

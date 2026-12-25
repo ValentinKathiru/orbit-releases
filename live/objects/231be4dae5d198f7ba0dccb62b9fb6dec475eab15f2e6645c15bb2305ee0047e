@@ -1,0 +1,217 @@
+// Right-click menus.
+import { runTests, setUp, terminalIn } from "./terminal.js";
+import { endTemporary } from "./privacy-controls.js";
+import { $, api, esc, fail, focusBack, store, toast, undoToast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, codeProjects, kindIcon, kindOf, refresh, threadHref } from "./state.js";
+import { popover } from "./pickers.js";
+import { chatProjectOf, isChatThread } from "./chat.js";
+import { moveThread } from "./sidebar.js";
+import { paintThreadChrome } from "./timeline.js";
+import { REVEAL_LABEL } from "./preview.js";
+import { terminalCommand } from "./inspector.js";
+import { modal } from "./overlays.js";
+import { route } from "./router.js";
+import { chatItems, projectItems } from "./computers.js";
+
+// ---------- right-click menus ----------
+let menuEl = null, menuFrom = null;
+// `back`: the keyboard returns to what opened the menu.
+function closeMenu(back = false) {
+  if (!menuEl) return;
+  menuEl.remove(); menuEl = null;
+  if (back === true) focusBack(menuFrom);
+}
+export { showMenu };
+function showMenu(x, y, items) {
+  closeMenu(true);
+  menuFrom = document.activeElement;
+  menuEl = document.createElement("div");
+  menuEl.className = "ctxmenu";
+  menuEl.innerHTML = items.map((it, i) => it === "-" ? '<div class="cm-sep"></div>' : `<button class="cm-item ${it.danger ? "danger" : ""}" data-i="${i}" ${it.disabled ? "disabled" : ""}>${icon(it.icon, 15)}<span>${esc(it.label)}</span>${it.hint ? `<kbd>${esc(it.hint)}</kbd>` : ""}</button>`).join("");
+  document.body.append(menuEl);
+  const w = menuEl.offsetWidth, h = menuEl.offsetHeight;
+  menuEl.style.left = Math.min(x, innerWidth - w - 8) + "px";
+  menuEl.style.top = Math.min(y, innerHeight - h - 8) + "px";
+  menuEl.setAttribute("role", "menu");
+  const buttons = [...menuEl.querySelectorAll(".cm-item:not([disabled])")];
+  buttons.forEach((b) => b.setAttribute("role", "menuitem"));
+  buttons[0]?.focus({ preventScroll: true });
+  // Arrow keys move, Enter picks, Esc and Tab close.
+  menuEl.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); closeMenu(true); return; }
+    if (e.key === "Tab") { closeMenu(true); return; }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const i = buttons.indexOf(document.activeElement);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 : (i + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+  });
+  menuEl.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-i]"); if (!b) return;
+    const item = items[Number(b.dataset.i)];
+    closeMenu(true);
+    try { await item.run(); } catch (error) { fail(error); }
+  });
+}
+const copyText = (text, what) => navigator.clipboard.writeText(text).then(() => toast(`${what} copied`));
+const deeplink = (t) => `${location.origin}/${threadHref(t)}`;
+async function setThreadMeta(file, patch) { await api("/api/thread-meta", { file, ...patch }); await refresh(); }
+function renameDialog(current, onSave) {
+  modal({
+    title: "Rename", confirm: "Save",
+    body: `<input id="rename-input" aria-label="Name" value="${esc(current)}" style="margin-top:6px">`,
+    onConfirm: async () => { const v = $("#rename-input").value.trim(); if (v) await onSave(v); },
+  });
+  setTimeout(() => { const i = $("#rename-input"); i?.focus(); i?.select(); }, 20);
+}
+function threadMenu(t, x, y) {
+  const hermes = t.engine === "hermes" || t.file?.startsWith("hermes:");
+  const savedId = t.hermesSessionId || t.file?.replace(/^hermes:/, "");
+  const resumeHermes = async (branch = false) => {
+    const live = await api("/api/threads", { engine: "hermes", ...(branch ? { branchSessionId: savedId } : { hermesSessionId: savedId }), profile: t.profile || undefined, cwd: t.cwd || undefined });
+    S.startingSession = live; await refresh(); location.hash = `#/l/${live.id}`;
+  };
+  if (t.temporary) { showMenu(x, y, [{ icon: "message", label: "Open", run: () => { location.hash = threadHref(t); } }, { icon: "trash", label: "End chat…", danger: true, run: () => endTemporary(t) }]); return; }
+  const items = [
+    { icon: "message", label: "Open", run: () => { location.hash = threadHref(t); } },
+    { icon: "external", label: "Open in new tab", run: () => window.open(deeplink(t), "_blank") },
+    "-",
+    { icon: "edit", label: "Rename…", run: () => renameDialog(t.title, async (name) => {
+      await setThreadMeta(t.file, { name });
+      if (t.liveId) await api("/api/live/rename", { id: t.liveId, name }).catch(() => {});
+      if (S.thread?.file === t.file) { S.thread.title = name; S.thread.titleLocked = true; paintThreadChrome(); }
+    }) },
+    { icon: "pin", label: t.pinned ? "Unpin" : "Pin to top", run: () => setThreadMeta(t.file, { pinned: !t.pinned }) },
+    ...(t.file && !t.file.startsWith("local:") ? [{ icon: "folder", label: "Move to project…", run: () => movePicker(t, x, y) }]
+      : t.file && isChatThread(t) ? [{ icon: "folder", label: "Move to project…", run: () => chatMovePicker(t, x, y) }] : []),
+    ...chatItems(t, x, y),
+    { icon: "archive", label: t.archived ? "Unarchive" : "Archive", run: async () => {
+      await setThreadMeta(t.file, { archived: !t.archived });
+      undoToast(t.archived ? "Unarchived" : "Archived. You can find it under Archived in Sessions.", () => setThreadMeta(t.file, { archived: t.archived }));
+      if (!t.archived && S.thread?.file === t.file) location.hash = t.project && !isChatThread(t) ? `#/p/${encodeURIComponent(t.project)}` : "#/";
+    } },
+    "-",
+    { icon: "link", label: "Copy link", run: () => copyText(deeplink(t), "Link") },
+    ...(t.cwd && !hermes && !isChatThread(t) ? [{ icon: "check", label: "Run tests…", run: () => runTests(t.cwd) }, { icon: "terminal", label: "Open a terminal here", run: () => terminalIn(t.cwd) }] : []),
+    ...(!S.menuAlt ? [] : hermes ? [{ icon: "message", label: "Resume agent session", disabled: !savedId, run: () => resumeHermes() },
+      { icon: "branch", label: "Branch agent session", disabled: !savedId, run: () => resumeHermes(true) },
+      { icon: "copy", label: "Copy agent session ID", disabled: !savedId, run: () => copyText(savedId, "Session ID") }]
+      : [{ icon: "file", label: "Copy session file path", run: () => copyText(t.file, "Path") },
+        { icon: "terminal", label: "Copy resume command", run: () => copyText(terminalCommand({ file: t.file, cwd: t.cwd }), "Command") }]),
+    ...(S.menuAlt ? [{ icon: "folder", label: "Copy folder path", disabled: !t.cwd, run: () => copyText(t.cwd, "Folder path") }] : []),
+    ...(!hermes ? [{ icon: "search", label: REVEAL_LABEL, run: () => api("/api/reveal", { path: t.file }) }] : []),
+    ...(t.file?.startsWith("local:") ? ["-", { icon: "trash", label: "Delete…", danger: true, run: () => deleteChat(t) }] : []),
+  ];
+  showMenu(x, y, items);
+}
+// Unlike archiving, this can't be undone, so it asks first and says so.
+function deleteChat(t) {
+  modal({ title: "Delete this chat for good?", danger: true, confirm: "Delete for good",
+    body: `<p style="margin:0 0 8px"><b>${esc(t.title)}</b></p><p style="margin:0">Its messages are deleted from this computer and from every computer you've linked. This can't be undone. Files it made stay in their folder.${t.archived ? "" : " To only put it away, use Archive."}</p>`,
+    onConfirm: async () => {
+      const open = S.thread?.file === t.file;
+      await api("/api/chat/delete", { file: t.file });
+      if (open) location.hash = t.project && !isChatThread(t) ? `#/p/${encodeURIComponent(t.project)}` : "#/";
+      await refresh();
+      if (!open) repaintList();
+      toast("Chat deleted");
+    } });
+}
+// Lists on the page itself (Sessions, a project's chats) are drawn when the page opens.
+function repaintList() { if (["tasks", "chatProject", "project"].includes(S.route?.name)) route(); }
+
+// Put a chat in a Chat project, in a new one, or in none.
+async function chatMovePicker(t, x, y) {
+  const { projects } = await api("/api/chat-projects");
+  const now = chatProjectOf(t.cwd);
+  const move = async (project) => {
+    const go = async (to) => {
+      const r = await api("/api/chat/move", { file: t.file, project: to });
+      await refresh();
+      if (S.thread?.file === t.file) { S.thread.cwd = r.cwd; paintThreadChrome(); } else repaintList();
+      return r;
+    };
+    const { from } = await go(project);
+    undoToast(project ? `Moved to ${project}. It now follows that project's instructions.` : `Moved out of ${from}`, () => go(from ?? null));
+  };
+  popover({ getBoundingClientRect: () => new DOMRect(x, y, 0, 0) }, { width: 300, search: projects.length > 8, placeholder: "Find a project…",
+    render: (q) => `<div class="og">Move to</div>${projects.filter((p) => !q || p.name.toLowerCase().includes(q)).map((p) => `<div class="op" data-value="p:${esc(p.name)}"><span class="check">${p.name === now ? "✓" : ""}</span>${icon("folder", 15)}<span class="ellipsis">${esc(p.name)}</span></div>`).join("")}
+      <div class="op" data-value="new"><span class="check"></span>${icon("plus", 15)}New project…</div>${now ? `<div class="op" data-value="none"><span class="check"></span>${icon("message", 15)}No project</div>` : ""}`,
+    onPick: (v) => {
+      if (v === "new") {
+        modal({ title: "New project", confirm: "Create and move", body: '<label class="field"><span>Name</span><input id="mv-name" placeholder="e.g. Quarterly report" maxlength="80"></label>',
+          onConfirm: async () => { const p = await api("/api/chat-projects", { name: $("#mv-name").value }); await move(p.name); } });
+        setTimeout(() => $("#mv-name")?.focus(), 20);
+      } else { const to = v === "none" ? null : v.slice(2); if (to !== now) move(to).catch(fail); }
+    } });
+}
+// Choose a project for a thread, at the spot the menu was opened.
+function movePicker(t, x, y) {
+  const anchor = { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) };
+  popover(anchor, { width: 320, search: S.data.projects.length > 8, placeholder: "Find a project…",
+    render: (q) => {
+      const list = codeProjects().filter((p) => !p.hidden && p.exists && (!q || (p.name + p.path).toLowerCase().includes(q)));
+      return `<div class="og">Move to</div>${list.map((p) => `<div class="op" data-value="${esc(p.path)}"><span class="check">${t.project === p.path ? "✓" : ""}</span>${kindIcon(p, 15)} <span class="ellipsis">${esc(p.name)}</span></div>`).join("")}`;
+    },
+    onPick: (path) => moveThread(t.file, path),
+  });
+}
+function projectMenu(p, x, y) {
+  showMenu(x, y, [
+    ...(location.hash === `#/p/${encodeURIComponent(p.path)}` ? [] : [{ icon: "folder", label: "Open project", run: () => { location.hash = `#/p/${encodeURIComponent(p.path)}`; } }]),
+    { icon: "compose", label: "New chat here", run: () => { S.draft.project = p.path === S.general ? null : p.path; store.set("draftProject", S.draft.project); location.hash = "#/code"; setTimeout(() => S.view?.composer?.paint?.(), 50); } },
+    "-",
+    { icon: "edit", label: "Rename…", run: () => renameDialog(p.name, (name) => api("/api/projects", { path: p.path, name }).then(refresh)) },
+    { icon: "pin", label: p.pinned ? "Unpin" : "Pin to top", run: () => api("/api/projects", { path: p.path, pinned: !p.pinned }).then(refresh) },
+    { icon: kindOf(p) === "business" ? "code" : "briefcase", label: kindOf(p) === "business" ? "Mark as engineering" : "Mark as business", run: () => api("/api/projects", { path: p.path, kind: kindOf(p) === "business" ? "engineering" : "business" }).then(refresh) },
+    ...(p.path === S.general || !p.exists ? [] : projectItems({ cwd: p.path }, x, y, repaintList)),
+    "-",
+    { icon: "check", label: "Run tests…", run: () => runTests(p.path) },
+    { icon: "download", label: "Set up…", run: () => setUp(p.path) },
+    { icon: "terminal", label: "Open a terminal here", run: () => terminalIn(p.path) },
+    "-",
+    { icon: "link", label: "Copy folder path", run: () => copyText(p.path, "Folder path") },
+    { icon: "search", label: REVEAL_LABEL, run: () => api("/api/reveal", { path: p.path }) },
+    "-",
+    p.hidden ? { icon: "eye", label: "Show in sidebar", run: () => api("/api/projects", { path: p.path, hidden: false }).then(() => { toast("Back in the sidebar"); return refresh(); }) }
+      : { icon: "eyeOff", label: "Hide from sidebar", run: () => api("/api/projects", { path: p.path, hidden: true }).then(() => { undoToast("Hidden. Find it under hidden projects at the bottom of the sidebar.", () => api("/api/projects", { path: p.path, hidden: false }).then(refresh)); refresh(); }) },
+    { icon: "archive", label: "Archive all chats", disabled: !p.threads, run: () => {
+      const files = S.data.threads.filter((t) => t.project === p.path && !t.archived && t.file).map((t) => t.file);
+      modal({ title: `Archive ${files.length} chat${files.length === 1 ? "" : "s"} in ${p.name}?`, body: '<p style="margin:0">They move to the project’s Archived list. Nothing is deleted, and you can bring them back any time.</p>', confirm: "Archive",
+        onConfirm: async () => { await api("/api/thread-meta", { files, archived: true }); undoToast(`Archived ${files.length}`, () => api("/api/thread-meta", { files, archived: false }).then(refresh)); refresh(); } });
+    } },
+  ]);
+}
+
+// A Chat project: a folder of its own with instructions, files and chats.
+function chatProjectMenu(name, x, y) {
+  const gone = () => { if (["chatProject", "chatProjects"].includes(S.route?.name)) { if (location.hash === "#/cp") route(); else location.hash = "#/cp"; } };
+  showMenu(x, y, [
+    { icon: "edit", label: "Rename…", run: () => renameDialog(name, async (to) => {
+      const p = await api("/api/chat-project/rename", { name, to });
+      await refresh();
+      if (S.route?.name === "chatProject") location.hash = `#/cp/${encodeURIComponent(p.name)}`; else gone();
+    }) },
+    ...projectItems({ project: name }, x, y),
+    { icon: "trash", label: "Delete…", danger: true, run: () => modal({ title: `Delete ${name}?`, danger: true, confirm: "Delete project",
+      body: '<p style="margin:0">Its instructions, files and notes are removed. Its chats are kept under Archived in Sessions.</p>',
+      onConfirm: async () => {
+        const undo = await api("/api/chat-project/delete", { name });
+        await refresh(); gone();
+        undoToast(`Deleted ${name}`, async () => { const p = await api("/api/chat-project/restore", undo); await refresh(); location.hash = `#/cp/${encodeURIComponent(p.name)}`; });
+      } }) },
+  ]);
+}
+
+// Double-click a name to rename it.
+function renameThread(t) {
+  renameDialog(t.title, async (name) => {
+    await setThreadMeta(t.file, { name });
+    if (t.liveId) await api("/api/live/rename", { id: t.liveId, name }).catch(() => {});
+    if (S.thread?.file === t.file) { S.thread.title = name; S.thread.titleLocked = true; paintThreadChrome(); }
+  });
+}
+function renameProject(p) { renameDialog(p.name, (name) => api("/api/projects", { path: p.path, name }).then(refresh)); }
+
+export { chatProjectMenu, closeMenu, copyText, menuEl, projectMenu, renameProject, renameThread, threadMenu };

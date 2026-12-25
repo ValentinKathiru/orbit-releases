@@ -1,0 +1,77 @@
+// Folds repetitive output (logs, test runners, build output, kubectl/docker logs) into templates, so a model reads
+// "×4,812  GET /api/items/<n> 200 <n>ms" once instead of 4,812 lines. Pure code, no model, same for every model.
+//
+// A line's template is the line with its variable parts (times, numbers, ids, hashes, IPs, quoted values, paths
+// below a folder) replaced by <*>. Lines with the same template fold into one entry with a count, an example (the
+// first such line, kept as written) and the line numbers where it first and last appeared. Failure-looking
+// templates come first, so the error that matters is never buried under the noise.
+
+const FAILURE = /\b(error|errors|fail|failed|failure|panic|exception|traceback|fatal|denied|refused|timeout|timed out|cannot|unable|critical|crash|oom|killed|segfault)\b|✗|✖|not ok|\bE\d{3,}\b|\[(?:ERROR|FATAL|CRIT)\]|\bERR\b|\bWARN(?:ING)?\b/i;
+const WARN = /\bwarn(?:ing)?\b/i;
+
+const RULES = [
+  [/\b\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}:\d{1,2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<time>"],
+  [/\b\d{4}-\d{2}-\d{2}\b/g, "<date>"],
+  [/\b\d{1,2}:\d{2}(?::\d{1,2})?(?:[.,]\d+)?\b/g, "<time>"],
+  [/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\b/g, "<date>"],
+  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>"],
+  [/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "<ip>"],
+  [/\b0x[0-9a-f]+\b/gi, "<hex>"],
+  [/\b[0-9a-f]{12,}\b/gi, "<hex>"],
+  [/"[^"\n]{0,200}"/g, '"<*>"'],
+  [/'[^'\n]{0,200}'/g, "'<*>'"],
+  [/(?<=[=:]\s?)[^\s,;)\]}]+/g, "<*>"],
+  [/\d+(?:\.\d+)?(?:ms|s|m|h|kb|mb|gb|b|%)?\b/gi, "<n>"],
+];
+
+export function template(line) {
+  let t = String(line).trim();
+  for (const [re, sub] of RULES) t = t.replace(re, sub);
+  return t.replace(/(?:<n>[\s,./:-]*){2,}/g, "<n> ").replace(/\s+/g, " ").trim();
+}
+
+const clip = (s, max = 300) => (s.length > max ? `${s.slice(0, max)}…` : s);
+
+// { groups: [{ template, count, example, first, last, failure }], lines } in first-seen order.
+export function foldLines(lines) {
+  const byKey = new Map();
+  lines.forEach((raw, i) => {
+    const line = raw.replace(/\s+$/, "");
+    if (!line.trim()) return;
+    // "check 1: ok" and "check 2: FAILED" differ only in a value, but a failure is never one more of the lines that passed.
+    const failure = FAILURE.test(line), warning = WARN.test(line);
+    const key = `${failure}|${warning}|${template(line)}`;
+    const g = byKey.get(key);
+    if (g) { g.count += 1; g.last = i + 1; }
+    else byKey.set(key, { template: template(line), count: 1, example: line, first: i + 1, last: i + 1, failure, warning });
+  });
+  return { groups: [...byKey.values()], lines: lines.length };
+}
+
+// Whether folding pays: enough lines and enough of them repeats.
+export function worthFolding(lines) {
+  if (lines.length < 40) return false;
+  const { groups } = foldLines(lines);
+  return groups.length <= lines.length * 0.5;
+}
+
+// The folded view. `max` caps how many templates are shown; failures first, then by count, then the rest in order.
+export function squeeze(text, { max = 60, note = "" } = {}) {
+  const lines = String(text).split("\n");
+  const { groups } = foldLines(lines);
+  const failures = groups.filter((g) => g.failure && !g.warning).sort((a, b) => a.first - b.first);
+  const warnings = groups.filter((g) => g.warning).sort((a, b) => a.first - b.first);
+  const rest = groups.filter((g) => !g.failure && !g.warning).sort((a, b) => b.count - a.count || a.first - b.first);
+  const shown = [...failures, ...warnings, ...rest].slice(0, max);
+  const order = new Map(shown.map((g, i) => [g, i]));
+  const row = (g) => `${g.count > 1 ? `×${g.count}`.padEnd(7) : "       "}${clip(g.example)}${g.count > 1 ? `  (lines ${g.first}-${g.last})` : `  (line ${g.first})`}`;
+  const section = (title, list) => (list.length ? [`--- ${title} ---`, ...list.filter((g) => order.has(g)).map(row)] : []);
+  const hidden = groups.length - shown.length;
+  return [
+    `[${lines.length} lines folded into ${groups.length} patterns: lines that differ only in times, numbers, ids or values count as one.${note ? ` ${note}` : ""}]`,
+    ...section(`errors (${failures.length})`, failures),
+    ...section(`warnings (${warnings.length})`, warnings),
+    ...section("other lines, most frequent first", rest),
+    ...(hidden > 0 ? [`[${hidden} rarer patterns not shown; grep the full output for them]`] : []),
+  ].join("\n");
+}

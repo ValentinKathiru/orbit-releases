@@ -1,0 +1,64 @@
+// Which recursive deletes are routine cleanup, so the approval guard need not stop the work to ask.
+// Agents clean up after themselves all the time (a temp folder from mktemp, a build folder they made), and a card
+// for each one stalled real work: on the everyday check a Code turn waited on "rm -rf $T" for a folder it had just
+// made with mktemp. Everything else that deletes recursively still asks.
+import { tmpdir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
+
+// Folders that tools regenerate; deleting them inside the project loses nothing.
+const REGENERABLE = new Set(["node_modules", "dist", "build", "out", "coverage", "target", ".next", ".nuxt", ".cache", ".parcel-cache", ".turbo",
+  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", ".tox", "htmlcov", ".eggs", "test-results", "playwright-report"]);
+const TMP_ROOTS = [tmpdir(), "/tmp", "/private/tmp", "/var/folders"];
+
+const within = (root, path) => { const rel = relative(resolve(root), resolve(path)); return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel); };
+const unquote = (t) => t.replace(/^(["'])(.*)\1$/, "$2");
+
+const RM = /\brm\s+((?:-[a-zA-Z]+\s+|--[a-z-]+\s+)+)([^;&|\n]*)/g;
+const recursive = (m) => /(^|\s)-[a-zA-Z]*r|--recursive/i.test(m[1]);
+
+// The command without its routine cleanup, for the check of all the rest.
+export function withoutRoutineDeletes(command, cwd = process.cwd()) {
+  return routineRecursiveDelete(command, cwd) ? String(command).replace(RM, (all, options) => (recursive([all, options]) ? "true" : all)) : command;
+}
+
+// True when every recursive rm in the command removes only temp folders or regenerable build folders.
+export function routineRecursiveDelete(command, cwd = process.cwd()) {
+  const cmd = String(command ?? "");
+  const tempVars = new Set([...cmd.matchAll(/\b([A-Za-z_]\w*)=["']?\$\(\s*mktemp\b/g)].map((m) => m[1]));
+  const calls = [...cmd.matchAll(RM)].filter(recursive);
+  if (!calls.length) return false;
+  if (/\bRemove-Item\b|\brmdir\s+\/s|\bdel\s+.*\/s/i.test(cmd)) return false;
+  return calls.every((m) => {
+    const targets = m[2].trim().split(/\s+/).filter(Boolean).map(unquote);
+    return targets.length > 0 && targets.every((t) => {
+      if (/[*?\[\]]/.test(t) || t.includes("..") || t === "." || t === "/" || t === "~") return false;
+      const v = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(t);
+      if (v) return tempVars.has(v[1]);
+      if (t.includes("$") || t.startsWith("~")) return false;
+      if (isAbsolute(t)) return TMP_ROOTS.some((root) => within(root, t));
+      const last = t.replace(/\/+$/, "").split("/").pop();
+      return REGENERABLE.has(last) && within(cwd, resolve(cwd, t));
+    });
+  });
+}
+
+// The part of a command that runs: heredoc bodies that are only written to a file (cat > f <<'EOF' ... EOF, tee)
+// are data, so words inside them ("shutdown", "rm -rf") must not trigger the approval card. A heredoc fed to a
+// shell or interpreter (bash <<EOF, python3 - <<EOF) stays, because it runs.
+export function executedPart(command) {
+  const lines = String(command ?? "").split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]; out.push(line);
+    const m = /<<-?\s*(["']?)([A-Za-z_][\w]*)\1/.exec(line);
+    if (!m) continue;
+    const runs = /\b(bash|sh|zsh|dash|ksh|fish|python3?|node|ruby|perl|php|osascript|pwsh|powershell|eval|source|exec|xargs|sudo)\b/.test(line.slice(0, m.index));
+    const toFile = />|\btee\b/.test(line.slice(0, m.index)) || /^\s*>/.test(line.slice(m.index + m[0].length));
+    if (runs || !toFile) continue;
+    const end = m[2];
+    let j = i + 1;
+    while (j < lines.length && lines[j].replace(/^\t+/, "") !== end) j += 1;
+    if (j < lines.length) { out.push(lines[j]); i = j; }
+  }
+  return out.join("\n");
+}

@@ -1,0 +1,42 @@
+// Settings > Permissions: the default for when Orbit asks before it acts, and the projects that chose their own.
+import { THIS_COMPUTER, $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { home } from "./state.js";
+import { PERMISSION_CHOICES, permissionLabel } from "./pickers.js";
+
+const permissionsPaneHtml = (card, head) => head("Permissions", "When Orbit asks you before it acts. Reading, searching and answering never ask.")
+  + card("Default", "Used in Chat and in Code unless a project or the chat itself chooses differently. Change one chat with the shield button under its message box.", '<div id="perm-default" class="perm-choices"><p class="muted">Loading…</p></div>')
+  + card("Questions first", "When a request is unclear, Orbit asks up to three quick questions before it starts, each with a suggested answer. You can always skip them. Scheduled jobs and “Never ask” are never held up by a question.", '<div id="perm-questions"></div>')
+  + card("Projects with their own choice", "", '<div id="perm-projects"><p class="muted">Loading…</p></div>')
+  + card("", "", `<p class="s-hint">Agents keep their own approval rules. In “Auto”, Orbit checks each action with fixed rules on ${THIS_COMPUTER} (no model call), so it costs nothing and decides the same way every time. A card always says why Orbit stopped to ask.</p>`);
+
+async function wirePermissionsPane(root) {
+  const box = $("#perm-default", root), list = $("#perm-projects", root);
+  if (!box) return;
+  let state;
+  try { state = await api("/api/permissions"); } catch (error) { box.innerHTML = `<p class="muted">${esc(error.message)}</p>`; return; }
+  const paint = () => {
+    box.innerHTML = PERMISSION_CHOICES.map(([v, label, d]) => `<label class="perm-choice ${state.default === v ? "on" : ""} ${v === "bypass" ? "danger" : ""}"><input type="radio" name="perm-default" value="${v}" ${state.default === v ? "checked" : ""}><span class="grow"><b>${label}</b><span>${esc(d)}</span></span></label>`).join("");
+    const projects = Object.entries(state.projects ?? {});
+    list.innerHTML = projects.length
+      ? projects.map(([path, mode]) => `<div class="set-row"><div class="set-text"><b>${esc(path.split(/[\\/]/).pop() || path)}</b><span>${esc(home(path))} · ${esc(permissionLabel(mode))}</span></div><div class="set-control"><button class="btn sm ghost" data-perm-clear="${esc(path)}">${icon("x", 13)}Use the default</button></div></div>`).join("")
+      : '<p class="muted">None. A project gets its own choice from the shield button in one of its chats.</p>';
+  };
+  paint();
+  const ask = $("#perm-questions", root);
+  api("/api/capabilities").then(({ builtins }) => {
+    const on = builtins.find((b) => b.id === "ask_user")?.on !== false;
+    ask.innerHTML = `<div class="set-row"><div class="set-text"><b>Ask when a request is unclear</b><span>Off: Orbit goes ahead with its best guess and says what it assumed.</span></div><div class="set-control"><input type="checkbox" class="switch" ${on ? "checked" : ""} aria-label="Ask when a request is unclear"></div></div>`;
+    $("input", ask).onchange = (e) => api("/api/capabilities/builtin", { id: "ask_user", on: e.target.checked }).catch(fail);
+  }).catch((error) => { ask.innerHTML = `<p class="muted">${esc(error.message)}</p>`; });
+  box.onchange = async (e) => {
+    const mode = e.target.value;
+    try { state = await api("/api/permissions", { scope: "default", mode }); paint(); toast(`Default: ${permissionLabel(mode)}`); } catch (error) { fail(error); }
+  };
+  list.onclick = async (e) => {
+    const b = e.target.closest("[data-perm-clear]"); if (!b) return;
+    try { state = await api("/api/permissions", { scope: "project", project: b.dataset.permClear, mode: null }); paint(); } catch (error) { fail(error); }
+  };
+}
+
+export { permissionsPaneHtml, wirePermissionsPane };
