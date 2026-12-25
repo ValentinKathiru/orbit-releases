@@ -1,0 +1,55 @@
+// What a plan is and what people say about it (pure: used by the window and by engine/plans.mjs).
+//
+// A message sent with "Plan" on (mode "plan") is answered with a plan, and nothing is changed until the person starts the
+// work (mode "go"). A plan is open from its answer until a message that isn't about it.
+const textIn = (m) => (m.parts || []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+
+// The heading Orbit asks for, or, from a model that left it out, a list of numbered steps.
+const looksLikePlan = (text) => /^\s*(#{1,4}\s*|\*\*)plan\b/im.test(text) || (String(text).match(/^\s*\d+[.)]\s+\S/gm) ?? []).length > 1;
+
+// The plan waiting for the person, or null: { uid: the message it answers, text }. A question asked about a plan in between
+// leaves the plan before it open.
+function openPlan(messages = []) {
+  let answer = null, answered = false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role === "assistant" && !answered && textIn(m)) { answered = true; answer = ["aborted", "error", "refusal"].includes(m.stopReason) ? null : textIn(m); }
+    if (m.role !== "user") continue;
+    if (m.mode !== "plan") return null;
+    if (answer && looksLikePlan(answer)) return { uid: m.uid ?? null, text: answer };
+    answer = null; answered = false;
+  }
+  return null;
+}
+
+// A few words that only say yes. Anything more may hold a wish, so it changes the plan instead.
+function saysGo(text) {
+  const words = String(text).toLowerCase().replace(/’/g, "'").replace(/[.!,]+/g, " ").trim().split(/\s+/);
+  if (!words[0] || words.length > 8) return false;
+  const go = /\b(yes|yep|yeah|ok|okay|sure|go|start|begin|proceed|do it|let'?s go|ship it|approved?|lgtm|looks? good|sounds? good|perfect|great)\b/i.test(words.join(" "));
+  return go && words.every((w) => YES_WORDS.has(w));
+}
+const YES_WORDS = new Set("yes yep yeah ok okay sure go ahead for it start work working begin proceed do lets let's ship approve approved lgtm look looks sound sounds good perfect great please thanks thank you with the plan on to me and now".split(" "));
+const saysDrop = (text) => /^(please )?(forget|drop|cancel|scrap|skip|never ?mind)( about)?( (the|this|that|your))?( plan)?[.!]*$/i.test(String(text).trim());
+
+const oneLine = (t) => String(t).replace(/\s+/g, " ").trim();
+const short = (t, max = 300) => { const s = oneLine(t); return s.length > max ? `${s.slice(0, max * 0.6)} … ${s.slice(-max * 0.35)}` : s; };
+// Comments as the message that carries them: [{ quote, near, note }]. `near`: how the passage the quote is in begins, given
+// when the same words stand in the plan more than once.
+function commentsText(comments) {
+  return comments.map((c, i) => `${i + 1}. ${c.quote ? `On “${short(c.quote)}”${c.near ? ` (in “${short(c.near, 80)}”)` : ""}: ` : ""}${String(c.note).trim().replace(/\n+/g, "\n   ")}`).join("\n");
+}
+
+// The message a button under the plan sends: "go" starts the work, "plan" has the plan written again.
+function planAnswer(what, comments = []) {
+  const notes = commentsText(comments);
+  if (what === "go") return { mode: "go", text: notes ? `Start work on the plan, with these comments:\n\n${notes}` : "Start work on the plan." };
+  return { mode: "plan", text: `Comments on the plan:\n\n${notes}` };
+}
+// Something typed under the plan while comments wait: they go along, or they would be lost with the old plan.
+function withComments(text, comments = []) {
+  if (!comments.length || saysDrop(text)) return { text };
+  return { mode: saysGo(text) ? "go" : "plan", text: `${text}\n\nComments on the plan:\n\n${commentsText(comments)}` };
+}
+
+export { commentsText, looksLikePlan, openPlan, planAnswer, saysDrop, saysGo, withComments };

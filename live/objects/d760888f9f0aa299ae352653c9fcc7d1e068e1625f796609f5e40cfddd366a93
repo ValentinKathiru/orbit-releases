@@ -1,0 +1,193 @@
+// Commenting on a plan before the work starts (engine/plans.mjs): select any part of it, say what should change, and send
+// all comments at once; Orbit writes the plan again. "Start work" begins it. Comments not sent yet are kept in this window.
+import { $, $$, esc, fail, store } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { openPlan, planAnswer, withComments } from "./plan-text.js";
+import { sendToThread } from "./thread.js";
+import { renderThread, scrollToBottom } from "./timeline.js";
+
+const KEY = "planComments", KEEP = 20;
+let memory = {}; // temporary chats: never written down
+let sending = null; // the plan whose answer is on its way
+const busy = (t) => ["working", "starting", "running"].includes(t.status);
+
+// The plan this chat waits on, or null while a turn runs. Asked on every repaint, so it is worked out once per change.
+let last = null;
+function waitingPlan(t = S.thread) {
+  if (!t || t.engine !== "local" || busy(t)) return null;
+  const tail = t.messages[t.messages.length - 1];
+  if (last?.t !== t || last.messages !== t.messages || last.n !== t.messages.length || last.tail !== tail) last = { t, messages: t.messages, n: t.messages.length, tail, plan: openPlan(t.messages) };
+  return last.plan;
+}
+
+// Comments belong to one version of one plan: `text` is checked, so they never land on another.
+const keyOf = (t, plan) => `${t.file ?? t.liveId ?? ""}|${plan.uid}`;
+const saved = (t) => (t.temporary ? memory : store.get(KEY, {}) ?? {});
+function commentsOf(t, plan) { const kept = saved(t)[keyOf(t, plan)]; return kept?.size === plan.text.length ? kept.list : []; }
+function keep(t, plan, list) {
+  const all = { ...saved(t) }, key = keyOf(t, plan);
+  delete all[key];
+  if (list.length) all[key] = { size: plan.text.length, list };
+  const next = Object.fromEntries(Object.entries(all).slice(-KEEP));
+  if (t.temporary) memory = next; else store.set(KEY, next);
+  renderThread();
+}
+
+const planTag = (m) => (m.mode === "plan" ? `<span class="tag research-tag">${icon("list", 11)} Plan</span>` : "");
+
+function planBarHtml(turn) {
+  const uid = turn.user?.m?.uid, t = S.thread;
+  if (!uid || turn.user.m.mode !== "plan" || turn.lead?.type !== "text") return "";
+  const plan = waitingPlan(t);
+  if (plan?.uid !== uid) return "";
+  const list = commentsOf(t, plan), off = sending === uid ? "disabled" : "";
+  const rows = list.map((c, i) => `<li><button type="button" class="pc-body" data-plan-edit="${i}" title="Change this comment">${c.quote ? `<q>${esc(c.quote.length > 140 ? `${c.quote.slice(0, 140)}…` : c.quote)}</q>` : ""}<span>${esc(c.note)}</span></button><button type="button" class="icon-btn" data-plan-del="${i}" title="Remove this comment" aria-label="Remove this comment">${icon("x", 13)}</button></li>`).join("");
+  const many = `${list.length} comment${list.length === 1 ? "" : "s"}`;
+  return `<div class="plan-bar">${rows ? `<ol>${rows}</ol>` : '<p>Nothing has changed yet. Select any part of the plan to comment on it.</p>'}
+    <div class="row">${list.length
+      ? `<button type="button" class="btn primary sm" data-plan-do="revise" ${off}>Update the plan</button><button type="button" class="btn sm" data-plan-do="go" ${off} title="Orbit starts now and follows your ${many}">Start with ${list.length === 1 ? "this comment" : "these comments"}</button>`
+      : `<button type="button" class="btn primary sm" data-plan-do="go" ${off}>Start work</button>`}<span class="spacer"></span><button type="button" class="btn ghost sm" data-plan-add>${icon("message", 13)}Add a comment</button></div></div>`;
+}
+
+// ---------- marks on the commented parts ----------
+// Drawn with the browser's own highlights, so the plan's markup is never touched and a repaint can't lose them.
+const flat = (s) => s.replace(/\s+/g, "");
+function rangeOf(root, comment) {
+  if (!comment.quote) return null;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), at = [];
+  let all = "";
+  for (let n; (n = walker.nextNode());) for (let i = 0; i < n.data.length; i += 1) if (!/\s/.test(n.data[i])) { at.push([n, i]); all += n.data[i]; }
+  const want = flat(comment.quote);
+  // The nth time these words come up, counted when the comment was made.
+  let from = -1;
+  for (let k = 0; k <= (comment.nth ?? 0); k += 1) { const next = all.indexOf(want, from + 1); if (next < 0) break; from = next; }
+  if (from < 0 || !want) return null;
+  const range = document.createRange();
+  range.setStart(...at[from]); const [node, i] = at[from + want.length - 1]; range.setEnd(node, i + 1);
+  return range;
+}
+const planDoc = () => { const plan = waitingPlan(); return plan ? $(`.plan-doc[data-plan="${CSS.escape(plan.uid ?? "")}"] .answer`) : null; };
+function mark(name, ranges) { if (!window.CSS?.highlights || !window.Highlight) return; if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges)); else CSS.highlights.delete(name); }
+function paintPlanMarks() {
+  const root = planDoc();
+  mark("plan-comment", root ? commentsOf(S.thread, waitingPlan()).map((c) => rangeOf(root, c)).filter(Boolean) : []);
+}
+
+// ---------- selecting and writing ----------
+let bubble = null, box = null;
+const closeBubble = () => { bubble?.remove(); bubble = null; };
+function closeBox() { box?.el.remove(); box = null; mark("plan-now", []); document.removeEventListener("pointerdown", outside, true); window.removeEventListener("resize", inView); }
+// A narrower window must not leave half a comment outside it.
+const inView = () => { const r = box?.el.getBoundingClientRect(); if (!r) return; box.el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - r.width - 8))}px`; box.el.style.top = `${Math.max(8, Math.min(r.top, innerHeight - r.height - 8))}px`; };
+const outside = (e) => { if (box && !box.el.contains(e.target) && !$("textarea", box.el).value.trim()) closeBox(); };
+const place = (el, rect, width) => {
+  document.body.append(el);
+  const left = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), innerWidth - width - 8), below = rect.bottom + 8;
+  el.style.left = `${left}px`;
+  el.style.top = `${Math.max(8, below + el.offsetHeight > innerHeight - 8 ? rect.top - el.offsetHeight - 8 : below)}px`;
+};
+
+// What is selected inside the plan, as { quote, near, nth, range }, or null.
+function selected() {
+  const root = planDoc(), sel = getSelection();
+  if (!root || !sel?.rangeCount || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0).cloneRange(), full = document.createRange();
+  full.selectNodeContents(root);
+  // A selection that runs over the edge keeps the part inside the plan.
+  if (range.compareBoundaryPoints(Range.END_TO_START, full) >= 0 || range.compareBoundaryPoints(Range.START_TO_END, full) <= 0) return null;
+  if (range.compareBoundaryPoints(Range.START_TO_START, full) < 0) range.setStart(full.startContainer, full.startOffset);
+  if (range.compareBoundaryPoints(Range.END_TO_END, full) > 0) range.setEnd(full.endContainer, full.endOffset);
+  const quote = range.toString().replace(/\s+/g, " ").trim(), want = flat(quote);
+  if (!want) return null;
+  const before = document.createRange(); before.setStart(full.startContainer, full.startOffset); before.setEnd(range.startContainer, range.startOffset);
+  const all = flat(root.textContent), start = flat(before.toString()).length;
+  let nth = 0, times = 0;
+  for (let i = all.indexOf(want); i >= 0; i = all.indexOf(want, i + 1)) { if (i < start) nth += 1; times += 1; }
+  const from = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+  const near = times > 1 ? from.closest("li, p, td, h1, h2, h3, h4")?.textContent.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+  return { quote, nth, range, ...(near && near !== quote ? { near } : {}) };
+}
+
+function openBox({ comment = {}, range = null, index = null, rect }) {
+  closeBubble(); closeBox();
+  const t = S.thread, plan = waitingPlan(t);
+  if (!plan) return;
+  const el = document.createElement("form");
+  el.className = "plan-pop";
+  el.innerHTML = `<textarea rows="3" aria-label="Your comment" placeholder="${comment.quote ? "What should change here?" : "What should change in the plan?"}">${esc(comment.note ?? "")}</textarea><div class="row"><span class="spacer"></span><button type="button" class="btn ghost sm" data-x>Cancel</button><button type="submit" class="btn primary sm">${index == null ? "Add comment" : "Save"}</button></div>`;
+  box = { el };
+  place(el, rect, el.offsetWidth || 320);
+  if (range) mark("plan-now", [range]); // the browser drops its own selection once the text box has the focus
+  const ta = $("textarea", el);
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  $("[data-x]", el).onclick = closeBox;
+  ta.onkeydown = (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeBox(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.requestSubmit(); }
+  };
+  el.onsubmit = (e) => {
+    e.preventDefault();
+    const note = ta.value.trim();
+    if (!note) { ta.focus(); return; }
+    const list = [...commentsOf(t, plan)], made = { note, ...(comment.quote ? { quote: comment.quote, nth: comment.nth } : {}), ...(comment.near ? { near: comment.near } : {}) };
+    if (index == null) list.push(made); else list[index] = made;
+    closeBox(); getSelection()?.removeAllRanges();
+    if (S.thread === t) { keep(t, plan, list); showBar(); }
+  };
+  document.addEventListener("pointerdown", outside, true);
+  window.addEventListener("resize", inView);
+}
+const showBar = () => $(".plan-bar")?.scrollIntoView({ block: "nearest" });
+
+function offer() {
+  closeBubble();
+  const found = box ? null : selected();
+  if (!found) return;
+  const rects = found.range.getClientRects(), rect = rects[rects.length - 1] ?? found.range.getBoundingClientRect();
+  bubble = document.createElement("button");
+  bubble.type = "button"; bubble.className = "plan-bubble";
+  bubble.innerHTML = `${icon("message", 14)}Comment`;
+  bubble.onpointerdown = (e) => e.preventDefault(); // keeps the selection
+  bubble.onclick = () => { const { range, ...comment } = found; openBox({ comment, range, rect }); };
+  place(bubble, rect, 104);
+}
+let soon = null;
+const onSelect = () => { clearTimeout(soon); if (getSelection()?.isCollapsed) closeBubble(); else if (planDoc()) soon = setTimeout(offer, 250); };
+function planSelection(timeline) {
+  document.addEventListener("selectionchange", onSelect); // also touch and keyboard selections
+  timeline.addEventListener("scroll", closeBubble, { passive: true });
+}
+function unmountPlan() { clearTimeout(soon); document.removeEventListener("selectionchange", onSelect); closeBubble(); closeBox(); mark("plan-comment", []); last = null; }
+
+async function answerPlan(what) {
+  const t = S.thread, plan = waitingPlan(t);
+  if (!plan || sending) return;
+  const list = commentsOf(t, plan);
+  sending = plan.uid; closeBox();
+  try {
+    await sendToThread({ ...planAnswer(what, list), images: [] });
+    if (list.length) keep(t, plan, []); // kept until the message is really in
+  } catch (error) { fail(error); } finally { sending = null; if (S.thread === t) renderThread(); }
+}
+
+// What is typed in the message box while comments wait, with the comments: { text, mode, sent } or null when none wait.
+function typedWithComments(text) {
+  const t = S.thread, plan = waitingPlan(t), list = plan ? commentsOf(t, plan) : [];
+  return list.length ? { ...withComments(text, list), sent: () => keep(t, plan, []) } : null;
+}
+
+// Clicks inside the thread that belong to a plan.
+function planClick(e) {
+  const run = e.target.closest("[data-plan-do]"); if (run) { answerPlan(run.dataset.planDo).then(() => scrollToBottom(true)); return; }
+  const add = e.target.closest("[data-plan-add]"); if (add) { openBox({ rect: add.getBoundingClientRect() }); return; }
+  const edit = e.target.closest("[data-plan-edit]"), del = e.target.closest("[data-plan-del]");
+  if (!edit && !del) return;
+  const t = S.thread, plan = waitingPlan(t), list = plan && [...commentsOf(t, plan)];
+  if (!list) return;
+  if (del) { list.splice(Number(del.dataset.planDel), 1); keep(t, plan, list); return; }
+  const index = Number(edit.dataset.planEdit), comment = list[index], root = planDoc(), range = root && rangeOf(root, comment);
+  openBox({ comment, range, index, rect: edit.getBoundingClientRect() });
+}
+
+export { paintPlanMarks, planBarHtml, planClick, planSelection, planTag, typedWithComments, unmountPlan, waitingPlan };

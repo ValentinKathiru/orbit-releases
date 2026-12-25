@@ -1,0 +1,424 @@
+// A direct connection between two of the person's computers (docs/link.md, "Direct connections"). When both are on the
+// same network, the heavy live traffic (another computer's model, port tunnels, terminals, file contents) goes straight
+// from one to the other instead of through the relay. Nobody chooses it and nobody notices: when the connection can't be
+// made, or breaks, everything goes through the relay as before, including what was on its way.
+//
+// The relay stays in charge: it says which computers are online, carries the invitation to connect, and keeps presence,
+// leases, chats and everything that must be stored. No direct connection exists without it for longer than GRACE_MS.
+//
+// What is exposed: a listening port, and only for the seconds it takes to connect (at most TRY_MS), only when another
+// computer of the account is online and seems to be on the same network, only on this computer's address in that private
+// network, on a port the system picks. The invitation (one-time id, address, port) travels sealed through the relay.
+// Whoever connects must first show a code made with the account's sync key; anyone else is cut off without an answer.
+// Then both sides prove which approved device they are with that device's own key (a signature over fresh one-time keys),
+// and everything after that is encrypted with keys only this connection has. Messages inside are sealed exactly like on
+// the relay (relay-client.mjs). Phones and removed devices never get in.
+//
+//   dialer -> listener   offer id (16) | one-time key (32) | HMAC with the sync key (32)
+//   listener -> dialer   one-time key (32) | sealed: the listener's signature
+//   dialer -> listener   sealed: the dialer's signature
+//   listener -> dialer   sealed: a ping ("you're in"); messages both ways from here
+//
+// Every frame is a 4-byte length and AES-256-GCM with a counter, so nothing can be replayed, dropped or reordered unseen.
+//
+// Relay messages: direct.hi { listen, dial, nets, re }, direct.ask {}, direct.offer { id, at: [[address, port]] }. The
+// computer with the smaller id leads: it decides who listens, and when to try again.
+//
+// System prompts: Windows asks the person before a program may listen, and macOS before it may connect to something on
+// the local network (listening is free there; Apple's TN3179). So by default Windows only connects and a Mac only
+// listens. Two of a kind connect directly once the person allows that question (setting directAsk) on one of them.
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { BlockList, connect, createServer, isIP } from "node:net";
+import { networkInterfaces } from "node:os";
+import { noNetworkHere } from "../net-guard.mjs";
+import { deriveKey, newEphemeral, sharedSecret, syncKeys } from "./crypto.mjs";
+
+// What may travel directly. All of it is numbered or asked for again by its sender, so it may change paths at any moment.
+// Everything else keeps the relay's order.
+const KINDS = /^(gpu|tun|term)\.[a-z]+$|^dir\.(get|part)$/;
+
+const TRY_MS = 12_000;          // one attempt; the port closes after this
+const DIAL_MS = 2500;           // one address
+const HANDSHAKE_MS = 5000;
+const STRANGERS = 8;            // connections that haven't shown who they are, at once
+const RETRY = [1000, 5000, 30_000, 5 * 60_000, 30 * 60_000];
+const TICK_MS = 2000;
+const PING_MS = 5000;
+const SILENT_MS = 15_000;       // nothing heard for this long: gone
+const UNANSWERED_MS = 4000;     // or for this long while something waits to be acknowledged
+const GRACE_MS = 120_000;       // how long a connection outlives this computer's line to the relay
+const NETWORK_MS = 10_000;      // how often this computer's addresses are looked at
+const MAX_FRAME = 1024 * 1024;
+const MAX_WAITING = 32 * 1024 * 1024; // unacknowledged; beyond this, messages take the relay
+const DATA = 1, ACK = 2, PING = 3;
+
+// ---------- networks ----------
+const list = (...nets) => { const b = new BlockList(); for (const [a, n, f] of nets) b.addSubnet(a, n, f); return b; };
+const family = (a) => (isIP(a) === 6 ? "ipv6" : "ipv4");
+// Private networks only. 100.64.0.0/10 is what Tailscale and similar give out.
+const PRIVATE = list(["10.0.0.0", 8, "ipv4"], ["172.16.0.0", 12, "ipv4"], ["192.168.0.0", 16, "ipv4"], ["169.254.0.0", 16, "ipv4"], ["100.64.0.0", 10, "ipv4"], ["fc00::", 7, "ipv6"]);
+const SHARED = list(["100.64.0.0", 10, "ipv4"]);
+export const isPrivate = (a) => isIP(a) > 0 && PRIVATE.check(a, family(a));
+export const privateAddresses = (all = networkInterfaces()) => Object.values(all).flat()
+  .filter((a) => a && !a.internal && isPrivate(a.address)).map((a) => [a.address, Number(String(a.cidr).split("/")[1])]).slice(0, 16);
+// Whether `other` looks like it is on the network of my address `mine` (with its prefix length). The same address on both
+// is each computer's own private network (Docker's, a virtual machine's), not a shared one.
+export function sameNetwork([mine, prefix], other) {
+  if (!isPrivate(other) || isIP(mine) !== isIP(other) || mine === other) return false;
+  if (SHARED.check(mine, family(mine)) && SHARED.check(other, family(other))) return true;
+  return list([mine, prefix, family(mine)]).check(other, family(other));
+}
+
+// ---------- frames ----------
+// Calls on(frame) for every whole frame; a frame longer than max() ends the connection.
+function readFrames(socket, max, on) {
+  let chunks = [], have = 0;
+  socket.on("data", (chunk) => {
+    chunks.push(chunk); have += chunk.length;
+    while (have >= 4 && !socket.destroyed) {
+      if (chunks[0].length < 4) chunks = [Buffer.concat(chunks)];
+      const need = chunks[0].readUInt32BE(0);
+      if (need > max()) return socket.destroy();
+      if (have < 4 + need) return;
+      const all = chunks.length > 1 ? Buffer.concat(chunks) : chunks[0];
+      const rest = all.subarray(4 + need);
+      chunks = rest.length ? [rest] : []; have = rest.length;
+      on(all.subarray(4, 4 + need));
+    }
+  });
+}
+function writeFrame(socket, parts, done) {
+  const size = Buffer.alloc(4); size.writeUInt32BE(parts.reduce((n, p) => n + p.length, 0));
+  socket.cork(); socket.write(size); parts.forEach((p, i) => socket.write(p, i === parts.length - 1 ? done : undefined)); socket.uncork();
+}
+// One direction of a connection: AES-256-GCM with a counter for a nonce, under a key used for nothing else.
+class Cipher {
+  constructor(key) { this.key = key; this.n = 0n; }
+  #iv() { const iv = Buffer.alloc(12); iv.writeBigUInt64BE(this.n++, 4); return iv; }
+  seal(plain) { const c = createCipheriv("aes-256-gcm", this.key, this.#iv()); return [c.update(plain), c.final(), c.getAuthTag()]; }
+  open(box) {
+    if (box.length < 16) throw new Error("too short");
+    const d = createDecipheriv("aes-256-gcm", this.key, this.#iv(), { authTagLength: 16 });
+    d.setAuthTag(box.subarray(-16));
+    return Buffer.concat([d.update(box.subarray(0, -16)), d.final()]);
+  }
+}
+
+// ---------- the handshake ----------
+const label = (access, dialer, listener) => Buffer.from(`${access.account}\0${access.epoch}\0${dialer}\0${listener}\0`);
+const mac = (key, what, ...parts) => { const h = createHmac("sha256", key).update(`${what}\0`); for (const p of parts) h.update(p); return h.digest(); };
+const secrets = (access, names, offer, dialerPub, listenerPub, secret) => {
+  const seen = createHash("sha256").update("orbit-link direct v1\0").update(names).update(offer).update(dialerPub).update(listenerPub).digest();
+  const keys = deriveKey(secret, "orbit-link direct keys v1", mac(syncKeys(access.key).direct, "keys", seen), 64);
+  return { toListener: new Cipher(keys.subarray(0, 32)), toDialer: new Cipher(keys.subarray(32)), proof: (role) => Buffer.concat([Buffer.from(`orbit-link direct ${role} v1\0`), seen]) };
+};
+
+// ---------- one connection ----------
+class Connection {
+  constructor({ socket, out, into, peer, epoch, now, onMessage, onClose }) {
+    Object.assign(this, { socket, out, into, peer, epoch, now, onMessage, onClose });
+    this.waiting = [];         // sent, not acknowledged: { n, kind, body, at, done }
+    this.waitingBytes = 0; this.sent = 0; this.got = 0; this.acked = 0;
+    this.since = this.heard = this.said = this.ticked = now();
+    this.closed = false;
+    socket.on("close", () => this.close("the connection closed"));
+  }
+  // Settles once the bytes left this computer, so a sender that waits is held back by a slow network. If the connection
+  // goes first, it settles with what the relay made of it.
+  send(kind, body) {
+    return new Promise((done) => {
+      const item = { n: ++this.sent, kind, body, at: this.now(), done };
+      this.waiting.push(item); this.waitingBytes += body.length;
+      this.#write(Buffer.concat([Buffer.from([DATA, kind.length]), Buffer.from(kind + body, "latin1")]), (error) => { if (!error) done({ sent: true }); });
+    });
+  }
+  ping() { this.#write(Buffer.from([PING])); }
+  #write(plain, done) { if (this.closed) return; this.said = this.now(); writeFrame(this.socket, this.out.seal(plain), done); }
+  #ack() {
+    clearTimeout(this.ackTimer); this.ackTimer = null;
+    if (this.acked === this.got) return;
+    this.acked = this.got;
+    const b = Buffer.alloc(9); b[0] = ACK; b.writeBigUInt64BE(BigInt(this.got), 1); this.#write(b);
+  }
+  frame(box) {
+    if (this.closed) return;
+    let p;
+    try { p = this.into.open(box); } catch { return this.close("something on it had been changed"); }
+    this.heard = this.now();
+    if (p[0] === DATA) {
+      const at = 2 + p[1], kind = p.toString("latin1", 2, at);
+      this.got += 1;
+      if (this.got - this.acked >= 32) this.#ack();
+      else if (!this.ackTimer) { this.ackTimer = setTimeout(() => this.#ack(), 50); this.ackTimer.unref?.(); }
+      this.onMessage(kind, p.toString("latin1", at));
+    } else if (p[0] === ACK && p.length === 9) {
+      const upTo = Number(p.readBigUInt64BE(1));
+      while (this.waiting.length && this.waiting[0].n <= upTo) this.waitingBytes -= this.waiting.shift().body.length;
+    }
+  }
+  tick() {
+    const t = this.now();
+    // This computer itself was busy or asleep: what arrived meanwhile hasn't been read yet, so silence proves nothing.
+    if (t - this.ticked > TICK_MS * 2) this.heard = Math.max(this.heard, t - UNANSWERED_MS / 2);
+    this.ticked = t;
+    const quiet = t - this.heard;
+    if (quiet > SILENT_MS || (quiet > UNANSWERED_MS && this.waiting.length && t - this.waiting[0].at > UNANSWERED_MS)) return this.close("the other computer stopped answering");
+    if (t - this.said >= PING_MS || quiet >= PING_MS) this.ping();
+  }
+  close(why) {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.ackTimer);
+    this.socket.destroy();
+    this.onClose(why, this.waiting.splice(0));
+  }
+}
+
+// ---------- all of them ----------
+export class DirectLinks {
+  // relay: RelayClient. identity: LinkClient (signAs, signedBy). enabled(): the setting. ask(): the person allowed the
+  // system's question, so two Macs or two Windows PCs connect too. onPeer(address, name, incoming): for the list of places contacted.
+  // network: { addresses() -> [[address, prefix]], shared(mine, other) } (tests).
+  constructor({ relay, identity, enabled = () => true, ask = () => false, platform = process.platform, network = {}, onPeer = () => {}, log = () => {}, now = () => Date.now(), retry = RETRY, tickMs = TICK_MS }) {
+    Object.assign(this, { relay, identity, enabled, ask, platform, onPeer, log, now, retry });
+    this.network = { addresses: privateAddresses, shared: sameNetwork, ...network };
+    this.peers = new Map();    // device -> { hi, tries, timer, trying }
+    this.links = new Map();    // device -> Connection
+    this.offers = new Map();   // offer id (hex) -> { peer, servers, timer }
+    this.strangers = 0;
+    this.cutSince = null; this.nets = ""; this.lookedAt = 0;
+    relay.direct = this;
+    relay.on("message", (m) => { if (m.kind.startsWith("direct.")) this.#receive(m).catch((error) => this.log(`link direct: ${error.message}`)); });
+    relay.on("presence", () => this.#presence());
+    // Back in touch: attempts stood still meanwhile.
+    relay.on("status", (st) => { if (st.connected) for (const [id, p] of this.peers) { p.tries = 0; this.#plan(id, 0); } });
+    this.timer = setInterval(() => this.#tick(), tickMs); this.timer.unref?.();
+  }
+
+  has(device) { return this.links.has(device); }
+  // Sends one sealed message directly, or returns null when it has to take the relay.
+  send(device, kind, body) {
+    const link = this.links.get(device);
+    if (!link || noNetworkHere() || !KINDS.test(kind) || body.length > MAX_FRAME - 1024 || link.waitingBytes > MAX_WAITING) return null;
+    if (!this.#belongs(link)) { link.close("no longer one of your computers"); return null; }
+    return link.send(kind, body);
+  }
+  // Going to sleep or offline, just awake, the relay stopped: every connection, invitation and open port goes.
+  closeAll(why = "stopped") {
+    for (const id of [...this.offers.keys()]) this.#withdraw(id);
+    for (const p of this.peers.values()) { clearTimeout(p.timer); clearTimeout(p.trying); p.trying = null; }
+    this.peers.clear();
+    for (const l of [...this.links.values()]) l.close(why);
+  }
+  stop() { clearInterval(this.timer); this.closeAll(); }
+  // The setting changed: the others hear what this computer does now.
+  changed() { if (!this.enabled()) this.closeAll("switched off"); this.#greetAll(); }
+
+  // Another computer of the account, approved, not a phone, under the key this connection was made with.
+  #computer(id, access = this.relay.accessOf()) { return Boolean(access && id !== access.device && access.names?.[id] !== undefined && !(access.viewers ?? []).includes(id)); }
+  #belongs(link) { const a = this.relay.accessOf(); return this.#computer(link.peer, a) && a.epoch === link.epoch; }
+  #leads(peer) { return this.relay.accessOf()?.device < peer; }
+  #say(kind, data, to) { try { this.relay.send(kind, data, { to: [to], live: true }).catch(() => {}); } catch { /* not linked any more */ } }
+
+  #hi(re = false) {
+    const on = this.enabled(), ask = this.ask();
+    return { listen: on && (ask || this.platform !== "win32"), dial: on && (ask || this.platform !== "darwin"), nets: on ? this.network.addresses().map(([a]) => a) : [], ...(re ? { re: true } : {}) };
+  }
+  // Something changed here: the others hear it, and what didn't work before may work now.
+  #greetAll() {
+    for (const { id, online } of this.relay.presence()) {
+      if (!online || !this.#computer(id)) continue;
+      this.#greet(id); this.peers.get(id).tries = 0; this.#plan(id, 0);
+    }
+  }
+  #greet(id, re = false) {
+    if (!this.peers.has(id)) this.peers.set(id, { hi: null, tries: 0, timer: null, trying: null });
+    this.#say("direct.hi", this.#hi(re), id);
+  }
+  #presence() {
+    if (!this.relay.running) return;
+    const online = new Set(this.relay.presence().filter((p) => p.online).map((p) => p.id));
+    for (const id of new Set([...this.peers.keys(), ...this.links.keys()])) if (!online.has(id) || !this.#computer(id)) this.#forget(id);
+    for (const id of online) if (!this.peers.has(id) && this.#computer(id)) this.#greet(id);
+  }
+  #forget(id) {
+    const p = this.peers.get(id);
+    clearTimeout(p?.timer); clearTimeout(p?.trying); this.peers.delete(id);
+    for (const [key, o] of [...this.offers]) if (o.peer === id) this.#withdraw(key);
+    this.links.get(id)?.close("that computer went offline");
+  }
+
+  #tick() {
+    if (!this.links.size && !this.peers.size) return;
+    if (!this.relay.running) return this.closeAll("the relay stopped");
+    const t = this.now();
+    this.cutSince = this.relay.connected ? null : this.cutSince ?? t;
+    if (this.cutSince && t - this.cutSince > GRACE_MS) return this.closeAll("no word from the relay");
+    for (const l of [...this.links.values()]) if (this.#belongs(l)) l.tick(); else l.close("no longer one of your computers");
+    if (t - this.lookedAt < NETWORK_MS || !this.relay.connected) return;
+    // Another network (Wi-Fi changed, a cable, a VPN): worth trying again at once.
+    this.lookedAt = t;
+    const nets = JSON.stringify(this.network.addresses());
+    if (nets !== this.nets) { const first = !this.nets; this.nets = nets; if (!first) this.#greetAll(); }
+  }
+
+  // ---------- agreeing to connect ----------
+  async #receive(m) {
+    const peer = m.from, d = m.data ?? {};
+    if (!this.#computer(peer) || !this.relay.running) return;
+    if (m.kind === "direct.hi") {
+      const known = this.peers.get(peer)?.hi;
+      if (!d.re) this.#greet(peer, true);
+      const p = this.peers.get(peer) ?? { hi: null, tries: 0, timer: null, trying: null };
+      this.peers.set(peer, p);
+      p.hi = { listen: d.listen === true, dial: d.dial === true, nets: (Array.isArray(d.nets) ? d.nets : []).map(String).filter((a) => isIP(a)).slice(0, 16) };
+      if (!p.hi.listen && !p.hi.dial) return this.links.get(peer)?.close("switched off there");
+      if (JSON.stringify(known) !== JSON.stringify(p.hi) || !d.re) { p.tries = 0; this.#plan(peer, 0); }
+      return;
+    }
+    // Late ones (a line that was stuck) are about a port that has closed again.
+    if (!this.enabled() || Math.abs(this.now() - m.at) > 30_000) return;
+    if (m.kind === "direct.ask" && this.#hi().listen) return this.#listen(peer);
+    if (m.kind === "direct.offer" && this.#hi().dial) return this.#dial(peer, d);
+  }
+
+  // My addresses on a network that computer seems to be on too.
+  #common(peer) { const theirs = this.peers.get(peer)?.hi?.nets ?? []; return this.network.addresses().filter((mine) => theirs.some((a) => this.network.shared(mine, a))).map(([a]) => a).slice(0, 4); }
+
+  #plan(peer, wait) {
+    const p = this.peers.get(peer);
+    if (!p?.hi || !this.#leads(peer) || p.trying || this.links.has(peer)) return;
+    clearTimeout(p.timer);
+    p.timer = setTimeout(() => this.#attempt(peer).catch((error) => this.log(`link direct: ${error.message}`)), wait); p.timer.unref?.();
+  }
+  // One attempt: this computer listens and the other connects, then the other way round if that didn't work.
+  async #attempt(peer, second = false) {
+    const p = this.peers.get(peer);
+    if (!p?.hi || this.links.has(peer) || !this.enabled() || !this.relay.connected) return;
+    const me = this.#hi(), ways = [me.listen && p.hi.dial && "me", p.hi.listen && me.dial && "you"].filter(Boolean), way = ways[second ? 1 : 0];
+    if (!way || !this.#common(peer).length) return; // not on one network: until something changes, the relay it is
+    p.trying = setTimeout(() => {
+      p.trying = null;
+      if (this.links.has(peer)) return;
+      if (!second && ways[1]) return void this.#attempt(peer, true).catch(() => {});
+      this.#plan(peer, this.retry[Math.min(p.tries++, this.retry.length - 1)]);
+    }, TRY_MS);
+    p.trying.unref?.();
+    if (way === "me") await this.#listen(peer); else this.#say("direct.ask", {}, peer);
+  }
+
+  // ---------- listening ----------
+  async #listen(peer) {
+    for (const [key, o] of [...this.offers]) if (o.peer === peer) this.#withdraw(key);
+    const id = randomBytes(16), key = id.toString("hex"), offer = { peer, id, servers: [], timer: null };
+    this.offers.set(key, offer);
+    offer.timer = setTimeout(() => this.#withdraw(key), TRY_MS); offer.timer.unref?.();
+    const at = [];
+    for (const host of this.#common(peer)) {
+      const server = createServer((socket) => this.#welcome(offer, key, socket));
+      offer.servers.push(server);
+      const port = await new Promise((ok) => { server.on("error", () => ok(null)); server.listen({ host, port: 0, exclusive: true }, () => ok(server.address().port)); });
+      if (!this.offers.has(key)) return void server.close(); // withdrawn while it opened
+      if (port) at.push([host, port]);
+    }
+    if (!at.length) return this.#withdraw(key);
+    this.#say("direct.offer", { id: key, at }, peer);
+  }
+  #withdraw(key) {
+    const o = this.offers.get(key);
+    if (!o) return;
+    this.offers.delete(key); clearTimeout(o.timer);
+    for (const s of o.servers) s.close();
+  }
+
+  #welcome(offer, key, socket) {
+    if (this.strangers >= STRANGERS) return void socket.destroy();
+    this.strangers += 1;
+    let known = false, step = 0, keys = null, link = null;
+    const drop = setTimeout(() => socket.destroy(), HANDSHAKE_MS); drop.unref?.();
+    const settle = () => { if (!known) { known = true; this.strangers -= 1; clearTimeout(drop); } };
+    socket.on("error", () => {}); socket.on("close", settle);
+    socket.setNoDelay(true);
+    readFrames(socket, () => (link ? MAX_FRAME : 128), (frame) => {
+      if (link) return link.frame(frame);
+      const access = this.relay.accessOf();
+      if (!this.offers.has(key) || !this.#computer(offer.peer, access)) return void socket.destroy();
+      try {
+        if (step++ === 0) {
+          const id = frame.subarray(0, 16), pub = frame.subarray(16, 48), code = frame.subarray(48), names = label(access, offer.peer, access.device);
+          if (frame.length !== 80 || !timingSafeEqual(code, mac(syncKeys(access.key).direct, "hello", names, id, pub)) || !timingSafeEqual(id, offer.id)) return void socket.destroy();
+          const mine = newEphemeral();
+          keys = { ...secrets(access, names, id, pub, mine.pub, sharedSecret(mine.priv, pub)), epoch: access.epoch };
+          writeFrame(socket, [mine.pub, ...keys.toDialer.seal(this.identity.signAs(keys.proof("listener")))]);
+          return;
+        }
+        if (keys.epoch !== access.epoch || !this.identity.signedBy(offer.peer, keys.proof("dialer"), keys.toListener.open(frame))) return void socket.destroy();
+      } catch { return void socket.destroy(); }
+      settle();
+      this.#withdraw(key); // used: the port closes, and nobody else gets in with it
+      link = this.#linked(offer.peer, { socket, out: keys.toDialer, into: keys.toListener, epoch: keys.epoch, incoming: true });
+      link.ping();
+    });
+  }
+
+  // ---------- connecting ----------
+  async #dial(peer, { id, at }) {
+    const access = this.relay.accessOf(), offer = Buffer.from(String(id ?? ""), "hex"), mine = this.network.addresses();
+    if (offer.length !== 16 || !Array.isArray(at)) return;
+    // Only addresses on a network this computer is on: an invitation never sends it anywhere else.
+    const places = at.slice(0, 4).filter((p) => Array.isArray(p) && Number.isInteger(p[1]) && p[1] >= 1024 && p[1] < 65536 && mine.some((m) => this.network.shared(m, String(p[0]))));
+    for (const [host, port] of places) if (this.links.has(peer) || await this.#knock(peer, access, offer, String(host), port)) return;
+  }
+  #knock(peer, access, offer, host, port) {
+    return new Promise((resolve) => {
+      const socket = connect({ host, port }), mine = newEphemeral(), names = label(access, access.device, peer);
+      let keys = null, link = null;
+      const limit = setTimeout(() => socket.destroy(), DIAL_MS); limit.unref?.();
+      socket.setNoDelay(true);
+      socket.on("error", () => {}); socket.on("close", () => { clearTimeout(limit); resolve(false); });
+      socket.once("connect", () => writeFrame(socket, [offer, mine.pub, mac(syncKeys(access.key).direct, "hello", names, offer, mine.pub)]));
+      readFrames(socket, () => (link ? MAX_FRAME : 128), (frame) => {
+        if (link) return link.frame(frame);
+        try {
+          if (!keys) {
+            const pub = frame.subarray(0, 32);
+            keys = secrets(access, names, offer, mine.pub, pub, sharedSecret(mine.priv, pub));
+            if (!this.identity.signedBy(peer, keys.proof("listener"), keys.toDialer.open(frame.subarray(32)))) return void socket.destroy();
+            writeFrame(socket, keys.toListener.seal(this.identity.signAs(keys.proof("dialer"))));
+            return;
+          }
+          if (keys.toDialer.open(frame)[0] !== PING) return void socket.destroy(); // the other side took it
+        } catch { return void socket.destroy(); }
+        clearTimeout(limit);
+        // Removed, switched off or offline while this went on: not any more.
+        if (!this.enabled() || !this.relay.running || !this.#belongs({ peer, epoch: access.epoch })) return void socket.destroy();
+        link = this.#linked(peer, { socket, out: keys.toListener, into: keys.toDialer, epoch: access.epoch });
+        resolve(true);
+      });
+    });
+  }
+
+  #linked(peer, { socket, out, into, epoch, incoming = false }) {
+    this.links.get(peer)?.close("a newer connection took over");
+    const name = this.relay.accessOf()?.names?.[peer] ?? "your other computer";
+    const link = new Connection({ socket, out, into, peer, epoch, now: this.now,
+      onMessage: (kind, body) => { if (!this.#belongs(link)) link.close("no longer one of your computers"); else if (KINDS.test(kind)) this.relay.receiveDirect(peer, kind, body); },
+      onClose: (why, waiting) => {
+        if (this.links.get(peer) === link) this.links.delete(peer);
+        this.log(`link direct: ${name}: ${why}; using the relay`);
+        // What wasn't acknowledged goes through the relay; if it had arrived, the other computer sees that it has it.
+        const still = this.#belongs(link) && this.relay.running ? this.relay.sendSealed(peer, waiting) : Promise.resolve([]);
+        still.then((r) => waiting.forEach((w, i) => w.done(r[i] ?? { sent: false })));
+        const p = this.peers.get(peer);
+        if (p) { if (this.now() - link.since > 60_000) p.tries = 0; this.#plan(peer, this.retry[Math.min(p.tries++, this.retry.length - 1)]); }
+        this.relay.emit("direct", { device: peer, on: false });
+      } });
+    this.links.set(peer, link);
+    const p = this.peers.get(peer);
+    if (p) { clearTimeout(p.timer); clearTimeout(p.trying); p.trying = null; }
+    this.log(`link direct: connected to ${name}`);
+    this.onPeer(String(socket.remoteAddress ?? "").replace(/^::ffff:/, ""), name, incoming);
+    this.relay.emit("direct", { device: peer, on: true });
+    return link;
+  }
+}

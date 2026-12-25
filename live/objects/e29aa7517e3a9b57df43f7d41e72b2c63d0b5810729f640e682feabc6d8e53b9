@@ -1,0 +1,126 @@
+// Orbit Link cryptography, shared by Orbit and the Orbit account service. Only node:crypto, no dependencies.
+//
+// - A device is one 32-byte seed. From it come an Ed25519 key (signs) and an X25519 key (receives sealed keys).
+//   The device id and the pairing code are hashes of its public keys, so nobody can choose them.
+// - The account's sync key (32 random bytes) encrypts everything that syncs. A new device gets it "sealed" to its
+//   X25519 key by a device that already has it; the account service only ever stores sealed copies.
+// - The recovery code is a second seed, typed by the person, from which the recovery keys come the same way.
+// - Synced values are AES-256-GCM with keys derived from the sync key; the service sees an opaque slot id
+//   (an HMAC of the setting's name) so it can keep the latest value per setting without reading names or values.
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes, scryptSync, sign, verify } from "node:crypto";
+
+export const b64 = (buf) => Buffer.from(buf).toString("base64url");
+export const unb64 = (s) => Buffer.from(String(s ?? ""), "base64url");
+
+const PKCS8 = { ed25519: "302e020100300506032b657004220420", x25519: "302e020100300506032b656e04220420" };
+const SPKI = { ed25519: "302a300506032b6570032100", x25519: "302a300506032b656e032100" };
+const privateKey = (kind, seed) => createPrivateKey({ key: Buffer.concat([Buffer.from(PKCS8[kind], "hex"), seed]), format: "der", type: "pkcs8" });
+export const publicKey = (kind, raw) => {
+  const bytes = unb64(raw);
+  if (bytes.length !== 32) throw new Error("A public key is 32 bytes.");
+  return createPublicKey({ key: Buffer.concat([Buffer.from(SPKI[kind], "hex"), bytes]), format: "der", type: "spki" });
+};
+const rawPublic = (key) => createPublicKey(key).export({ format: "jwk" }).x;
+const hkdf = (secret, info, salt = Buffer.alloc(0), length = 32) => Buffer.from(hkdfSync("sha256", secret, salt, info, length));
+
+// One-time X25519 keys and the secret two of them share (link/direct.mjs).
+export function newEphemeral() { const priv = privateKey("x25519", randomBytes(32)); return { priv, pub: unb64(rawPublic(priv)) }; }
+export const sharedSecret = (priv, pub) => diffieHellman({ privateKey: priv, publicKey: publicKey("x25519", b64(pub)) });
+export const deriveKey = (secret, info, salt, length) => hkdf(secret, info, salt, length);
+
+export const newSeed = () => b64(randomBytes(32));
+export const newSyncKey = () => b64(randomBytes(32));
+
+// Crockford base32 without I, L, O, U, so codes read aloud and typed by hand don't get confused.
+const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export function base32(buf, length) {
+  let bits = 0, value = 0, out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += ALPHABET[(value >>> (bits - 5)) & 31]; bits -= 5; }
+    if (out.length >= length) break;
+  }
+  return out.slice(0, length);
+}
+
+// Keys of a device (or of the recovery code) from its seed.
+export function keysFromSeed(seed) {
+  const s = unb64(seed);
+  if (s.length !== 32) throw new Error("A device seed is 32 bytes.");
+  const signPriv = privateKey("ed25519", hkdf(s, "orbit-link sign v1"));
+  const encPriv = privateKey("x25519", hkdf(s, "orbit-link enc v1"));
+  return { signPriv, encPriv, signPub: rawPublic(signPriv), encPub: rawPublic(encPriv) };
+}
+
+const keyHash = (signPub, encPub) => createHash("sha256").update(`orbit-link device\0${signPub}\0${encPub}`).digest();
+export const deviceId = (signPub, encPub) => base32(keyHash(signPub, encPub), 16).toLowerCase();
+// The code shown on both screens while pairing: 40 bits of the key hash, as XXXX-XXXX.
+export const pairingCode = (signPub, encPub) => { const c = base32(keyHash(signPub, encPub).subarray(16), 8); return `${c.slice(0, 4)}-${c.slice(4)}`; };
+
+// Deterministic JSON, so a signature covers the same bytes on both ends.
+export function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+  return JSON.stringify(value ?? null);
+}
+export const signJson = (signPriv, obj) => b64(sign(null, Buffer.from(canonical(obj)), signPriv));
+export function verifyJson(signPub, obj, signature) {
+  try { return verify(null, Buffer.from(canonical(obj)), publicKey("ed25519", signPub), unb64(signature)); } catch { return false; }
+}
+
+// ---------- sealing a secret to a device's X25519 key ----------
+export function seal(recipientEncPub, plaintext, aad = "") {
+  const eph = privateKey("x25519", randomBytes(32));
+  const ephPub = rawPublic(eph);
+  const shared = diffieHellman({ privateKey: eph, publicKey: publicKey("x25519", recipientEncPub) });
+  const key = hkdf(shared, "orbit-link seal v1", Buffer.from(`${ephPub}\0${recipientEncPub}`));
+  return `s1.${ephPub}.${aead(key, plaintext, `seal\0${aad}`)}`;
+}
+export function open(encPriv, sealed, aad = "") {
+  const [v, ephPub, ...rest] = String(sealed).split(".");
+  if (v !== "s1") throw new Error("Unknown sealed format.");
+  const myPub = rawPublic(encPriv);
+  const shared = diffieHellman({ privateKey: encPriv, publicKey: publicKey("x25519", ephPub) });
+  return unaead(hkdf(shared, "orbit-link seal v1", Buffer.from(`${ephPub}\0${myPub}`)), rest.join("."), `seal\0${aad}`);
+}
+
+// ---------- symmetric encryption ----------
+export function aead(key, plaintext, aad = "") {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  c.setAAD(Buffer.from(aad));
+  const ct = Buffer.concat([c.update(Buffer.from(plaintext)), c.final()]);
+  return `${b64(iv)}.${b64(ct)}.${b64(c.getAuthTag())}`;
+}
+export function unaead(key, box, aad = "") {
+  const [iv, ct, tag] = String(box).split(".");
+  // The full 16-byte tag, always: Node accepts shorter ones, and a 4-byte tag can be forged by trying.
+  const d = createDecipheriv("aes-256-gcm", key, unb64(iv), { authTagLength: 16 });
+  d.setAAD(Buffer.from(aad));
+  d.setAuthTag(unb64(tag));
+  return Buffer.concat([d.update(unb64(ct)), d.final()]);
+}
+
+// Keys derived from the account's sync key, one per use.
+export const syncKeys = (syncKey) => ({ data: hkdf(unb64(syncKey), "orbit-link data v1"), slot: hkdf(unb64(syncKey), "orbit-link slot v1"),
+  relay: hkdf(unb64(syncKey), "orbit-link relay v1"), workspace: hkdf(unb64(syncKey), "orbit-link workspace v1"),
+  direct: hkdf(unb64(syncKey), "orbit-link direct v1") });
+export const slotId = (slotKey, doc, field) => b64(createHmac("sha256", slotKey).update(`${doc}\0${field}`).digest().subarray(0, 18));
+
+// ---------- which devices belong ----------
+// A device's proof: only someone with the account's sync key can make one, so the account service can't add a device.
+const trustKey = (syncKey) => hkdf(unb64(syncKey), "orbit-link trust v1");
+const trustMac = (syncKey, what) => createHmac("sha256", trustKey(syncKey)).update(what).digest();
+export const deviceProof = (syncKey, account, epoch, id) => b64(trustMac(syncKey, `device\0${account}\0${epoch}\0${id}`));
+// The same on every device that holds the same key; a device that was handed another key shows another code.
+export const safetyCode = (syncKey, account, epoch) => { const c = base32(trustMac(syncKey, `code\0${account}\0${epoch}`), 8); return `${c.slice(0, 4)}-${c.slice(4)}`; };
+
+// ---------- recovery code ----------
+// 25 characters (125 bits), shown as five groups of five. Stretched with scrypt so a guess costs real work.
+export const newRecoveryCode = () => base32(randomBytes(16), 25).match(/.{5}/g).join("-");
+export const normalizeRecoveryCode = (code) => String(code ?? "").toUpperCase().replace(/[^0-9A-Z]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+export function recoverySeed(code) {
+  const clean = normalizeRecoveryCode(code);
+  if (clean.length !== 25) throw Object.assign(new Error("A recovery code has 25 letters and numbers."), { status: 400 });
+  return b64(scryptSync(clean, "orbit-link recovery v1", 32, { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }));
+}
