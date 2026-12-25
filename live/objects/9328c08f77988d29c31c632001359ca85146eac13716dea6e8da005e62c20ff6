@@ -1,0 +1,255 @@
+// Pure helpers for the Preview's viewers (public/js/viewers.js): no DOM, so they are unit-tested in Node.
+
+const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// ---------- CSV / TSV ----------
+
+// Which character separates the columns: the one that splits the first lines into the same, largest number of
+// fields (outside quotes). Semicolons are common where a comma is the decimal mark (much of Europe).
+function sniffDelimiter(text, ext = "") {
+  if (ext === "tsv" || ext === "tab") return "\t";
+  if (ext === "psv") return "|";
+  const sample = String(text).slice(0, 64 * 1024);
+  let best = ",", bestScore = -1;
+  for (const d of [",", ";", "\t", "|"]) {
+    const rows = parseCsv(sample, d, 20).rows.filter((r) => r.length > 1 || r[0] !== "");
+    if (rows.length === 0) continue;
+    const freq = new Map();
+    for (const r of rows) freq.set(r.length, (freq.get(r.length) ?? 0) + 1);
+    const [mode, hits] = [...freq].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0];
+    if (mode < 2) continue;
+    const same = hits / rows.length;
+    const score = same * 10 + Math.min(mode, 50) / 50;
+    if (score > bestScore) { best = d; bestScore = score; }
+  }
+  return best;
+}
+
+// RFC 4180, forgiving: quoted fields may hold the delimiter, quotes ("") and line breaks; CRLF or LF; a leading BOM is
+// dropped; rows may have different lengths. Stops after `maxRows` rows (and says so).
+function parseCsv(text, delim = ",", maxRows = Infinity) {
+  const s = String(text ?? "").replace(/^\uFEFF/, "");
+  const rows = [];
+  let row = [], field = "", i = 0, quoted = false, fieldStart = true;
+  const n = s.length;
+  while (i < n) {
+    const c = s[i];
+    if (quoted) {
+      if (c === '"') { if (s[i + 1] === '"') { field += '"'; i += 2; continue; } quoted = false; i += 1; continue; }
+      field += c; i += 1; continue;
+    }
+    if (c === '"' && fieldStart) { quoted = true; fieldStart = false; i += 1; continue; }
+    if (c === delim) { row.push(field); field = ""; fieldStart = true; i += 1; continue; }
+    if (c === "\n" || c === "\r") {
+      row.push(field); rows.push(row); row = []; field = ""; fieldStart = true;
+      i += c === "\r" && s[i + 1] === "\n" ? 2 : 1;
+      if (rows.length >= maxRows) return { rows, truncated: i < n };
+      continue;
+    }
+    field += c; fieldStart = false; i += 1;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return { rows, truncated: false };
+}
+
+// Whether the first row names the columns: every cell is text, and some column below it holds numbers.
+function hasHeader(rows) {
+  if (rows.length < 2) return false;
+  const first = rows[0];
+  if (!first.every((c) => c.trim() && !isNumberLike(c))) return false;
+  const uniq = new Set(first.map((c) => c.trim().toLowerCase()));
+  if (uniq.size !== first.length) return false;
+  return rows.slice(1, 20).some((r) => r.some((c) => isNumberLike(c))) || rows.slice(1, 20).some((r) => r.some((c, j) => c.length > (first[j]?.length ?? 0) * 3));
+}
+const isNumberLike = (v) => /^\s*[-+]?[$€£¥]?\s*(\d{1,3}([, ]\d{3})+|\d{1,3}(\.\d{3})+(?=,)|\d+)?([.,]\d+)?([eE][-+]?\d+)?\s*%?\s*$/.test(String(v)) && /\d/.test(String(v));
+// Which columns hold numbers (right-aligned, sorted as numbers).
+function numericColumns(rows) {
+  const width = Math.max(0, ...rows.map((r) => r.length));
+  const out = [];
+  for (let j = 0; j < width; j += 1) {
+    const vals = rows.map((r) => r[j]).filter((v) => v != null && String(v).trim() !== "");
+    out.push(vals.length > 0 && vals.filter(isNumberLike).length / vals.length >= 0.8);
+  }
+  return out;
+}
+function numberOf(v) {
+  let t = String(v ?? "").trim().replace(/%$/, "").replace(/^([-+]?)[$€£¥]/, "$1").replace(/\s/g, "");
+  if (/^[-+]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, "");
+  else if (/^[-+]?\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t = t.replace(/\./g, "").replace(",", ".");
+  else if (/^[-+]?\d+,\d+$/.test(t)) t = t.replace(",", ".");
+  const n = Number(t);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+// ---------- JSON ----------
+
+// Parses JSON keeping big integers exact: a number JavaScript can't hold exactly is kept as its source text
+// (BigNum), so an id like 12345678901234567890 isn't shown as 12345678901234567000.
+class BigNum{ constructor(source) { this.source = source; } toString() { return this.source; } }
+function parseJson(text) {
+  const src = String(text ?? "").replace(/^\uFEFF/, "");
+  try {
+    return { value: JSON.parse(src, (key, value, ctx) => (typeof value === "number" && ctx?.source && !Number.isSafeInteger(value) && /^-?\d+$/.test(ctx.source) ? new BigNum(ctx.source) : value)) };
+  } catch (error) {
+    // JSONC/JSON5 light: comments and trailing commas are common in config files.
+    try {
+      const loose = stripJsonComments(src).replace(/,(\s*[}\]])/g, "$1");
+      return { value: JSON.parse(loose), loose: true };
+    } catch {
+      const m = /position (\d+)/.exec(error.message);
+      const pos = m ? Number(m[1]) : -1;
+      const line = pos >= 0 ? src.slice(0, pos).split("\n").length : null;
+      return { error: error.message.replace(/^JSON\.parse: /, ""), line };
+    }
+  }
+}
+function stripJsonComments(s) {
+  let out = "", inStr = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (inStr) { out += c; if (c === "\\") { out += s[i + 1] ?? ""; i += 1; } else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === "/" && s[i + 1] === "/") { while (i < s.length && s[i] !== "\n") i += 1; out += "\n"; continue; }
+    if (c === "/" && s[i + 1] === "*") { i += 2; while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) i += 1; i += 1; continue; }
+    out += c;
+  }
+  return out;
+}
+// JSON Lines: one value per line; a bad line is kept as an error so the rest still shows.
+function parseJsonl(text, max = 5000) {
+  const out = [];
+  const lines = String(text ?? "").split(/\r?\n/);
+  for (let i = 0; i < lines.length && out.length < max; i += 1) {
+    if (!lines[i].trim()) continue;
+    const r = parseJson(lines[i]);
+    out.push(r.error ? { line: i + 1, error: r.error, raw: lines[i] } : { line: i + 1, value: r.value });
+  }
+  return out;
+}
+
+// ---------- terminal colors (logs, notebook output) ----------
+
+const ANSI_COLORS = ["#1e1e1e", "#d0473e", "#3f9e4d", "#b8891c", "#3f74d0", "#a94fbf", "#2b9ea8", "#bdbdbd"];
+const ANSI_BRIGHT = ["#6b6b6b", "#ef6b61", "#5cc46d", "#e3b341", "#6b9cf2", "#cd7ce0", "#4fc6d1", "#f2f2f2"];
+const xterm = (n) => {
+  if (n < 8) return ANSI_COLORS[n];
+  if (n < 16) return ANSI_BRIGHT[n - 8];
+  if (n < 232) { n -= 16; const v = (x) => (x ? x * 40 + 55 : 0); return `rgb(${v(Math.floor(n / 36))},${v(Math.floor(n / 6) % 6)},${v(n % 6)})`; }
+  const g = (n - 232) * 10 + 8; return `rgb(${g},${g},${g})`;
+};
+// Turns text with ANSI escape codes (colors, bold) into escaped HTML; other escape codes (cursor moves) are dropped.
+function ansiToHtml(text) {
+  const s = String(text ?? "");
+  // A progress bar redraws its line with \r: keep only what was drawn last on each line.
+  const lines = s.split("\n").map((l) => { l = l.replace(/\r+$/, ""); return l.includes("\r") ? l.split("\r").filter((p) => p !== "").pop() ?? "" : l; }).join("\n");
+  let out = "", style = {}, open = false;
+  const re = /\x1b\[([\d;]*)m|\x1b\[[\d;?]*[A-Za-ln-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]/g;
+  let last = 0, m;
+  const flush = (chunk) => { if (chunk) out += escHtml(chunk); };
+  const css = () => [style.fg && `color:${style.fg}`, style.bg && `background:${style.bg}`, style.bold && "font-weight:600", style.dim && "opacity:.7",
+    style.italic && "font-style:italic", style.underline && "text-decoration:underline"].filter(Boolean).join(";");
+  while ((m = re.exec(lines))) {
+    flush(lines.slice(last, m.index)); last = re.lastIndex;
+    if (m[1] === undefined) continue;
+    const codes = m[1] === "" ? [0] : m[1].split(";").map(Number);
+    for (let i = 0; i < codes.length; i += 1) {
+      const c = codes[i];
+      if (c === 0) style = {};
+      else if (c === 1) style.bold = true; else if (c === 2) style.dim = true; else if (c === 3) style.italic = true; else if (c === 4) style.underline = true;
+      else if (c === 22) { style.bold = false; style.dim = false; } else if (c === 23) style.italic = false; else if (c === 24) style.underline = false;
+      else if (c >= 30 && c <= 37) style.fg = ANSI_COLORS[c - 30]; else if (c >= 90 && c <= 97) style.fg = ANSI_BRIGHT[c - 90]; else if (c === 39) style.fg = null;
+      else if (c >= 40 && c <= 47) style.bg = ANSI_COLORS[c - 40]; else if (c >= 100 && c <= 107) style.bg = ANSI_BRIGHT[c - 100]; else if (c === 49) style.bg = null;
+      else if ((c === 38 || c === 48) && codes[i + 1] === 5) { style[c === 38 ? "fg" : "bg"] = xterm(codes[i + 2] ?? 0); i += 2; }
+      else if ((c === 38 || c === 48) && codes[i + 1] === 2) { style[c === 38 ? "fg" : "bg"] = `rgb(${codes[i + 2] ?? 0},${codes[i + 3] ?? 0},${codes[i + 4] ?? 0})`; i += 4; }
+    }
+    if (open) { out += "</span>"; open = false; }
+    const c = css(); if (c) { out += `<span style="${c}">`; open = true; }
+  }
+  flush(lines.slice(last));
+  if (open) out += "</span>";
+  return out;
+}
+const hasAnsi = (s) => /\x1b\[[\d;]*m/.test(String(s ?? ""));
+
+// ---------- Markdown files ----------
+
+// YAML front matter (--- at the very top) is shown as a small table instead of a stray rule and paragraph.
+function splitFrontMatter(text) {
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/.exec(String(text ?? ""));
+  if (!m) return { meta: null, body: String(text ?? "") };
+  const meta = [];
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line);
+    if (kv) meta.push([kv[1], kv[2].replace(/^["']|["']$/g, "")]);
+    else if (meta.length && /^\s+/.test(line)) meta.at(-1)[1] += ` ${line.trim()}`;
+  }
+  return { meta, body: String(text).slice(m[0].length) };
+}
+// Whether a link or picture address in a Markdown file points at a file next to it (not the web, not an anchor).
+const isRelativeRef = (href) => Boolean(href) && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\/api\/|\/pv\/|data:|blob:)/i.test(href);
+// The full path of a file an answer links to ("chart.png", "./out/a%20b.png", "src/app.js:42", "file:///...", "sandbox:/..."),
+// or null when the address is not a file. `made` lists the paths of the chat's files, newest first: a model often gives only
+// the name of a file it saved in another folder.
+function chatFile(href, cwd, made = []) {
+  let p = String(href ?? "").trim().replace(/^file:\/\/(?:localhost)?(?=\/)/i, "").replace(/^sandbox:/i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/(\.\w+):\d+(?:[:-]\d+)?$/, "$1");
+  try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+  p = p.replace(/^\/(?=[a-z]:[\\/])/i, "");
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(p) || /^\/(?!\/|api\/|pv\/)/.test(p)) return p;
+  if (!isRelativeRef(p) || /^[~?]/.test(p)) return null;
+  const parts = [];
+  let up = 0;
+  p.split(/[\\/]/).forEach((x) => { if (x === "" || x === ".") return; if (x !== "..") parts.push(x); else if (parts.length) parts.pop(); else up += 1; });
+  if (!parts.length) return null;
+  const tail = `/${parts.join("/")}`.toLowerCase();
+  const same = up ? null : made.find((m) => m.replace(/\\/g, "/").toLowerCase().endsWith(tail));
+  if (same) return same;
+  if (!cwd) return null;
+  const sep = cwd.includes("\\") ? "\\" : "/";
+  let base = cwd.replace(/[\\/]+$/, "");
+  while (up) { base = base.replace(/[\\/][^\\/]*$/, ""); up -= 1; }
+  return base + sep + parts.join(sep);
+}
+// "images/a b.png" against the page's base "/pv/<token>/" -> "/pv/<token>/images/a%20b.png" (each part encoded once).
+function joinRef(base, href) {
+  const [path, rest = ""] = String(href).split(/(?=[?#])/);
+  let decoded = path; try { decoded = decodeURI(path); } catch { /* keep as written */ }
+  const parts = [];
+  for (const p of decoded.replace(/\\/g, "/").split("/")) { if (p === "" || p === ".") continue; if (p === "..") parts.pop(); else parts.push(p); }
+  return base + parts.map(encodeURIComponent).join("/") + rest;
+}
+
+// ---------- sizes, numbers ----------
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return "";
+  if (n < 1024) return `${n} B`;
+  const u = ["KB", "MB", "GB", "TB"]; let i = -1;
+  do { n /= 1024; i += 1; } while (n >= 1024 && i < u.length - 1);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+
+// ---------- Excel dates ----------
+// Excel stores dates as days since 1899-12-30 (with its 1900 leap-year bug built into that start).
+function excelDate(serial, withTime = false) {
+  const ms = Math.round((Number(serial) - 25569) * 86400000);
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return String(serial);
+  const iso = d.toISOString();
+  return withTime && ms % 86400000 ? `${iso.slice(0, 10)} ${iso.slice(11, 16)}` : iso.slice(0, 10);
+}
+const DATE_FMT_IDS = new Set([14, 15, 16, 17, 22, 27, 30, 36, 45, 46, 47, 50, 57]);
+function isDateFormat(id, code) {
+  if (DATE_FMT_IDS.has(Number(id))) return true;
+  if (!code) return false;
+  const c = String(code).replace(/"[^"]*"|\[[^\]]*\]|\\./g, "");
+  return /[dmyhs]/i.test(c) && !/^[#0.,%\s]+$/.test(c) && !/General/i.test(c);
+}
+// "AB12" -> { col: 27, row: 11 } (both from 0).
+function cellRef(ref) {
+  const m = /^([A-Z]+)(\d+)$/.exec(String(ref ?? ""));
+  if (!m) return null;
+  let col = 0; for (const ch of m[1]) col = col * 26 + (ch.charCodeAt(0) - 64);
+  return { col: col - 1, row: Number(m[2]) - 1 };
+}
+function colName(i) { let s = ""; i += 1; while (i > 0) { const r = (i - 1) % 26; s = String.fromCharCode(65 + r) + s; i = Math.floor((i - 1) / 26); } return s; }
+
+export { sniffDelimiter, parseCsv, hasHeader, isNumberLike, numericColumns, numberOf, BigNum, parseJson, parseJsonl, ansiToHtml, chatFile, hasAnsi, splitFrontMatter, isRelativeRef, joinRef, fmtBytes, excelDate, isDateFormat, cellRef, colName };
