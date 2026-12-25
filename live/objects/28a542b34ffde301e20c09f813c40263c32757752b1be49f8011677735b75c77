@@ -1,0 +1,123 @@
+// Browser panel: the page Orbit's agent is using, live, in the side panel. The person can click, scroll and type in
+// it (the agent and the person share one page). For a passkey, Touch ID or a password manager, "Open in window"
+// brings the same browser out as a real Chrome window; closing that window brings it back here.
+import { $, api, fail, store } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+
+let es = null;
+let sizes = null; // watches the panel's size
+let meta = { running: false };
+let frame = null;
+let lastMove = 0;
+let devtoolsOn = null; // read from storage on first paint
+
+function stopBrowserView() { if (es) { es.close(); es = null; } sizes?.disconnect(); sizes = null; }
+
+// Open the side panel on the Browser tab (when the agent starts using a page in a live turn).
+function openBrowserPanel(paintThreadChrome, paintInspector) {
+  if (window.innerWidth <= 900) return;
+  if (S.inspectorOpen && S.inspectorTab === "browser") return;
+  S.inspectorOpen = true; store.set("inspector", true);
+  S.inspectorTab = "browser"; store.set("inspectorTab", "browser");
+  $("#app").classList.add("inspector-open"); $("#inspector").classList.remove("hidden");
+  paintThreadChrome(); paintInspector();
+}
+
+const modsOf = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+const send = (ev) => api("/api/browser/input", ev).catch(() => {});
+
+function paintBrowser(body) {
+  devtoolsOn ??= store.get("browserDevtools", false) === true;
+  $("#app").classList.add("inspector-wide");
+  if (body.dataset.showing === "browser" && $(".bv", body)) return;
+  body.dataset.showing = "browser";
+  body.innerHTML = `<div class="pv bv">
+    <div class="pv-bar bv-bar">
+      <button class="icon-btn" id="bv-back" title="Back"><span class="bv-flip">${icon("chevron", 15)}</span></button>
+      <button class="icon-btn" id="bv-fwd" title="Forward">${icon("chevron", 15)}</button>
+      <button class="icon-btn" id="bv-reload" title="Reload">${icon("refresh", 14)}</button>
+      <form id="bv-form" class="bv-url"><input id="bv-url" spellcheck="false" autocomplete="off" placeholder="Type a web address"></form>
+      <button class="icon-btn" id="bv-dt" title="DevTools: elements, console, network, sources">${icon("code", 15)}</button>
+      <button class="btn sm ghost" id="bv-window" title="Show this browser as its own window, for passkeys, Touch ID or a password manager">${icon("external", 14)}<span>Open in window</span></button>
+    </div>
+    <div class="bv-note hidden" id="bv-note"></div>
+    <div class="pv-frame bv-frame" id="bv-frame" tabindex="0"><img id="bv-img" alt="" draggable="false"><div class="pv-state" id="bv-state"><span class="spin"></span></div></div>
+    <div class="bv-devtools hidden" id="bv-devtools"></div>
+  </div>`;
+  const img = $("#bv-img", body), box = $("#bv-frame", body), url = $("#bv-url", body);
+  $("#bv-back", body).onclick = () => api("/api/browser/nav", { action: "back" }).catch(fail);
+  $("#bv-fwd", body).onclick = () => api("/api/browser/nav", { action: "forward" }).catch(fail);
+  $("#bv-reload", body).onclick = () => api("/api/browser/nav", { action: "reload" }).catch(fail);
+  $("#bv-form", body).onsubmit = (e) => { e.preventDefault(); const v = url.value.trim(); if (v) { url.blur(); api("/api/browser/nav", { action: "open", url: v }).catch(fail); } };
+  $("#bv-dt", body).onclick = () => { devtoolsOn = !devtoolsOn; store.set("browserDevtools", devtoolsOn); paint(); };
+  $("#bv-window", body).onclick = () => api("/api/browser/window", { show: meta.headless !== false }).catch(fail);
+
+  // Page coordinates from a point on the picture (the picture keeps the page's shape inside the frame).
+  const at = (e) => {
+    if (!frame) return null;
+    const r = img.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width * frame.width, y = (e.clientY - r.top) / r.height * frame.height;
+    return x < 0 || y < 0 || x > frame.width || y > frame.height ? null : { x: Math.round(x), y: Math.round(y) };
+  };
+  let buttons = 0;
+  img.addEventListener("mousedown", (e) => { const p = at(e); if (!p) return; e.preventDefault(); box.focus(); buttons = 1 << e.button; send({ kind: "mouse", type: "down", ...p, button: e.button, buttons, clickCount: e.detail || 1, modifiers: modsOf(e) }); });
+  window.addEventListener("mouseup", (e) => { if (!buttons || !img.isConnected) return; const p = at(e) ?? { x: 0, y: 0 }; buttons = 0; send({ kind: "mouse", type: "up", ...p, button: e.button, buttons: 0, clickCount: e.detail || 1, modifiers: modsOf(e) }); });
+  img.addEventListener("mousemove", (e) => { const now = performance.now(); if (now - lastMove < (buttons ? 16 : 60)) return; lastMove = now; const p = at(e); if (p) send({ kind: "mouse", type: "move", ...p, buttons, modifiers: modsOf(e) }); });
+  img.addEventListener("contextmenu", (e) => e.preventDefault());
+  box.addEventListener("wheel", (e) => { const p = at(e); if (!p) return; e.preventDefault(); send({ kind: "wheel", ...p, dx: e.deltaX, dy: e.deltaY, modifiers: modsOf(e) }); }, { passive: false });
+  box.addEventListener("keydown", (e) => {
+    // Paste arrives as text through the paste event, so the system clipboard works.
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
+    e.preventDefault();
+    send({ kind: "key", type: "down", key: e.key, code: e.code, keyCode: e.keyCode, text: e.key.length === 1 ? e.key : e.key === "Enter" ? "\r" : undefined, modifiers: modsOf(e) });
+  });
+  box.addEventListener("keyup", (e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return; e.preventDefault(); send({ kind: "key", type: "up", key: e.key, code: e.code, keyCode: e.keyCode, modifiers: modsOf(e) }); });
+  box.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text) { e.preventDefault(); send({ kind: "text", text }); } });
+
+  const paint = () => {
+    if (!body.isConnected) return;
+    const state = $("#bv-state", body), note = $("#bv-note", body);
+    if (document.activeElement !== url) url.value = meta.url && meta.url !== "about:blank" ? meta.url : "";
+    $("#bv-back", body).disabled = !meta.canBack; $("#bv-fwd", body).disabled = !meta.canForward;
+    const win = $("#bv-window", body);
+    win.classList.toggle("hidden", meta.canShow === false || !meta.running);
+    $("span", win).textContent = meta.headless === false ? "Back to Orbit" : "Open in window";
+    const prompt = meta.passkey?.mode === "prompt" && meta.headless !== false && !meta.switching;
+    note.classList.toggle("hidden", !(meta.running && meta.headless === false) && !meta.switching && !prompt);
+    const site = String(meta.passkey?.rpId ?? "").replace(/[<>&"]/g, "");
+    note.innerHTML = meta.switching ? `<span class="spin"></span><span>${meta.passkey ? "Opening the browser as a window for the passkey…" : "Moving the browser…"}</span>`
+      : prompt ? `${icon("lock", 14)}<span>${site} wants a passkey. Approve it in the ${navigator.platform.startsWith("Mac") ? "macOS" : "Windows"} prompt (Touch ID, your phone or a security key).</span>`
+      : `${icon("external", 14)}<span>The browser is open as its own window, for signing in. Close that window (or click Back to Orbit) to bring it back here.</span>`;
+    // DevTools: Chrome's own, for the tab on screen, under the page.
+    const dt = $("#bv-devtools", body), showDt = devtoolsOn && meta.running && meta.devtools;
+    $("#bv-dt", body).classList.toggle("on", Boolean(devtoolsOn));
+    $("#bv-dt", body).classList.toggle("hidden", !meta.running);
+    dt.classList.toggle("hidden", !showDt);
+    if (!showDt) { if (dt.dataset.src) { dt.innerHTML = ""; dt.dataset.src = ""; } }
+    else if (dt.dataset.src !== meta.devtools) { dt.dataset.src = meta.devtools; dt.innerHTML = `<iframe src="${meta.devtools}" title="DevTools"></iframe>`; }
+    if (!meta.running) {
+      img.removeAttribute("src");
+      state.classList.remove("hidden");
+      state.innerHTML = `${icon("globe", 26)}<b>Orbit's browser isn't open</b><span>It opens here when Orbit uses a website. You can also type an address above.</span>`;
+    } else if (!frame) { state.classList.remove("hidden"); state.innerHTML = '<span class="spin"></span>'; }
+    else state.classList.add("hidden");
+  };
+  stopBrowserView();
+  // The hidden browser takes the panel's shape, so the page fills it.
+  let timer = null;
+  const tellSize = () => { const width = box.clientWidth, height = box.clientHeight; if (width >= 100 && height >= 100) api("/api/browser/size", { width, height }).catch(() => {}); };
+  sizes = new ResizeObserver(() => { clearTimeout(timer); timer = setTimeout(tellSize, 150); });
+  sizes.observe(box);
+  es = new EventSource("/api/browser/stream");
+  es.onopen = tellSize; // again after Orbit restarts
+  es.onmessage = (m) => {
+    if (!body.isConnected) { stopBrowserView(); return; }
+    const v = JSON.parse(m.data);
+    if (v.meta) { meta = v.meta; if (!meta.running) frame = null; paint(); }
+    if (v.frame) { frame = v.frame; img.src = `data:image/jpeg;base64,${v.frame.data}`; paint(); }
+  };
+  paint();
+}
+
+export { openBrowserPanel, paintBrowser, stopBrowserView };
