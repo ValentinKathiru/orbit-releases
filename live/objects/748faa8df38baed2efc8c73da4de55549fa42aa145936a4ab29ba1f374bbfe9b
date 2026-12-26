@@ -1,0 +1,237 @@
+// What a coding request touches, and what uses it, read from the project's files.
+//
+// code_map with a `name`: where a function, class or type is defined, and which definitions use it, tests apart. One look
+//   instead of a search, then a read around every match to see what it sits in.
+// startMap: the same for what a request names, or by its wording what it is about, given to the model before its first step. Models rarely ask for a map on
+//   their own (5 of 1,804 calls in our saved runs), and a third of a coding turn's cost was steps that only look around.
+// It goes by names, not types: two things with one name are told apart only by where they are, and the text says so.
+// Nothing is stored. ORBIT_CODE_START=1 turns both on; off by default until a side-by-side run shows it is cheaper and as good.
+import { readFile, stat } from "node:fs/promises";
+import { extname, join } from "node:path";
+import { CODE_EXT, codeWords, symbols } from "./code-index.mjs";
+import { filesIn } from "./files.mjs";
+
+export const startOn = () => process.env.ORBIT_CODE_START === "1";
+// Before a thread's first look at the code: later turns have what the earlier ones read.
+export const startsNow = (history) => !history.some((m) => m.role === "tool");
+export const LIMITS = { files: 6000, bytes: 400 * 1024, ms: 4000, chars: 4000 };
+
+const OUT = /(?:^|\/)(?:node_modules|dist|build|out|target|vendor|venv|__pycache__|coverage)\/|\.min\.\w+$|\.d\.ts$|\.(?:generated|pb)\.\w+$|_pb2\.py$/;
+export const isTest = (file) => /(?:^|\/)(?:tests?|testing|specs?|__tests__|e2e|fixtures)\/|(?:^|\/)(?:test_[^/]*|conftest\.py|[^/]*[._-](?:test|spec|tests)\.\w+)$/i.test(file);
+const NOT_CODE = /^\s*(?:\/\/|\/?\*|#(?!include|define)|--\s)/;
+const IMPORT = /^\s*(?:import\b|from\s+\S+\s+import\b|export\s*(?:\*|\{[^}]*\})\s*from\b|(?:pub\s+)?use\s|using\s|require(?:_relative)?\b|(?:const|let|var)\s.*\brequire\()/;
+const LISTED = /^\s*(?:["']?[\w$]+["']?\s*,\s*)*["']?[\w$]+["']?\s*,?\s*$/; // a line of an import or export list: names and commas only
+const indentOf = (line) => line.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+
+const breathe = () => new Promise((go) => setImmediate(go)); // the app answers its other chats in between
+
+// Every source file's text, read in small batches so a large project doesn't hold up the app. Stops when time is up:
+// `cut` then says that not everything was seen.
+export async function readProject(root, limits = {}) {
+  const { files: most, bytes, ms } = { ...LIMITS, ...limits };
+  const by = Date.now() + ms;
+  const all = filesIn(root).filter((f) => CODE_EXT.has(extname(f).toLowerCase()) && !OUT.test(f));
+  // Code before tests, so that a very large project loses tests first.
+  const wanted = [...all.filter((f) => !isTest(f)), ...all.filter(isTest)].slice(0, most);
+  const files = [];
+  let cut = all.length > most;
+  for (let i = 0; i < wanted.length; i += 40) {
+    if (Date.now() > by) { cut = true; break; }
+    files.push(...(await Promise.all(wanted.slice(i, i + 40).map(async (file) => {
+      try {
+        const full = join(root, file);
+        if ((await stat(full)).size > bytes) return null;
+        return { file, text: await readFile(full, "utf8") };
+      } catch { return null; }
+    }))).filter(Boolean));
+  }
+  return { files, cut };
+}
+
+// A file's definitions, each with its last line: up to the next line that is indented no deeper.
+export function definitions({ file, text }) {
+  const lines = text.split("\n");
+  return symbols(text, extname(file).toLowerCase()).map((s) => {
+    let end = s.line;
+    for (let i = s.line; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (indentOf(lines[i]) <= s.depth) {
+        if (/^[)\]]|^\{/.test(t)) { end = i + 1; continue; } // the signature goes on
+        if (/^(?:\}|end\b)/.test(t)) end = i + 1;
+        break;
+      }
+      end = i + 1;
+    }
+    return { ...s, file, end };
+  });
+}
+
+const escaped = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const word = (name) => new RegExp(`(?<![\\w$])${escaped(name)}(?![\\w$])`);
+
+// Where `name` is used, one entry per definition that uses it: { file, line, by, times }. `defs` is a cache by file.
+export function usesOf(name, project, defs = new Map()) {
+  const re = word(name), out = new Map();
+  for (const f of project.files) {
+    if (!f.text.includes(name)) continue;
+    if (!defs.has(f.file)) defs.set(f.file, definitions(f));
+    const here = defs.get(f.file), lines = f.text.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.length > 1000 || !line.includes(name) || !re.test(line) || NOT_CODE.test(line) || IMPORT.test(line)) continue;
+      if (here.some((d) => d.line === i + 1 && d.name === name)) continue;
+      const by = here.findLast((d) => d.line <= i + 1 && d.end >= i + 1);
+      if (by?.name === name) continue; // calls itself
+      if (!by && LISTED.test(line)) continue;
+      const key = `${f.file}:${by?.line ?? 0}`, seen = out.get(key);
+      if (seen) seen.times += 1; else out.set(key, { file: f.file, line: i + 1, by: by?.name ?? null, times: 1 });
+    }
+  }
+  return [...out.values()];
+}
+
+const showUse = (u) => `${u.file}:${u.line}${u.by ? ` in ${u.by}` : ""}${u.times > 1 ? ` (${u.times} times)` : ""}`;
+// `many`: above this, a list of a few says nothing about the rest, so only the number is given.
+function showUses(uses, { code = 8, tests = 3, many = Infinity } = {}) {
+  const [inTests, inCode] = [uses.filter((u) => isTest(u.file)), uses.filter((u) => !isTest(u.file))];
+  if (inCode.length > many) return [`used in ${inCode.length} places`];
+  const list = (all, most) => `${all.slice(0, most).map(showUse).join("; ")}${all.length > most ? `; and ${all.length - most} more` : ""}`;
+  return [inCode.length ? `used by: ${list(inCode, code)}` : "used by: no other mention of the name (it may still be called indirectly)", ...(inTests.length ? [`tests: ${list(inTests, tests)}`] : [])];
+}
+
+// code_map { name }.
+export async function linksTool(cwd, { name } = {}, limits) {
+  const wanted = String(name ?? "").trim().replace(/\(.*$/, "").split(/\.|::|#|->/).at(-1);
+  if (!/^[\w$?!]+$/.test(wanted)) return { text: "Give the name of one function, class, method or type.", isError: true };
+  const project = await readProject(cwd, limits), defs = new Map();
+  for (const f of project.files) if (f.text.includes(wanted)) defs.set(f.file, definitions(f));
+  const found = [...defs.values()].flat().filter((d) => d.name === wanted), uses = usesOf(wanted, project, defs);
+  if (!found.length && !uses.length) return { text: `Nothing named ${wanted} in the source files${project.cut ? " that were read; the project is too large to read whole, so grep for it" : ""}.`, isError: false };
+  return { text: [
+    ...(found.length ? found.slice(0, 12).map((d) => `${d.file}:${d.line}-${d.end}  ${d.signature}`) : [`${wanted} is not defined in this project's source files.`]),
+    ...(found.length > 12 ? [`[${found.length - 12} more definitions with this name]`] : []),
+    ...showUses(uses, { code: 40, tests: 15 }),
+    ...(found.length > 1 ? [`${found.length} things share this name; the uses are of any of them.`] : []),
+    ...(project.cut ? ["The project is too large to read whole: there may be more uses."] : []),
+  ].join("\n"), isError: false };
+}
+
+// Names a request writes as code: `quoted`, dotted.names, calls(), camelCase, snake_case. An ordinary word that happens
+// to be a function's name ("update", "get") counts only when it is written as one of these.
+export function namesIn(request) {
+  const text = String(request ?? "").replace(/https?:\/\/\S+/g, " "), out = new Map();
+  const add = (name, weight) => { if (name.length > 2 && !SELF.has(name)) out.set(name, Math.max(out.get(name) ?? 0, weight)); };
+  for (const [, quoted] of text.matchAll(/`([^`\n]{2,80})`/g)) for (const [w] of quoted.matchAll(/[A-Za-z_$][\w$]*/g)) add(w, 2);
+  for (const pair of pairsIn(text)) for (const w of pair) add(w, 1);
+  for (const [, w] of text.matchAll(/([A-Za-z_$][\w$]*)\(/g)) add(w, 1.5);
+  for (const [w] of text.matchAll(/[A-Za-z_$][\w$]*/g)) if (/[A-Za-z0-9]_[A-Za-z0-9]|[a-z][A-Z]|[A-Z]{2}[a-z]/.test(w)) add(w, 1.5);
+  return out;
+}
+const SELF = new Set(["self", "cls", "this", "super"]);
+// Shop.checkout, Shop#checkout, Shop::checkout: each name with the one after it.
+function pairsIn(text) {
+  return [...String(text).matchAll(/[A-Za-z_$][\w$]*(?:(?:\(\))?(?:\.|::|#)[A-Za-z_$][\w$]*)+/g)].flatMap(([chain]) => {
+    const parts = chain.replaceAll("()", "").split(/\.|::|#/);
+    return parts.slice(1).map((w, i) => [parts[i], w]);
+  });
+}
+
+// Where an error report in the request says the code was, outermost call first: { path, line, name }.
+export function framesIn(request) {
+  const text = String(request ?? "").replaceAll("\\", "/"), out = [];
+  for (const [, path, line, name] of text.matchAll(/File "([^"\n]+)", line (\d+)(?:, in ([\w$<>]+))?/g)) out.push({ path, line: Number(line), name });
+  const js = [...text.matchAll(/^\s*at (?:async )?(?:([\w$.<>]+)[^(\n]*\()?(?:file:\/\/)?([^\s():]+\.\w+):(\d+)(?::\d+)?\)?/gm)].map(([, name, path, line]) => ({ path, line: Number(line), name: name?.split(".").at(-1) }));
+  return [...out, ...js.reverse()];
+}
+
+const COMMON = new Set("the and for that this with from when not but are was has have should would could can will use using used make does did into out its it's they then than there which what where how all any some one two new now also only just like get set add return returns value values function class method file files code test tests error import none true false self".split(" "));
+
+// The definitions a request is most likely about, best first. Named ones score by how it names them; every definition
+// also scores by the request's words, rare words counting most, and by its file's own words.
+export async function rank(request, project, defs) {
+  const names = namesIn(request);
+  const words = [...new Set(codeWords(request))].filter((w) => !COMMON.has(w)).slice(0, 200);
+  const files = project.files.filter((f) => !isTest(f.file));
+  const has = [], seen = new Map();
+  for (const [i, f] of files.entries()) { if (i % 40 === 39) await breathe(); has.push(new Set(codeWords(f.text))); }
+  for (const set of has) for (const w of words) if (set.has(w)) seen.set(w, (seen.get(w) ?? 0) + 1);
+  const rare = (w) => Math.log(1 + files.length / (seen.get(w) ?? files.length));
+  const total = words.reduce((n, w) => n + (seen.has(w) ? rare(w) : 0), 0) || 1;
+  const named = String(request ?? "").replaceAll("\\", "/");
+  const rows = [];
+  // Only the files that share most with the request are looked into: the rest can't come first.
+  const near = files.map((f, i) => {
+    const path = new Set(codeWords(f.file));
+    const score = words.reduce((n, w) => n + (has[i].has(w) ? rare(w) : 0) + (path.has(w) ? rare(w) : 0), 0) / total;
+    const base = f.file.split("/").at(-1);
+    return { f, score: score + (named.includes(f.file) ? 2 : base.length > 6 && word(base).test(named) ? 1 : 0) };
+  }).sort((a, b) => b.score - a.score);
+  const frames = framesIn(request), defined = [...names.keys(), ...frames.map((x) => x.name).filter(Boolean)];
+  for (const [i, { f, score }] of near.entries()) {
+    if (i % 20 === 19) await breathe();
+    const framed = frames.some((x) => ends(x.path, f.file));
+    if (i >= 60 && !framed && !defined.some((n) => f.text.includes(n))) continue;
+    if (!defs.has(f.file)) defs.set(f.file, definitions(f));
+    const lines = f.text.split("\n");
+    for (const d of defs.get(f.file)) {
+      if (i >= 60 && !framed && !names.has(d.name)) continue;
+      const body = new Set(codeWords(lines.slice(d.line - 1, d.end).join("\n"))), own = new Set(codeWords(d.name));
+      const match = words.reduce((n, w) => n + (body.has(w) ? rare(w) : 0) + (own.has(w) ? 2 * rare(w) : 0), 0) / total;
+      const size = Math.max(1, Math.log2(Math.max(1, (d.end - d.line) / 40))); // a whole class matches more words than any one method
+      rows.push({ ...d, asked: names.get(d.name) ?? 0, score: score + match / size });
+    }
+  }
+  const same = new Map();
+  for (const r of rows) if (r.asked) same.set(r.name, (same.get(r.name) ?? 0) + 1);
+  const everywhere = new Map([...same.keys()].map((n) => [n, files.filter((f) => f.text.includes(n)).length]));
+  // A name many things share, or that half the project mentions, says little about this request.
+  for (const r of rows) if (r.asked) r.score += r.asked / same.get(r.name) / Math.max(1, Math.log2(everywhere.get(r.name) / 4));
+  // Shop.checkout is the checkout inside Shop, not every other one.
+  for (const [owner, name] of pairsIn(request)) for (const r of rows) {
+    if (r.name === name && !r.owned && defs.get(r.file).some((d) => d.name === owner && d.line < r.line && d.end >= r.end)) { r.owned = true; r.asked ||= 1; r.score += 4; }
+  }
+  const owned = new Set(rows.filter((r) => r.owned).map((r) => r.name));
+  for (const r of rows) if (owned.has(r.name) && !r.owned) r.score = 0;
+  // An error's own path through the code, the innermost calls counting most. Lines may have moved since, so the name decides.
+  framesIn(request).reverse().filter((x) => files.some((f) => ends(x.path, f.file))).slice(0, 4).forEach(({ path, line, name }, i) => {
+    const here = rows.filter((r) => ends(path, r.file) && (name ? r.name === name : r.line <= line && r.end >= line));
+    const at = here.sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line))[0];
+    if (at && !at.framed) { at.framed = true; at.asked ||= 1; at.score += 4 - i; }
+  });
+  return { ranked: rows.sort((a, b) => b.score - a.score), known: seen.size };
+}
+
+const ends = (path, file) => path === file || path.endsWith(`/${file}`) || (path.includes("/") && file.endsWith(`/${path.replace(/^\.\//, "")}`));
+const numbered = (text, from, to) => text.split("\n").slice(from - 1, to).map((l, i) => `${from + i}\t${l}`).join("\n");
+
+// The note before the first step, or "" when the request gives too little to go on.
+export async function startMap(cwd, request, { chars = LIMITS.chars, limits } = {}) {
+  const project = await readProject(cwd, limits);
+  if (project.files.length < 4) return ""; // reading it is quicker than a map of it
+  const asked = String(request ?? "").slice(0, 20_000), defs = new Map(), { ranked, known } = await rank(asked, project, defs);
+  // "thanks, go on" is about nothing in particular: without a name from the code, at least three of its words must be there.
+  if (known < 3 && !ranked.some((d) => d.asked)) return "";
+  const picked = [];
+  for (const d of ranked) {
+    if (picked.length >= 6 || d.score <= 0) break;
+    if (picked.some((p) => p.file === d.file && d.line <= p.end && d.end >= p.line)) continue; // inside one already there, or around it
+    if (picked.filter((p) => p.file === d.file).length >= 3) continue;
+    picked.push(d);
+  }
+  const parts = []; let room = chars;
+  for (const [i, d] of picked.entries()) {
+    await breathe();
+    const long = d.end - d.line + 1;
+    // `__init__` and the like are "used" everywhere: only the class says by whom.
+    const uses = /^__\w+__$|^constructor$/.test(d.name) ? null : usesOf(d.name, project, defs);
+    let part = `${d.file}:${d.line}-${d.end}  ${d.signature}${uses ? `\n  ${showUses(uses, { code: 5, tests: 2, many: 40 }).join("\n  ")}` : ""}`;
+    if ((d.asked || i < 3) && long <= 60) {
+      const code = numbered(project.files.find((f) => f.file === d.file).text, d.line, d.end);
+      if (part.length + code.length < room * 0.6) part += `\n${code}`;
+    }
+    if (part.length > room) break;
+    parts.push(part); room -= part.length;
+  }
+  return `[Orbit] Code this request seems to be about, found by name and wording, with what uses it. It can be incomplete or beside the point: check before relying on it. Lines shown with numbers are the files as they are now, so there is no need to read those again.\n\n${parts.join("\n\n")}`;
+}

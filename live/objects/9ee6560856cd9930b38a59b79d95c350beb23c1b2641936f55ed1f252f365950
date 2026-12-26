@@ -1,0 +1,296 @@
+// Code map and code search for Code threads.
+//
+// code_map: a file's or folder's outline (functions, classes, types, methods with their signature and line number),
+//   so a model sees a 2,000-line file's structure in a few hundred characters and reads only the part it needs.
+// code_search: finds code by meaning ("where are refresh tokens rotated") across the repository. Each definition is
+//   one passage, embedded with the small local embedding model Orbit already runs for project files, and blended with
+//   identifier matching (camelCase and snake_case split), so it works without an embedding model too. The index sits
+//   in Orbit's data folder, not in the repository, honours .gitignore, and only re-reads files that changed.
+// Both are lookups the model chooses; grep stays as it is (exact text, every occurrence).
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { filesIn } from "./files.mjs";
+
+const INDEX_VERSION = 1;
+const MAX_FILE_BYTES = 400 * 1024;
+const MAX_FILES = 6000;
+const CHUNK_LINES = 60;
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "out", "target", "vendor", ".venv", "venv", "__pycache__", ".next", ".cache", "coverage"]);
+
+const LANG = {
+  js: [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"],
+  py: [".py", ".pyi"], go: [".go"], rs: [".rs"], java: [".java", ".kt", ".kts", ".scala", ".cs", ".swift", ".dart"],
+  rb: [".rb"], php: [".php"], c: [".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".m", ".mm"], sh: [".sh", ".bash", ".zsh"],
+  other: [".lua", ".ex", ".exs", ".erl", ".clj", ".sql", ".graphql", ".proto"],
+};
+const EXT_LANG = new Map(Object.entries(LANG).flatMap(([lang, exts]) => exts.map((e) => [e, lang])));
+export const CODE_EXT = new Set(EXT_LANG.keys());
+
+const KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "return", "function", "else", "do", "try", "with", "new", "await", "typeof", "sizeof", "elif", "except"]);
+
+// [regex, kind, nameGroup] per language. Indented matches are members (methods) unless the language is indent-free.
+const RULES = {
+  js: [
+    [/^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)\s*[<(]/, "function"],
+    [/^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+([\w$]+)/, "class"],
+    [/^\s*(?:export\s+)?(?:declare\s+)?(?:interface|type|enum)\s+([\w$]+)/, "type"],
+    [/^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[\w$]+\s*=>|class\b)/, "function"],
+    [/^\s+(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*#?([\w$]+)\s*(?:<[^>]*>)?\([^)]*\)?\s*(?::[^{]*)?\{\s*$/, "method"],
+  ],
+  py: [[/^(\s*)(?:async\s+)?def\s+(\w+)\s*\(/, "function", 2], [/^(\s*)class\s+(\w+)/, "class", 2]],
+  go: [[/^func\s+(?:\(([^)]*)\)\s*)?(\w+)\s*[\[(]/, "function", 2], [/^type\s+(\w+)\s+(struct|interface|func|\w+)/, "type"]],
+  rs: [[/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)/, "function"], [/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|union|type)\s+(\w+)/, "type"], [/^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>]+\s+for\s+)?([\w:<>]+)/, "impl"]],
+  java: [[/^\s*(?:(?:public|private|protected|internal|static|final|abstract|sealed|open|data|partial)\s+)*(?:class|interface|enum|record|struct|object|protocol|extension)\s+(\w+)/, "class"],
+    [/^\s*(?:(?:public|private|protected|internal|static|final|abstract|override|virtual|async|synchronized|open|suspend)\s+)+(?:fun\s+)?[\w<>\[\],.?\s]*?\b(\w+)\s*\([^;]*$/, "method"], [/^\s*(?:fun|func)\s+(\w+)\s*[<(]/, "function"]],
+  rb: [[/^\s*def\s+(?:self\.)?([\w?!=]+)/, "function"], [/^\s*(?:class|module)\s+([\w:]+)/, "class"]],
+  php: [[/^\s*(?:(?:public|private|protected|static|abstract|final)\s+)*function\s+(\w+)/, "function"], [/^\s*(?:abstract\s+|final\s+)?(?:class|interface|trait|enum)\s+(\w+)/, "class"]],
+  c: [[/^(?:static\s+|inline\s+|extern\s+|virtual\s+)*[\w:*&<>,\s]+?[\s*&]([\w:~]+)\s*\([^;]*\)\s*(?:const\s*)?(?:\{.*)?$/, "function"], [/^\s*(?:typedef\s+)?(?:struct|class|enum|union)\s+(\w+)\s*(?:[:{]|$)/, "type"]],
+  sh: [[/^\s*(?:function\s+)?([\w-]+)\s*\(\)\s*\{?/, "function"]],
+  other: [[/^\s*(?:local\s+)?function\s+([\w.:]+)/, "function"], [/^\s*def[p]?\s+([\w?!]+)/, "function"], [/^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|FUNCTION|PROCEDURE)\s+)([\w.]+)/i, "definition"], [/^\s*(?:message|service|type|enum|interface)\s+(\w+)/, "type"]],
+};
+
+// Definitions in a file's text: [{ line, kind, name, depth, signature }].
+export function symbols(text, ext) {
+  const lang = EXT_LANG.get(ext);
+  if (!lang) return [];
+  const out = [];
+  const lines = String(text).split("\n");
+  let inBlockComment = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length > 400) continue;
+    const t = line.trim();
+    if (lang !== "py" && lang !== "rb" && lang !== "sh") {
+      if (inBlockComment) { if (t.includes("*/")) inBlockComment = false; continue; }
+      if (t.startsWith("/*") && !t.includes("*/")) { inBlockComment = true; continue; }
+    }
+    if (!t || t.startsWith("//") || t.startsWith("#") && lang !== "c" || t.startsWith("*")) continue;
+    for (const [re, kind, g = 1] of RULES[lang]) {
+      const m = line.match(re);
+      if (!m) continue;
+      const name = m[g];
+      if (!name || KEYWORDS.has(name)) continue;
+      const depth = (line.match(/^\s*/)[0].replace(/\t/g, "    ").length);
+      if (lang === "js" && kind !== "method" && kind !== "class" && kind !== "type" && depth > 0) break; // helpers inside functions
+      let k = kind;
+      if (lang === "py" && kind === "function" && depth > 0) k = "method";
+      if (lang === "go" && kind === "function" && m[1]) k = "method";
+      out.push({ line: i + 1, kind: k, name, depth, signature: t.replace(/\s*\{\s*$/, "").replace(/\s+/g, " ").slice(0, 140) });
+      break;
+    }
+  }
+  return out;
+}
+
+function listFiles(root) {
+  const r = spawnSync("rg", ["--files", "--color", "never"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26, timeout: 20_000, windowsHide: true });
+  const files = r.status === 0 || (r.stdout ?? "").trim() ? r.stdout.split(/\r?\n/).filter(Boolean) : filesIn(root);
+  return files.filter((f) => CODE_EXT.has(extname(f).toLowerCase()) && !f.split(/[\\/]/).some((part) => SKIP_DIRS.has(part)) && !/\.min\.[jc]ss?$|\.d\.ts$|\.(generated|pb)\.\w+$/.test(f)).slice(0, MAX_FILES);
+}
+
+// ---------- code_map ----------
+
+const kindMark = { class: "class", type: "type", impl: "impl", function: "fn", method: "  ·", definition: "def" };
+
+export function mapFile(full, rel) {
+  const text = readFileSync(full, "utf8");
+  const syms = symbols(text, extname(full).toLowerCase());
+  const lines = text.split("\n").length;
+  if (!syms.length) return `${rel} (${lines} lines): no definitions found; read it directly.`;
+  const shown = syms.slice(0, 250).map((s) => `${String(s.line).padStart(5)}  ${s.kind === "method" ? "  " : ""}${s.signature}`);
+  return `${rel} (${lines} lines, ${syms.length} definitions)\n${shown.join("\n")}${syms.length > 250 ? `\n[${syms.length - 250} more; read the file with offset]` : ""}`;
+}
+
+export function mapFolder(base, label = ".", { max = 160 } = {}) {
+  const files = listFiles(base);
+  const rows = [];
+  let total = 0;
+  for (const f of files.sort()) {
+    const full = join(base, f);
+    let st; try { st = statSync(full); } catch { continue; }
+    if (st.size > MAX_FILE_BYTES) { rows.push(`${f}: ${Math.round(st.size / 1024)} KB, too large to outline`); continue; }
+    const syms = symbols(readFileSync(full, "utf8"), extname(f).toLowerCase()).filter((s) => s.kind !== "method");
+    total += 1;
+    const names = syms.slice(0, 12).map((s) => `${s.name}${s.kind === "class" || s.kind === "type" ? ` (${s.kind})` : ""}`);
+    rows.push(`${f}: ${names.length ? names.join(", ") : "-"}${syms.length > 12 ? `, +${syms.length - 12} more` : ""}`);
+  }
+  if (!rows.length) return `No source files under ${label}.`;
+  const shown = rows.slice(0, max);
+  return `${label} (${total} source files; top-level definitions per file; code_map a file for signatures and lines)\n${shown.join("\n")}${rows.length > max ? `\n[${rows.length - max} more files; code_map a subfolder]` : ""}`;
+}
+
+// ---------- code_search ----------
+
+// Identifier-aware words: getUserById -> get, user, by, id (and the whole identifier).
+export function codeWords(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+    const w = m[0];
+    if (w.length > 2) out.push(w.toLowerCase());
+    for (const p of w.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").split(/[\s_]+/)) if (p.length > 2 && p.toLowerCase() !== w.toLowerCase()) out.push(p.toLowerCase());
+  }
+  return out;
+}
+
+// Passages for one file: each top-level definition (with its members) up to CHUNK_LINES; files without definitions in
+// windows of CHUNK_LINES.
+export function chunkCode(text, ext) {
+  const lines = String(text).split("\n");
+  const syms = symbols(text, ext);
+  const starts = syms.filter((s) => s.kind !== "method" || s.depth <= 4).map((s) => s.line);
+  const cuts = [...new Set([1, ...starts])].sort((a, b) => a - b);
+  const chunks = [];
+  for (let i = 0; i < cuts.length; i += 1) {
+    const from = cuts[i], end = (cuts[i + 1] ?? lines.length + 1) - 1;
+    for (let a = from; a <= end; a += CHUNK_LINES) {
+      const b = Math.min(end, a + CHUNK_LINES - 1);
+      const body = lines.slice(a - 1, b).join("\n");
+      if (body.trim().length < 20) continue;
+      const sym = syms.filter((s) => s.line >= a && s.line <= b)[0] ?? [...syms].reverse().find((s) => s.line < a);
+      chunks.push({ start: a, end: b, symbol: sym?.signature ?? "", text: body });
+    }
+  }
+  return chunks;
+}
+
+const cosine = (a, b) => { let d = 0, x = 0, y = 0; for (let i = 0; i < a.length; i += 1) { d += a[i] * b[i]; x += a[i] * a[i]; y += b[i] * b[i]; } return d / (Math.sqrt(x * y) || 1); };
+
+export class CodeIndex {
+  // embed(texts, kind) -> { model, vectors } | null
+  constructor({ dir, embed = async () => null }) { this.dir = dir; this.embed = embed; this.busy = new Map(); }
+
+  #file(root) { return join(this.dir, `${createHash("sha1").update(resolve(root)).digest("hex").slice(0, 16)}.json`); }
+  #load(root) {
+    try { const idx = JSON.parse(readFileSync(this.#file(root), "utf8")); if (idx.version === INDEX_VERSION) return idx; } catch { /* new */ }
+    return { version: INDEX_VERSION, root: resolve(root), model: null, files: {} };
+  }
+  #store(root, idx) {
+    mkdirSync(this.dir, { recursive: true });
+    const file = this.#file(root), tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(idx)); renameSync(tmp, file);
+  }
+
+  update(root) {
+    if (this.busy.has(root)) return this.busy.get(root);
+    const job = this.#update(root).finally(() => this.busy.delete(root));
+    this.busy.set(root, job);
+    return job;
+  }
+
+  async #update(root) {
+    const idx = this.#load(root);
+    const present = new Set(listFiles(root));
+    let changed = false;
+    for (const f of Object.keys(idx.files)) if (!present.has(f)) { delete idx.files[f]; changed = true; }
+    for (const f of present) {
+      let st; try { st = statSync(join(root, f)); } catch { continue; }
+      if (st.size > MAX_FILE_BYTES) continue;
+      const prior = idx.files[f];
+      if (prior && prior.mtime === st.mtimeMs && prior.size === st.size) continue;
+      let text; try { text = readFileSync(join(root, f), "utf8"); } catch { continue; }
+      idx.files[f] = { mtime: st.mtimeMs, size: st.size, chunks: chunkCode(text, extname(f).toLowerCase()).map((c) => ({ start: c.start, end: c.end, symbol: c.symbol,
+        words: [...new Set(codeWords(c.text))].slice(0, 400), names: [...new Set(codeWords(`${f} ${c.symbol}`))], vec: null })) };
+      changed = true;
+    }
+    if (changed) this.#store(root, idx);
+    // Embeddings are added in the background, so the first search answers at once from identifiers alone.
+    if (!this.embedding?.has(root)) { (this.embedding ??= new Map()).set(root, this.#embedAll(root).finally(() => this.embedding.delete(root))); }
+    return { files: Object.keys(idx.files).length };
+  }
+
+  async #embedAll(root) {
+    for (let round = 0; round < 1000; round += 1) {
+      const idx = this.#load(root);
+      const todo = [];
+      for (const [f, entry] of Object.entries(idx.files)) for (const c of entry.chunks) if (!c.vec && todo.length < 256) todo.push({ f, c });
+      if (!todo.length) return;
+      let r;
+      try {
+        r = await this.embed(todo.map(({ f, c }) => {
+          let body = "";
+          try { body = readFileSync(join(root, f), "utf8").split("\n").slice(c.start - 1, c.end).join("\n"); } catch { /* moved */ }
+          return `${f}\n${c.symbol}\n${body}`.slice(0, 4000);
+        }), "document");
+      } catch { return; }
+      if (!r?.vectors?.length) return;
+      const fresh = this.#load(root);
+      if (fresh.model && r.model !== fresh.model) for (const e of Object.values(fresh.files)) for (const c of e.chunks) c.vec = null;
+      fresh.model = r.model;
+      todo.forEach(({ f, c }, i) => {
+        const hit = fresh.files[f]?.chunks.find((x) => x.start === c.start && x.end === c.end);
+        if (hit) hit.vec = r.vectors[i] ?? null;
+      });
+      this.#store(root, fresh);
+    }
+  }
+
+  // Waits for background embedding (tests).
+  async settled(root) { await this.embedding?.get(root); }
+
+  async search(root, query, { k = 8, path = null } = {}) {
+    await this.update(root);
+    const idx = this.#load(root);
+    let all = Object.entries(idx.files).flatMap(([file, f]) => f.chunks.map((c) => ({ file, ...c })));
+    if (path) { const p = relative(root, resolve(root, path)); all = all.filter((c) => c.file === p || c.file.startsWith(`${p}/`) || c.file.startsWith(`${p}\\`)); }
+    if (!all.length) return [];
+    let qv = null;
+    // Meaning-based scores only once (nearly) every passage has a vector, so half-embedded indexes don't skew results.
+    if (idx.model && all.filter((c) => c.vec).length >= all.length * 0.9) { try { qv = (await this.embed([String(query)], "query"))?.vectors?.[0] ?? null; } catch { /* keyword only */ } }
+    const qw = [...new Set(codeWords(query))];
+    const df = new Map();
+    if (qw.length) for (const c of all) { const set = new Set([...c.words, ...(c.names ?? [])]); for (const w of qw) if (set.has(w)) df.set(w, (df.get(w) ?? 0) + 1); }
+    const n = all.length;
+    const scored = all.map((c) => {
+      const set = new Set(c.words), names = new Set(c.names ?? []);
+      let kw = 0;
+      // A word in the file's path or the definition's name counts three times: that is what the code is about.
+      for (const w of qw) if (set.has(w) || names.has(w)) kw += Math.log(1 + n / (df.get(w) ?? 1)) * (names.has(w) ? 3 : 1);
+      const kwNorm = qw.length ? kw / (qw.length * 3 * Math.log(1 + n)) : 0;
+      const sem = qv && c.vec ? cosine(qv, c.vec) : 0;
+      return { ...c, score: qv ? sem + kwNorm * 0.25 : kwNorm };
+    }).sort((a, b) => b.score - a.score);
+    const out = [], perFile = new Map();
+    for (const c of scored) {
+      if (out.length >= k || c.score <= 0) break;
+      const m = perFile.get(c.file) ?? 0; if (m >= 2) continue; perFile.set(c.file, m + 1);
+      out.push(c);
+    }
+    return out.map((c) => ({ file: c.file, start: c.start, end: c.end, symbol: c.symbol, score: Math.round(c.score * 100) / 100 }));
+  }
+}
+
+export function formatHits(root, hits) {
+  if (!hits.length) return "No code matched. Try other words, or grep for an exact name.";
+  return hits.map((h) => {
+    let preview = "";
+    try { preview = readFileSync(join(root, h.file), "utf8").split("\n").slice(h.start - 1, Math.min(h.end, h.start + 5)).map((l) => l.slice(0, 160)).join("\n"); } catch { /* moved */ }
+    const sym = h.symbol && !preview.split("\n")[0].includes(h.symbol.slice(0, 40)) ? `  ${h.symbol}` : "";
+    return `${h.file}:${h.start}-${h.end}${sym}\n${preview}`;
+  }).join("\n\n");
+}
+
+export const CODE_MAP_TOOL = { type: "function", function: {
+  name: "code_map",
+  description: "Outline code without reading it all. For a file: its functions, classes, types and methods with signatures and line numbers. For a folder: each source file's top-level definitions. Then read only the lines you need.",
+  parameters: { type: "object", properties: { path: { type: "string", description: "File or folder (default: the working folder)" } }, required: [] } } };
+
+export const CODE_SEARCH_TOOL = { type: "function", function: {
+  name: "code_search",
+  description: "Find code by what it does, across the repository (e.g. \"where are refresh tokens rotated\", \"retry with backoff\"). Returns the best matching definitions as file:lines with their signature. Use grep for an exact name or string.",
+  parameters: { type: "object", properties: { query: { type: "string" }, path: { type: "string", description: "Optional: only under this folder" }, limit: { type: "integer", description: "Most results (default 8)" } }, required: ["query"] } } };
+
+// With engine/code-links.mjs switched on, code_map also answers for one name.
+export const codeMapToolDef = (links) => (links ? { type: "function", function: { ...CODE_MAP_TOOL.function,
+  description: `${CODE_MAP_TOOL.function.description} With name: where that function, class or type is defined and everything that uses it, in one step; look there before changing what others call.`,
+  parameters: { type: "object", properties: { ...CODE_MAP_TOOL.function.parameters.properties, name: { type: "string", description: "A function, class, method or type, instead of a path" } }, required: [] } } } : CODE_MAP_TOOL);
+
+export async function codeMapTool(cwd, { path } = {}) {
+  const raw = String(path ?? "").trim() || ".";
+  const full = isAbsolute(raw) ? raw : resolve(cwd, raw);
+  if (!existsSync(full)) return { text: `No such file or folder: ${raw}`, isError: true };
+  if (statSync(full).isDirectory()) return { text: mapFolder(full, raw === "." ? "." : raw), isError: false };
+  if (statSync(full).size > 4 * MAX_FILE_BYTES) return { text: `${raw} is too large to outline; grep it instead.`, isError: true };
+  return { text: mapFile(full, relative(cwd, full) || raw), isError: false };
+}
