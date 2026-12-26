@@ -1,0 +1,178 @@
+// Everything Orbit's own process sends over the network passes here: fetch, and one layer lower every socket, so
+// nothing slips past by using another way out. It keeps a list of the places contacted (names and counts, never what was
+// said), blocks everything that would leave this computer while offline mode is on, and adds the no-retention request to
+// what goes to OpenRouter and OpenAI. Programs Orbit starts (tool servers, commands the AI runs) are other processes and
+// make their own connections: for those see withoutNetwork below and offline mode in privacy.mjs.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
+import net from "node:net";
+import { fenceHere } from "./fence.mjs";
+
+const LOOPBACK = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|::1|\[::1\]|0\.0\.0\.0|::ffff:127(\.\d{1,3}){3})$/i;
+export const isLocalHost = (host) => !host || LOOPBACK.test(String(host));
+
+// Thrown (as the reason) wherever a connection is refused; error-codes and the chat loop show its words as they are.
+export class OfflineError extends Error {
+  constructor(host) {
+    super(`Offline mode is on, so Orbit didn't connect to ${host}.`);
+    this.name = "OfflineError"; this.code = "ORBIT_OFFLINE"; this.kind = "offlineMode";
+  }
+}
+
+// Work done inside withNoNetwork(fn) can't leave this computer: tool calls of chats that stay here (local-sessions.mjs).
+const scope = new AsyncLocalStorage();
+export const withNoNetwork = (fn) => scope.run({ noNetwork: true }, fn);
+export const noNetworkHere = () => Boolean(scope.getStore()?.noNetwork);
+
+const hostOf = (input) => { try { return new URL(typeof input === "string" ? input : input?.url ?? String(input)).hostname.toLowerCase(); } catch { return null; } };
+const under = (host, domain) => host === domain || host?.endsWith(`.${domain}`);
+
+// The request body with the no-retention wishes added, or null when there is nothing to add. OpenRouter: only sellers it
+// lists under zero retention, and none that collect prompts. OpenAI's own API: don't store the exchange.
+export function withoutRetention(host, body) {
+  const router = under(host, "openrouter.ai"), openai = host === "api.openai.com";
+  if ((!router && !openai) || typeof body !== "string" || !body.startsWith("{")) return null;
+  let data;
+  try { data = JSON.parse(body); } catch { return null; }
+  if (!data.model || !(data.messages || data.input || data.prompt)) return null;
+  if (router) data.provider = { ...(data.provider ?? {}), zdr: true, data_collection: "deny" };
+  else { if (data.input && !data.messages && /embedding/i.test(data.model)) return null; data.store = false; }
+  return JSON.stringify(data);
+}
+
+const MAX_HOSTS = 300;
+
+export class NetGuard {
+  constructor({ now = () => Date.now() } = {}) {
+    this.now = now;
+    this.offline = false;
+    this.noRetention = false;
+    this.hosts = new Map();   // host -> { count, blocked, first, last }
+    this.since = now();
+    this.open = new Set();    // sockets to other computers, closed when offline mode is switched on
+    this.programs = new Map(); // child -> how to stop it: programs that may be online, stopped when offline mode is switched on
+    this.fetched = new Map(); // host -> when fetch last asked for it, so its socket isn't counted again
+    this.onChange = null;
+  }
+
+  note(host, blocked = false) {
+    const t = this.now(), row = this.hosts.get(host) ?? { count: 0, blocked: 0, first: t, last: t };
+    row[blocked ? "blocked" : "count"] += 1; row.last = t;
+    this.hosts.set(host, row);
+    if (this.hosts.size > MAX_HOSTS) this.hosts.delete([...this.hosts].sort((a, b) => a[1].last - b[1].last)[0][0]);
+    try { this.onChange?.(); } catch { /* the list is a convenience: never in the way of a request */ }
+  }
+  blocks(host) { return !isLocalHost(host) && (this.offline || noNetworkHere()); }
+  rows() { return [...this.hosts].map(([host, r]) => ({ host, ...r })).sort((a, b) => b.last - a.last); }
+  clear() { this.hosts.clear(); this.since = this.now(); try { this.onChange?.(); } catch { /* as above */ } }
+
+  setOffline(on) {
+    this.offline = Boolean(on);
+    if (!this.offline) return;
+    for (const s of [...this.open]) s.destroy(new OfflineError("the internet"));
+    for (const stop of [...this.programs.values()]) try { stop(); } catch { /* ended meanwhile */ }
+  }
+
+  // A program started while online keeps its own connections. Installers, git and the commands the AI runs are handed
+  // over here, so switching offline ends them. Returns the child.
+  watch(child, stop = () => child.kill()) {
+    if (child?.pid) { this.programs.set(child, stop); child.once("close", () => this.programs.delete(child)); }
+    return child;
+  }
+
+  wrapFetch(real) {
+    const guard = this;
+    return async function fetch(input, init) {
+      const host = hostOf(input);
+      if (host && !isLocalHost(host)) {
+        if (guard.blocks(host)) { guard.note(host, true); throw new OfflineError(host); }
+        guard.note(host); guard.fetched.set(host, guard.now());
+        if (guard.noRetention && init?.body) {
+          const body = withoutRetention(host, init.body);
+          if (body) init = { ...init, body };
+        }
+      }
+      return real(input, init);
+    };
+  }
+
+  // Sockets (net and tls, so also WebSocket, http.request and fetch itself).
+  #connect(real) {
+    const guard = this;
+    return function connect(...args) {
+      const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+      const o = first && typeof first === "object" ? first : typeof first === "string" && !/^\d+$/.test(first) ? { path: first } : { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+      const host = o.path ? null : String(o.servername || o.host || "").toLowerCase();
+      const target = o.path ? null : String(o.host ?? "").toLowerCase();
+      if (host && !isLocalHost(target)) {
+        const counted = guard.now() - (guard.fetched.get(host) ?? -Infinity) < 600_000;
+        if (guard.blocks(target)) {
+          if (!counted) guard.note(host, true);
+          process.nextTick(() => this.destroy(new OfflineError(host)));
+          return this;
+        }
+        if (!counted) guard.note(host);
+        guard.open.add(this);
+        this.once("close", () => guard.open.delete(this));
+      }
+      return real.apply(this, args);
+    };
+  }
+
+  install() {
+    if (this.installed) return this;
+    this.installed = { fetch: globalThis.fetch, connect: net.Socket.prototype.connect };
+    globalThis.fetch = this.wrapFetch(globalThis.fetch);
+    net.Socket.prototype.connect = this.#connect(net.Socket.prototype.connect);
+    return this;
+  }
+  uninstall() {
+    if (!this.installed) return;
+    globalThis.fetch = this.installed.fetch; net.Socket.prototype.connect = this.installed.connect;
+    this.installed = null;
+  }
+}
+
+export const guard = new NetGuard();
+
+// ---------- programs started for a chat ----------
+
+// Environment that makes well-behaved programs (git, npm, pip, curl) fail at once instead of going online. A program can
+// ignore it, so it is never described as a block.
+export const DEAD_PROXY = (() => {
+  const dead = "http://127.0.0.1:9", local = "localhost,127.0.0.1,::1";
+  return { HTTP_PROXY: dead, HTTPS_PROXY: dead, ALL_PROXY: dead, http_proxy: dead, https_proxy: dead, all_proxy: dead, NO_PROXY: local, no_proxy: local, GIT_SSH_COMMAND: "false" };
+})();
+
+// The last rule that matches decides. Name lookups go through a local socket of the system's, so that one stays shut.
+const MAC_NO_NETWORK = `(deny network*)(allow network* (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))(allow network* (local unix-socket))(allow network-outbound (remote unix-socket))(deny network-outbound (literal "/private/var/run/mDNSResponder"))`;
+const MAC_START = ["/usr/bin/sandbox-exec", ["-p", `(version 1)(allow default)${MAC_NO_NETWORK}`]];
+const LINUX_START = ["unshare", ["-rn", "/bin/sh", "-c", 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null; exec "$@"', "sh"]];
+
+// Tried from inside before Orbit says "blocked": may this program reach an address elsewhere? (Connecting a UDP socket
+// asks the system and sends nothing; the address is one reserved for examples.) Ends with 0 only when it may not.
+const PROBE = 'const s=require("node:dgram").createSocket("udp4");s.on("error",()=>process.exit(0));s.connect(9,"192.0.2.1",(e)=>process.exit(e?0:1))';
+
+let kind; // how this system can hold a program's connections back: "mac" | "linux" | null, found out once
+export function sandboxKind({ platform = process.platform, run = spawnSync } = {}) {
+  if (kind !== undefined) return kind;
+  const holds = (command, args) => { try { return run(command, [...args, process.execPath, "-e", PROBE], { stdio: "ignore", timeout: 8000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } }).status === 0; } catch { return false; } };
+  kind = platform === "darwin" && holds(...MAC_START) ? "mac" : platform === "linux" && holds(...LINUX_START) ? "linux" : null;
+  return kind;
+}
+
+// The command to start instead, so the program (and all it starts) has no connection beyond this computer; unchanged
+// where the system offers no way to do that (Windows, some Linux setups).
+export function withoutNetwork(command, args = []) {
+  const start = { mac: MAC_START, linux: LINUX_START }[sandboxKind()];
+  return start ? [start[0], [...start[1], command, ...args]] : [command, args];
+}
+// What to start for a command the AI runs now: kept inside its project where a fence was put around it (fence.mjs), and
+// held back in offline mode and in chats that stay on this computer.
+export function forRun(command, args, env) {
+  const fence = fenceHere(), alone = guard.offline || noNetworkHere(), mac = alone && sandboxKind() === "mac";
+  if (fence) { env = fence.env(alone ? { ...env, ...DEAD_PROXY } : env); [command, args] = fence.wrap(command, args, { noNetwork: mac ? MAC_NO_NETWORK : "", env }); }
+  if (!alone) return { command, args, env };
+  if (!(fence && mac)) [command, args] = withoutNetwork(command, args);
+  return { command, args, env: { ...env, ...DEAD_PROXY } };
+}

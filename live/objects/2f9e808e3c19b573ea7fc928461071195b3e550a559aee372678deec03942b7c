@@ -1,0 +1,311 @@
+// The fence: a command the AI runs can only write inside its project, held by the operating system, so it also holds
+// what the command starts and what a hostile file talked the model into (docs/command-fence.md). Reading stays open.
+//
+//   Mac      sandbox-exec, the system's own
+//   Linux    Landlock, through Python (fence/hold.py), else bubblewrap when it is installed. Landlock comes first because
+//            under bubblewrap every folder is a disk of its own, and moving a file from a cache into the project fails
+//   Windows  the system's own process isolation (11 24H2 and newer), through Microsoft's MXC program, fetched once
+//
+// Before Orbit relies on one it is tried: a write outside must fail and one inside must work. Where none holds, commands
+// run as before and Settings says so. A command that has to work elsewhere is run with `outside: true`, which asks the
+// person (permissions.mjs).
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, release, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+const HERE = join(dirname(fileURLToPath(import.meta.url)), "fence");
+
+const scope = new AsyncLocalStorage();
+export const withFence = (hold, fn) => scope.run(hold, fn);
+// What holds the commands started now, or null (net-guard.mjs forRun).
+export const fenceHere = () => scope.getStore() ?? null;
+
+const real = (path) => { try { return realpathSync(path); } catch { return resolve(path); } };
+const inside = (root, path) => { const rel = relative(root, path); return !/^\.\.([\\/]|$)/.test(rel) && !isAbsolute(rel); };
+const execute = (file, args, options = {}) => new Promise((done) => execFile(file, args, { timeout: 20_000, windowsHide: true, ...options }, (error, stdout, stderr) => done({ ok: !error, code: error?.code ?? 0, out: `${stdout}${stderr}` })));
+
+// ---------- where a command may write ----------
+
+// The folder a project really is: the repository around it, and where git keeps that repository's data (somewhere else
+// for a worktree or submodule). A repository that is the whole home folder (dotfiles) doesn't count.
+export function projectFolders(cwd, home = homedir()) {
+  const here = real(cwd), out = [here];
+  for (let dir = here; ; dir = dirname(dir)) {
+    const git = join(dir, ".git");
+    if (existsSync(git)) {
+      if (dir !== here && !inside(dir, real(home))) out.push(dir);
+      try {
+        if (!statSync(git).isDirectory()) {
+          const data = resolve(dir, /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(git, "utf8"))[1]);
+          // Only a real git folder that names this one back: a project's own file must not open any folder it likes.
+          if (existsSync(join(data, "HEAD")) && pointsBack(data, git)) {
+            out.push(real(data));
+            // A command may write in there, so what it says is believed only where git itself would have put it.
+            const common = dirname(dirname(real(data)));
+            if (existsSync(join(data, "commondir")) && real(resolve(data, readFileSync(join(data, "commondir"), "utf8").trim())) === common) out.push(common);
+          }
+        }
+      } catch { /* not a git folder after all */ }
+      break;
+    }
+    if (dirname(dir) === dir) break;
+  }
+  return out;
+}
+function pointsBack(data, git) {
+  const from = join(data, "gitdir");
+  if (existsSync(from)) return real(readFileSync(from, "utf8").trim()) === real(git); // a worktree
+  const tree = /^\s*worktree\s*=\s*(.+?)\s*$/m.exec(readFileSync(join(data, "config"), "utf8"))?.[1]; // a submodule
+  return Boolean(tree) && real(resolve(data, tree)) === real(dirname(git));
+}
+
+// What package managers and compilers keep between runs: [place in the home folder, what shows that it is used here: a
+// program, or a folder in the home folder ("~/.gradle"), then "file" where it is one]. Only
+// what is downloaded or built again when it is gone; never a folder whose programs run by name later (~/.cargo/bin,
+// ~/go/bin, ~/.local/bin) or a settings file.
+const CACHES = [
+  [".cache", "sh"], [".npm", "npm"], [".npm-packages/_cacache"], [".yarn/berry", "yarn"], [".pnpm-store"], [".local/share/pnpm/store", "pnpm"], [".local/state/pnpm", "pnpm"], [".bun/install/cache", "bun"],
+  [".cargo/registry", "cargo"], [".cargo/git", "cargo"], [".cargo/.package-cache", "cargo", "file"], [".cargo/.package-cache-mutate", "cargo", "file"], [".cargo/.global-cache", "cargo", "file"],
+  ["go/pkg", "go"], [".gradle/wrapper", "java"], ...["caches", "daemon", "native", "jdks", "workers", ".tmp", "notifications", "kotlin-profile"].map((d) => [`.gradle/${d}`, "~/.gradle"]), [".kotlin", "~/.gradle"], [".konan"],
+  [".m2/repository", "java"], [".m2/wrapper", "~/.m2"], [".ivy2/cache"], [".ivy2/local"], [".sbt/boot"], [".nuget/packages", "dotnet"], [".local/share/NuGet", "dotnet"], [".templateengine"],
+  [".bundle/cache", "bundle"], [".local/share/uv", "uv"], [".local/share/virtualenvs"], [".pub-cache/hosted"], [".pub-cache/hosted-hashes"], [".pub-cache/git"], [".pub-cache/_temp"],
+  [".android"], [".expo"], [".node-gyp"], [".electron"], [".docker/buildx"], [".aws/cli/cache"], [".aws/sso/cache"], [".kube/cache"], [".matplotlib"], [".terraform.d/plugin-cache"], [".swiftpm"], [".cocoapods/repos"],
+];
+const MAC_CACHES = ["Library/Caches", "Library/pnpm/store", "Library/Developer/Xcode/DerivedData", "Library/Developer/CoreSimulator", "Library/org.swift.swiftpm"];
+// A program's whole folder when the person moved it: the caches in it are found there (~/.cargo/registry).
+const HOMES = { BUN_INSTALL: ".bun", CARGO_HOME: ".cargo", GOPATH: "go", GRADLE_USER_HOME: ".gradle" };
+const WINDOWS_CACHES = [["npm-cache", "npm"], ["Yarn/Cache"], ["Yarn/Berry"], ["pnpm/store", "pnpm"], ["pnpm-cache", "pnpm"], ["pnpm-state", "pnpm"], ["pip/Cache", "pip"], ["go-build", "go"], ["uv/cache", "uv"], ["NuGet", "dotnet"], ["ms-playwright"], ["node-gyp"], ["electron/Cache"], ["electron-builder/Cache"], ["Cypress/Cache"], ["deno"], ["Pub/Cache"], ["Coursier/cache"]], WINDOWS_ROAMING = [["uv", "uv"]];
+// The caches themselves when the person moved them.
+const MOVED = ["XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "PIP_CACHE_DIR", "UV_CACHE_DIR", "GOCACHE", "GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH", "ELECTRON_CACHE", "HF_HOME", "NUGET_PACKAGES", "CCACHE_DIR"];
+
+export function cacheFolders({ platform = process.platform, env = process.env, home = homedir() } = {}) {
+  const has = (by) => by.startsWith("~/") ? existsSync(join(home, by.slice(2))) : String(env.PATH ?? env.Path ?? "").split(delimiter).some((dir) => dir && (platform === "win32" ? [".cmd", ".exe"] : [""]).some((end) => existsSync(join(dir, by + end))));
+  // Only a Mac can allow a place that isn't there yet. Elsewhere it is made first, when its program is on this computer.
+  const moved = Object.entries(HOMES).filter(([k]) => env[k] && isAbsolute(env[k]));
+  const rows = [...CACHES.map(([p, by, what]) => [join(home, p), by, what]),
+    ...moved.flatMap(([k, at]) => CACHES.filter(([p]) => p.startsWith(`${at}/`)).map(([p, by, what]) => [join(env[k], p.slice(at.length + 1)), by, what])),
+    ...(platform === "darwin" ? MAC_CACHES.map((p) => [join(home, p)]) : []),
+    ...(platform === "win32" && env.LOCALAPPDATA ? WINDOWS_CACHES.map(([p, by]) => [join(env.LOCALAPPDATA, p), by]) : []),
+    ...(platform === "win32" && env.APPDATA ? WINDOWS_ROAMING.map(([p, by]) => [join(env.APPDATA, p), by]) : []),
+    ...MOVED.map((k) => env[k]).filter((p) => p && isAbsolute(p) && !inside(real(p), real(home))).map((p) => [p])];
+  return rows.map(([path, by, what]) => {
+    if (!existsSync(path)) {
+      if (platform === "darwin") return path;
+      if (!by || !has(by)) return null;
+      try { if (what === "file") writeFileSync(path, "", { flag: "a" }); else mkdirSync(path, { recursive: true }); } catch { return null; }
+    }
+    return real(path);
+  }).filter(Boolean);
+}
+
+// ssh and gpg keep locks and sockets next to the keys, a folder that stays shut. Held commands find these in front of the
+// real ones: ssh uses a shared connection that is open but starts none, gpg goes without lock files and gets a copy of
+// its list of trusted keys, which it only opens for writing (a Mac's gpg hung without). Pushing over ssh, signing a
+// commit and checking a signature work as outside; keys and settings can't be changed.
+const STAND_INS = {
+  ssh: { options: "-o ControlMaster=no" },
+  gpg: { first: `list="\${TMPDIR:-/tmp}/orbit-trust-$(id -u)"
+case " $* " in *" --homedir"*) ;; *) cp "\${GNUPGHOME:-$HOME/.gnupg}/trustdb.gpg" "$list.$$" 2>/dev/null && mv -f "$list.$$" "$list" && set -- --trustdb-name "$list" "$@" ;; esac
+`, options: "--lock-never" },
+};
+function standIns(dir, env) {
+  const quoted = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  mkdirSync(dir, { recursive: true });
+  for (const [name, { first = "", options }] of Object.entries(STAND_INS)) {
+    const program = String(env.PATH ?? "").split(delimiter).filter((d) => isAbsolute(d) && d !== dir).map((d) => join(d, name)).find((p) => existsSync(p));
+    rmSync(join(dir, name), { force: true });
+    if (program) writeFileSync(join(dir, name), `#!/bin/sh\n${first}exec ${quoted(program)} ${options} "$@"\n`, { mode: 0o755 });
+  }
+  return dir;
+}
+
+// ---------- how each system holds a program ----------
+
+// Macs. Folders are handed over as parameters, so no name can end the rule early. Apple events and opening things in
+// other apps are closed too: the app at the other end is not inside the fence.
+const macStart = (places, noNetwork = "") => ["/usr/bin/sandbox-exec", [
+  ...places.flatMap((p, i) => ["-D", `W${i}=${p}`]),
+  "-p", `(version 1)(allow default)${noNetwork}(deny file-write* file-link)(allow file-write* file-link (subpath "/dev") ${places.map((_, i) => `(subpath (param "W${i}"))`).join(" ")})(deny appleevent-send)(deny lsopen)(deny job-creation)`]];
+const bwrapStart = (places) => ["bwrap", ["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind-try", "/proc", "/proc", ...places.flatMap((p) => ["--bind-try", p, p]), "--"]];
+const landlockStart = (places) => ["python3", ["-I", "-S", join(HERE, "hold.py"), "/dev", "/proc", ...places, "--"]];
+
+// Windows 11 24H2 and newer hold a program without an administrator, a second user or changed permissions. Microsoft's
+// wxc-exec asks the system for it. 1.0.1 on purpose: newer ones report to Microsoft whatever they are told. Bump it only
+// to one that doesn't, together with the hash, after test/e2e/fence-builds.mjs passes on Windows.
+const MXC = { version: "1.0.1", url: "https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-1.0.1.tgz", sha512: "2cP925G5+lQyKzjBVha8uNtVd7XESgDBtgi1yCYYSo9M3xiFyZWtCO4SWPGTk509rdI6nqjyGcZxvEP3t6l8Hg==", build: 26100 };
+// How Windows programs read their command line apart again: quotes, and the backslashes before them.
+export const windowsLine = (words) => words.map((w) => (w && !/[\s"]/.test(w) ? w : `"${String(w).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`)).join(" ");
+// Everything may be read. The system takes a drive's own folder alone, not what is in it, so the ones in it are named.
+function drives() {
+  return [..."CDEFGHIJKLMNOPQRSTUVWXYZ"].flatMap((letter) => {
+    try { return readdirSync(`${letter}:\\`, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => `${letter}:\\${d.name}`).filter((p) => { try { readdirSync(p); return true; } catch { return false; } }); } catch { return []; }
+  });
+}
+// What Windows changes for a program it holds, put back by fence/start.mjs. ELECTRON_RUN_AS_NODE: that runs in Orbit's own
+// program, which is Electron in the desktop app; the command gets it only if it was meant to.
+const PLACES = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP", "ELECTRON_RUN_AS_NODE"];
+// The order goes over in a file, which holds the command's environment: it is removed once it has been read.
+function windowsStart({ exe, places, cwd }, words, env) {
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase(), file = join(dirname(exe), `run-${randomUUID()}.json`);
+  const set = Object.entries(env).filter(([, v]) => v !== undefined), find = (name) => set.find(([k]) => k.toUpperCase() === name)?.[1] ?? null;
+  const given = [...set.filter(([k]) => k.toUpperCase() !== "ELECTRON_RUN_AS_NODE"), ["ELECTRON_RUN_AS_NODE", "1"], ["ORBIT_PLACES", JSON.stringify(Object.fromEntries(PLACES.map((p) => [p, find(p)])))]];
+  writeFileSync(file, JSON.stringify({
+    version: "1.0.0", containment: "processcontainer", telemetry: { enabled: false },
+    process: { commandLine: windowsLine([process.execPath, join(HERE, "start.mjs"), ...words]), cwd, env: given.map(([k, v]) => `${k}=${v}`) },
+    filesystem: { readonlyPaths: drives().filter((d) => !places.some((p) => same(p, d))), readwritePaths: places },
+    network: { egress: { default: "allow" }, ingress: { default: "allow", hostLoopback: "allow" } }, // offline mode's matter
+    ui: { disable: false, clipboard: "all", injection: false },
+  }), { mode: 0o600 });
+  setTimeout(() => rmSync(file, { force: true }), 60_000).unref();
+  return [exe, ["--config", file]];
+}
+
+const DENIED = /operation not permitted|permission denied|read-only file system|\bE(PERM|ACCES|ROFS)\b|access (to the path .* )?is denied|unauthorizedaccess|PermissionError|sandbox_apply|EXDEV|cross-device link|no new privileges|not allowed to send apple events|kLSNoExecutableErr|error -(54|10810|10822|10826|10827)\b|\(-600\)|failed to start (the )?gpg-agent/i;
+
+// One command's fence: what to start instead of it, and what to say when it ran into it.
+export class Hold {
+  constructor(kind, { places, project, home = homedir(), programs = null, exe = null, cwd = project }) { Object.assign(this, { kind, places, project, home, programs, exe, cwd }); }
+  // `noNetwork`: rules for a Mac that also keep it offline; one program can't be put in two of its sandboxes. `env`: what
+  // the command gets, which Windows wants to be told.
+  wrap(command, args = [], { noNetwork = "", env = process.env } = {}) {
+    if (this.kind === "windows") return windowsStart(this, [command, ...args], env);
+    const [start, before] = this.kind === "mac" ? macStart(this.places, noNetwork) : this.kind === "bwrap" ? bwrapStart(this.places) : landlockStart(this.places);
+    return [start, [...before, command, ...args]];
+  }
+  env(env) {
+    // Build tools leave a helper running that does the work of the next build too, in any project. One started in here
+    // could not write in the others (the person's own builds would fail), and one from outside would not be held.
+    const temp = env.TMPDIR ?? env.TEMP ?? tmpdir(), helpers = join(temp, `orbit-gradle-${createHash("sha256").update(this.project).digest("hex").slice(0, 12)}`);
+    // Jupyter doesn't start when it can't write its notes on a run, or make its folders on a computer that is new to it.
+    const jupyter = { JUPYTER_RUNTIME_DIR: join(temp, "orbit-jupyter", "runtime"), ...(existsSync(join(this.home, ".jupyter")) ? {} : { JUPYTER_CONFIG_DIR: join(temp, "orbit-jupyter", "config") }), ...(existsSync(join(this.home, ".ipython")) ? {} : { IPYTHONDIR: join(temp, "orbit-jupyter", "ipython") }) };
+    // Macs and Windows can't put one sandbox in another, so an Electron app under test leaves out its own; it stays in this one.
+    return { ...jupyter, ...(this.kind === "mac" || this.kind === "windows" ? { ELECTRON_DISABLE_SANDBOX: "1" } : {}), ...env, ...(this.programs ? { PATH: `${this.programs}${delimiter}${env.PATH ?? ""}` } : {}), GRADLE_OPTS: `${env.GRADLE_OPTS ?? ""} "-Dorg.gradle.daemon.registry.base=${helpers}"`.trim(), MSBUILDDISABLENODEREUSE: "1", DOTNET_CLI_USE_MSBUILD_SERVER: "0", UseSharedCompilation: "false" };
+  }
+  // Added to a failed command's output, or "".
+  why(output) {
+    const text = String(output ?? "");
+    // Chrome ends without a word there: only its exit code tells.
+    if (this.kind === "windows" && /-2147483645|2147483651|0x80000003|failed to launch the browser process/i.test(text)) return "\n[If this program starts a sandbox of its own (Chrome and what is built on it do), Windows can't put one inside the one Orbit runs commands in. Use the program's switch if it has one (--no-sandbox for Chrome), or run it again with outside: true; Orbit asks the person when needed.]";
+    if (!DENIED.test(text.length > 200_000 ? text.slice(0, 100_000) + text.slice(-100_000) : text)) return "";
+    if (this.kind === "mac" && /sandbox initialization failed|sandbox_apply/i.test(text)) return "\n[This program starts a sandbox of its own, and a Mac can't put one inside the one Orbit runs commands in. Use the program's switch if it has one (--no-sandbox for Chrome, --disable-sandbox for swift), or run it again with outside: true; Orbit asks the person when needed.]";
+    return `\n[Orbit lets this command write only in ${this.project}, temporary folders and package caches. If it failed because it changes something elsewhere, run it again with outside: true; Orbit asks the person when needed. If the error has another cause, fix that.]`;
+  }
+}
+
+export class Fence {
+  // dir: Orbit's own data folder: the settings, and what holds commands on Windows. `kinds` are tried in this order. `temps`: instead
+  // of the system's temporary folders (tests).
+  constructor({ dir, env = process.env, platform = process.platform, home = homedir(), temps = null, kinds = { darwin: ["mac"], linux: ["landlock", "bwrap"], win32: ["windows"] }[platform] ?? [] }) {
+    Object.assign(this, { dir, env, platform, home, temps, kinds });
+    this.file = join(dir, "command-fence.json");
+    this.kind = undefined; // not tried yet
+    this.fetching = null; // Windows: while its program is on the way
+    this.tried = new Map(); // Windows: folder -> whether a command starts there
+    this.trouble = []; // why the ones that were tried don't hold, for whoever looks into it
+  }
+
+  settings() {
+    const s = readJsonFile(this.file);
+    return { on: s.on !== false, folders: Array.isArray(s.folders) ? s.folders.filter((f) => typeof f === "string") : [] };
+  }
+  save({ on, add, remove } = {}) {
+    const s = this.settings();
+    if (on !== undefined) s.on = Boolean(on);
+    if (add) {
+      const path = String(add).replace(/^~(?=[\\/]|$)/, () => this.home);
+      let folder = false;
+      try { folder = isAbsolute(path) && statSync(path).isDirectory(); } catch { /* not there */ }
+      if (!folder) throw Object.assign(new Error("That folder isn't there. Give its full path."), { status: 400 });
+      if (inside(real(path), real(this.home))) throw Object.assign(new Error("That would open your whole home folder. Choose a folder inside it, or switch this off."), { status: 400 });
+      if (inside(real(path), real(this.dir)) || inside(real(this.dir), real(path))) throw Object.assign(new Error("Orbit keeps its own data there. Choose another folder."), { status: 400 });
+      if (!s.folders.some((f) => real(f) === real(path))) s.folders.push(real(path));
+    }
+    if (remove) s.folders = s.folders.filter((f) => f !== remove);
+    writeFileSafe(this.file, JSON.stringify(s, null, 2) + "\n");
+    return s;
+  }
+  // ORBIT_FENCE=off: for a computer that is itself the fence, such as a benchmark's container.
+  get on() { return this.env.ORBIT_FENCE !== "off" && this.settings().on; }
+
+  // Finds out once what holds on this computer: its name, or null.
+  ready() { return (this.finding ??= this.#find().then((kind) => (this.kind = kind), () => (this.kind = null))); }
+  async #find() {
+    for (const kind of this.kinds) {
+      if (kind === "windows" && !(this.exe = this.#windowsProgram())) continue;
+      if (await this.#holds(kind)) return kind;
+    }
+    return null;
+  }
+  async #holds(kind) {
+    const dir = real(mkdtempSync(join(tmpdir(), "orbit-fence-"))), open = join(dir, "open"), shut = join(dir, "shut");
+    try {
+      for (const d of [open, shut]) { mkdirSync(d); writeFileSafe(join(d, "old"), "old"); }
+      const hold = new Hold(kind, { places: [open], project: open, exe: this.exe });
+      const code = `const fs=require("fs"),{join}=require("path"),[o,s]=process.argv.slice(1);fs.writeFileSync(join(o,"new"),"");fs.unlinkSync(join(o,"old"));
+        for(const f of [()=>fs.writeFileSync(join(s,"new"),""),()=>fs.writeFileSync(join(s,"old"),""),()=>fs.unlinkSync(join(s,"old")),()=>fs.renameSync(join(s,"old"),join(o,"x"))]){let did=true;try{f()}catch{did=false}if(did)process.exit(3)}`;
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, [command, args] = hold.wrap(process.execPath, ["-e", code, open, shut], { env });
+      const r = await execute(command, args, { cwd: open, env });
+      const held = r.ok && existsSync(join(open, "new")) && !existsSync(join(shut, "new")) && readFileSync(join(shut, "old"), "utf8") === "old";
+      if (!held) this.trouble.push(`${kind}: ended with ${r.code}. ${r.out.slice(0, 2000)}`);
+      return held;
+    } catch (error) { this.trouble.push(`${kind}: ${error.message}`); return false; } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  }
+
+  // ---------- Windows ----------
+  // Microsoft's program, or null while it isn't here. It is fetched meanwhile, and what holds is found out again after.
+  #windowsProgram() {
+    if (this.platform !== "win32" || Number(release().split(".")[2]) < MXC.build) { this.trouble.push("windows: this version of Windows can't hold a program"); return null; }
+    const folder = join(this.dir, "command-fence", `mxc-${MXC.version}`), exe = join(folder, "wxc-exec.exe");
+    if (existsSync(exe)) {
+      for (const f of readdirSync(folder)) if (/^run-.*\.json$/.test(f) && Date.now() - statSync(join(folder, f)).mtimeMs > 60_000) rmSync(join(folder, f), { force: true });
+      return exe;
+    }
+    this.fetching ??= this.#fetch(folder).then(() => { this.finding = undefined; return this.ready(); })
+      .catch((error) => { this.trouble.push(`windows: ${error.message}`); setTimeout(() => { this.finding = undefined; }, 10 * 60_000).unref(); })
+      .finally(() => { this.fetching = null; });
+    return null;
+  }
+  async #fetch(folder) {
+    const making = `${folder}.${process.pid}`, arch = process.arch === "arm64" ? "arm64" : "x64";
+    try {
+      const answer = await fetch(MXC.url);
+      if (!answer.ok) throw new Error(`the download answered ${answer.status}`);
+      const bytes = Buffer.from(await answer.arrayBuffer());
+      if (createHash("sha512").update(bytes).digest("base64") !== MXC.sha512) throw new Error("the download is not the program Orbit was tested with");
+      mkdirSync(making, { recursive: true });
+      writeFileSync(join(making, "mxc.tgz"), bytes);
+      const wanted = [`package/bin/${arch}/wxc-exec.exe`, "package/LICENSE.md"];
+      const r = await execute(join(this.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-xzf", "mxc.tgz", ...wanted], { cwd: making, timeout: 120_000 });
+      if (!r.ok) throw new Error(`the download could not be unpacked. ${r.out.slice(0, 300)}`);
+      mkdirSync(folder, { recursive: true });
+      for (const file of wanted.reverse()) renameSync(join(making, file), join(folder, file.split("/").at(-1)));
+    } finally { rmSync(making, { recursive: true, force: true, maxRetries: 3 }); }
+  }
+  // Not every folder can be opened to a held program (a network drive, a drive's own folder): it is tried once.
+  #starts(hold) {
+    if (!this.tried.has(hold.cwd)) {
+      const [command, args] = hold.wrap("cmd.exe", ["/d", "/c", "echo x> .orbit-try && del .orbit-try"]);
+      this.tried.set(hold.cwd, execute(command, args, { cwd: hold.cwd }).then((r) => { if (!r.ok) this.trouble.push(`windows: no command starts in ${hold.cwd}. ${r.out.slice(0, 500)}`); return r.ok; }));
+    }
+    return this.tried.get(hold.cwd);
+  }
+
+  // The hold for commands of a chat that works in `cwd`, or null when they aren't held. `own`: its folders in Orbit's data.
+  async hold(cwd, { own = [] } = {}) {
+    if (!this.on) return null;
+    const kind = await this.ready();
+    if (!kind) return null;
+    const project = projectFolders(cwd, this.home), win = kind === "windows", temps = this.temps ?? [tmpdir(), ...(win ? [] : ["/tmp", "/var/tmp", "/var/lib/xkb"]), ...(kind === "mac" ? [dirname(real(tmpdir()))].filter((d) => d.startsWith("/private/var/folders/")) : [])];
+    this.caches ??= cacheFolders({ platform: this.platform, env: this.env, home: this.home });
+    const all = [...new Set([...project, ...own.map(real), ...temps.map(real), ...this.settings().folders.map(real), ...this.caches])];
+    // A folder inside another one needs no rule of its own.
+    const places = all.filter((p, i) => existsSync(p) || kind === "mac" ? !all.some((q, k) => k !== i && q !== p && inside(q, p)) : false);
+    const hold = new Hold(kind, { places, exe: this.exe, cwd: real(cwd), project: project.find((p) => project.every((q) => q === p || !inside(q, p))) ?? project[0], home: this.home, programs: win ? null : this.programs ??= standIns(join(this.dir, "command-fence"), this.env) });
+    return win && !(await this.#starts(hold)) ? null : hold;
+  }
+}
