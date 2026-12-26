@@ -1,0 +1,316 @@
+// People's names in the files of an encrypted project become codes (P01, P02): "Replace names" on its page.
+//
+// The person checks the list first; Orbit only suggests, by simple rules and without a model. The files, notes and chats of the
+// project are changed. The list of who is who and the files as they were go into `.orbit/names`, encrypted once more under a key
+// made from the container's own: the project's chats run commands in its folder and could read an ordinary file there.
+// Other details (a place, a job, a story) can still say who someone is, and the words on the screen must not hide it.
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
+import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
+import { writeFileSafe } from "./safe-files.mjs";
+
+const TEXT = new Set([".txt", ".md", ".csv", ".tsv", ".vtt", ".srt", ".json", ".html", ".htm", ".xml", ".tex", ".log", ".yaml", ".yml", ".py", ".r", ".rmd", ".qmd"]);
+const OFFICE = new Set([".docx", ".xlsx", ".pptx"]);
+const MAX = 60 * 1024 * 1024;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+
+// ---------- finding ----------
+const set = (text) => new Set(text.trim().split(/\s+/));
+// Common first names, to tell "Maria" from "Monday". A name that isn't here is still offered, only not ticked.
+const FIRST = set(`aaron abdul abigail abdullah adam adaeze adriana agnes ahmed aisha akira alan albert alejandro alex alexander alexandra alexis ali alice alicia alison amanda amara amelia amina amir amit amy ana anastasia anders andre andrea andreas andrew angela anika anita anna anne annie anthony antonio arjun arthur asha ashley astrid aubrey ava barbara beatrice ben benjamin bernard beth bianca bilal bill bob boris brandon brenda brian bruno camila carl carla carlos carmen carol caroline carolina catherine cecilia chad chantal charles charlotte chen chiara chloe chris christian christina christine christopher claire clara claudia colin connor cristina cynthia daniel daniela danielle darius david deborah denise dennis derek diana diego dimitri dmitri donald donna dorothy douglas dylan edith eduardo edward elena eli elias elif elijah elisa elizabeth ella ellen emily emma emmanuel eric erica erik esther ethan eva evelyn fatima felix fernanda fernando fiona frances francesca francisco frank gabriel gabriela gareth gary george georgia gerald giovanni gloria grace graham greg gregory guillermo gustavo hana hannah harold harry hassan heather hector heidi helen henry hiroshi hugo hussein ian ibrahim igor imran ines ingrid irene isaac isabel isabella ivan jack jacob jacqueline james jamal jamie jan jane janet jasmine jason javier jean jeff jeffrey jennifer jenny jeremy jerome jessica jesus jin joan joanna joao joel john jonas jonathan jorge jose josef joseph joshua joyce juan judith judy julia julian julie jun justin kai karen karim karl kate katherine kathleen katie keith kelly kemi kenji kenneth kevin khalid kim kofi krishna kristen kwame kyle lars laura lauren laurence layla leah leila lena leo leon leonard leslie leticia lewis liam lily linda lisa liu logan louis louise lucas lucia lucy luis luke madison maggie magnus malik manuel marcel marco marcus margaret maria marie marina mario marisol marta martha martin mary mateo matthew maurice max maya megan mei melissa mia michael michelle miguel mina ming miriam mohamed mohammad mohammed monica moses muhammad mustafa nadia naomi natalie natasha nathan neha neil nia nicholas nicole nikhil nina noah noor nora obi olga oliver olivia olu omar oscar pablo pamela patricia patrick paul paula pedro peter petra philip pierre pilar priya rachel rafael rahul raj ralph ramon raquel rashid raul ravi raymond rebecca renee ricardo richard rita robert roberto robin rodrigo roger rohan ronald rosa rosie roy ruben ruth ryan sabrina sally salma sam samantha samir samuel sandra sanjay sara sarah scott sean sebastian selma sergei sergio shannon sharon sheila shreya simon simone sofia sonia sophia sophie stefan stella stephanie stephen steve steven stuart sunita susan suzanne svetlana sylvia tamara tanya tara tariq teresa thabo theo theresa thomas tim timothy tina tobias tom tomas tony tracy tyler valentina valeria vanessa vera veronica victor victoria vikram vincent virginia vladimir walter wanjiru wei wendy william xavier yasmin yuki yusuf yvonne zachary zainab zara zoe`);
+// Names that are words too: only as written with a capital, so "it will" stays as it is.
+const WORDS = set("will mark grace hope may june april rose bill jack art frank faith joy dean grant chase hunter sue pat rob nick drew lily iris ivy daisy olive ruby amber dawn summer autumn eve hazel heather holly jade jasmine max miles pearl penny ray rich robin sandy skip violet wade ward gene guy jean kim chad china paris jordan austin brook brooks cliff dale earl ford glen heath lance leigh major mason norm page porter reed ridge royal stone wood woods young white black brown green gray grey king price rice bush field fields hill hall lane long love noble banks bell best bishop carter case church cook cross day fox frost golden good hart head hay holder house hunt judge knight lamb law little marsh mills moss north park parks pope powers rivers shepherd short small snow strong sweet waters way weeks west winter wise wolf an in so to he ho do go yi you can son min sung ha bo ping an art dee may");
+const NOT = set(`a about above after again all also although always am an and another any anyone anything are around as ask at away back be because been before being below best between both but by can came come could course day days did do does doing done down during each either even ever every everyone everything example few first for found from further get give go going good got great had has have having he hello her here hers hi him his how however i if in indeed instead into is it its just know last later least less let like little look lot made make many maybe me mean mine more morning most much must my never new next no nobody not nothing now of off often oh ok okay old on once one only or other our out over own part people perhaps please probably put question quite rather really right said same say second see seems she should since so some somebody someone something sometimes soon sorry still such sure take tell thank thanks that the their them then there these they thing things think this those though three through time to today together tomorrow too two under until up us very want was we well went were what whatever when where whether which while who whole whom whose why will with within without work would yeah year years yes yesterday yet you your
+ january february march april june july august september october november december monday tuesday wednesday thursday friday saturday sunday mon tue wed thu fri sat sun
+ interviewer interviewee interview participant speaker question answer note notes transcript moderator researcher respondent facilitator narrator unknown host guest chapter section table figure appendix page date place location project file name names title summary abstract introduction method methods results discussion conclusion references english spanish french german chinese arabic american british european african asian mr mrs ms miss dr prof professor sir madam mum mom dad doctor nurse teacher god internet covid zoom google facebook whatsapp university school hospital college department street road city`);
+const PART = "(?:de|del|della|da|dos|di|du|van|von|der|den|bin|bint|al|el|la|le|ben|ter|zu)";
+const CAP = "\\p{Lu}[\\p{L}\\p{M}]*(?:['’.-]\\p{L}[\\p{L}\\p{M}]*)*";
+const RUN = new RegExp(`(?<![\\p{L}\\p{N}])${CAP}(?:[ \\u00a0](?:${PART}[ \\u00a0]){0,2}${CAP}){0,3}(?![\\p{L}\\p{N}])`, "gu");
+const LABEL = new RegExp(`^[ \\t]*(?:\\[?\\(?[\\d:.,]+\\)?\\]?[ \\t]+)?(${CAP}(?:[ ](?:${PART}[ ]){0,2}${CAP}){0,3})(?:[ \\t]*[\\[(][\\d:.,]+[\\])])?[ \\t]*:(?=\\s|$)|<v(?:\\.[^ >]*)? ([^>]{2,60})>`, "gmu");
+const TITLED = new RegExp(`(?<![\\p{L}\\p{N}])(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof|Professor|Señora?|Herr|Frau|Mme)\\.?[ \\u00a0](${CAP}(?:[ \\u00a0](?:${PART}[ \\u00a0]){0,2}${CAP}){0,2})`, "gu");
+const low = (t) => t.toLowerCase().normalize("NFC");
+const bare = (t) => low(t).normalize("NFD").replace(/\p{M}/gu, "");
+const proper = (t) => (t === t.toUpperCase() && t.length > 3 ? low(t).replace(/(^|[ '’-])(\p{L})/gu, (_, a, b) => a + b.toUpperCase()) : t).normalize("NFC").replace(/\s+/g, " ").replace(/['’]s$/, "");
+
+// { people: [{ names, count }], maybe: [{ name, count }] } in some texts. `known`: names somebody has a code for already.
+export function findNames(texts, known = []) {
+  const all = texts.join("\n\n").normalize("NFC"), plain = new Set(all.match(/(?<![\p{L}\p{N}])\p{Ll}[\p{L}\p{M}]*/gu) ?? []), seen = new Map(), sure = new Set(), done = new Set(known.map(low));
+  const common = (w) => NOT.has(low(w)) || (plain.has(low(w)) && !FIRST.has(bare(w)));
+  const tidy = (raw) => { let w = proper(raw).split(" "); while (w.length && (common(w[0]) || w[0].length < 2)) w = w.slice(1); while (w.length && (common(w.at(-1)) || new RegExp(`^${PART}$`).test(w.at(-1)))) w = w.slice(0, -1); return w.join(" "); };
+  const add = (raw, certain) => { const name = tidy(raw) || (certain && WORDS.has(low(raw)) ? proper(raw) : ""); if (name.length < 2 || done.has(low(name))) return; seen.set(name, (seen.get(name) ?? 0) + (certain ? 0 : 1)); if (certain) sure.add(name); };
+  for (const m of all.matchAll(RUN)) {
+    if (!tidy(m[0]) && WORDS.has(low(m[0])) && !/^(?:May|I)$/.test(m[0]) && /[\p{Ll},]\s$/u.test(all.slice(Math.max(0, m.index - 2), m.index))) seen.set(m[0], (seen.get(m[0]) ?? 0) + 1); // "my brother Will"
+    else add(m[0], false);
+  }
+  for (const m of all.matchAll(TITLED)) add(m[1], true);
+  const labels = new Map();
+  for (const m of all.matchAll(LABEL)) { const raw = m[1] ?? m[2], n = tidy(raw) || (WORDS.has(low(raw)) ? proper(raw) : ""); if (n) labels.set(n, (labels.get(n) ?? 0) + 1); }
+  for (const [n, c] of labels) if (c > 1) add(n, true); // once is as likely a heading
+  const isName = (n) => sure.has(n) || FIRST.has(bare(n.split(/[ -]/)[0]));
+  const names = [...seen.keys()], people = [];
+  for (const n of names.filter((x) => x.includes(" ") && isName(x))) people.push([n]);
+  // "Maria" and "Lopez" belong to "Maria Lopez", if she is the only one they fit.
+  for (const n of names.filter((x) => !x.includes(" "))) {
+    const fits = people.filter((p) => p[0].includes(" ") && p[0].split(" ").some((w) => bare(w) === bare(n)));
+    const same = people.find((p) => bare(p[0]) === bare(n)); // José, and Jose in a file's name
+    if (same) same.push(n); else if (fits.length === 1) fits[0].push(n); else if (isName(n)) people.push([n]);
+  }
+  const used = new Set(people.flat()), count = (list) => list.reduce((n, x) => n + (all.match(patternOf([x]))?.length ?? 0), 0);
+  // The parts of a full name count too, even where nobody wrote them alone yet.
+  const out = people.map((list) => ({ names: list, count: count([list[0]]) + count(list.slice(1).filter((x) => !patternOf([x]).test(list[0]))) }));
+  return { people: out.sort((a, b) => b.count - a.count), maybe: names.filter((n) => !used.has(n)).map((name) => ({ name, count: seen.get(name) })).sort((a, b) => b.count - a.count).slice(0, 60) };
+}
+
+// ---------- replacing ----------
+const escaped = (w) => [...w.normalize("NFC")].map((ch) => { const apart = ch.normalize("NFD"); if (/['’]/.test(ch)) return "['’]"; if (/\s/.test(ch)) return "[\\s_]+"; const e = ch.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&"); return apart === ch ? e : `(?:${e}|${apart})`; }).join("");
+const turned = (n) => { const w = n.split(" "); return w.length > 1 ? [n, `${w.at(-1)}, ${w.slice(0, -1).join(" ")}`] : [n]; }; // "Lopez, Maria"
+// One expression, longest name first. Any capitals will do, except for names that are words too.
+function patternOf(names) {
+  const any = (n) => [...n.normalize("NFC")].map((ch) => { const all = [...new Set([low(ch), ch.toUpperCase()])]; return all.length < 2 || all.some((x) => [...x].length > 1) ? escaped(ch) : `(?:${all.map(escaped).join("|")})`; }).join("");
+  const forms = [...names].sort((a, b) => b.length - a.length).flatMap((n) => { if (!WORDS.has(low(n))) return [any(n)]; const c = n[0].toUpperCase() + n.slice(1); return [escaped(c), escaped(c.toUpperCase())]; });
+  return forms.length ? new RegExp(`(?<![\\p{L}\\p{N}\\p{M}])(?:${forms.join("|")})(?![\\p{L}\\p{N}\\p{M}])`, "gu") : /(?!)/gu;
+}
+export function cleanPeople(list) {
+  const people = [], owner = new Map();
+  for (const p of Array.isArray(list) ? list : []) {
+    const code = String(p?.code ?? "").trim(), names = [...new Set((p?.names ?? []).map((n) => String(n).normalize("NFC").trim().replace(/\s+/g, " ")).filter((n) => n.length > 1 && n.length <= 100))];
+    if (!names.length) continue;
+    if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,19}$/u.test(code)) throw fail(400, `Give ${names[0]} a code like P01.`);
+    if (people.some((x) => low(x.code) === low(code))) throw fail(400, `Two people have the code ${code}.`);
+    for (const n of names) { const other = owner.get(low(n)); if (other) throw fail(400, `“${n}” is there for both ${other} and ${code}. Keep it for one of them.`); owner.set(low(n), code); }
+    people.push({ code, names });
+  }
+  return people;
+}
+// A function that puts the codes in a text. `.count` says how many it put.
+export function swapper(people) {
+  const code = new Map();
+  for (const p of people) for (const n of p.names) for (const t of turned(n)) { const k = low(t).replace(/[’']/g, "'"); if (!code.has(k)) code.set(k, p.code); }
+  const re = patternOf([...code.keys()]);
+  // The text in pieces: [text, where it was, whether it is a code now].
+  const pieces = (whole) => {
+    const out = []; let at = 0;
+    for (const m of whole.matchAll(re)) {
+      if (ASKS.test(m[0]) && /(?:^|[.?!:“"\n])\s*$/.test(whole.slice(0, m.index)) && /^\s+(?:you|he|she|it|they|we|I|there)(?![\p{L}’'])/u.test(whole.slice(m.index + m[0].length))) continue; // "Will you …?"
+      if (m.index > at) out.push([whole.slice(at, m.index), at, false]);
+      out.push([code.get(low(m[0]).replace(/[’']/g, "'").replace(/[\s_]+/g, " ")) ?? m[0], m.index, true]); at = m.index + m[0].length;
+    }
+    if (at < whole.length) out.push([whole.slice(at), at, false]);
+    return out;
+  };
+  const swap = (text) => { const all = pieces(String(text)); swap.count += all.filter((x) => x[2]).length; return all.map((x) => x[0]).join(""); };
+  return Object.assign(swap, { count: 0, pieces });
+}
+const ASKS = /^(?:will|may|can)$/i;
+
+// ---------- Office files: zip archives of XML ----------
+const ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const decode = (s) => s.replace(/&(#x?[0-9a-f]+|amp|lt|gt|quot|apos);/gi, (_, e) => (e[0] === "#" ? String.fromCodePoint(/^#x/i.test(e) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : ENTITY[e.toLowerCase()]));
+const encode = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const RUNS = /^(?:w:t|w:delText|a:t|t)$/, BREAK = /^\/?(?:w:p|a:p|si|is|c|text|w:tab|w:br|w:cr|a:br)$/;
+// One word can be spread over several runs ("Mar" + "ia"): the text of a paragraph is looked at as a whole, and what a name
+// becomes goes where it started.
+export function xmlSwap(xml, swap) {
+  const parts = xml.match(/<[^>]*>|[^<]+/g) ?? [], stack = [];
+  let group = [];
+  const flush = () => {
+    if (!group.length) return;
+    const texts = group.map((i) => decode(parts[i])), whole = texts.join(""), next = swap(whole);
+    if (next !== whole) {
+      if (group.length === 1) texts[0] = next;
+      else {
+        const starts = []; let at = 0; for (const t of texts) { starts.push(at); at += t.length; }
+        const fresh = texts.map(() => ""), put = (text, from) => { let k = starts.length - 1; while (k && (starts[k] > from || !texts[k])) k -= 1; fresh[k] += text; };
+        for (const [text, from, code] of swap.pieces(whole)) {
+          if (code) { put(text, from); continue; }
+          for (let k = 0; k < texts.length; k += 1) { const a = Math.max(from, starts[k]), b = Math.min(from + text.length, starts[k] + texts[k].length); if (b > a) fresh[k] += whole.slice(a, b); }
+        }
+        fresh.forEach((t, k) => { texts[k] = t; });
+      }
+      group.forEach((i, k) => {
+        parts[i] = encode(texts[k]);
+        if (/^\s|\s$/.test(texts[k]) && /^<(?:w:t|w:delText|t)>$/.test(parts[i - 1])) parts[i - 1] = parts[i - 1].replace(">", ' xml:space="preserve">');
+      });
+    }
+    group = [];
+  };
+  parts.forEach((p, i) => {
+    if (p[0] !== "<") {
+      if (RUNS.test(stack.at(-1) ?? "")) group.push(i);
+      else if (p.trim()) { flush(); const t = decode(p), n = swap(t); if (n !== t) parts[i] = encode(n); }
+      return;
+    }
+    const name = p.match(/^<(\/?[^\s/>]+)/)?.[1] ?? "";
+    if (BREAK.test(name)) flush();
+    if (name[0] === "/") stack.pop(); else if (!/\/>$/.test(p) && !/^<[?!]/.test(p)) stack.push(name);
+    if (/^<[?!/]/.test(p)) return;
+    const inside = /^<Relationship\s/.test(p) && !/TargetMode="External"/.test(p);
+    parts[i] = p.replace(/(\s(?:[\w]+:)?(?:author|name|lastModifiedBy|userId|tooltip|display|descr|title|alt|Target)=")([^"]*)"/g, (all, head, value) => { if (inside && /Target/.test(head)) return all; const t = decode(value), n = swap(t); return n === t ? all : `${head}${encode(n)}"`; });
+    if (parts[i] !== p) parts[i] = parts[i].replace(/(\sw:initials=")[^"]*"/, '$1"');
+  });
+  flush();
+  return parts.join("");
+}
+export function officeSwap(buf, swap) {
+  return rezip(buf, (name, data) => {
+    if (/\.(xml|rels|vml)$/i.test(name)) return Buffer.from(xmlSwap(data.toString("utf8"), swap));
+    if (OFFICE.has(extname(name).toLowerCase())) return officeSwap(data, swap);
+    return /^docProps\/thumbnail/i.test(name) ? Buffer.alloc(0) : data; // a picture of the first page
+  });
+}
+// The same archive with some entries changed. The others keep their packed bytes.
+function rezip(buf, change) {
+  let end = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) if (buf.readUInt32LE(i) === 0x06054b50) { end = i; break; }
+  if (end < 0) throw new Error("not a zip archive");
+  const body = [], list = [];
+  let p = buf.readUInt32LE(end + 16), at = 0, n = buf.readUInt16LE(end + 10);
+  for (; n > 0; n -= 1) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) throw new Error("damaged archive");
+    const nameLen = buf.readUInt16LE(p + 28), more = buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32), method = buf.readUInt16LE(p + 10), size = buf.readUInt32LE(p + 20), local = buf.readUInt32LE(p + 42);
+    if (size === 0xffffffff || local === 0xffffffff || ![0, 8].includes(method) || buf.readUInt16LE(p + 8) & 1) throw new Error("an archive Orbit can’t change");
+    const name = buf.subarray(p + 46, p + 46 + nameLen), start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    let packed = buf.subarray(start, start + size), how = method, crc = buf.readUInt32LE(p + 16), long = buf.readUInt32LE(p + 24);
+    const data = method ? inflateRawSync(packed) : packed, next = change(name.toString("utf8"), data);
+    if (!next.equals(data)) { packed = deflateRawSync(next); how = 8; crc = crc32(next); long = next.length; }
+    const head = Buffer.alloc(26); // from "version needed" to "extra length", the same in both headers
+    head.writeUInt16LE(20, 0); head.writeUInt16LE(buf.readUInt16LE(p + 8) & 0x800, 2); head.writeUInt16LE(how, 4); buf.copy(head, 6, p + 12, p + 16); head.writeUInt32LE(crc, 10); head.writeUInt32LE(packed.length, 14); head.writeUInt32LE(long, 18); head.writeUInt16LE(nameLen, 22);
+    const tail = Buffer.alloc(14); tail.writeUInt32LE(buf.readUInt32LE(p + 38), 6); tail.writeUInt32LE(at, 10);
+    body.push(Buffer.from([0x50, 0x4b, 3, 4]), head, name, packed);
+    list.push(Buffer.from([0x50, 0x4b, 1, 2, 20, 0]), head, tail, name);
+    at += 30 + nameLen + packed.length; p += 46 + nameLen + more;
+  }
+  const dir = Buffer.concat(list), last = Buffer.alloc(22), count = list.length / 4;
+  last.writeUInt32LE(0x06054b50, 0); last.writeUInt16LE(count, 8); last.writeUInt16LE(count, 10); last.writeUInt32LE(dir.length, 12); last.writeUInt32LE(at, 16);
+  return Buffer.concat([...body, dir, last]);
+}
+
+// ---------- the project ----------
+const INSIDE = ".orbit";
+function decoded(buf) {
+  if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder("utf-16le").decode(buf);
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); } catch { return buf.includes(0) ? null : new TextDecoder("windows-1252").decode(buf); }
+}
+function filesIn(dir, out = []) {
+  for (const d of readdirSync(dir, { withFileTypes: true })) {
+    if (d.name.startsWith(".") || d.isSymbolicLink()) continue;
+    if (d.isDirectory()) filesIn(join(dir, d.name), out); else if (d.isFile()) out.push(join(dir, d.name));
+  }
+  return out;
+}
+const chatFiles = (project) => { const dir = join(project, INSIDE, "chats"); return existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith(".json")).map((n) => join(dir, n)) : []; };
+const breathe = () => new Promise((done) => { setImmediate(done); });
+
+// The list and the originals, each file encrypted under `key` (32 bytes).
+class Box {
+  constructor(project, key) { this.dir = join(project, INSIDE, "names"); this.key = key; this.data = existsSync(join(this.dir, "list")) ? JSON.parse(this.get("list")) : { people: [], files: [] }; }
+  put(name, data) { mkdirSync(this.dir, { recursive: true }); const iv = randomBytes(12), c = createCipheriv("aes-256-gcm", this.key, iv), body = Buffer.concat([c.update(data), c.final()]); writeFileSafe(join(this.dir, name), Buffer.concat([iv, c.getAuthTag(), body])); }
+  get(name) { const all = readFileSync(join(this.dir, name)), d = createDecipheriv("aes-256-gcm", this.key, all.subarray(0, 12)); d.setAuthTag(all.subarray(12, 28)); return Buffer.concat([d.update(all.subarray(28)), d.final()]); }
+  save() { this.put("list", JSON.stringify(this.data)); }
+}
+// The box's key is random and kept beside it, wrapped under the container's key, so the container can get a new one.
+const wrapWith = (inner) => Buffer.from(hkdfSync("sha256", inner, "", "orbit names", 32));
+const keyFile = (project) => join(project, INSIDE, "names", "key");
+function boxKey(project, inner, make) {
+  const file = keyFile(project), wraps = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  for (const w of wraps) { const all = Buffer.from(w, "base64url"), d = createDecipheriv("aes-256-gcm", wrapWith(inner), all.subarray(0, 12)); d.setAuthTag(all.subarray(12, 28)); try { return Buffer.concat([d.update(all.subarray(28)), d.final()]); } catch { /* wrapped under another key */ } }
+  if (wraps.length) throw fail(500, "The list of names can’t be opened.");
+  if (!make) return null;
+  const key = randomBytes(32); addWrap(file, [], key, inner);
+  return key;
+}
+function addWrap(file, wraps, key, inner) {
+  const iv = randomBytes(12), c = createCipheriv("aes-256-gcm", wrapWith(inner), iv), body = Buffer.concat([c.update(key), c.final()]);
+  mkdirSync(dirname(file), { recursive: true }); writeFileSafe(file, JSON.stringify([...wraps, Buffer.concat([iv, c.getAuthTag(), body]).toString("base64url")]));
+}
+// Before the container gets a new key: the box opens with either, so a crash in between loses nothing.
+export function passOn(project, inner, next) { const file = keyFile(project); if (existsSync(file)) addWrap(file, JSON.parse(readFileSync(file, "utf8")), boxKey(project, inner), next); }
+
+const boxOf = (project, inner) => { const key = boxKey(project, inner, false); return key ? new Box(project, key) : null; };
+export const namesDone = (project, inner) => { const d = boxOf(project, inner)?.data; return d?.at ? { at: d.at, files: d.files.length, people: d.people } : null; };
+
+// What there is to replace: `read(path)` gives the text of an Office file.
+export async function lookForNames(project, inner, read) {
+  const had = boxOf(project, inner)?.data ?? { people: [], files: [] }, texts = [], left = [];
+  for (const file of filesIn(project)) {
+    await breathe();
+    const ext = extname(file).toLowerCase(), name = relative(project, file);
+    texts.push(basename(file, extname(file)).replace(/[_-]+/g, " "));
+    try {
+      if (statSync(file).size > MAX) throw new Error("too large");
+      const text = TEXT.has(ext) ? decoded(readFileSync(file)) : OFFICE.has(ext) ? read(file) : null;
+      if (text === null) left.push(name); else texts.push(text.replace(/^# (?:Project|Notes and decisions):.*/, "").slice(0, 2_000_000));
+    } catch { left.push(name); }
+  }
+  const found = findNames(texts, [...had.people.flatMap((p) => [p.code, ...p.names])]), taken = new Set(had.people.map((p) => p.code));
+  let n = 0; const code = () => { let c; do { n += 1; c = `P${String(n).padStart(2, "0")}`; } while (taken.has(c)); return c; };
+  return { people: [...had.people.map((p) => ({ ...p, had: true })), ...found.people.map((p) => ({ code: code(), ...p }))], maybe: found.maybe, left, done: had.at ? { at: had.at, files: had.files.length } : null };
+}
+
+// Replaces them in every file, file name and chat. The project's chats have to be out of memory.
+export async function replaceNames(project, inner, list, now = new Date()) {
+  const people = cleanPeople(list);
+  if (!people.length) throw fail(400, "Pick at least one name.");
+  const box = new Box(project, boxKey(project, inner, true)), swap = swapper(people), left = [];
+  // Someone left out this time still has a code in the files from before.
+  box.data.people = [...people, ...box.data.people.filter((p) => !people.some((x) => low(x.code) === low(p.code)))]; box.data.at = now.toISOString(); box.save();
+  let changed = 0;
+  for (const file of filesIn(project)) {
+    await breathe();
+    const ext = extname(file).toLowerCase(), was = relative(project, file);
+    let before = null, after = null;
+    try {
+      if ((TEXT.has(ext) || OFFICE.has(ext)) && statSync(file).size <= MAX) {
+        before = readFileSync(file);
+        if (OFFICE.has(ext)) after = officeSwap(before, swap);
+        else { const text = decoded(before); if (text !== null) { const next = swap(text); after = next === text ? before : Buffer.from(next); } }
+      }
+    } catch { after = null; }
+    if (after === null) left.push(was);
+    const same = after === null || after.equals(before), title = was.split(sep).map((x) => swap(x)).join(sep);
+    if (same && title === was) continue;
+    const old = box.data.files.find((f) => f.now === was);
+    let to = title;
+    if (title !== was) for (let n = 2; existsSync(join(project, to)); n += 1) to = join(dirname(title), `${basename(title, extname(title))} (${n})${extname(title)}`);
+    before ??= readFileSync(file); after ??= before;
+    // First the original in the box, then the new file, then the old one goes.
+    const entry = old ?? { was, blob: randomBytes(8).toString("hex") };
+    if (old) old.edited ||= sha(before) !== old.sha; else { box.put(entry.blob, before); box.data.files.push(entry); }
+    Object.assign(entry, { now: to, sha: sha(after) }); box.save();
+    mkdirSync(dirname(join(project, to)), { recursive: true }); writeFileSafe(join(project, to), after);
+    if (to !== was) { rmSync(file); tidyUp(project, dirname(file)); }
+    changed += 1;
+  }
+  for (const file of chatFiles(project)) { // the project's own path, and the chat's id, must stay as they are
+    const c = JSON.parse(readFileSync(file, "utf8")), keep = { id: c.id, cwd: c.cwd, parentId: c.parentId, model: c.model };
+    const walk = (v) => (typeof v === "string" ? (v.length > 5000 && /^(?:data:|[A-Za-z0-9+/=]{5000})/.test(v) ? v : v.split(project).map((x) => swap(x)).join(project)) : Array.isArray(v) ? v.map(walk) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "id" || k === "tool_call_id" ? x : walk(x)])) : v);
+    writeFileSafe(file, JSON.stringify({ ...walk(c), ...keep })); await breathe();
+  }
+  // What was made from the files as they were: extracted text, previews and the search index.
+  for (const d of [join(INSIDE, "scratch"), join(INSIDE, "cache")]) { rmSync(join(project, d), { recursive: true, force: true }); mkdirSync(join(project, d), { recursive: true }); }
+  rmSync(join(project, ".index"), { recursive: true, force: true });
+  return { files: changed, count: swap.count, left };
+}
+const tidyUp = (project, dir) => { for (let d = dir; d.startsWith(project + sep); d = dirname(d)) try { rmdirSync(d); } catch { return; } };
+
+// The files as they were. One that was edited since keeps its codes, and its original comes back beside it.
+export async function putNamesBack(project, inner) {
+  const box = boxOf(project, inner);
+  if (!box?.data.files.length) throw fail(400, "There is nothing to put back.");
+  let back = 0, beside = 0;
+  for (const f of [...box.data.files]) {
+    await breathe();
+    const now = join(project, f.now), here = existsSync(now), whole = here && !f.edited && sha(readFileSync(now)) === f.sha;
+    if (whole) { if (f.now !== f.was) rmSync(now); back += 1; } else beside += 1;
+    let to = join(project, f.was);
+    if (!(whole && f.now === f.was)) for (let n = 1; existsSync(to); n += 1) to = join(project, dirname(f.was), `${basename(f.was, extname(f.was))} (original${n > 1 ? ` ${n}` : ""})${extname(f.was)}`);
+    mkdirSync(dirname(to), { recursive: true }); writeFileSafe(to, box.get(f.blob));
+    if (whole && f.now !== f.was) tidyUp(project, dirname(now));
+    box.data.files = box.data.files.filter((x) => x !== f); box.save(); rmSync(join(box.dir, f.blob), { force: true });
+  }
+  delete box.data.at; box.save();
+  rmSync(join(project, ".index"), { recursive: true, force: true });
+  return { files: back, beside };
+}
