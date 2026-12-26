@@ -1,0 +1,531 @@
+// Academic and Locked projects: Chat projects whose files and chats live in an encrypted container of their own
+// (docs/privacy.md, "Academic and Locked projects").
+//
+// Each has a folder beside Orbit's data folder, `<DATA_DIR>.locked/<id>/`:
+//   project.json       its name, level, limits and the wrapped key. Readable without the passcode.
+//   data.sparsebundle  an encrypted APFS disk image (AES-256). Open, it is mounted at the project's usual folder, so every
+//                      tool goes on reading ordinary files; what reaches the disk is always encrypted. The project's chats
+//                      are in it too (`.orbit/chats`), with the scratch files and previews made for them.
+//
+// The container's key is random, 160 bits (32 letters and digits; the first projects have a longer one). It is stored only wrapped (AES-256-GCM), under a key made from
+//   - a random secret in this Mac's Keychain, and
+//   - Locked only: the passcode, through scrypt (128 MB a try).
+// Without the secret the wrapped key is noise, whatever the passcode. That is how a project is destroyed: the secret and
+// the wrapped key go first, then the container. Writing over the files wouldn't do: an SSD puts new data somewhere else and
+// keeps the old for a while. NIST SP 800-88 calls this cryptographic erase; it holds because nothing in the container was
+// ever on the disk in plain.
+//
+// The container's key is also an Academic project's recovery key: with it and a copy of the container, the project opens on
+// any Mac, even without Orbit. A Locked one has none, so going up from Academic gives the container a new key.
+//
+// Wrong tries are counted on the disk before a passcode is looked at, so ending Orbit in the middle doesn't win one back.
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scrypt } from "node:crypto";
+import { execFile, spawnSync } from "node:child_process";
+import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { cp } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { attach, createImage, detach, keychainSave, lockMountpoint, mountedAt, unlockMountpoint } from "./vault.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+export const LEVELS = ["academic", "locked"];
+export const TRIES = [5, 10, 20, 0]; // 0: wrong tries never destroy it
+export const LOCK_AFTER = [5, 15, 60]; // minutes
+export const MIN_PASSCODE = 8;
+const INSIDE = ".orbit"; // Orbit's own folder in the container
+const KDF = { N: 2 ** 17, r: 8, p: 1 };
+const MINUTE = 60_000;
+
+const fail = (status, message, data) => Object.assign(new Error(message), { status, ...(data ? { data } : {}) });
+const fold = (path) => (process.platform === "linux" ? path : path.toLowerCase());
+const within = (root, path) => { const r = fold(resolve(root)), p = fold(resolve(path)); return p === r || p.startsWith(r + sep); };
+const real = (path) => { try { return realpathSync(path); } catch { return resolve(path); } };
+const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
+
+// How long to wait after a wrong try: nothing at first, then longer the closer it is to the end, so nobody destroys a
+// project by leaning on the keyboard.
+export function waitAfter(wrong, limit) {
+  if (!limit) return wrong < 5 ? 0 : wrong < 10 ? MINUTE : 15 * MINUTE;
+  return { 1: 15 * MINUTE, 2: 5 * MINUTE, 3: MINUTE }[limit - wrong] ?? 0;
+}
+
+// No I, O, 0 or 1: people copy it by hand too.
+const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", grouped = (letters) => letters.match(/.{4}/g).join("-");
+const newKey = () => grouped([...randomBytes(32)].map((b) => LETTERS[b & 31]).join(""));
+// What a person typed or pasted, as the container knows it. The first projects' keys have no groups and count capitals.
+function typedKey(value) {
+  const raw = String(value ?? "").trim(), letters = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!raw) throw fail(400, "Type the recovery key.");
+  return letters.length === 32 ? grouped(letters) : raw;
+}
+const wrongKey = (error) => (/authenticat/i.test(error.message) ? fail(400, "That recovery key doesn’t open this project.") : error);
+
+// ---------- where the containers and the secrets come from ----------
+const SERVICE = "Orbit locked project";
+export const macKeys = (keychain = null) => ({
+  set: (id, key) => keychainSave({ service: SERVICE, account: id, key, keychain, about: "Part of the key of a locked project in Orbit. Deleting it makes that project unreadable for good." }),
+  // null: there is none. Throws when the Keychain can't say (it is locked), which must never read as "gone".
+  get(id) {
+    const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", id, "-w", ...(keychain ? [keychain] : [])], { encoding: "utf8" });
+    if (r.status === 44) return null;
+    if (r.status !== 0) throw fail(503, "Your Mac’s Keychain didn’t answer. Unlock the Mac and try again.");
+    return r.stdout.trim();
+  },
+  remove(id) { spawnSync("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", id, ...(keychain ? [keychain] : [])]); },
+});
+// For a throwaway Orbit (ORBIT_LINK_SECRETS=file), which must not touch the real Keychain.
+const fileKeys = (file) => ({
+  set(id, key) { writeFileSafe(file, JSON.stringify({ ...readJsonFile(file), [id]: key }), { mode: 0o600 }); },
+  get: (id) => readJsonFile(file)[id] ?? null,
+  remove(id) { const all = readJsonFile(file); delete all[id]; writeFileSafe(file, JSON.stringify(all), { mode: 0o600 }); },
+});
+export const macContainer = {
+  file: "data.sparsebundle",
+  create: (file, key) => createImage(file, key),
+  open: (file, at, key) => attach(file, at, key),
+  close: (at) => detach(at),
+  isOpen: (at) => mountedAt(at),
+  // A new key for a closed container. The file that holds its lock (`token`) is kept until `settle` says which one counts.
+  rekey(file, key, next) {
+    const token = join(file, "token"), before = `${file}.before`;
+    copyFileSync(token, `${before}.tmp`); renameSync(`${before}.tmp`, before);
+    const r = spawnSync("/usr/bin/hdiutil", ["chpass", "-oldstdinpass", "-newstdinpass", file], { input: `${key}\0${next}\0`, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`The project couldn’t get a new key: ${(r.stderr || r.stdout || "").trim()}`);
+  },
+  settle(file, undo) {
+    const before = `${file}.before`;
+    rmSync(`${before}.tmp`, { force: true });
+    if (!existsSync(before)) return;
+    if (undo) renameSync(before, join(file, "token")); else rmSync(before);
+  },
+  // Time Machine keeps no copy of a Locked project: a copy there would outlive its destruction. The command can take more
+  // than ten seconds, so Orbit goes on meanwhile. Rejects when it didn't work.
+  backUp: (dir, on) => promisify(execFile)("/usr/bin/tmutil", [on ? "removeexclusion" : "addexclusion", dir], { timeout: 90_000 }),
+};
+// By platform. Tests put one of their own here; elsewhere than on a Mac these levels aren't offered yet.
+export const containers = { darwin: macContainer };
+
+// Changes when a file of the project or a chat of it is written, added or removed.
+function stampOf(path, chats) {
+  const h = createHash("sha256"), add = (file) => { try { const s = lstatSync(file); h.update(`${file}\0${s.size}\0${s.mtimeMs}\0`); } catch { h.update(`${file}\0gone\0`); } };
+  for (const n of existsSync(path) ? readdirSync(path, { recursive: true }).sort() : []) add(join(path, n));
+  for (const c of [...chats].sort((a, b) => (a.id < b.id ? -1 : 1))) add(c.file);
+  return h.digest("hex");
+}
+
+// ---------- the key ----------
+const derive = promisify(scrypt);
+async function wrapKey({ secret, passcode, id, kdf }) {
+  const salt = Buffer.from(kdf?.salt ?? "", "base64url");
+  const typed = passcode === null ? Buffer.alloc(0) : await derive(passcode.normalize("NFKC"), salt, 32, { ...KDF, ...kdf, salt: undefined, maxmem: 512 * 1024 * 1024 });
+  return Buffer.from(hkdfSync("sha256", Buffer.concat([Buffer.from(secret, "base64url"), typed]), salt, `orbit locked project ${id}`, 32));
+}
+async function seal(key, { secret, passcode, id }) {
+  const kdf = passcode === null ? null : { ...KDF, salt: randomBytes(16).toString("base64url") };
+  const iv = randomBytes(12), c = createCipheriv("aes-256-gcm", await wrapKey({ secret, passcode, id, kdf }), iv);
+  const data = Buffer.concat([c.update(key, "utf8"), c.final()]);
+  return { kdf, wrapped: Buffer.concat([iv, c.getAuthTag(), data]).toString("base64url") };
+}
+async function unseal(record, { secret, passcode }) {
+  const all = Buffer.from(record.wrapped, "base64url");
+  const d = createDecipheriv("aes-256-gcm", await wrapKey({ secret, passcode, id: record.id, kdf: record.kdf }), all.subarray(0, 12));
+  d.setAuthTag(all.subarray(12, 28));
+  try { return Buffer.concat([d.update(all.subarray(28)), d.final()]).toString("utf8"); } catch { return null; }
+}
+export function checkPasscode(value) {
+  const v = String(value ?? "");
+  if (v.length < MIN_PASSCODE) throw fail(400, `Use at least ${MIN_PASSCODE} characters.`);
+  if (new Set(v).size < 4) throw fail(400, "That passcode is too easy to guess.");
+  return v;
+}
+
+// ---------- moving files in and out ----------
+const SKIP = /^(\.metadata_never_index|\.Spotlight-V100|\.fseventsd|\.Trashes|\.TemporaryItems)$/;
+const hashOf = (file) => new Promise((done, failed) => { const h = createHash("sha256"); createReadStream(file).on("data", (d) => h.update(d)).on("end", () => done(h.digest("hex"))).on("error", failed); });
+// Copies a folder's contents and reads every file back before anyone deletes the original.
+async function copyChecked(whole, whereTo, only = "") {
+  const from = join(whole, only), to = join(whereTo, only);
+  await cp(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, filter: (src) => !SKIP.test(basename(src)) });
+  let files = 0;
+  const walk = async (dir) => {
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      const src = join(dir, d.name), rel = relative(from, src);
+      if (SKIP.test(d.name)) continue;
+      if (d.isDirectory()) await walk(src);
+      else if (d.isFile()) { files += 1; if (await hashOf(src) !== await hashOf(join(to, rel)).catch(() => null)) throw new Error(`Copying ${rel} didn’t work. Nothing was changed.`); }
+    }
+  };
+  if (statSync(from).isDirectory()) await walk(from);
+  else if (await hashOf(from) !== await hashOf(to)) throw new Error(`Copying ${only} didn’t work. Nothing was changed.`);
+  return files;
+}
+// Chats remember the folder they work in: another Mac, or another name, puts the project somewhere else.
+function rehome(chats, was, now) {
+  if (!was || was === now) return;
+  for (const n of readdirSync(chats).filter((x) => x.endsWith(".json"))) {
+    const file = join(chats, n), c = readJsonFile(file, null);
+    if (typeof c?.cwd !== "string" || !within(was, c.cwd)) continue;
+    c.cwd = join(now, relative(was, c.cwd)); writeFileSafe(file, JSON.stringify(c));
+  }
+}
+const countFiles = (dir) => { try { return readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !SKIP.test(e.name) && !relative(dir, e.parentPath).split(sep).includes(INSIDE)).length; } catch { return 0; } };
+
+export class LockedProjects {
+  // hooks.closing(project): everything that uses the open project stops (its chats, commands, previews); awaited.
+  // hooks.changed(): the list, or what is open, changed.
+  constructor({ dir, container = containers[process.platform] ?? null, keys = null, now = () => Date.now(), log = () => {}, hooks = {} }) {
+    Object.assign(this, { dir, container, now, log, hooks });
+    this.keys = keys ?? (process.env.ORBIT_LINK_SECRETS === "file" || process.platform !== "darwin" ? fileKeys(join(dir, "secrets.json")) : macKeys());
+    this.records = new Map();
+    this.lanes = new Map(); // id -> the last thing asked of it: one at a time, or two tries could count as one
+    this.used = new Map(); // id -> when the open project was last used
+    this.lastWrong = new Map(); // id -> hash of the last wrong passcode, in memory only: the same slip twice counts once
+    for (const id of existsSync(dir) ? readdirSync(dir) : []) {
+      const file = join(dir, id, "project.json");
+      if (!existsSync(file)) continue;
+      const r = readJsonFile(file, null);
+      if (r?.id === id) this.records.set(id, r);
+    }
+  }
+  get supported() { return Boolean(this.container); }
+
+  // ---------- looking ----------
+  #home(id) { return join(this.dir, id); }
+  #image(id) { return join(this.#home(id), this.container.file); }
+  #save(r) { writeFileSafe(join(this.#home(r.id), "project.json"), JSON.stringify(r, null, 1), { mode: 0o600 }); this.records.set(r.id, r); return r; }
+  #isOpen(r) { return r.state === "ready" && Boolean(this.container?.isOpen(r.path)); }
+  // What the window may know of a project, open or not.
+  view(r) {
+    const wait = Math.max(0, (r.nextAt ?? 0) - this.now());
+    return { id: r.id, name: r.name, path: r.path, level: r.level, state: r.state, open: this.#isOpen(r), createdAt: r.createdAt, endDate: r.endDate ?? null, ended: Boolean(r.endDate) && this.now() >= Date.parse(`${r.endDate}T00:00:00`),
+      fromPlain: Boolean(r.fromPlain), cloud: Boolean(r.cloud), cloudSince: r.cloudSince ?? null, copies: r.copies ?? [], ...(r.level === "locked" ? { limit: r.limit, wrong: r.wrong, left: r.limit ? Math.max(0, r.limit - r.wrong) : null, waitMs: wait, lockAfter: r.lockAfter } : {}),
+      ...(r.state === "destroyed" ? { destroyedAt: r.destroyedAt, why: r.why, tries: r.tries ?? null } : {}) };
+  }
+  list() { return [...this.records.values()].filter((r) => r.state !== "making").map((r) => this.view(r)); }
+  byName(name) { const n = String(name ?? "").toLowerCase(), r = [...this.records.values()].find((x) => x.name.toLowerCase() === n && x.state !== "making"); return r ? this.view(r) : null; }
+  #at(path) {
+    if (!path || !this.records.size) return null;
+    for (const r of this.records.values()) if (r.state === "ready" && (within(r.path, path) || within(real(dirname(r.path)) + sep + basename(r.path), path))) return r;
+    return null;
+  }
+  // The project a path belongs to, whether it is open or not.
+  of(path) { const r = this.#at(path); return r ? this.view(r) : null; }
+  covers(path) { return Boolean(this.#at(path)); }
+  cloudOn(path) { return Boolean(this.#at(path)?.cloud); } // its chats may use online models, strictly (local-sessions.mjs)
+  // Orbit's own folder inside the project a path belongs to. Throws while it is closed, so nothing is written in plain.
+  inside(path, ...parts) {
+    const r = this.#at(path);
+    if (!r) return null;
+    if (!this.#isOpen(r)) throw fail(423, `${r.name} is locked.`);
+    return join(r.path, INSIDE, ...parts);
+  }
+  chatFolders() { return [...this.records.values()].filter((r) => this.#isOpen(r)).map((r) => join(r.path, INSIDE, "chats")); }
+  // Chats that live in one of these projects: a copy on another computer from before must not come back in plain.
+  holds(chat) { return [...this.records.values()].some((r) => r.moved?.includes(chat)); }
+
+  // ---------- doing ----------
+  #lane(id, work) {
+    const next = (this.lanes.get(id) ?? Promise.resolve()).catch(() => {}).then(work);
+    this.lanes.set(id, next);
+    return next;
+  }
+  #get(id) { const r = this.records.get(String(id)); if (!r || r.state === "making") throw fail(404, "That project is no longer here."); return r; }
+  #ready(id) { const r = this.#get(id); if (r.state !== "ready") throw fail(410, "That project was destroyed."); return r; }
+  #changed() { try { this.hooks.changed?.(); } catch (error) { this.log(`locked projects: ${error.message}`); } }
+
+  async #keepOutOfBackups(dir) {
+    try { await this.container.backUp?.(dir, false); }
+    catch (error) { this.log(`locked projects: ${error.message}`); throw fail(500, "Time Machine couldn’t be told to leave this project out, so nothing was changed. Try again."); }
+  }
+  // Moves a project's folder (and its chats) into a new container. `still()` says what there is to move, { chats: [{ id, file,
+  // extra: [folders of its own] }], fresh }, and throws while something works in the project. Orbit goes on meanwhile, so it
+  // is asked again right before the original steps aside: nothing written in between may be lost.
+  async create({ name, path, level, passcode = null, limit = 10, lockAfter = 15, endDate = null, still = () => ({ chats: [], fresh: false }) }) {
+    if (!this.container) throw fail(400, "Academic and Locked projects need a Mac for now.");
+    if (!LEVELS.includes(level)) throw fail(400, "Unknown privacy level.");
+    if (level === "locked") passcode = checkPasscode(passcode); else passcode = null;
+    if (this.#at(path)) throw fail(409, "This project is encrypted already.");
+    for (const r of this.records.values()) if (r.state === "destroyed" && fold(r.path) === fold(resolve(path))) this.forget(r.id);
+    still();
+    const id = randomBytes(8).toString("hex"), key = newKey(), secret = randomBytes(32).toString("base64url");
+    const home = this.#home(id), staging = join(home, "moving"), aside = join(dirname(path), `.${basename(path)}.${id}.moving`);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const record = this.#save({ v: 1, id, name, path: resolve(path), aside, level, secret: id, state: "making", createdAt: new Date(this.now()).toISOString(), limit: this.#limit(limit), lockAfter: this.#minutes(lockAfter), wrong: 0, nextAt: 0,
+      endDate: this.#date(endDate), fromPlain: true, moved: [] });
+    let chats = [];
+    try {
+      if (level === "locked") await this.#keepOutOfBackups(home);
+      const now = still(), stamp = stampOf(path, now.chats);
+      chats = now.chats; record.fromPlain = !now.fresh; record.moved = chats.map((c) => c.id); this.#save(record);
+      this.keys.set(record.secret, secret);
+      if (this.keys.get(record.secret) !== secret) throw new Error("The Keychain didn’t keep the key. Nothing was changed.");
+      Object.assign(record, await seal(key, { secret, passcode, id }));
+      this.container.create(this.#image(id), key);
+      this.container.open(this.#image(id), staging, key);
+      await copyChecked(path, staging);
+      const mine = join(staging, INSIDE);
+      for (const sub of ["chats", "scratch", "cache"]) mkdirSync(join(mine, sub), { recursive: true });
+      for (const c of chats) if (existsSync(c.file)) { const to = join(mine, "chats", basename(c.file)); await cp(c.file, to, { preserveTimestamps: true }); if (await hashOf(to) !== await hashOf(c.file)) throw new Error("Copying a chat didn’t work. Nothing was changed."); }
+      if (!this.container.close(staging)) throw new Error("The new container couldn’t be closed. Nothing was changed.");
+      rmSync(staging, { recursive: true, force: true });
+      if (stampOf(path, still().chats) !== stamp) throw fail(409, "Something in this project changed meanwhile, so nothing was moved. Try again.");
+      renameSync(path, aside);
+      try { lockMountpoint(path); this.container.open(this.#image(id), path, key); }
+      catch (error) { this.#unmake(record); throw error; }
+      record.state = "ready"; this.#save(record);
+    } catch (error) {
+      if (this.records.get(id)?.state === "making") this.#unmake(record);
+      throw error;
+    }
+    this.#cleanMade(record, chats);
+    this.used.set(id, this.now());
+    this.#changed();
+    return this.view(record);
+  }
+  // The originals go only once the container is in their place.
+  #cleanMade(record, chats = []) {
+    for (const c of chats) for (const p of [c.file, ...(c.extra ?? [])]) rmSync(p, { recursive: true, force: true });
+    rmSync(record.aside, { recursive: true, force: true });
+    delete record.aside; this.#save(record);
+  }
+  #unmake(r) {
+    for (const at of [join(this.#home(r.id), "moving"), r.path]) if (this.container?.isOpen(at)) this.container.close(at);
+    if (r.aside && existsSync(r.aside)) { unlockMountpoint(r.path); rmSync(r.path, { recursive: true, force: true }); renameSync(r.aside, r.path); }
+    else if (r.restored && !this.container?.isOpen(r.path)) { unlockMountpoint(r.path); try { rmdirSync(r.path); } catch { /* never made */ } }
+    for (const ref of [r.secret, r.old]) if (ref) this.keys.remove(ref);
+    rmSync(this.#home(r.id), { recursive: true, force: true });
+    this.records.delete(r.id);
+  }
+  #limit(v) { return TRIES.includes(Number(v)) ? Number(v) : 10; }
+  #minutes(v) { return LOCK_AFTER.includes(Number(v)) ? Number(v) : 15; }
+  #date(v) { return /^\d{4}-\d{2}-\d{2}$/.test(String(v ?? "")) && Number.isFinite(Date.parse(v)) ? String(v) : null; }
+
+  // The key, for the right passcode. Counts wrong tries, and destroys the project at the last one.
+  async #key(r, passcode) {
+    const wait = (r.nextAt ?? 0) - this.now();
+    if (r.kdf && wait > 0) throw fail(429, `Wait ${plural(Math.ceil(wait / MINUTE), "minute")} before the next try.`, { project: this.view(r) });
+    const secret = this.keys.get(r.secret);
+    if (!secret) throw fail(410, `This project’s key is no longer in your Mac’s Keychain${r.level === "academic" ? ". Type its recovery key." : ", so it can’t be opened."}`);
+    if (!r.kdf) return unseal(r, { secret, passcode: null });
+    const typed = String(passcode ?? "");
+    if (!typed) throw fail(400, "Type the passcode.");
+    const same = createHash("sha256").update(typed).digest("hex"), again = this.lastWrong.get(r.id) === same;
+    const before = r.wrong;
+    if (!again) { r.wrong = before + 1; r.nextAt = this.now() + waitAfter(r.wrong, r.limit); this.#save(r); }
+    const key = await unseal(r, { secret, passcode: typed });
+    if (key) { r.wrong = 0; r.nextAt = 0; this.lastWrong.delete(r.id); this.#save(r); return key; }
+    this.lastWrong.set(r.id, same);
+    if (r.limit && r.wrong >= r.limit) {
+      await this.#destroy(r, "tries");
+      throw fail(410, `That was wrong try ${r.limit} of ${r.limit}, so this project was destroyed.`, { project: this.view(r) });
+    }
+    const left = r.limit ? r.limit - r.wrong : null;
+    throw fail(403, `Wrong passcode.${left === null ? "" : left === 1 ? " One try left. If it is wrong, this project is destroyed." : ` ${left} tries left before this project is destroyed.`}`, { project: this.view(r) });
+  }
+
+  open(id, passcode = null) {
+    return this.#lane(id, async () => {
+      const r = this.#ready(id);
+      if (this.#isOpen(r)) return this.view(r);
+      const key = await this.#key(r, passcode);
+      if (!key) throw fail(500, "This project’s key is damaged, so it can’t be opened.");
+      this.#mount(r, key);
+      this.used.set(r.id, this.now());
+      this.#changed();
+      return this.view(r);
+    });
+  }
+  #mount(r, key) {
+    if (existsSync(r.path) && readdirSync(r.path).some((n) => !SKIP.test(n))) { unlockMountpoint(r.path); renameSync(r.path, `${r.path} (found ${this.now()})`); } // someone's plain files: kept, beside it
+    lockMountpoint(r.path);
+    this.container.open(this.#image(r.id), r.path, key);
+    for (const sub of ["chats", "scratch", "cache"]) mkdirSync(join(r.path, INSIDE, sub), { recursive: true });
+  }
+  close(id) { return this.#lane(id, async () => { const r = this.#ready(id); await this.#close(r); this.#changed(); return this.view(r); }); }
+  async #close(r) {
+    if (!this.#isOpen(r)) return;
+    await this.hooks.closing?.(this.view(r));
+    if (!this.container.close(r.path)) throw fail(409, "Another program is still using this project’s files. Close it and try again.");
+    this.used.delete(r.id);
+  }
+  // Used: the person did something in it, or a chat in it is at work.
+  touch(id) { if (this.used.has(id)) this.used.set(id, this.now()); }
+  // `busy(project)`: a chat is answering there.
+  async closeUnused({ busy = () => false } = {}) {
+    for (const r of [...this.records.values()]) {
+      if (r.level !== "locked" || !this.#isOpen(r)) continue;
+      if (busy(this.view(r))) { this.used.set(r.id, this.now()); continue; }
+      if (this.now() - (this.used.get(r.id) ?? 0) >= r.lockAfter * MINUTE) await this.close(r.id).catch((error) => this.log(`locked projects: ${error.message}`));
+    }
+  }
+  async closeLocked() { for (const r of [...this.records.values()]) if (r.level === "locked" && this.#isOpen(r)) await this.close(r.id).catch((error) => this.log(`locked projects: ${error.message}`)); }
+  // Orbit ends: at once, without asking anyone.
+  closeAllNow() { for (const r of this.records.values()) try { if (this.#isOpen(r)) this.container.close(r.path); } catch { /* the next start closes it */ } }
+
+  // At start: finish or undo what a crash cut off, close what it left open, and open the Academic ones.
+  async start() {
+    for (const r of [...this.records.values()]) {
+      try {
+        if (r.state === "making") { this.#unmake(r); continue; }
+        if (r.state === "destroying") { await this.#destroy(r, r.why); continue; }
+        if (r.state !== "ready" || !this.container) continue;
+        if (r.aside) this.#cleanMade(r);
+        this.container.settle(this.#image(r.id), Boolean(r.rekeying));
+        if (r.rekeying) { delete r.rekeying; this.#save(r); }
+        if (r.old) this.#dropOld(r);
+        if (r.level === "locked") { if (this.#isOpen(r)) this.container.close(r.path); }
+        else if (!this.#isOpen(r)) await this.open(r.id);
+      } catch (error) { this.log(`locked projects: ${error.message}`); }
+    }
+    this.#changed();
+  }
+
+  // Settings of one project. What makes it weaker needs the passcode, like opening it.
+  // It only ever gets stricter: an encrypted project never becomes an ordinary one, and a passcode never comes off.
+  change(id, { limit, lockAfter, endDate, passcode, newPasscode, level, cloud } = {}) {
+    return this.#lane(id, async () => {
+      const r = this.#ready(id);
+      if (limit !== undefined || newPasscode !== undefined || level !== undefined || (lockAfter !== undefined && r.level === "locked") || (cloud === true && !r.cloud && r.level === "locked")) {
+        const to = level ?? r.level;
+        if (!LEVELS.includes(to)) throw fail(400, "Unknown privacy level.");
+        if (r.level === "locked" && to !== "locked") throw fail(400, "A passcode can’t be taken off a project.");
+        const next = to === "academic" ? null : newPasscode !== undefined || !r.kdf ? checkPasscode(newPasscode) : String(passcode ?? "");
+        const key = await this.#key(r, passcode);
+        if (!key) throw fail(500, "This project’s key is damaged.");
+        if (newPasscode !== undefined || to !== r.level) {
+          const was = r.level;
+          const up = to === "locked" && was !== to, image = this.#image(r.id), open = this.#isOpen(r);
+          if (up) await this.#keepOutOfBackups(this.#home(r.id));
+          // A new secret too, so the key wrapped the old way opens nothing any more.
+          // The old one goes last, so a crash at any point leaves a pair that works.
+          const inner = up ? newKey() : key; // the recovery key of its Academic days must not open a Locked one
+          const secret = randomBytes(32).toString("base64url"), sealed = await seal(inner, { secret, passcode: next, id: r.id });
+          const kept = { kdf: r.kdf, wrapped: r.wrapped, level: r.level, secret: r.secret, old: null }, ref = `${r.id}-${randomBytes(4).toString("hex")}`;
+          this.keys.set(ref, secret);
+          try { if (this.keys.get(ref) !== secret) throw new Error("The Keychain didn’t keep the new key. Nothing was changed.");
+            if (up) { await this.#close(r); this.#save(Object.assign(r, { rekeying: true })); this.container.rekey(image, key, inner); if (open) this.#mount(r, inner); }
+            this.#save(Object.assign(r, sealed, { level: to, secret: ref, old: kept.secret, rekeying: undefined }));
+          } catch (error) {
+            this.keys.remove(ref); Object.assign(r, kept);
+            if (r.rekeying) { if (this.#isOpen(r)) this.container.close(r.path); this.container.settle(image, true); delete r.rekeying; this.#save(r); }
+            if (open && !this.#isOpen(r)) this.#mount(r, key);
+            throw error;
+          }
+          if (up) this.container.settle(image, false);
+          this.#dropOld(r);
+          if (to === "locked") this.used.set(r.id, this.now());
+        }
+        if (limit !== undefined) r.limit = this.#limit(limit);
+        if (lockAfter !== undefined) r.lockAfter = this.#minutes(lockAfter);
+      }
+      if (endDate !== undefined) r.endDate = this.#date(endDate);
+      if (cloud !== undefined) { r.cloud = cloud === true; if (r.cloud) r.cloudSince ??= new Date(this.now()).toISOString(); }
+      this.#save(r); this.#changed();
+      return this.view(r);
+    });
+  }
+
+  #dropOld(r) { if (!r.old) return; this.keys.remove(r.old); if (this.keys.get(r.old)) throw new Error("the Keychain still has the old key"); r.old = null; this.#save(r); }
+
+  // ---------- its recovery key, and copies of it ----------
+  #academic(id) { const r = this.#ready(id); if (r.level !== "academic") throw fail(400, "A Locked project has no recovery key and no copies."); return r; }
+  // Whoever has it and a copy of the container can open the project, for good.
+  recoveryKey(id) { return this.#lane(id, async () => { const r = this.#academic(id), key = await this.#key(r, null); if (!key) throw fail(500, "This project’s key is damaged."); return key; }); }
+  // A project whose key is gone from the Keychain opens with the recovery key, and gets a new place there.
+  recover(id, typed) {
+    return this.#lane(id, async () => {
+      const r = this.#academic(id), key = typedKey(typed);
+      if (this.#isOpen(r)) return this.view(r);
+      try { this.#mount(r, key); } catch (error) { throw wrongKey(error); }
+      await this.#keep(r, key);
+      this.used.set(r.id, this.now()); this.#changed();
+      return this.view(r);
+    });
+  }
+  async #keep(r, key) {
+    const secret = randomBytes(32).toString("base64url"), ref = `${r.id}-${randomBytes(4).toString("hex")}`;
+    this.keys.set(ref, secret);
+    if (this.keys.get(ref) !== secret) throw new Error("The Keychain didn’t keep the key.");
+    const was = r.secret; this.#save(Object.assign(r, await seal(key, { secret, passcode: null, id: r.id }), { secret: ref }));
+    if (was) this.keys.remove(was);
+  }
+  // Puts a copy of the closed container in a folder the person picked, say on a USB drive. It opens only with the recovery key.
+  // The project is closed meanwhile.
+  saveCopy(id, folder) {
+    return this.#lane(id, async () => {
+      const r = this.#academic(id), key = await this.#key(r, null), into = resolve(String(folder ?? ""));
+      if (!key) throw fail(500, "This project’s key is damaged.");
+      if (!folder || !existsSync(into) || !statSync(into).isDirectory()) throw fail(400, "Pick a folder that exists.");
+      if (this.#at(into) || within(real(this.dir), real(into))) throw fail(400, "Pick a folder outside this project.");
+      const at = new Date(this.now()).toISOString(), title = `${r.name}, encrypted copy ${at.slice(0, 10)}`;
+      let to = join(into, title);
+      for (let n = 2; existsSync(to); n += 1) to = join(into, `${title} (${n})`);
+      const part = `${to}.part`, open = this.#isOpen(r);
+      await this.#close(r);
+      try {
+        rmSync(part, { recursive: true, force: true }); mkdirSync(part);
+        await copyChecked(this.#home(r.id), part, this.container.file);
+        writeFileSync(join(part, "project.json"), JSON.stringify({ v: 1, id: r.id, name: r.name, path: r.path, level: r.level, createdAt: r.createdAt, endDate: r.endDate, fromPlain: r.fromPlain, cloudSince: r.cloudSince, moved: r.moved, savedAt: at }, null, 1));
+        writeFileSync(join(part, "How to open this.txt"), `This is an encrypted copy of the Orbit project "${r.name}", saved ${at.slice(0, 10)}.\n\nIn Orbit on a Mac: Projects, "Open encrypted copy", then pick this folder and type the project's recovery key.\nWithout Orbit: open ${this.container.file} on a Mac and type the recovery key as the password, with its dashes.\n\nWithout the recovery key nobody can open it. Keep the key somewhere else than this copy.\n`);
+        renameSync(part, to);
+        r.copies = [...(r.copies ?? []), { at, folder: to }]; this.#save(r);
+      } catch (error) { rmSync(part, { recursive: true, force: true }); throw error.code === "ENOSPC" ? fail(507, "There isn’t enough room in that folder.") : error; }
+      finally { if (open) this.#mount(r, key); this.#changed(); }
+      return { project: this.view(r), folder: to };
+    });
+  }
+  // Brings such a copy (or the project's folder from a backup) in as a project of its own. `place(name)`: { name, path } free here.
+  async restore({ folder, key: typed, place }) {
+    if (!this.container) throw fail(400, "Academic and Locked projects need a Mac for now.");
+    const from = resolve(String(folder ?? "")), was = readJsonFile(join(from, "project.json"), null), key = typedKey(typed);
+    if (!folder || !was?.name || !existsSync(join(from, this.container.file))) throw fail(400, "That folder isn’t an encrypted copy of a project.");
+    if (was.level === "locked") throw fail(400, "That was a Locked project. It has no recovery key, so it can’t be opened from a copy.");
+    const origin = was.origin ?? was.id, same = [...this.records.values()].find((r) => ["ready", "making"].includes(r.state) && (r.id === origin || r.origin === origin));
+    if (same) throw fail(409, `${same.name} is still on this Mac. Open it there, or destroy it before you bring the copy in.`);
+    const { name, path } = place(String(was.name)), id = randomBytes(8).toString("hex"), home = this.#home(id);
+    if (existsSync(path)) throw fail(409, "There is a folder with that name already.");
+    for (const r of [...this.records.values()]) if (r.state === "destroyed" && fold(r.path) === fold(resolve(path))) this.forget(r.id);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const text = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : null);
+    const r = this.#save({ v: 1, id, origin, name, path: resolve(path), level: "academic", state: "making", restored: new Date(this.now()).toISOString(), createdAt: text(was.createdAt) ?? new Date(this.now()).toISOString(), limit: 10, lockAfter: 15, wrong: 0, nextAt: 0,
+      endDate: this.#date(was.endDate), fromPlain: Boolean(was.fromPlain), cloudSince: text(was.cloudSince) ?? undefined, moved: Array.isArray(was.moved) ? was.moved.filter((x) => typeof x === "string") : [] });
+    try {
+      await copyChecked(from, home, this.container.file);
+      try { this.#mount(r, key); } catch (error) { throw wrongKey(error); }
+      rehome(join(r.path, INSIDE, "chats"), was.path, r.path);
+      await this.#keep(r, key);
+      r.state = "ready"; this.#save(r);
+    } catch (error) { this.#unmake(r); throw error; }
+    this.used.set(id, this.now()); this.#changed();
+    return this.view(r);
+  }
+
+  // ---------- destroying ----------
+  // The person's own wish. A Locked one asks for no passcode: someone who forgot it must still be able to get rid of it, and
+  // ten wrong tries would do the same.
+  destroy(id) {
+    return this.#lane(id, async () => {
+      const r = this.#ready(id);
+      const receipt = { project: r.name, level: r.level, createdAt: r.createdAt, endDate: r.endDate ?? null, files: this.#isOpen(r) ? countFiles(r.path) : null, encryption: "AES-256 (APFS encrypted disk image)", fromPlain: Boolean(r.fromPlain), cloudSince: r.cloudSince ?? null, copies: r.copies ?? [] };
+      await this.#destroy(r, "asked");
+      return { ...this.view(r), receipt: { ...receipt, destroyedAt: r.destroyedAt } };
+    });
+  }
+  async #destroy(r, why) {
+    if (this.#isOpen(r)) await Promise.resolve(this.hooks.closing?.(this.view(r))).catch((error) => this.log(`locked projects: ${error.message}`));
+    // The key first. From here on nothing opens it, whatever happens to the rest.
+    const noise = randomBytes(64).toString("base64url");
+    this.#save(Object.assign(r, { state: "destroying", why, tries: r.limit || null, wrapped: noise, kdf: null, moved: [] }));
+    let gone = false;
+    try { const refs = [r.secret, r.old].filter(Boolean); for (const ref of refs) this.keys.remove(ref); gone = refs.every((ref) => !this.keys.get(ref)); } catch (error) { this.log(`locked projects: ${error.message}`); }
+    if (this.container?.isOpen(r.path)) this.container.close(r.path);
+    const mounted = Boolean(this.container?.isOpen(r.path));
+    if (!mounted) { rmSync(this.#image(r.id), { recursive: true, force: true, maxRetries: 3 }); unlockMountpoint(r.path); rmSync(r.path, { recursive: true, force: true }); }
+    this.used.delete(r.id); this.lastWrong.delete(r.id);
+    // Said to be destroyed only when it is: the secret is gone and so is the container. Otherwise the next start goes on.
+    if (gone && !mounted && !existsSync(this.#image(r.id))) this.#save(Object.assign(r, { state: "destroyed", destroyedAt: new Date(this.now()).toISOString() }));
+    this.#changed();
+  }
+  // The line that says it was destroyed goes away too, and its name with it.
+  forget(id) { const r = this.records.get(id); if (r?.state !== "destroyed") return false; rmSync(this.#home(id), { recursive: true, force: true }); this.records.delete(id); this.#changed(); return true; }
+}
