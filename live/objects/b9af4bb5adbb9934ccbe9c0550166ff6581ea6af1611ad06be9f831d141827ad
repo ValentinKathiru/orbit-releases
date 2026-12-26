@@ -1,0 +1,30 @@
+// Your picture in Orbit: a small square one kept with your name, uploaded or taken from the account you sign in with.
+const KINDS = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
+const LONGEST = 120_000; // a 256 px JPEG is about 20,000
+const HOSTS = [/^([a-z0-9-]+\.)*googleusercontent\.com$/, /^avatars\.githubusercontent\.com$/];
+const BIGGEST = 5_000_000;
+
+// What a profile may keep about its picture. Anything that isn't a small picture is dropped.
+export function profilePicture({ picture, from, show } = {}) {
+  const out = {};
+  if (typeof picture === "string" && picture.length <= LONGEST && KINDS.test(picture)) {
+    out.picture = picture;
+    out.from = ["google", "github"].includes(from) ? from : "upload";
+  }
+  if (show === "initials") out.show = "initials";
+  return out;
+}
+
+// Only ever asks Google's and GitHub's own picture addresses, and never follows them somewhere else.
+export async function fetchPhoto(address, fetchImpl = fetch) {
+  const none = () => Object.assign(new Error("There’s no photo to use there. Upload one instead."), { status: 404 });
+  let url;
+  try { url = new URL(address); } catch { throw none(); }
+  if (url.protocol !== "https:" || !HOSTS.some((h) => h.test(url.hostname))) throw none();
+  const r = await fetchImpl(url.hostname.endsWith("googleusercontent.com") ? String(url).replace(/=s\d+(-c)?$/, "=s256-c") : url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  const type = (r.headers.get("content-type") ?? "").split(";")[0].trim();
+  if (!r.ok || !/^image\/(png|jpeg|webp|gif)$/.test(type)) throw none();
+  const bytes = Buffer.from(await r.arrayBuffer());
+  if (!bytes.length || bytes.length > BIGGEST) throw none();
+  return `data:${type};base64,${bytes.toString("base64")}`;
+}

@@ -1,0 +1,313 @@
+// Settings (#/settings/<page>): six tabs of short rows. A row changes one thing right there, or opens a page of its own.
+import { $, $$, THIS_COMPUTER, api, esc, fail, keys, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, loadProviders, modelCatalog, modelLabel, refresh } from "./state.js";
+import { modelShort, newestFew } from "./model-names.js";
+import { topbar } from "./router.js";
+import { card, goRow, head, row, toggle } from "./settings-parts.js";
+import { AVATAR_COLORS, avatar, colorOf, myProfile, paintMe, saveProfile, showsPicture, squarePicture } from "./profile.js";
+import { shortcutRows } from "./settings.js";
+import { currentTheme, themeCards, wireThemeCards } from "./themes.js";
+import { pickLocalModel, pickModel } from "./pickers.js";
+import { routingSettingsHtml, showUsage, wireRoutingSettings } from "./meters.js";
+import { customizeSidebar } from "./sidebar-choice.js";
+import { connectedListHtml, mountConnect, openWelcome, wireConnectedList } from "./connect.js";
+import { builtinTilesHtml, skillsPaneHtml, toolsPaneHtml, wireBuiltinTiles, wireToolsPane } from "./tools-settings.js";
+import { agentsPaneHtml, wireAgentsPane } from "./agents-settings.js";
+import { FENCE_NOTE, askTilesHtml, foldersPaneHtml, wireAskTiles, wireFenceSwitch, wireFoldersPane } from "./permissions-settings.js";
+import { KEEP, changeKeep, changeOffline, paintPrivacy, privacyCardsHtml } from "./privacy-controls.js";
+import { errorsCardHtml, learnCardHtml, paintErrors, paintLearn, paintStats, paintVault, statsCardHtml, vaultCardHtml } from "./privacy-settings.js";
+import { paintTelemetry, telemetryCardHtml } from "./telemetry.js";
+import { paintTeam, teamPaneHtml } from "./team-settings.js";
+import { accountPaneHtml, askProvider, devicesPaneHtml, paintAccount, paintDevices, paintPlusPane, paintSignIn, plusPaneHtml, signInFlow, signInPaneHtml } from "./account-settings.js";
+import { isLocalApp, localPaneHtml, wireLocalPane } from "./local-settings.js";
+import { reposPaneHtml, wireReposPane } from "./repos-settings.js";
+import { betaPaneHtml, developerPaneHtml, hasSection, paintBeta, wireDeveloperPane } from "./beta-settings.js";
+import { previewPaneHtml, wirePreviewPane } from "./preview-settings.js";
+import { updatesPaneHtml, wireUpdatesPane } from "./updates-settings.js";
+import { talkCardHtml, wireTalkCard } from "./voice-settings.js";
+
+const TABS = [["profile", "You", "user"], ["models", "Models", "cpu"], ["tools", "Tools", "tool"], ["permissions", "Safety", "shield"], ["appearance", "Look", "palette"], ["general", "App", "sliders"]];
+// Pages behind a row: [id, the tab it belongs to, its name].
+const PAGES = [["account", "profile", "Account"], ["plus", "profile", "Orbit Plus"], ["devices", "profile", "Devices"], ["signin", "profile", "Sign-in"], ["team", "profile", "Team"],
+  ["accounts", "models", "Accounts"], ["local", "models", "On this computer"], ["saving", "models", "Saving tokens"],
+  ["mytools", "tools", "Your tools"], ["skills", "tools", "Skills"], ["repos", "tools", "Repositories"], ["agents", "tools", "Jobs"],
+  ["folders", "permissions", "Projects and folders"], ["privacy", "permissions", "Privacy"],
+  ["files", "general", "Files"], ["keyboard", "general", "Shortcuts"], ["updates", "general", "Updates"], ["beta", "general", "Feedback"], ["developer", "general", "Developer"]];
+const MOVED = { advanced: "saving", about: "updates" }; // pages that were folded into another one, for old links
+
+// A page only some people have: a team, the beta, the developer switches.
+let teamsOn = false, teamInvites = 0;
+const shown = (id) => (id === "team" ? teamsOn : hasSection[id]?.() ?? true);
+// For Search: every page with its icon.
+const settingsPages = () => [...TABS, ...PAGES.filter(([id]) => shown(id)).map(([id, tab, name]) => [id, name, TABS.find(([t]) => t === tab)[2]])];
+
+const setting = (root, id, key, on, said) => { // a switch kept in the chat settings, on unless it says otherwise
+  const box = $(`#${id}`, root); if (!box) return;
+  api("/api/memory").then((m) => { box.checked = on ? m.settings?.[key] !== false : m.settings?.[key] === true; }).catch(() => {});
+  box.onchange = () => api("/api/memory/settings", { [key]: box.checked }).then(() => said && toast(said(box.checked))).catch((error) => { box.checked = !box.checked; fail(error); });
+};
+const value = (root, name, text) => { const el = $(`[data-row="${name}"] .set-value`, root); if (el) el.textContent = text ?? ""; };
+const named = (name) => ({ attrs: `data-row="${name}"` });
+
+// ================= You =================
+const CAMERA = '<svg class="i" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h3l2-3h6l2 3h3a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="4"/></svg>';
+const youHtml = () => `<div class="s-you"><label class="s-pic" title="Change your picture"><span id="me-pic"></span><span class="s-pic-badge">${CAMERA}</span><input type="file" id="me-file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" aria-label="Upload a picture"></label>
+    <div class="s-you-f"><input id="set-name" value="${esc(myProfile().name || "")}" aria-label="Your name" placeholder="Your name" autocomplete="name" maxlength="60"><div id="me-from"></div></div></div>
+  ${card("", "", goRow("Account", "#/settings/account", { ico: "mail", ...named("account") }) + goRow("Orbit Plus", "#/settings/plus", { ico: "spark", ...named("plus") })
+    + goRow("Devices", "#/settings/devices", { ico: "laptop", ...named("devices") }) + goRow("Sign-in", "#/settings/signin", { ico: "key", ...named("signin") })
+    + goRow("Team", "#/settings/team", { ico: "briefcase", attrs: 'data-row="team"', hide: !teamsOn }))}`;
+
+function wireYou(root) {
+  let photos = null; // the pictures of the accounts you sign in with: { google: address or null }
+  const from = $("#me-from", root), file = $("#me-file", root), name = $("#set-name", root);
+  const paint = () => {
+    const p = myProfile(), on = !showsPicture(p) ? "initials" : p.from === "google" || p.from === "github" ? p.from : "upload";
+    $("#me-pic", root).innerHTML = avatar(p, 96);
+    const options = [...(photos && "google" in photos || on === "google" ? [["google", "Google photo"]] : []), ...(photos && "github" in photos || on === "github" ? [["github", "GitHub photo"]] : []), ["upload", "Your picture"], ["initials", "Initials"]];
+    from.innerHTML = `<span class="seg" role="group" aria-label="Your picture">${options.map(([id, label]) => `<button data-from="${id}" class="${id === on ? "on" : ""}" aria-pressed="${id === on}">${label}</button>`).join("")}</span>
+      ${on === "initials" ? `<div class="s-swatches" role="group" aria-label="Color">${AVATAR_COLORS.map((c, i) => `<button class="s-dot ${c === colorOf(p) ? "on" : ""}" data-color="${c}" aria-label="Color ${i + 1}" aria-pressed="${c === colorOf(p)}"><span style="background:${c}"></span></button>`).join("")}</div>` : ""}`;
+    const again = (sel) => $(sel, from)?.focus({ preventScroll: true });
+    $$("[data-from]", from).forEach((b) => (b.onclick = async () => {
+      const want = b.dataset.from;
+      if (want === "upload" && p.from !== "upload") { file.click(); return; }
+      try {
+        if (want === "initials") await saveProfile({ show: "initials" });
+        else if (want === p.from) await saveProfile({ show: "picture" });
+        else {
+          b.disabled = true;
+          // Signed in before Orbit asked Google for the picture: signing in there once more brings it.
+          if (!photos[want] && !(await askProvider(want, `Use your ${want === "google" ? "Google" : "GitHub"} photo`, b))?.linked) { b.disabled = false; return; }
+          const { picture } = await api("/api/link/photo", { from: want }); await saveProfile({ picture: await squarePicture(await (await fetch(picture)).blob()), from: want, show: "picture" });
+        }
+      } catch (error) { fail(error); }
+      paint(); again(`[data-from="${want}"]`);
+    }));
+    $$("[data-color]", from).forEach((b) => (b.onclick = async () => { try { await saveProfile({ color: b.dataset.color }); } catch (error) { fail(error); } paint(); again(`[data-color="${b.dataset.color}"]`); }));
+  };
+  paint();
+  file.onchange = async () => {
+    const chosen = file.files?.[0]; file.value = "";
+    if (!chosen) return;
+    try { await saveProfile({ picture: await squarePicture(chosen), from: "upload", show: "picture" }); paint(); } catch (error) { fail(error); }
+  };
+  const save = async () => { if (name.value.trim() === (myProfile().name || "")) return; try { await saveProfile({ name: name.value }); paint(); toast("Name saved"); } catch (error) { fail(error); } };
+  name.onchange = save;
+  name.onkeydown = (e) => { if (e.key === "Enter") name.blur(); };
+
+  api("/api/link").then((s) => {
+    if (!root.isConnected) return;
+    if (!s.configured) { value(root, "account", "Off in this build"); for (const id of ["plus", "devices", "signin"]) $(`[data-row="${id}"]`, root)?.remove(); return; }
+    if (!s.signedIn) {
+      for (const id of ["plus", "devices", "signin"]) $(`[data-row="${id}"]`, root)?.remove();
+      const el = $('[data-row="account"]', root);
+      el.outerHTML = row("Not signed in", "Sign in to use Orbit on your other computers and your phone, and to keep your settings the same on all of them.", '<button class="btn sm primary" id="me-in">Sign in</button>', { ico: "user" });
+      $("#me-in", root).onclick = signInFlow;
+      return;
+    }
+    const waits = s.device.status === "pending";
+    value(root, "account", waits ? "Needs approval" : s.email); $('[data-row="account"]', root)?.classList.toggle("waits", waits);
+    value(root, "plus", s.plan === "plus" ? "On" : "");
+    value(root, "devices", String(s.devices.length));
+    api("/api/link/security").then((sec) => { photos = sec.pictures && Object.fromEntries(Object.entries(sec.pictures).filter(([k]) => sec.linked?.[k])); if (root.isConnected && photos) paint(); }).catch(() => {});
+  }).catch(() => {});
+}
+
+// ================= Models =================
+const modelsHtml = () => {
+  const chat = S.draft.localModel || S.localDefault, code = codeDefault();
+  return card("", "", row("New chats", "", `<button class="btn sm" id="set-chat-model">${esc(chat ? modelShort(chat) : "Choose")}</button>`, { ico: "message" })
+      + row("New code work", "", `<button class="btn sm" id="set-code-model">${esc(code ? modelLabel(code) : "Choose")}</button>`, { ico: "code" }))
+    + card("", "", goRow("Accounts", "#/settings/accounts", { ico: "cloud", ...named("accounts") }) + goRow("On this computer", "#/settings/local", { ico: "laptop", ...named("local") }))
+    + card("", "", row("Save tokens", "Orbit's own way of getting your work done for less, with the same quality. It's called Relay under a message box, where you can turn it off for one chat.", toggle("set-relay", "Save tokens"), { ico: "relay" })
+      + goRow("More ways to save", "#/settings/saving", { ico: "sliders" })
+      + row("Usage", "", '<button class="btn sm" id="set-usage">Show</button>', { ico: "tasks" }));
+};
+const codeDefault = () => S.draft.model || (S.defaultModel ? `${S.defaultModel.provider}/${S.defaultModel.model}` : null);
+function wireModels(root) {
+  $("#set-chat-model", root).onclick = (e) => { const b = e.currentTarget; pickLocalModel(b, S.draft.localModel, (v) => { S.draft.localModel = v; store.set("localModel", v); b.textContent = modelShort(v); }); };
+  $("#set-code-model", root).onclick = (e) => { const b = e.currentTarget; pickModel(b, S.draft.model, (v) => { S.draft.model = v; store.set("model", v); const now = codeDefault(); b.textContent = now ? modelLabel(now) : "Choose"; }); };
+  setting(root, "set-relay", "relay", true, (on) => (on ? "Relay is on" : "Relay is off"));
+  $("#set-usage", root).onclick = (e) => { e.stopPropagation(); showUsage(e.currentTarget); };
+  const counts = () => { value(root, "accounts", S.providers.filter((p) => !isLocalApp(p)).length || "None"); value(root, "local", modelCatalog("chat").filter((m) => m.group === "local").length || "None"); };
+  counts(); loadProviders().then(counts).catch(() => {});
+}
+const accountsHtml = head("Accounts") + card("", "", '<div id="set-providers"></div>', `<span class="grow"></span><button class="btn sm primary" id="set-add-provider">${icon("plus", 14)}Connect an account</button>`)
+  + '<div id="set-connect-card" class="s-card hidden"><header><h3>Connect an account</h3></header><div class="s-card-b" id="set-connect"></div></div>';
+function wireAccounts(root, r) {
+  const box = $("#set-providers", root), c = $("#set-connect-card", root), add = $("#set-add-provider", root);
+  const paint = () => {
+    if (!box.isConnected) return;
+    const online = S.providers.filter((p) => !isLocalApp(p));
+    box.innerHTML = online.length ? connectedListHtml(online) : '<p class="s-empty"><b>Nothing connected yet</b><span>Sign in with ChatGPT or OpenRouter, or paste an API key.</span></p>';
+    wireConnectedList(box, paint);
+  };
+  paint(); loadProviders().then(paint).catch(() => {});
+  let mounted = false;
+  add.onclick = () => {
+    c.classList.remove("hidden");
+    if (!mounted) { mounted = true; mountConnect($("#set-connect", root), { onAdded: () => { c.classList.add("hidden"); mounted = false; loadProviders().then(paint); } }); }
+    c.scrollIntoView({ block: "start" });
+  };
+  if (r.sub === "add") add.click();
+}
+const savingHtml = () => head("Saving tokens")
+  + card("", "", row("Models Relay may use", "Auto lets Orbit decide. Or choose from the models you've connected.", '<span class="seg" id="set-relay-pick"><button data-k="auto" class="on">Auto</button><button data-k="pick">Choose</button></span>') + '<div class="relay-models hidden" id="set-relay-list"></div>')
+  + card("Cheapest seller", "", `<div id="routing-box">${routingSettingsHtml()}</div>`)
+  + card("", "", goRow("Lab: where your usage goes", "#/lab", { ico: "lab" }));
+
+// ================= Tools =================
+const toolsHtml = () => builtinTilesHtml + card("", "", goRow("Your tools", "#/settings/mytools", { ico: "plus", ...named("mytools") }) + goRow("Skills", "#/settings/skills", { ico: "bulb", ...named("skills") })
+  + goRow("Repositories", "#/settings/repos", { ico: "branch", ...named("repos") }) + goRow("Jobs", "#/settings/agents", { ico: "clock", ...named("agents") }));
+function wireTools(root) {
+  wireBuiltinTiles(root, (data) => { value(root, "mytools", data.servers.length || "None"); value(root, "skills", data.skills.length); });
+  api("/api/repos").then((r) => value(root, "repos", r.connections?.length || "None")).catch(() => {});
+  api("/api/jobs").then((r) => value(root, "agents", r.jobs?.length || "None")).catch(() => {});
+}
+
+// ================= Safety =================
+const safetyHtml = () => askTilesHtml
+  + card("", "", row("For one chat", "", '<span class="set-value">The shield under its message box</span>', { ico: "shield" }) + goRow("For one project", "#/settings/folders", { ico: "folder", ...named("folders") }))
+  + card("", "", row("Stay in the project", FENCE_NOTE, toggle("set-fence", "Stay in the project", true, "disabled"), { ico: "terminal" })
+    + goRow("Other folders", "#/settings/folders", { ico: "list" }))
+  + card("", "", row("Offline", `Only models on ${THIS_COMPUTER} answer. Orbit makes no other connections: no online models, web search, connected apps, sync, phone or agents.`, toggle("safe-offline", "Offline", false, "disabled"), { ico: "globe" })
+    + row("Hide private details", "Email addresses, phone numbers, card and bank numbers, ID numbers and keys are swapped for placeholders before a message goes to an online model, and put back in the answer. It works by pattern, so it can miss some.", toggle("safe-hide", "Hide private details", false, "disabled"), { ico: "eyeOff" })
+    + row("Delete old chats", `Chats nobody used for this long are deleted for good from ${THIS_COMPUTER} and your linked computers. Pinned chats stay.`, `<select id="safe-keep" aria-label="Delete old chats" disabled><option>Never</option></select>`, { ico: "trash" })
+    + goRow("Memory", "#/memory", { ico: "brain" }) + goRow("More privacy", "#/settings/privacy", { ico: "lock" }));
+function wireSafety(root) {
+  wireAskTiles(root); wireFenceSwitch(root);
+  api("/api/permissions").then((p) => { const n = Object.keys(p.projects ?? {}).length; value(root, "folders", n ? `${n} changed` : "Default"); }).catch(() => {});
+  const offline = $("#safe-offline", root), hide = $("#safe-hide", root), keep = $("#safe-keep", root);
+  const paint = (p) => {
+    if (!root.isConnected) return;
+    const save = async (patch, said) => { try { paint(await api("/api/privacy", patch)); if (said) toast(said); refresh(); } catch (error) { fail(error); paint(p); } };
+    offline.disabled = hide.disabled = keep.disabled = false;
+    offline.checked = p.offline; hide.checked = p.hideDetails;
+    keep.innerHTML = p.keepDays.map((d) => `<option value="${d}" ${d === p.deleteAfter ? "selected" : ""}>${d ? `After ${KEEP[d]}` : KEEP[d]}</option>`).join("");
+    offline.onchange = () => changeOffline(offline, p, save);
+    hide.onchange = () => save({ hideDetails: hide.checked });
+    keep.onchange = () => { const days = Number(keep.value); keep.value = String(p.deleteAfter); changeKeep(days, p, save); };
+  };
+  api("/api/privacy").then(paint).catch(fail);
+}
+const privacyHtml = () => head("Privacy", `Your chats are saved on ${THIS_COMPUTER}. When you use an online model, web search or a connected app, what it needs goes to that company, under its own terms.`)
+  + privacyCardsHtml(card)
+  + card("", "", row("Where Code history is kept", "Choose Shared if you also use the Pi app in a terminal and want to see the same history there.", `<span class="seg" id="set-storage"><button data-k="lab" class="${S.settings.storage === "lab" ? "on" : ""}">Inside Orbit</button><button data-k="pi" class="${S.settings.storage === "pi" ? "on" : ""}">Shared</button></span>`))
+  + vaultCardHtml(card) + learnCardHtml(card) + telemetryCardHtml + statsCardHtml(card) + errorsCardHtml(card);
+function wirePrivacy(root) {
+  paintPrivacy(root); paintVault(root); paintLearn(root); paintStats(root); paintTelemetry(root, card); paintErrors(root);
+  $$("#set-storage button", root).forEach((b) => (b.onclick = () => { $$("#set-storage button", root).forEach((x) => x.classList.toggle("on", x === b)); S.settings.storage = b.dataset.k; store.set("storage", b.dataset.k); }));
+}
+
+// ================= Look =================
+const lookHtml = () => themeCards(currentTheme()) + card("", "", row("Sidebar", "Which accounts show their usage, in what order, and which buttons are there.", '<button class="btn sm" id="set-sidebar">Edit</button>', { ico: "sidebar" })
+  + row("Richer answers", "Math, diagrams, callouts, highlights and colored text.", toggle("set-rich", "Richer answers", store.get("richFormatting", true)), { ico: "type" })
+  + row("Avoid long dashes", "Rewrites the long dash (—) as a comma or colon. Code is never changed.", toggle("set-nodash", "Avoid long dashes"), { ico: "minus" }));
+function wireLook(root) {
+  wireThemeCards(root);
+  $("#set-sidebar", root).onclick = customizeSidebar;
+  $("#set-rich", root).onchange = (e) => store.set("richFormatting", e.target.checked);
+  setting(root, "set-nodash", "noEmDash", true);
+}
+
+// ================= App =================
+const appHtml = () => card("", "", row("Notifications", "Tells you when Orbit waits for your answer or approval.", '<button class="btn sm" id="set-notify">Turn on</button>', { ico: "bell" })
+    + row("Continue after limits", "When a provider's limit stops a chat, Orbit goes on by itself once the limit resets.", toggle("set-after-limit", "Continue after limits"), { ico: "clock" })
+    + `<div id="set-awake-row" class="hidden">${row("Keep this computer awake", "While Orbit works or waits a few hours for a limit. The screen can still turn off, and closing a laptop still puts it to sleep.", '<select id="set-awake" aria-label="Keep this computer awake"><option value="off">Off</option><option value="plugged">When plugged in</option><option value="always">Always</option></select>', { ico: "relay" })}</div>`)
+  + card("", "", goRow("Files", "#/settings/files", { ico: "file" }) + goRow("Shortcuts", "#/settings/keyboard", { ico: "keyboard" }) + goRow("Updates", "#/settings/updates", { ico: "refresh", ...named("updates") })
+    + goRow("Feedback", "#/settings/beta", { ico: "mail", attrs: 'data-section="beta"', hide: !shown("beta") })
+    + row("Welcome tour", "", '<button class="btn sm" id="set-welcome">Start</button>', { ico: "play" })
+    + goRow("Developer", "#/settings/developer", { ico: "code", attrs: 'data-section="developer"', hide: !shown("developer") })
+    + goRow("Admin", "#/admin", { ico: "key", attrs: "data-admin-only", hide: !S.admin }));
+function wireApp(root) {
+  const bell = $("#set-notify", root), state = () => {
+    const can = "Notification" in window ? Notification.permission : "denied";
+    if (can === "default") return;
+    bell.replaceWith(Object.assign(document.createElement("span"), { className: "set-value", textContent: can === "granted" ? "On" : "Blocked by this computer" }));
+  };
+  state(); bell.onclick = async () => { await Notification.requestPermission(); state(); };
+  setting(root, "set-after-limit", "resumeAfterLimit", true);
+  const awake = $("#set-awake", root); // only where the desktop app can do it
+  api("/api/awake/setting").then((a) => { awake.value = a.mode; $("#set-awake-row", root)?.classList.toggle("hidden", !a.available); }).catch(() => {});
+  awake.onchange = () => api("/api/awake/setting", { mode: awake.value }).catch(fail);
+  $("#set-welcome", root).onclick = () => openWelcome();
+  window.orbitShell?.updates?.state?.().then((u) => value(root, "updates", u.phase === "ready" || u.phase === "reload" || u.phase === "available" ? "Ready to install" : u.checkedAt && !u.error ? "Up to date" : "")).catch(() => {});
+}
+const keyboardHtml = () => { const k = (key) => `<kbd>${keys(key).replace("+", "")}</kbd>`; return head("Shortcuts") + talkCardHtml(card, row) + card("", "", `<div class="kv set-keys">${shortcutRows(k)}</div>`); };
+
+// Each page: what it shows, and what makes it work.
+const VIEWS = {
+  profile: [youHtml, wireYou], models: [modelsHtml, wireModels], tools: [toolsHtml, wireTools], permissions: [safetyHtml, wireSafety], appearance: [lookHtml, wireLook], general: [appHtml, wireApp],
+  account: [() => accountPaneHtml(card, head), (root) => paintAccount(root, card)], plus: [() => plusPaneHtml(card, head), (root) => paintPlusPane(root, card)],
+  devices: [() => devicesPaneHtml(card, head), (root) => paintDevices(root, card)], signin: [() => signInPaneHtml(card, head), (root) => paintSignIn(root, card)],
+  team: [() => teamPaneHtml(card, head), (root) => paintTeam(root, card).then(checkInvites)],
+  accounts: [() => accountsHtml, wireAccounts], local: [() => localPaneHtml(card, head, row), wireLocalPane], saving: [savingHtml, (root) => { relayModelsControl($("#set-relay-pick", root), $("#set-relay-list", root)); wireRoutingSettings(root); }],
+  mytools: [() => toolsPaneHtml(card, head), (root, route) => wireToolsPane(root, { route })], skills: [() => skillsPaneHtml(card, head), (root, route) => wireToolsPane(root, { route })],
+  repos: [() => reposPaneHtml(card, head), (root, route) => wireReposPane(root, { route })], agents: [() => agentsPaneHtml(card, head), (root) => wireAgentsPane(root, { card, row })],
+  folders: [() => foldersPaneHtml(card, head), wireFoldersPane], privacy: [privacyHtml, wirePrivacy],
+  files: [() => previewPaneHtml(card, head), wirePreviewPane], keyboard: [keyboardHtml, wireTalkCard], updates: [() => updatesPaneHtml(card, head), wireUpdatesPane],
+  beta: [() => betaPaneHtml(head), (root) => paintBeta($("#beta-pane", root))], developer: [() => developerPaneHtml(head), wireDeveloperPane],
+};
+// Older links to a dialog on a page that has moved: #/settings/models/add connects an account, #/settings/tools/add adds a tool.
+const ADD_ON = { models: "accounts", tools: "mytools" };
+
+function SettingsView(r) {
+  const wanted = r.sub === "add" && ADD_ON[r.tab] ? ADD_ON[r.tab] : MOVED[r.tab] ?? r.tab;
+  const id = VIEWS[wanted] ? wanted : "profile";
+  const page = PAGES.find(([p]) => p === id), tab = page ? page[1] : id, tabName = TABS.find(([t]) => t === tab)[1];
+  topbar(`<div class="crumbs"><span class="title">Settings</span></div>`);
+  $("#view").innerHTML = `<div class="page s-page"><nav class="s-tabs" aria-label="Settings">${TABS.map(([t, name, ico]) => `<a href="#/settings/${t}" class="${t === tab ? "on" : ""}" ${t === tab ? `aria-current="${page ? "true" : "page"}"` : ""}>${icon(ico, 21)}<span>${name}</span></a>`).join("")}</nav>
+    ${page ? `<a class="s-back" href="#/settings/${tab}">${icon("arrowLeft", 16)}${tabName}</a>` : ""}<div class="s-body">${VIEWS[id][0]()}</div></div>`;
+  const root = $(".s-page");
+  VIEWS[id][1]?.(root, r);
+  checkInvites();
+  return {};
+}
+
+// Invites to a team that wait for an answer: a dot on your picture, and a word on the Team row. Asked of this computer
+// only, which hears it from the account service with everything else about the account.
+async function checkInvites() {
+  const s = await api("/api/link").catch(() => null);
+  if (!s) return;
+  teamsOn = Boolean(s.signedIn && s.teams);
+  const line = $('.s-page [data-row="team"]');
+  line?.classList.toggle("hidden", !teamsOn);
+  teamInvites = teamsOn ? s.teamInvites ?? 0 : 0;
+  value(document, "team", teamInvites ? "You’re invited" : s.teams?.length === 1 ? s.teams[0].name : s.teams?.length || "None");
+  line?.classList.toggle("waits", Boolean(teamInvites));
+  paintMe(teamInvites ? "A team invite is waiting" : "");
+}
+checkInvites(); setInterval(checkInvites, 5 * 60_000);
+
+// "Models Relay may use": Auto (Orbit decides), or a choice among the user's connected online models. Saved as a
+// list of "provider:id"; an empty list means Auto.
+function relayModelsControl(seg, list) {
+  let all = [], chosen = [];
+  const opened = new Set();
+  const save = () => api("/api/memory/settings", { relayModels: chosen }).catch(fail);
+  const paint = (mode) => {
+    $$("button", seg).forEach((b) => b.classList.toggle("on", b.dataset.k === mode));
+    list.classList.toggle("hidden", mode !== "pick");
+    if (mode !== "pick") return;
+    if (!all.length) { list.innerHTML = '<p class="s-hint">Connect an account first, under Online models.</p>'; return; }
+    const groups = new Map();
+    for (const m of all) { const slug = m.ref.split(":")[0]; if (!groups.has(slug)) groups.set(slug, []); groups.get(slug).push(m); }
+    list.innerHTML = [...groups].map(([slug, models]) => {
+      const { shown, rest } = opened.has(slug) ? { shown: models, rest: [] } : newestFew(models, { keep: (m) => chosen.includes(m.ref) });
+      return `<div class="rm-group"><span class="rm-provider">${esc(models[0].provider)}</span>${shown.map((m) => `<label class="rm-item" title="${esc(m.ref)}"><input type="checkbox" data-ref="${esc(m.ref)}" ${chosen.includes(m.ref) ? "checked" : ""}><span>${esc(m.label)}</span></label>`).join("")}${rest.length || opened.has(slug) ? `<button class="btn sm ghost rm-more" data-more="${esc(slug)}">${rest.length ? `See ${rest.length} more` : "See fewer"}</button>` : ""}</div>`;
+    }).join("")
+      + '<p class="s-hint">Relay only uses the models you tick. With none ticked, it goes back to Auto.</p>';
+    $$("[data-more]", list).forEach((b) => (b.onclick = () => { if (!opened.delete(b.dataset.more)) opened.add(b.dataset.more); paint("pick"); }));
+    $$("input[data-ref]", list).forEach((box) => (box.onchange = () => {
+      chosen = box.checked ? [...chosen, box.dataset.ref] : chosen.filter((ref) => ref !== box.dataset.ref);
+      save().then(() => toast(chosen.length ? `Relay may use ${chosen.length} model${chosen.length === 1 ? "" : "s"}` : "Relay is back on Auto"));
+    }));
+  };
+  api("/api/relay/models").then((r) => { all = (r.models ?? []).map((m) => ({ ...m, label: m.name === m.ref.slice(m.ref.indexOf(":") + 1) ? modelShort(m.name) : m.name })).sort((a, b) => (b.released ?? 0) - (a.released ?? 0)); chosen = (r.chosen ?? []).filter((ref) => all.some((m) => m.ref === ref)); paint(chosen.length ? "pick" : "auto"); }).catch(() => {});
+  $$("button", seg).forEach((b) => (b.onclick = () => {
+    if (b.dataset.k === "auto" && chosen.length) { chosen = []; save().then(() => toast("Relay is back on Auto")); }
+    paint(b.dataset.k);
+  }));
+}
+
+export { SettingsView, settingsPages };

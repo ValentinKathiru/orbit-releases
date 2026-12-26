@@ -1,0 +1,154 @@
+// Pull requests (GitLab: merge requests) on the code hosts linked in repos.mjs: listing, opening, how the checks are doing,
+// the log of a failed one, and merging. Every host's answer becomes one shape, so nothing else in Orbit knows which host it is.
+//
+// Titles, descriptions, branch names, check names and logs may be written by strangers. They are data: shown as text, and
+// marked as such where a model reads them (pull-watch.mjs).
+import { existsSync } from "node:fs";
+
+const PER_PAGE = 50;
+const q = encodeURIComponent;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const pull = (p) => ({ number: p.number, title: String(p.title ?? ""), url: p.url, author: p.author ?? null, branch: p.branch, base: p.base, draft: Boolean(p.draft),
+  createdAt: p.createdAt ?? null, updatedAt: p.updatedAt ?? null, fork: Boolean(p.fork), reviewers: p.reviewers ?? null });
+
+// Each host: list (open ones, newest first, one request), get, checks, log, create, merge.
+//   get -> pull() plus { state: open | merged | closed, sha, conflicts: true | false | null (not known yet),
+//          blocked: null | "review" | "behind" }
+//   checks -> [{ id, name, state: passed | failed | pending, fixable, url, note }]; fixable: a change to the code could help
+const HOST = {
+  github: {
+    api: (c) => (c.base === "https://github.com" ? "https://api.github.com" : `${c.base}/api/v3`),
+    row: (r) => pull({ number: r.number, title: r.title, url: r.html_url, author: r.user?.login, branch: r.head?.ref, base: r.base?.ref, draft: r.draft, createdAt: r.created_at, updatedAt: r.updated_at,
+      fork: r.head?.repo?.full_name !== r.base?.repo?.full_name, reviewers: r.requested_reviewers?.map((u) => u.login) }),
+    async list(at, call, { branch } = {}) {
+      const head = branch ? `&head=${q(`${at.path.split("/")[0]}:${branch}`)}` : "";
+      return (await call(`${this.api(at.conn)}/repos/${at.path}/pulls?state=open&sort=created&direction=desc&per_page=${PER_PAGE}${head}`)).map(this.row);
+    },
+    async base(at, call) { return (await call(`${this.api(at.conn)}/repos/${at.path}`)).default_branch; },
+    async get(at, number, call) {
+      const r = await call(`${this.api(at.conn)}/repos/${at.path}/pulls/${number}`);
+      return { ...this.row(r), state: r.merged ? "merged" : r.state === "closed" ? "closed" : "open", sha: r.head.sha,
+        conflicts: r.mergeable == null ? null : r.mergeable === false, blocked: r.mergeable_state === "behind" ? "behind" : r.mergeable_state === "blocked" ? "review" : null };
+    },
+    async checks(at, p, call) {
+      const url = `${this.api(at.conn)}/repos/${at.path}/commits/${p.sha}`;
+      const [runs, old] = await Promise.all([call(`${url}/check-runs?per_page=100`), call(`${url}/status?per_page=100`)]);
+      return [...(runs.check_runs ?? []).map((r) => ({ id: r.app?.slug === "github-actions" ? String(r.id) : null, name: r.name, url: r.html_url ?? r.details_url ?? null,
+        state: r.status !== "completed" || r.conclusion === "action_required" ? "pending" : ["success", "neutral", "skipped"].includes(r.conclusion) ? "passed" : "failed",
+        fixable: ["failure", "timed_out"].includes(r.conclusion), note: [r.output?.title, r.output?.summary].filter(Boolean).join("\n") || null })),
+      ...(old.statuses ?? []).map((s) => ({ id: null, name: s.context, url: s.target_url ?? null, state: s.state === "success" ? "passed" : s.state === "pending" ? "pending" : "failed", fixable: true, note: s.description ?? null }))];
+    },
+    log(at, p, check, call) { return call(`${this.api(at.conn)}/repos/${at.path}/actions/jobs/${check.id}/logs`, { text: true }); },
+    async create(at, n, call) { return this.row(await call(`${this.api(at.conn)}/repos/${at.path}/pulls`, { method: "POST", body: { title: n.title, body: n.body, head: n.branch, base: n.base, draft: Boolean(n.draft) } })); },
+    // The ways this repository allows, the plainest one first.
+    async merge(at, p, call) {
+      const r = await call(`${this.api(at.conn)}/repos/${at.path}`);
+      const method = r.allow_merge_commit !== false ? "merge" : r.allow_squash_merge !== false ? "squash" : "rebase";
+      await call(`${this.api(at.conn)}/repos/${at.path}/pulls/${p.number}/merge`, { method: "PUT", body: { sha: p.sha, merge_method: method } });
+    },
+  },
+  gitlab: {
+    at: (at) => `${at.conn.base}/api/v4/projects/${q(at.path)}`,
+    row: (r) => pull({ number: r.iid, title: r.title, url: r.web_url, author: r.author?.username, branch: r.source_branch, base: r.target_branch, draft: r.draft ?? r.work_in_progress, createdAt: r.created_at, updatedAt: r.updated_at,
+      fork: r.source_project_id !== r.target_project_id, reviewers: r.reviewers?.map((u) => u.username) }),
+    async list(at, call, { branch } = {}) { return (await call(`${this.at(at)}/merge_requests?state=opened&order_by=created_at&sort=desc&per_page=${PER_PAGE}${branch ? `&source_branch=${q(branch)}` : ""}`)).map(this.row); },
+    async base(at, call) { return (await call(this.at(at))).default_branch; },
+    async get(at, number, call) {
+      const r = await call(`${this.at(at)}/merge_requests/${number}`), how = r.detailed_merge_status ?? "";
+      return { ...this.row(r), state: r.state === "merged" ? "merged" : r.state === "closed" ? "closed" : "open", sha: r.sha, pipeline: r.head_pipeline?.sha === r.sha || !r.head_pipeline?.sha ? r.head_pipeline ?? null : null,
+        conflicts: r.has_conflicts || how === "conflict" ? true : ["checking", "unchecked", "preparing", "approvals_syncing"].includes(how) ? null : false,
+        blocked: how === "need_rebase" ? "behind" : ["not_approved", "requested_changes", "discussions_not_resolved", "merge_request_blocked", "jira_association_missing", "status_checks_must_pass", "security_policy_violations", "title_regex"].includes(how) ? "review" : null };
+    },
+    async checks(at, p, call) {
+      if (!p.pipeline) return [];
+      const jobs = await call(`${at.conn.base}/api/v4/projects/${p.pipeline.project_id ?? q(at.path)}/pipelines/${p.pipeline.id}/jobs?per_page=100`);
+      // A job somebody has to start by hand holds nothing up, unless the pipeline itself waits for it.
+      return jobs.filter((j) => j.status !== "manual" || p.pipeline.status === "manual").map((j) => ({ id: String(j.id), name: j.name, url: j.web_url ?? null,
+        state: ["success", "skipped"].includes(j.status) || (j.allow_failure && j.status === "failed") ? "passed" : ["failed", "canceled"].includes(j.status) ? "failed" : "pending", fixable: j.status === "failed", note: j.failure_reason ?? null }));
+    },
+    log(at, p, check, call) { return call(`${at.conn.base}/api/v4/projects/${p.pipeline?.project_id ?? q(at.path)}/jobs/${check.id}/trace`, { text: true }); },
+    async create(at, n, call) { return this.row(await call(`${this.at(at)}/merge_requests`, { method: "POST", body: { title: n.draft ? `Draft: ${n.title}` : n.title, description: n.body, source_branch: n.branch, target_branch: n.base } })); },
+    async merge(at, p, call) { await call(`${this.at(at)}/merge_requests/${p.number}/merge`, { method: "PUT", body: { sha: p.sha } }); },
+  },
+  gitea: {
+    at: (at) => `${at.conn.base}/api/v1/repos/${at.path}`,
+    row: (r) => pull({ number: r.number, title: r.title, url: r.html_url, author: r.user?.login, branch: r.head?.ref, base: r.base?.ref, draft: r.draft, createdAt: r.created_at, updatedAt: r.updated_at,
+      fork: r.head?.repo_id !== r.base?.repo_id, reviewers: r.requested_reviewers?.map((u) => u.login) ?? null }),
+    async list(at, call, { branch } = {}) { return (await call(`${this.at(at)}/pulls?state=open&limit=${PER_PAGE}`)).map(this.row).filter((p) => !branch || (p.branch === branch && !p.fork)); },
+    async base(at, call) { return (await call(this.at(at))).default_branch; },
+    async get(at, number, call) {
+      const r = await call(`${this.at(at)}/pulls/${number}`);
+      return { ...this.row(r), state: r.merged ? "merged" : r.state === "closed" ? "closed" : "open", sha: r.head.sha, conflicts: r.mergeable == null ? null : !r.mergeable && !r.draft, blocked: null };
+    },
+    async checks(at, p, call) {
+      const { statuses } = await call(`${this.at(at)}/commits/${p.sha}/status?limit=50`);
+      return (statuses ?? []).map((s) => { const state = s.status ?? s.state; return { id: null, name: s.context, url: s.target_url ? new URL(s.target_url, `${at.conn.base}/`).href : null,
+        state: ["success", "warning", "skipped"].includes(state) ? "passed" : state === "pending" ? "pending" : "failed", fixable: true, note: s.description || null }; });
+    },
+    async create(at, n, call) { return this.row(await call(`${this.at(at)}/pulls`, { method: "POST", body: { title: n.draft ? `WIP: ${n.title}` : n.title, body: n.body, head: n.branch, base: n.base } })); },
+    async merge(at, p, call) { await call(`${this.at(at)}/pulls/${p.number}/merge`, { method: "POST", body: { Do: "merge", head_commit_id: p.sha } }); },
+  },
+};
+
+const KEEP = 6000; // characters of a log a model gets
+// The part of a log worth reading: without colours and time stamps, the lines around the first errors, and the end.
+export function logTail(text, keep = KEEP) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split("\n").map((l) => l.replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/, "").slice(0, 400));
+  const last = lines.findLastIndex((l) => l.startsWith("##[error]"));
+  if (last >= 0) lines.length = last + 1; // GitHub: after it comes only its own tidying up
+  const all = lines.join("\n").trim();
+  if (all.length <= keep) return all;
+  const at = lines.findIndex((l) => /^##\[error\]|\b(error|failed|failure|exception|traceback|assert\w*)\b/i.test(l) && !/\b0 (errors?|failed|failures?)\b/i.test(l));
+  const end = all.slice(-Math.round(keep * 0.7));
+  const first = at < 0 ? "" : lines.slice(Math.max(0, at - 5), at + 60).join("\n").slice(0, Math.round(keep * 0.3));
+  return first && !end.includes(first.slice(0, 200)) ? `${first}\n[...]\n${end}` : `[...]\n${end}`;
+}
+
+export class Pulls {
+  // helper(): how git asks this Orbit for the token (repos.mjs gitHelper).
+  constructor({ repos, helper = () => null }) { this.repos = repos; this.helper = helper; }
+
+  // git in a folder; text out, trimmed. `at` (from here()): with the token of its link.
+  async git(cwd, args, at = null) { return (await this.repos.runGit(at?.conn ?? null, args, cwd, at ? this.helper() : null)).trim(); }
+
+  // Which repository on which linked host a folder belongs to: { conn, path, remote, host }.
+  async here(cwd) {
+    if (!cwd || !existsSync(cwd)) throw fail(400, "That folder isn't on this computer.");
+    const read = (...args) => this.git(cwd, args).catch(() => "");
+    if (!(await read("rev-parse", "--git-dir"))) throw fail(400, "This folder isn't a Git repository.");
+    const names = (await read("remote")).split("\n").filter(Boolean), branch = await read("symbolic-ref", "--short", "-q", "HEAD");
+    const own = branch ? await read("config", `branch.${branch}.remote`) : "", remote = names.includes(own) ? own : names.includes("origin") ? "origin" : names[0];
+    if (!remote) throw fail(400, "This repository isn't on a code host yet.");
+    const url = await read("remote", "get-url", remote), link = this.repos.linkFor(url, await read("config", "orbit.connection"));
+    if (!link) throw Object.assign(fail(400, "Link this repository's code host first, in Settings > Tools > Repositories."), { link: true });
+    const label = this.repos.labelOf(link.conn);
+    if (!HOST[this.repos.kindOf(link.conn)]) throw fail(400, `Orbit can't work with pull requests on ${label} yet. It can on GitHub, GitLab, Gitea, Forgejo and Codeberg.`);
+    return { ...link, remote, host: label, noun: this.repos.kindOf(link.conn) === "gitlab" ? "merge request" : "pull request" };
+  }
+  // The same from what a watch has saved, without looking at the folder.
+  at({ connection, path, remote, host, noun }) {
+    const conn = this.repos.get(connection);
+    if (!conn) throw Object.assign(fail(400, `${host} isn't linked any more. Link it again in Settings > Tools > Repositories.`), { errorCode: "ORB-REPO-02" });
+    return { conn, path, remote, host, noun };
+  }
+  #host(at) { return HOST[this.repos.kindOf(at.conn)]; }
+  #call(at) { return (url, options) => this.repos.request(at.conn, url, options); }
+
+  // The open pull requests of a folder's repository, newest first (at most 50), with one request to the host. me: the
+  // linked account's login. reviewers: logins asked to review, null when the host doesn't say.
+  async openIn(cwd) {
+    const at = await this.here(cwd);
+    return { repo: at.path, host: at.host, me: at.conn.login ?? null, pulls: await this.list(at) };
+  }
+  list(at, options) { return this.#host(at).list(at, this.#call(at), options); }
+  base(at) { return this.#host(at).base(at, this.#call(at)); }
+  get(at, number) { return this.#host(at).get(at, number, this.#call(at)); }
+  checks(at, p) { return this.#host(at).checks(at, p, this.#call(at)); }
+  create(at, input) { return this.#host(at).create(at, input, this.#call(at)); }
+  merge(at, p) { return this.#host(at).merge(at, p, this.#call(at)); }
+  // What a failed check printed, or what its host says about it.
+  async log(at, p, check) {
+    const text = check.id && this.#host(at).log ? await this.#host(at).log(at, p, check, this.#call(at)).catch(() => "") : "";
+    return logTail(text || check.note || "");
+  }
+}

@@ -1,0 +1,58 @@
+// Who you are in Orbit: your name, your picture or color, and the picture at the bottom of the sidebar.
+import { $, api, esc, keys } from "./util.js";
+import { icon } from "./icons.js";
+
+const AVATAR_COLORS = ["#3f6be0", "#7c5cff", "#c7407f", "#b45f0d", "#1b7f57", "#0b7f92", "#64748b"];
+// The brighter ones Orbit had before, whose initials were hard to read.
+const OLD_COLORS = ["#4d7fff", "#7c5cff", "#e0559a", "#f08a24", "#1f9d6b", "#0ea5b7", "#64748b"];
+const colorOf = (p) => (AVATAR_COLORS.includes(p.color) ? p.color : AVATAR_COLORS[Math.max(0, OLD_COLORS.indexOf(p.color))]);
+let profile = {};
+const myProfile = () => profile;
+const profileName = () => profile.name || "";
+const initials = (name) => (String(name || "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 2) || "?").toUpperCase();
+const showsPicture = (p) => Boolean(p.picture && p.show !== "initials");
+const avatar = (p, size = 56) => `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:${colorOf(p)}">${esc(initials(p.name))}${showsPicture(p) ? `<img src="${esc(p.picture)}" alt="" width="${size}" height="${size}">` : ""}</span>`;
+
+async function loadProfile() {
+  try { profile = (await api("/api/prefs")).profile || {}; } catch { /* keeps what was there */ }
+  paintMe();
+  return profile;
+}
+async function saveProfile(patch) {
+  const next = { ...profile, ...patch };
+  profile = (await api("/api/prefs", { profile: next })).profile || {};
+  if ("name" in patch) api("/api/link/name", { name: profile.name }).catch(() => {});
+  paintMe();
+  return profile;
+}
+
+// Your picture at the bottom of the sidebar opens Settings.
+let note = "";
+function paintMe(waiting = note) {
+  note = waiting;
+  const btn = $("#btn-settings"); if (!btn) return;
+  btn.innerHTML = profile.name || showsPicture(profile) ? avatar(profile, 32) : icon("settings", 20);
+  btn.title = keys(note ? `${note} (⌘,)` : "Settings (⌘,)");
+  btn.setAttribute("aria-label", note ? `Settings. ${note}` : "Settings");
+  btn.classList.toggle("has-note", Boolean(note));
+}
+
+// Any picture becomes a small square one, cut from its middle, so it's light enough to follow you to your other computers.
+const SIDE = 256;
+async function squarePicture(blob) {
+  let img;
+  try { img = await createImageBitmap(blob, { imageOrientation: "from-image" }); } catch { throw new Error("Orbit can’t open that picture. Try a JPG or PNG."); }
+  const cut = Math.min(img.width, img.height), c = document.createElement("canvas");
+  c.width = c.height = SIDE;
+  const g = c.getContext("2d");
+  g.imageSmoothingQuality = "high";
+  g.fillStyle = "#fff"; g.fillRect(0, 0, SIDE, SIDE);
+  g.drawImage(img, (img.width - cut) / 2, (img.height - cut) / 2, cut, cut, 0, 0, SIDE, SIDE);
+  img.close();
+  return c.toDataURL("image/jpeg", 0.86);
+}
+
+loadProfile();
+window.addEventListener("orbit:profile", loadProfile);
+
+export { AVATAR_COLORS, avatar, colorOf, initials, loadProfile, myProfile, paintMe, profileName, saveProfile, showsPicture, squarePicture };

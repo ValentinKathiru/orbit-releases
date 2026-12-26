@@ -1,0 +1,192 @@
+// Terminals of the person's other computers, here, and this computer's there (docs/link.md, "Terminals"). The shell runs on
+// its own computer and never notices who is watching. A connection that drops, a laptop that sleeps or an Orbit that
+// restarts only pauses the view: the watcher says how far it had come and gets the rest.
+//
+// Only computers of the person's own account, never a phone, and only when the computer that runs the terminal allows it
+// (Settings, You, Devices: "Let your other computers use this one's terminal", off until switched on there). Sealed by the relay
+// client like everything between computers; `live`, so never stored on the relay.
+//
+// Messages: term.req { rid, op, args } -> term.res { rid, ok, value | error }, asked again until answered and done once
+//           (by rid). term.out { sub, at, data, reset?, before?, cols?, rows?, exit?, gone? } to a watcher;
+//           term.ack { sub, at, again? } back, also every few seconds as a sign of life, answered by term.here { sub }, or
+//           term.lost { sub } when that computer doesn't know the watcher any more (it watches anew from where it was).
+import { randomUUID } from "node:crypto";
+
+const RETRY_MS = 4000;      // an unanswered request is asked again
+const TRIES = 5;
+const ALIVE_MS = 10_000;    // a watcher's sign of life
+const QUIET_MS = 25_000;    // no word for this long: shown as reconnecting
+const LAPSE_MS = 60_000;    // a watcher not heard from is dropped (the terminal goes on)
+const RESEND_MS = 3000;     // sent but not confirmed: sent again
+const RECENT = 200_000;     // characters of what was printed before, for someone who opens a terminal
+const DONE_KEPT_MS = 5 * 60_000;
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+
+export class RemoteTerminals {
+  // relay: RelayClient; terminals: Terminals (this computer's); shared(): whether the others may use them. barred(cwd): why
+  // a folder can't be used from another computer (a project that stays here), or null.
+  constructor({ relay, terminals, shared = () => false, barred = () => null, log = () => {}, retryMs = RETRY_MS, aliveMs = ALIVE_MS, quietMs = QUIET_MS, resendMs = RESEND_MS, lapseMs = LAPSE_MS }) {
+    Object.assign(this, { relay, terminals, shared, barred, log, retryMs, aliveMs, quietMs, resendMs, lapseMs });
+    this.asked = new Map();    // rid -> { resolve } (this computer asking)
+    this.done = new Map();     // from:rid -> { answer: Promise, at } (this computer answering)
+    this.watchers = new Map(); // from:sub -> { feed, heard, progress, chain } (others watching here)
+    this.views = new Map();    // sub -> view (watching there)
+    this.ops = new Map(Object.entries({
+      list: () => ({ terminals: terminals.list().filter((t) => !this.barred(t.cwd)) }),
+      open: (a, from) => { this.check(a.cwd); return terminals.open({ id: String(a.id), ...(a.cwd ? { cwd: String(a.cwd) } : {}), cols: a.cols, rows: a.rows, meta: { from: from.name ?? "another computer" } }); },
+      input: (a, from) => this.#open(a.id) && terminals.input(String(a.id), { client: `${from.id}:${a.client}`, at: a.at, data: a.data }),
+      resize: (a) => this.#open(a.id) && terminals.resize(String(a.id), a.cols, a.rows),
+      close: (a) => this.#open(a.id) && terminals.close(String(a.id)),
+      watch: (a, from) => this.#open(a.id) && this.#watched(a, from),
+      unwatch: (a, from) => { this.#drop(`${from.id}:${a.sub}`); return { ok: true }; },
+    }));
+    relay.on("message", (m) => { if (m.kind.startsWith("term.")) this.#receive(m).catch((error) => this.log(`link terminal: ${error.message}`)); });
+    relay.on("status", (st) => { if (st?.connected) for (const v of this.views.values()) v.poke(); else for (const v of this.views.values()) v.paint(); });
+    relay.on("presence", () => { for (const v of this.views.values()) { if (this.#computer(v.device)?.online && !v.online) v.poke(); v.paint(); } });
+    this.timer = setInterval(() => this.#tick(), Math.min(500, resendMs)); this.timer.unref?.();
+  }
+  // More things to ask another computer for, with the same care for lost messages: fn(args, { id, name }).
+  handle(op, fn) { this.ops.set(op, fn); }
+  check(cwd) { const why = cwd && this.barred(String(cwd)); if (why) throw fail(403, why, "stays_here"); }
+  // A terminal in a project that stays here isn't there for the others.
+  #open(id) { const t = this.terminals.get(String(id)); if (t) this.check(t.cwd); return true; }
+  stop() { clearInterval(this.timer); for (const k of [...this.watchers.keys()]) this.#drop(k); for (const v of [...this.views.values()]) v.stop(); }
+
+  #computer(id) { return (this.relay.presence?.() ?? []).find((p) => p.id === id && !p.viewer) ?? null; }
+  #live(kind, data, to) { try { return Promise.resolve(this.relay.send(kind, data, { to: [to], live: true })).catch(() => ({ sent: false })); } catch { return Promise.resolve({ sent: false }); } }
+
+  // ---------- asking another computer ----------
+  async ask(device, op, args = {}, { tries = TRIES } = {}) {
+    const c = this.#computer(device), name = c?.name ?? "That computer";
+    if (!c) throw fail(404, "That isn't one of your computers.");
+    if (!c.online) throw fail(409, `${name} is off, asleep or not connected.`, "computer_off");
+    const rid = randomUUID();
+    const answer = new Promise((resolve) => this.asked.set(rid, resolve));
+    try {
+      for (let i = 0; i < tries; i += 1) {
+        this.#live("term.req", { rid, op, args }, device);
+        let timer;
+        const r = await Promise.race([answer, new Promise((res) => { timer = setTimeout(res, this.retryMs); })]);
+        clearTimeout(timer);
+        if (!r) continue;
+        if (r.ok) return r.value;
+        throw fail(r.status ?? 500, r.error, r.code);
+      }
+    } finally { this.asked.delete(rid); }
+    throw fail(409, `${name} didn't answer. It may need a newer Orbit, or its connection is slow.`, "no_answer");
+  }
+
+  // Watch a terminal there from position `from` (null: its recent part). push(message) gets the same messages as from
+  // Terminals.feed, and { online } when the connection to that computer comes or goes. Returns { ack(at), stop() }.
+  watch(device, id, { from = null, push }) {
+    const sub = randomUUID(), mine = this;
+    const v = { device, id, sub, have: Number.isInteger(from) ? from : null, heard: 0, online: null, joining: false, stopped: false, tried: 0,
+      paint() {
+        const on = Boolean(mine.relay.connected && mine.#computer(device)?.online && v.heard && Date.now() - v.heard < mine.quietMs);
+        if (on !== v.online && !v.stopped) { v.online = on; push({ online: on }); }
+      },
+      async join() {
+        if (v.joining || v.stopped) return;
+        v.joining = true; v.tried = Date.now();
+        try { await mine.ask(device, "watch", { sub, id, from: v.have }); v.heard = Date.now(); }
+        catch (error) { if (error.code === "gone") { v.stop(); push({ gone: true }); } else if (error.status === 403) { v.stop(); push({ refused: error.message }); } }
+        finally { v.joining = false; v.paint(); }
+      },
+      // Back after a gap: say how far this got, which also brings what is missing.
+      poke() { if (v.heard) v.say(true); else v.join(); },
+      say(again = false) { v.said = Date.now(); if (v.have !== null) mine.#live("term.ack", { sub, at: v.have, size: v.size, ended: v.ended, ...(again ? { again: true } : {}) }, device); },
+      out(d) {
+        v.heard = Date.now();
+        if (d.gone) { v.stop(); return push({ gone: true }); }
+        const { sub: _, at, data = "", ...rest } = d;
+        const whole = rest.reset || (v.have !== null && at <= v.have);
+        if (whole && rest.cols) v.size = `${rest.cols}x${rest.rows}`;
+        if (whole && rest.exit) v.ended = true;
+        if (rest.reset) { v.have = at; push({ at, data, ...rest }); }
+        else if (v.have === null || at > v.have) { if (!v.gap || Date.now() - v.gap > 1000) { v.gap = Date.now(); if (v.have === null) v.join(); else v.say(true); } return; } // something before it was lost
+        else if (at + data.length > v.have || Object.keys(rest).length) push({ at: v.have, data: data.slice(v.have - at), ...rest }); // the part not had yet
+        v.have = Math.max(v.have, at + data.length); v.gap = 0;
+        v.paint();
+        if (!v.ackTimer) { v.ackTimer = setTimeout(() => { v.ackTimer = null; if (!v.stopped) v.say(); }, 100); v.ackTimer.unref?.(); }
+      },
+      stop() { if (v.stopped) return; v.stopped = true; mine.views.delete(sub); clearTimeout(v.ackTimer); if (mine.#computer(device)?.online) mine.#live("term.req", { rid: randomUUID(), op: "unwatch", args: { sub } }, device); } };
+    this.views.set(sub, v);
+    v.join();
+    return { stop: v.stop, ack: () => {} };
+  }
+
+  // ---------- another computer asking this one ----------
+  #refuse() { return this.shared() ? null : fail(403, "That computer doesn't let your other computers use its terminal. Switch it on there: Settings, You, Devices.", "terminal_off"); }
+  #watched({ sub, id, from }, who) {
+    const key = `${who.id}:${sub}`;
+    this.#drop(key);
+    const w = { from: who.id, heard: Date.now(), moved: Date.now(), acked: -1, chain: Promise.resolve(), held: null };
+    // In order, and gathered for a moment: what a program prints comes in many small pieces.
+    const send = (m) => { w.chain = w.chain.then(() => this.#live("term.out", { sub, ...m }, who.id)); };
+    const flush = () => { clearTimeout(w.timer); w.timer = null; if (w.held) { const m = w.held; w.held = null; send(m); } };
+    const push = (m) => {
+      if (m.exit || m.cols) w.extra = Date.now();
+      if (w.held && m.at === w.held.at + (w.held.data?.length ?? 0) && !m.reset && !m.gone && w.held.data.length + m.data.length < 64 * 1024) w.held = { ...w.held, ...m, at: w.held.at, data: w.held.data + m.data };
+      else { flush(); w.held = m; }
+      if (m.gone) { flush(); this.watchers.delete(key); } else if (!w.timer) { w.timer = setTimeout(flush, 12); w.timer.unref?.(); }
+    };
+    w.feed = this.terminals.feed(String(id), { from: Number.isInteger(from) ? from : null, recent: RECENT, push });
+    w.stop = () => { clearTimeout(w.timer); w.feed.stop(); };
+    this.watchers.set(key, w);
+    return { ok: true };
+  }
+  #drop(key) { const w = this.watchers.get(key); if (w) { this.watchers.delete(key); w.stop(); } }
+  #tick() {
+    const now = Date.now();
+    for (const [key, w] of this.watchers) {
+      if (now - w.heard > this.lapseMs || !this.shared()) { this.#drop(key); continue; }
+      if (w.feed.acked !== w.acked || w.feed.sent === w.feed.acked) { w.acked = w.feed.acked; w.moved = now; }
+      else if (now - w.moved > this.resendMs) { w.moved = now; w.feed.ack(w.feed.acked, { again: true }); }
+    }
+    for (const v of this.views.values()) {
+      if (!v.heard) { if (!v.joining && now - v.tried > this.retryMs && this.relay.connected && this.#computer(v.device)?.online) v.join(); }
+      else if (v.have === null) { if (!v.joining && now - v.tried > this.retryMs) v.join(); }
+      else if (now - (v.said ?? 0) > this.aliveMs) v.say();
+      v.paint();
+    }
+    for (const [k, d] of this.done) if (now - d.at > DONE_KEPT_MS) this.done.delete(k);
+  }
+
+  async #receive(m) {
+    const from = this.#computer(m.from), d = m.data ?? {};
+    if (!from) return; // phones and browsers never reach a terminal
+    switch (m.kind) {
+      case "term.req": {
+        const key = `${m.from}:${d.rid}`;
+        if (!this.done.has(key)) {
+          const run = async () => {
+            const refused = this.#refuse();
+            if (refused) throw refused;
+            const op = this.ops.get(String(d.op));
+            if (!op) throw fail(409, `${from.name ?? "That computer"} needs a newer Orbit for this.`, "old_orbit");
+            return op(d.args ?? {}, { id: m.from, name: from.name });
+          };
+          this.done.set(key, { at: Date.now(), answer: run().then((value) => ({ ok: true, value }), (error) => ({ ok: false, error: error.message, status: error.status ?? 500, code: error.code })) });
+        }
+        const answer = await this.done.get(key).answer;
+        await this.#live("term.res", { rid: d.rid, ...answer }, m.from);
+        return;
+      }
+      case "term.res": this.asked.get(String(d.rid))?.(d); return;
+      case "term.out": { const v = this.views.get(String(d.sub)); if (v?.device === m.from) v.out(d); return; }
+      case "term.ack": {
+        const w = this.watchers.get(`${m.from}:${d.sub}`);
+        if (!w) { await this.#live("term.lost", { sub: d.sub }, m.from); return; }
+        w.heard = Date.now();
+        w.feed.ack(Number(d.at), { again: Boolean(d.again) });
+        // It has all the text but not what came with the last piece (the size, that it ended): that piece was lost.
+        if (d.at === w.feed.sent && Date.now() - (w.extra ?? 0) > this.resendMs / 3 && (d.size !== w.feed.size || (w.feed.told && !d.ended))) { w.moved = w.extra = Date.now(); w.feed.ack(d.at, { again: true }); }
+        if (Date.now() - (w.answered ?? 0) > 1000) { w.answered = Date.now(); await this.#live("term.here", { sub: d.sub }, m.from); }
+        return;
+      }
+      case "term.here": { const v = this.views.get(String(d.sub)); if (v?.device === m.from) { v.heard = Date.now(); v.paint(); } return; }
+      case "term.lost": { const v = this.views.get(String(d.sub)); if (v?.device === m.from) v.join(); return; }
+      default:
+    }
+  }
+}

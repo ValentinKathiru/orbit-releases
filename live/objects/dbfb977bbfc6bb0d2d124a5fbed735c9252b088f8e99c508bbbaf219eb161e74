@@ -1,0 +1,47 @@
+// What the approval card says about a command: one line for each thing worth knowing before you say yes, and the part of
+// the command that does it (marked in the card).
+import { commandRisks } from "../harness-package/extensions/lib/command-check.mjs";
+
+// why (command-check.mjs) -> what it does, what that means for you, and whether it's one to stop at.
+const NOTES = {
+  "it touches credential files": ["Touches passwords or keys", "It names a file or place where they are kept.", true],
+  "it deletes folders recursively": ["Deletes folders and what's in them", "They don't go to the trash, so this can't be undone."],
+  "it force-pushes or deletes a remote branch": ["Overwrites or deletes a branch online", "Work that others pushed there can be lost.", true],
+  "it runs a downloaded script": ["Runs a script from the internet", "It starts straight away, before you or Orbit can read it.", true],
+  "it evaluates a string as code": ["Runs text as code", "What it does can't be read from the command.", true],
+  "it edits the Windows registry": ["Changes the Windows registry", "Windows and your apps keep their settings there.", true],
+  "it changes system settings": ["Changes this computer's settings", "It reaches beyond your project.", true],
+  "it creates a scheduled task or service": ["Sets something up to run on its own", "It keeps running after this chat ends."],
+  "it changes firewall or antivirus settings": ["Changes firewall or antivirus settings", "This computer could be less protected.", true],
+  "it changes ownership or runs as administrator": ["Runs as administrator or changes who owns files", "It can change anything on this computer.", true],
+  "it changes persistent environment variables": ["Changes settings for every program you start", "They stay after this chat ends."],
+  "it publishes a package": ["Publishes something online", "Others can download it as soon as it's there.", true],
+  "it writes to a raw disk": ["Writes straight to a disk", "Everything on that disk can be lost.", true],
+  "it may change something on a server": ["May change something on a server", "It isn't limited to this computer."],
+};
+const sentence = (why) => { const s = String(why).replace(/^it\s+/, ""); return s[0].toUpperCase() + s.slice(1); };
+
+// "rm -rf build dist" -> ["build", "dist"]; nothing when the names aren't plain ones.
+const deleted = (part, command) => {
+  const from = command.indexOf(part), said = /^[^;&|\n]*/.exec(command.slice(Math.max(0, from)))[0];
+  const names = said.split(/\s+/).slice(1).filter((w) => w && !w.startsWith("-"));
+  return from >= 0 && /^rm\s/.test(part) && names.length && names.length <= 3 && names.every((n) => /^[\w./-]+$/.test(n) && !/^[./]+$/.test(n)) ? { names, said: said.trim() } : null;
+};
+
+export function commandNotes(command, { outside = false } = {}) {
+  const text = String(command ?? "");
+  const notes = commandRisks(text).map(({ why, part }) => {
+    let [title, note, serious = false] = NOTES[why] ?? [sentence(why), ""];
+    if (why === "it deletes folders recursively") {
+      const d = deleted(part, text);
+      if (d) { title = `Deletes ${d.names.join(", ").replace(/, ([^,]*)$/, " and $1")}`; note = `Everything in ${d.names.length > 1 ? "them" : "it"} goes too. It doesn't go to the trash, so this can't be undone.`; part = d.said; }
+    }
+    if (why === "it runs a downloaded script") {
+      const host = /https?:\/\/([^\s/"'`)]+)/.exec(part)?.[1];
+      if (host) note = `It comes from ${host} and starts straight away, before you or Orbit can read it.`;
+    }
+    return { title, note, serious, part: part && text.includes(part) ? part : "" };
+  });
+  if (outside) notes.push({ title: "Can change files outside this folder", note: "Commands usually can't.", serious: false, part: "" });
+  return notes;
+}

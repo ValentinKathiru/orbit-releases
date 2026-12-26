@@ -1,0 +1,146 @@
+// Orbit's system prompt for Code threads (Pi), built once per thread start.
+//
+// Pi's default prompt carries its own docs index, and Pi's skill discovery lists every skill it finds on the machine
+// (for example ~/.agents/skills, installed for other agents), each as a multi-line XML entry with a long path. Measured
+// on 2026-12-15 that was 27 KB of system prompt in every Code thread, about half of it unrelated skills, written to the
+// prompt cache at the start of every thread and re-read on every call. This prompt is Orbit's own: the operating rules,
+// a one-line-per-skill index, and the viewer's formatting note. It is identical for every thread that sees the same
+// skills, so its cache entry is shared between threads; Pi appends only project context files (AGENTS.md, CLAUDE.md)
+// and the working directory after it.
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DATA_DIR, HARNESS_DIR, UI_DIR } from "./config.mjs";
+
+const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
+
+// name and description from a SKILL.md front matter (plain YAML subset: `key: value` or `key: "value"`).
+export function readSkill(file) {
+  let text;
+  try { text = readFileSync(file, "utf8"); } catch { return null; }
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1];
+  if (!fm) return null;
+  const field = (key) => {
+    const m = new RegExp(`^${key}:\\s*(.*)$`, "m").exec(fm);
+    if (!m) return "";
+    let v = m[1].trim();
+    if (v === ">" || v === "|" || v === ">-" || v === "|-") { // folded block: the indented lines that follow
+      const rest = fm.slice(m.index + m[0].length).split(/\r?\n/);
+      v = rest.slice(1).filter((l, i, a) => /^\s+\S/.test(l) && a.slice(0, i).every((p) => /^\s+\S/.test(p))).join(" ");
+    }
+    if (/^".*"$/.test(v)) { try { v = JSON.parse(v); } catch { v = v.slice(1, -1); } }
+    else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
+    return oneLine(v);
+  };
+  const name = field("name");
+  // `modes` (optional, e.g. "chat code"): where one of Orbit's own skills is on by default.
+  const modes = field("modes");
+  return name ? { name, description: field("description"), ...(modes ? { modes } : {}) } : null;
+}
+
+export function skillsIn(dir) {
+  if (!dir || !existsSync(dir)) return [];
+  let names = [];
+  try { names = readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() || d.isSymbolicLink()).map((d) => d.name).sort(); } catch { return []; }
+  return names.map((n) => { const s = readSkill(join(dir, n, "SKILL.md")); return s && { ...s, folder: n }; }).filter(Boolean);
+}
+
+// Skill folders a Code thread sees: Orbit's own, the project's (.pi/skills, .agents/skills, .claude/skills), and the
+// user's global folders only when asked for (ORBIT_GLOBAL_SKILLS=1), since those are often installed for other tools.
+// `own` is the folder of skills switched on for Code in Settings > Tools (Orbit's and the user's).
+export function skillDirs(cwd, { global = process.env.ORBIT_GLOBAL_SKILLS === "1", own = join(HARNESS_DIR, "skills") } = {}) {
+  const dirs = [own];
+  for (const d of [".pi/skills", ".agents/skills", ".claude/skills"]) dirs.push(join(cwd, d));
+  if (global) for (const d of [join(homedir(), ".pi", "agent", "skills"), join(homedir(), ".agents", "skills"), join(homedir(), ".claude", "skills")]) dirs.push(d);
+  return dirs.filter((d) => existsSync(d));
+}
+
+export function skillsIndex(dirs) {
+  const seen = new Set(); const blocks = [];
+  for (const dir of dirs) {
+    const lines = [];
+    for (const s of skillsIn(dir)) {
+      if (seen.has(s.name)) continue; seen.add(s.name);
+      // A description may name `<skill>` for its own folder, so a common command can be run without reading SKILL.md.
+      const description = s.description.replaceAll("<skill>", join(dir, s.folder));
+      lines.push(`- ${s.folder === s.name ? s.name : `${s.name} (folder ${s.folder})`}: ${description}`);
+    }
+    if (lines.length) blocks.push(`In ${dir}:\n${lines.join("\n")}`);
+  }
+  if (!blocks.length) return "";
+  return `<skills>\nTo use a skill, read <folder>/<name>/SKILL.md first; paths inside it are relative to that skill's folder.\n${blocks.join("\n")}\n</skills>`;
+}
+
+// Returns the path of a prompt file for this thread. Files are content-addressed, so threads with the same skills
+// share one file (and one prompt-cache entry).
+// One line about the machine, so the agent doesn't burn turns on GNU-only flags under macOS's BSD tools and the like.
+// Searches stay in the working folder: a whole-disk `find /` takes minutes and hangs the turn.
+const SEARCH_NOTE = " Look for files inside the working folder (never search the whole disk).";
+export function platformNote(platform = process.platform) {
+  if (platform === "darwin") return "Platform: macOS. Shell tools are the BSD versions (`sed -i ''`, no `grep -P`, no GNU-only flags); change files with edit, and use python3 for anything fiddly." + SEARCH_NOTE;
+  if (platform === "win32") return "Platform: Windows." + SEARCH_NOTE;
+  return `Platform: ${platform === "linux" ? "Linux (GNU tools)" : platform}.` + SEARCH_NOTE;
+}
+
+// Which everyday tools exist, so the agent doesn't try pytest or jq first and then work around their absence.
+let toolsCache = null;
+export function toolsNote({ refresh = false, run = spawnSync, platform = process.platform } = {}) {
+  if (toolsCache && !refresh) return toolsCache;
+  const has = (cmd) => (platform === "win32" ? run("where", [cmd], { stdio: "ignore", timeout: 3000 }) : run("sh", ["-c", `command -v ${cmd}`], { stdio: "ignore", timeout: 3000 })).status === 0;
+  const parts = [];
+  const python = platform === "win32" ? "python" : "python3"; // on Windows, python3 is only the Store's placeholder
+  const py = run(python, ["-c", "import sys,importlib.util as u;print('%d.%d'%sys.version_info[:2], int(bool(u.find_spec('pytest'))))"], { encoding: "utf8", timeout: 5000 });
+  if (py.status === 0) { const [v, pytest] = py.stdout.trim().split(" "); parts.push(`${python} ${v} (${pytest === "1" ? "pytest installed" : "no pytest: use unittest"})`); }
+  else parts.push(`no ${python}`);
+  for (const cmd of ["node", "rg", "jq", "uv", "git"]) parts.push(has(cmd) ? cmd : `no ${cmd}`);
+  toolsCache = `Available: ${parts.join(", ")}.`;
+  return toolsCache;
+}
+
+// The environments a project already ships with, so the agent runs code and tests where the project expects them
+// instead of installing its own (measured on SWE-bench: Orbit installed packages in 29 of 30 tasks and ran tests on
+// other versions, while a ready conda env sat beside the repo). Only reads folders: no commands run.
+const CONDA_ROOTS = ["/opt/conda", "/opt/miniconda3", "/opt/anaconda3", "/usr/local/miniconda3", join(homedir(), "miniconda3"), join(homedir(), "anaconda3"), join(homedir(), "miniforge3"), join(homedir(), ".conda")];
+const PROJECT_FILES = [["poetry.lock", "poetry"], ["uv.lock", "uv"], ["Pipfile.lock", "pipenv"], ["tox.ini", "tox"], ["environment.yml", "conda environment.yml"], ["package-lock.json", "npm"], ["pnpm-lock.yaml", "pnpm"], ["yarn.lock", "yarn"]];
+export function envNote(cwd, { roots = CONDA_ROOTS } = {}) {
+  const found = [];
+  const isPy = (dir) => existsSync(join(dir, "bin", "python")) || existsSync(join(dir, "Scripts", "python.exe"));
+  if (cwd) for (const name of [".venv", "venv", "env"]) if (isPy(join(cwd, name))) found.push(`${name} (in the folder)`);
+  for (const root of roots) {
+    try { for (const name of readdirSync(join(root, "envs"))) if (isPy(join(root, "envs", name))) found.push(`${join(root, "envs", name)} (conda)`); } catch { /* no such root */ }
+    if (found.length >= 6) break;
+  }
+  const tools = cwd ? PROJECT_FILES.filter(([file]) => existsSync(join(cwd, file))).map(([, tool]) => tool) : [];
+  const parts = [];
+  if (found.length) parts.push(`Project environments: ${found.slice(0, 6).join(", ")}. Run the project's code and tests there before installing anything.`);
+  if (tools.length) parts.push(`The folder uses ${tools.join(", ")}.`);
+  return parts.join(" ");
+}
+
+// Chat's base prompt: Orbit's own guidance (CHAT_SYSTEM.md) and the viewer's formatting note, then the person's own
+// system prompt file when they keep one. It comes first and never changes within a chat, so it stays prompt-cached.
+export function chatBasePrompt(userFile) {
+  const parts = [readFileSync(join(HARNESS_DIR, "CHAT_SYSTEM.md"), "utf8").trim()];
+  const formatting = join(UI_DIR, "formatting.md");
+  if (existsSync(formatting)) parts.push(readFileSync(formatting, "utf8").trim());
+  let own = "";
+  try { own = userFile ? readFileSync(userFile, "utf8").trim() : ""; } catch { /* no file of their own */ }
+  if (own) parts.push(`## The user's own instructions\n${own}`);
+  return parts.join("\n\n");
+}
+
+export function codeSystemPrompt({ cwd, richFormatting = true, outDir = join(DATA_DIR, "code-prompts"), skillDir } = {}) {
+  const env = envNote(cwd);
+  const parts = [readFileSync(join(HARNESS_DIR, "CODE_SYSTEM.md"), "utf8").trim(), `${platformNote()} ${toolsNote()}${env ? ` ${env}` : ""}`];
+  const index = skillsIndex(skillDirs(cwd, skillDir ? { own: skillDir } : {}));
+  if (index) parts.push(index);
+  const formatting = join(UI_DIR, "formatting.md");
+  if (richFormatting && existsSync(formatting)) parts.push(readFileSync(formatting, "utf8").trim());
+  const text = parts.join("\n\n") + "\n";
+  mkdirSync(outDir, { recursive: true });
+  const file = join(outDir, `${createHash("sha256").update(text).digest("hex").slice(0, 16)}.md`);
+  if (!existsSync(file)) writeFileSync(file, text);
+  return file;
+}

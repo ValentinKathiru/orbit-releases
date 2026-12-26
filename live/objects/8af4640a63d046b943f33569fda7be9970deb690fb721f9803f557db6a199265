@@ -1,0 +1,682 @@
+// Orbit's side of Orbit Link phase 1: the Orbit account, this device's identity, approving new devices, the recovery
+// code, and keeping settings in sync across the person's devices (end-to-end encrypted; the service can't read them).
+//
+// State that isn't secret (who is signed in, the device list, sync progress) is in <data>/link/state.json; the device
+// seed, session token and sync keys are in `secrets` (Keychain on a Mac). See docs/link.md.
+import { existsSync } from "node:fs";
+import { hostname } from "node:os";
+import { execFileSync } from "node:child_process";
+import { createHash, sign, verify } from "node:crypto";
+import { join } from "node:path";
+import { keysFromSeed, deviceId, publicKey, pairingCode, newSeed, newSyncKey, newRecoveryCode, recoverySeed, deviceProof, safetyCode, seal, open, signJson, verifyJson, syncKeys, slotId, aead, unaead } from "./crypto.mjs";
+import { Clock, ZERO } from "./hlc.mjs";
+import { readFields, settingsDocs, writeField } from "./settings.mjs";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+const OLD_KEY_MS = 864e5; // how long the sync key before the current one still opens what was sealed with it
+
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+// The paid plan is Orbit Plus ("plus"); licences from before 2026-12-20 call it "link".
+export const planName = (p) => (p === "plus" || p === "link" ? "plus" : "free");
+const hash = (v) => createHash("sha256").update(JSON.stringify(v ?? null)).digest("base64url").slice(0, 22);
+const PLATFORM = { darwin: "Mac", win32: "Windows", linux: "Linux" };
+// The name people know a computer by: "Valentin's MacBook Pro" (the Mac's own Computer Name), else its network name
+// without what the router adds (".lan", ".local", ".home"), which made a computer look like it was reachable only at home.
+export function friendlyName(platform = process.platform, { host = hostname(), macName = null } = {}) {
+  if (platform === "darwin") {
+    try { macName ??= execFileSync("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { macName = null; }
+    if (macName) return macName.slice(0, 60);
+  }
+  const bare = String(host || "").split(".")[0].trim();
+  return (bare || PLATFORM[platform] || "Computer").slice(0, 60);
+}
+// What earlier versions named a computer on their own: "Mac (Mac.lan)". Such a name is replaced; a name the person
+// chose is kept.
+const legacyName = (platform, host = hostname()) => (PLATFORM[platform] ? `${PLATFORM[platform]} (${host.replace(/\.local$/, "")})` : host);
+// What went wrong when the account service couldn't be reached, in words the person can act on.
+export function networkReason(error, host = "account.orbitharness.ai") {
+  const cause = error?.cause ?? error ?? {};
+  const code = cause.code || cause.name || error?.name || "";
+  const detail = `${code || "error"}${cause.message ? `: ${cause.message}` : error?.message ? `: ${error.message}` : ""}`;
+  if (code === "TimeoutError" || code === "AbortError" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "ETIMEDOUT")
+    return { retry: false, detail, message: "Orbit's account service took too long to answer. Check your internet connection and try again." };
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN")
+    return { retry: code === "EAI_AGAIN", detail, message: `Orbit couldn't look up its account server. Check that you're online; if you use a VPN, firewall or ad blocker, let Orbit through (${host}).` };
+  if (/CERT|SSL|TLS/i.test(code) || /certificate/i.test(cause.message ?? ""))
+    return { retry: false, detail, message: `Orbit couldn't make a secure connection to its account server. A proxy or security app may be inspecting connections; let ${host} through.` };
+  return { retry: true, detail, message: "Orbit can't reach its account service right now. Check your internet connection and try again." };
+}
+// A gateway's answer (Cloudflare 502/521/522/530 and the like) when the service itself is down.
+const unavailable = (status) => status >= 500 ? "Orbit's account service is down for a moment. Try again in a minute." : `The account service said ${status}.`;
+
+// What Settings › You › Team may ask of the account service (cloud/teams.mjs).
+const TEAM_ACTIONS = new Set(["create", "rename", "delete", "invite", "invite/remove", "invite/answer", "request", "request/answer", "member", "member/remove", "leave", "owner", "policies", "domain", "sso",
+  "billing/checkout", "billing/seats", "billing/portal"]);
+
+export const SYNC_EVERY_MS = 15_000;
+export const REFRESH_EVERY_MS = 60_000;
+
+export class LinkClient {
+  constructor({ dir, dataDir, url = null, required = false, secrets, fetchImpl = fetch, now = () => Date.now(), log = () => {}, deviceName = null, platform = process.platform, docs = null }) {
+    Object.assign(this, { dir, url: url ? String(url).replace(/\/+$/, "") : null, required: Boolean(required && url), secretsStore: secrets, fetch: fetchImpl, now, log, platform });
+    this.docs = docs ?? settingsDocs(dataDir);
+    this.stateFile = join(dir, "state.json");
+    this.state = readJsonFile(this.stateFile);
+    this.state.slots ??= {};
+    this.secrets = secrets.load() ?? {};
+    if (!this.secrets.seed) {
+      this.secrets.seed = newSeed();
+      // A Keychain that couldn't be read may well hold this computer's key: never write over it, and never keep Orbit
+      // from opening. This launch works signed out; the next one reads the key again.
+      if (!secrets.unavailable) try { this.#saveSecrets(); } catch (error) { log(`link: ${error.message}`); }
+    }
+    this.keys = keysFromSeed(this.secrets.seed);
+    this.id = deviceId(this.keys.signPub, this.keys.encPub);
+    this.code = pairingCode(this.keys.signPub, this.keys.encPub);
+    this.deviceName = deviceName ?? friendlyName(platform);
+    this.autoName = !deviceName;
+    this.clock = new Clock(this.id, () => now() + (this.state.skew ?? 0));
+    for (const s of Object.values(this.state.slots)) this.clock.observe(s.hlc);
+    this.busy = null;
+  }
+
+  #save() {
+    writeFileSafe(this.stateFile, JSON.stringify(this.state, null, 2));
+  }
+  #saveSecrets() { this.secretsStore.save(this.secrets); }
+
+  async #call(method, path, body, { auth = true, cookie = null } = {}) {
+    if (!this.url) throw fail(503, "Orbit accounts aren't set up in this build.");
+    const send = () => this.fetch(`${this.url}${path}`, { method, headers: { "content-type": "application/json", "x-orbit-plans": "plus", ...(auth && this.secrets.token ? { authorization: `Bearer ${this.secrets.token}` } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20_000) });
+    let r;
+    try { r = await send(); }
+    catch (error) {
+      // One quiet retry: a sleeping network adapter or a dropped connection usually works the second time. Only for
+      // errors where nothing reached the service, so a code is never sent twice.
+      const host = new URL(this.url).host, why = networkReason(error, host);
+      this.log(`link: ${method} ${path} failed: ${why.detail}`);
+      if (why.retry) { await new Promise((res) => setTimeout(res, 1200)); try { r = await send(); } catch (again) { this.log(`link: retry failed: ${networkReason(again, host).detail}`); throw fail(503, why.message, "offline"); } }
+      else throw fail(503, why.message, "offline");
+    }
+    // How far off this computer's clock is, by the service's (whole seconds): changes to settings are stamped with that
+    // time, so a computer whose clock is wrong neither wins nor loses because of it.
+    const date = Date.parse(r.headers?.get?.("date") ?? "");
+    if (Number.isFinite(date)) { const skew = date + 500 - this.now(); this.state.skew = Math.abs(skew) > 60_000 ? skew : 0; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      // Signed out from elsewhere: this computer was removed from the account, the account was deleted, or the session
+      // ended. Forget the session and the sync key (it was rotated or is gone anyway) and remember why, so the sign-in
+      // screen can say so. Chats, files and this computer's own settings stay.
+      if (["signed_out", "device_removed", "password_changed"].includes(data.code) && auth) {
+        delete this.secrets.token; this.secrets.keys = {}; delete this.secrets.old; this.#saveSecrets();
+        this.state = { slots: {}, signedOut: { reason: data.code, at: this.now(), email: this.state.email ?? null } }; this.#save();
+      }
+      if (!data.error) this.log(`link: ${method} ${path} answered ${r.status} without a message`);
+      throw fail(r.status, data.error || unavailable(r.status), data.code);
+    }
+    const kept = cookie && new RegExp(`(?:^|[\\s,;])${cookie}=([\\w-]+)`).exec(r.headers.get("set-cookie") ?? "")?.[1];
+    return kept ? { ...data, session: kept } : data;
+  }
+
+  // ---------- Orbit Plus (paid through Paddle on the account service) ----------
+  async billing() {
+    const r = await this.#call("GET", "/v1/billing");
+    this.state.billing = r.billing ?? null; this.#save();
+    return { ...r, plan: planName(r.plan) };
+  }
+  // The checkout and the portal open in the browser; Orbit picks up the new plan from the licence afterwards.
+  checkout(interval) { return this.#call("POST", "/v1/billing/checkout", { interval }); }
+  portal() { return this.#call("POST", "/v1/billing/portal", {}); }
+  // Free plan: the computer the account's phones reach (this one unless another is named).
+  async setPhoneComputer(device = this.id) { const r = await this.#call("POST", "/v1/account/phone-computer", { device }); this.#take(r); return this.status(); }
+  switchInterval(interval) { return this.#call("POST", "/v1/billing/switch", { interval }); }
+
+  // ---------- client teams (the account service's teams.mjs): thin passes, what each person may see is decided there ----------
+  teams() { return this.#call("GET", "/v1/teams"); }
+  team(id, part = "") { return this.#call("GET", `/v1/team${part === "activity" ? "/activity" : ""}?team=${encodeURIComponent(id)}`); }
+  async teamDo(action, input) {
+    if (!TEAM_ACTIONS.has(action)) throw fail(404, "Unknown team action.");
+    const r = await this.#call("POST", `/v1/team/${action}`, input);
+    // Seats and rules live in the licence: fetch it when this may have changed them for this person.
+    if (["invite/answer", "leave", "delete", "member", "policies", "sso", "domain"].includes(action)) await this.refresh().catch(() => {});
+    return r;
+  }
+  // Confirms a seat with the company's own sign-in, in the browser.
+  async teamSignIn(team) { const r = await this.#call("POST", "/v1/sso/start", { team }); return { url: r.url, id: this.#keepFlow("company", r.poll) }; }
+  // The team whose rules keep .env files off sync for this account, or null. The last licence counts even when it has
+  // run out, so being offline never switches a company's rule off.
+  noEnvSync() { return (this.state.signedIn && this.state.licence?.teams?.find((t) => t.noEnvSync)?.name) || null; }
+
+  // ---------- account type and feature flags (signed into the licence by the account service) ----------
+  licenceValid() { const l = this.state.licence; return Boolean(l && Number(l.expires) > this.now()); }
+  accountFeatures() { return this.licenceValid() && Array.isArray(this.state.licence?.features) ? this.state.licence.features.slice() : []; }
+  features() {
+    const own = this.isDeveloper() ? this.state.devFlags ?? {} : {};
+    return [...new Set([...this.accountFeatures().filter((k) => own[k] !== false), ...Object.keys(own).filter((k) => own[k] === true)])].sort();
+  }
+  // Code asks for a feature by its key, never for the account type, so types can change without touching features.
+  hasFeature(key) { return this.features().includes(key); }
+
+  // The developer panel: a developer can turn any feature on or off on this computer alone. The type comes from the
+  // signed licence, so nobody else's choices here count, and signing out forgets them.
+  isDeveloper() { return this.licenceValid() && this.state.licence?.type === "developer"; }
+  #needDeveloper() { if (!this.isDeveloper()) throw fail(403, "Only for Orbit's developers.", "not_developer"); }
+  async devFlags() {
+    this.#needDeveloper();
+    const { flags } = await this.#call("GET", "/v1/dev/flags");
+    const account = new Set(this.accountFeatures()), own = this.state.devFlags ?? {};
+    return flags.map((f) => ({ ...f, account: account.has(f.key), override: own[f.key] ?? null, on: own[f.key] ?? account.has(f.key) }));
+  }
+  // `on` true or false overrides the flag here; null goes back to what the account has.
+  setDevFlag(key, on) {
+    this.#needDeveloper();
+    if (!/^[a-z0-9][a-z0-9._-]{1,47}$/.test(String(key))) throw fail(400, "That isn't a feature's key.");
+    const own = { ...(this.state.devFlags ?? {}) };
+    if (typeof on === "boolean") own[key] = on; else delete own[key];
+    this.state.devFlags = own; this.#save();
+    return this.features();
+  }
+  clearDevFlags() { this.#needDeveloper(); this.state.devFlags = {}; this.#save(); return this.features(); }
+
+  // ---------- the beta and feedback (cloud/beta.mjs) ----------
+  async #betaCall(path, body) { await this.#call("POST", path, body); return this.refresh(); } // the licence changes too
+  joinBeta({ platform, about } = {}) { return this.#betaCall("/v1/beta/join", { platform, about }); }
+  leaveBeta() { return this.#betaCall("/v1/beta/leave", {}); }
+  agreeToTest(version) { return this.#betaCall("/v1/beta/agree", { version }); }
+  sendFeedback({ kind, text, details, shot } = {}) { return this.#call("POST", "/v1/feedback", { kind, text, details, shot }); }
+  feedback() { return this.#call("GET", "/v1/feedback"); }
+  deleteFeedback(id) { return this.#call("POST", "/v1/feedback/delete", { id }); }
+
+  // Team telemetry (telemetry.mjs): what the service signed this account up for, or null. Only the team's own accounts
+  // carry the field (cloud/access.mjs), and the service checks again whatever is sent.
+  telemetryAccess() {
+    const level = this.licenceValid() ? this.state.licence?.telemetry : null;
+    return this.url && this.secrets.token && this.state.signedIn && level ? { level, account: this.state.account, token: this.secrets.token } : null;
+  }
+
+  // ---------- what the Settings page shows ----------
+  status() {
+    const s = this.state, me = (s.devices ?? []).find((d) => d.id === this.id);
+    return {
+      configured: Boolean(this.url), required: this.required, signedIn: Boolean(this.secrets.token && s.signedIn), admin: Boolean(s.admin), phoneApp: this.url ? `${this.url}/app/` : null,
+      email: s.email ?? null, plan: planName(s.licence?.plan), billing: s.billing ?? null, phoneComputer: s.phoneComputer ?? null, licenceExpires: s.licence?.expires ?? null,
+      // Who this account is to Orbit and what early access it has, from the signed licence (account types, access.mjs).
+      type: this.licenceValid() ? s.licence?.type ?? "user" : "user", features: this.features(), channel: this.licenceValid() ? s.licence?.channel ?? "stable" : "stable",
+      teams: s.teams ?? null, teamInvites: s.teamInvites ?? 0,
+      beta: s.beta ?? null, // null: signed out, or an account service from before the beta existed
+      device: { id: this.id, name: this.deviceName, code: this.code, status: me?.status ?? (s.signedIn ? "pending" : null) },
+      devices: (s.devices ?? []).filter((d) => d.status !== "revoked").map((d) => ({ id: d.id, name: d.name, platform: d.platform, kind: d.kind ?? "computer", status: d.status, lastSeen: d.lastSeen, me: d.id === this.id,
+        code: pairingCode(d.signPub, d.encPub) })),
+      // The same on all of the account's devices, unless one was handed a false key.
+      safetyCode: this.#syncKey() && s.account ? safetyCode(this.#syncKey(), s.account, s.epoch) : null,
+      sync: { ready: Boolean(this.#syncKey()), lastSync: s.lastSync ?? null, error: s.syncError ?? null, items: Object.keys(s.slots).length },
+      recoveryCodeToShow: Boolean(this.secrets.recoveryToShow),
+      signedOut: this.secrets.token ? null : s.signedOut ?? null,
+    };
+  }
+
+  // ---------- signing in ----------
+  // Which sign-in options the service offers. A service from before the new options answers without `methods`: only
+  // the email code then.
+  async methods() {
+    if (this.methodsCache && this.now() - this.methodsCache.at < 5 * 60_000) return this.methodsCache.value;
+    const r = await this.#call("GET", "/v1/hello", undefined, { auth: false });
+    const value = r.methods ?? { emailCode: true };
+    this.methodsCache = { at: this.now(), value };
+    return value;
+  }
+
+  async startSignIn(email, purpose = "signin") { return this.#call("POST", "/v1/auth/start", { email, purpose }, { auth: false }); }
+  setName(name) { return this.#call("POST", "/v1/account/name", { name }); }
+
+  #device() { return { signPub: this.keys.signPub, encPub: this.keys.encPub, name: this.deviceName, platform: PLATFORM[this.platform] ?? this.platform }; }
+
+  // Email code (and, with newPassword, setting the password: new account or forgotten password). Returns the status
+  // when signed in, or { mfa: true, ticket } when the account wants its two-step code next.
+  async finishSignIn(email, code, newPassword = null) {
+    email = String(email ?? "").trim().toLowerCase();
+    code = String(code ?? "").replace(/\D/g, "");
+    let r;
+    try { r = await this.#call("POST", "/v1/auth/code", { email, code, ...(newPassword != null ? { newPassword } : {}) }, { auth: false }); }
+    catch (error) {
+      if (error.status !== 404 || newPassword != null) throw error;
+      // An account service from before the new sign-in options.
+      const device = this.#device();
+      const proof = signJson(this.keys.signPriv, { purpose: "verify", email, code, signPub: device.signPub, encPub: device.encPub });
+      return this.#signedIn(await this.#call("POST", "/v1/auth/verify", { email, code, device, proof }, { auth: false }));
+    }
+    return this.#next(r);
+  }
+  async signInPassword(email, password) {
+    return this.#next(await this.#call("POST", "/v1/auth/password", { email: String(email ?? "").trim().toLowerCase(), password: String(password ?? "") }, { auth: false }));
+  }
+  // Opening the admin pages (admin-view.mjs) from this device: what the account can use, and the 12-hour session for it.
+  adminWays() { return this.#call("GET", "/v1/admin/signin/ways"); }
+  adminPasscode(passcode) { return this.#call("POST", "/v1/admin/signin/passcode", { passcode }, { cookie: "orbit_admin" }); }
+  adminPasskey() { return this.#call("POST", "/v1/passkey/start", { mode: "admin" }); }
+  adminPasskeyPoll(poll) { return this.#call("POST", "/v1/flow/poll", { poll }, { auth: false, cookie: "orbit_admin" }); }
+  async secondStep(ticket, code) { return this.#next(await this.#call("POST", "/v1/auth/mfa", { ticket, code: String(code ?? "").trim() }, { auth: false })); }
+
+  // Google, GitHub and passkeys finish in the person's browser. Orbit keeps the poll secret here and gives the page
+  // only an id for it.
+  async browserStart(kind, email = null) {
+    const r = kind === "company" ? await this.#call("POST", "/v1/sso/start", { email }, { auth: false })
+      : kind === "passkey" ? await this.#call("POST", "/v1/passkey/start", { mode: "signin" }, { auth: false })
+      : await this.#call("POST", "/v1/oauth/start", { provider: kind }, { auth: false });
+    return { url: r.url, id: this.#keepFlow(kind === "company" ? "signin" : kind, r.poll) };
+  }
+  async browserPoll(id) {
+    const f = this.flows?.get(id);
+    if (!f) throw fail(400, "This sign-in took too long. Start again.", "flow_expired");
+    const r = await this.#call("POST", "/v1/flow/poll", { poll: f.poll }, { auth: false }).catch((error) => {
+      if (error.status >= 400 && error.status < 500 && error.status !== 429) this.flows.delete(id); // refused; a dropped connection is asked again
+      throw error;
+    });
+    if (r.status === "pending") return { pending: true };
+    this.flows.delete(id);
+    if (f.kind === "company") { await this.refresh().catch(() => {}); return { done: true, linked: r.linked }; }
+    if (f.kind === "passkey-add") return { done: true, security: await this.security() };
+    if (f.kind === "link") {
+      // The merge ticket stays here; the page only gets an id for it.
+      if (r.conflict && r.ticket) { this.merges ??= new Map(); this.merges.set(id, r.ticket); return { done: true, conflict: r.conflict, mergeId: id }; }
+      return { done: true, linked: r.linked, security: await this.security() };
+    }
+    return this.#next(r);
+  }
+  #keepFlow(kind, poll) {
+    this.flows ??= new Map();
+    for (const [k, f] of this.flows) if (this.now() - f.at > 20 * 60_000) this.flows.delete(k);
+    const id = createHash("sha256").update(poll).digest("base64url").slice(0, 16);
+    this.flows.set(id, { kind, poll, at: this.now() });
+    return id;
+  }
+
+  async #next(r) {
+    if (r.mfa) return { mfa: true, ticket: r.ticket };
+    const device = this.#device();
+    const proof = signJson(this.keys.signPriv, { purpose: "grant", grant: r.grant, signPub: device.signPub, encPub: device.encPub });
+    return this.#signedIn(await this.#call("POST", "/v1/auth/device", { grant: r.grant, device, proof }, { auth: false }));
+  }
+
+  async #signedIn(r) {
+    this.secrets.token = r.token; this.#saveSecrets();
+    // A different account than last time: nothing synced before belongs to it.
+    if (this.state.account && this.state.account !== r.account.id) this.state = { slots: {} };
+    if (!this.state.account) this.state.verified = [];
+    Object.assign(this.state, { signedIn: true, email: r.account.email });
+    delete this.state.signedOut;
+    this.#take(r);
+    await this.#afterAccount(r);
+    return this.status();
+  }
+
+  async signOut() {
+    try { await this.#call("POST", "/v1/auth/signout", {}); } catch { /* signed out here either way */ }
+    delete this.secrets.token; this.secrets.keys = {}; delete this.secrets.old; this.#saveSecrets();
+    this.state = { slots: {} }; this.#save();
+    return this.status();
+  }
+
+  // ---------- sign-in and security (Settings › You) ----------
+  security() { return this.#call("GET", "/v1/security"); }
+  // Orbit's own sign-in client for a connector (Google): kept on the account service, not in the code.
+  connectorClient(name) { return this.#call("GET", `/v1/connector-client/${encodeURIComponent(name)}`); }
+  setPassword(current, password, signOutOthers = false) { return this.#call("POST", "/v1/security/password", { current, password, signOutOthers: Boolean(signOutOthers) }); }
+  totpSetup() { return this.#call("POST", "/v1/2fa/setup", {}); }
+  totpEnable(code) { return this.#call("POST", "/v1/2fa/enable", { code }); }
+  totpDisable(code) { return this.#call("POST", "/v1/2fa/disable", { code }); }
+  totpNewBackup(code) { return this.#call("POST", "/v1/2fa/backup", { code }); }
+  passkeyRemove(id) { return this.#call("POST", "/v1/passkey/remove", { id }); }
+  unlink(provider) { return this.#call("POST", "/v1/oauth/unlink", { provider }); }
+  // Link Google or GitHub to the signed-in account (Settings). Finishes in the browser like a sign-in.
+  async linkStart(provider) {
+    const r = await this.#call("POST", "/v1/oauth/start", { provider, link: true });
+    return { url: r.url, id: this.#keepFlow("link", r.poll) };
+  }
+  // Sends a code to the email of the account being merged; merging needs it.
+  mergeCode(mergeId) {
+    const ticket = this.merges?.get(mergeId);
+    if (!ticket) throw fail(400, "This merge took too long. Link the account again to start over.", "merge_expired");
+    return this.#call("POST", "/v1/account/merge/code", { ticket });
+  }
+  async merge(mergeId, emailCode, code) {
+    const ticket = this.merges?.get(mergeId);
+    if (!ticket) throw fail(400, "This merge took too long. Link the account again to start over.", "merge_expired");
+    const r = await this.#call("POST", "/v1/account/merge", { ticket, emailCode: String(emailCode ?? "").trim(), code: String(code ?? "").trim() });
+    this.merges.delete(mergeId);
+    return r;
+  }
+  undoMerge(id) { return this.#call("POST", "/v1/account/merge/undo", { id }); }
+  async passkeyAdd(name) {
+    const r = await this.#call("POST", "/v1/passkey/start", { mode: "register", name });
+    return { url: r.url, id: this.#keepFlow("passkey-add", r.poll) };
+  }
+  // Deletes the account on the service, then forgets it here like signing out. Chats and files stay.
+  async deleteAccount(confirm, code) {
+    await this.#call("POST", "/v1/account/delete", { confirm, code });
+    delete this.secrets.token; this.secrets.keys = {}; delete this.secrets.old; delete this.secrets.recoveryToShow; this.#saveSecrets();
+    this.state = { slots: {} }; this.#save();
+    return this.status();
+  }
+
+  // The service hands out the devices' public keys, so what it says is checked before any of it is used: a device's id
+  // is a hash of its keys (keys swapped under a known id show), and the recovery key never changes once made. Otherwise
+  // the service could have the sync key sealed to a key of its own.
+  #checkKeys(r) {
+    for (const d of r.devices ?? []) if (deviceId(d.signPub, d.encPub) !== d.id) throw fail(502, `What the account service sent for ${d.name} doesn't match that device's keys. Orbit won't use it.`, "keys_changed");
+    const was = this.state.account === r.account.id ? this.state.recovery : null, is = r.account.recovery;
+    if (was && (was.signPub !== is?.signPub || was.encPub !== is?.encPub)) throw fail(502, "The account service sent a different recovery key than before. Orbit won't use it.", "keys_changed");
+  }
+
+  // Which devices this one knows to belong (state.verified). The service names the account's devices but can't make their
+  // proofs (crypto.mjs deviceProof), so one it added by itself never gets here, and never gets a new sync key.
+  // An Orbit that was signed in before proofs existed starts from the devices it already had.
+  #verify(r) {
+    const old = this.#recent();
+    if (Object.keys(old).length !== Object.keys(this.secrets.old ?? {}).length) { this.secrets.old = old; this.#saveSecrets(); }
+    const me = r.devices.find((d) => d.id === this.id), epoch = r.account.epoch, key = this.secrets.keys?.[epoch];
+    if (me?.status === "pending") {
+      // Waiting for approval (new here, or moved by a merge): whoever approves it hands it the key, as on the first day.
+      this.state.verified = [];
+      if (Object.keys(this.secrets.keys ?? {}).length) { this.secrets.keys = {}; delete this.secrets.old; this.#saveSecrets(); }
+      return;
+    }
+    if (!key) return;
+    const trusted = r.devices.filter((d) => d.status === "trusted"), before = this.state.verified ? new Set(this.state.verified) : null;
+    this.state.verified = trusted.filter((d) => d.id === this.id || !before || before.has(d.id)
+      || (d.proof?.epoch === epoch && d.proof.mac === deviceProof(key, r.account.id, epoch, d.id))).map((d) => d.id);
+  }
+  // This device's own proof, when the service doesn't have it yet.
+  async #prove(r) {
+    const me = r.devices.find((d) => d.id === this.id), epoch = r.account.epoch, key = this.secrets.keys?.[epoch];
+    if (me?.status !== "trusted" || !key) return;
+    const mac = deviceProof(key, r.account.id, epoch, this.id);
+    if (me.proof?.epoch === epoch && me.proof.mac === mac) return;
+    await this.#call("POST", "/v1/keys/proof", { epoch, mac }).catch((error) => this.log(`link: proof not stored: ${error.message}`));
+  }
+
+  #take(r) {
+    this.#checkKeys(r);
+    // Another account (this one was merged into it): what was synced before doesn't count there.
+    if (this.state.account && this.state.account !== r.account.id) Object.assign(this.state, { slots: {}, seq: 0, lastSync: null });
+    this.#verify(r);
+    if (r.licence && verifyJson(r.servicePub, r.licence, r.sig)) {
+      // The service's key is learned on first sign-in and must not change afterwards.
+      if (this.state.servicePub && this.state.servicePub !== r.servicePub) throw fail(502, "The account service's identity changed. Orbit won't trust it.");
+      this.state.servicePub = r.servicePub;
+      this.state.licence = r.licence;
+    }
+    Object.assign(this.state, { account: r.account.id, epoch: r.account.epoch, recovery: r.account.recovery, devices: r.devices });
+    this.state.admin = r.account.access?.admin === true; // only shows the Admin pages; the service checks every request there
+    if ("teams" in r.account) Object.assign(this.state, { teams: r.account.teams, teamInvites: r.account.teamInvites ?? 0 });
+    this.state.beta = r.account.access?.beta ?? null;
+    if ("billing" in r.account) this.state.billing = r.account.billing;
+    if ("phoneComputer" in r.account) this.state.phoneComputer = r.account.phoneComputer;
+    this.#save();
+    this.onAccount?.(); // the account's devices or plan may have changed what this computer may do (server.mjs)
+  }
+
+  async #afterAccount(r) {
+    const me = r.devices.find((d) => d.id === this.id);
+    if (me?.status !== "trusted") return;
+    if (!r.account.epoch) {
+      // First device of the account: make the sync key and the recovery code.
+      const key = newSyncKey(), recoveryCode = newRecoveryCode(), rk = keysFromSeed(recoverySeed(recoveryCode));
+      const sealed = seal(this.keys.encPub, key, `${r.account.id}:1`);
+      const wraps = { [this.id]: { sealed, sig: signJson(this.keys.signPriv, { device: this.id, epoch: 1, sealed }) } };
+      const r2 = await this.#call("POST", "/v1/keys/init", { wraps, proofs: { [this.id]: deviceProof(key, r.account.id, 1, this.id) }, recovery: { signPub: rk.signPub, encPub: rk.encPub, sealed: seal(rk.encPub, key, `${r.account.id}:1`) } });
+      this.secrets.keys = { 1: key }; this.secrets.recoveryToShow = recoveryCode; this.#saveSecrets();
+      this.#take(r2);
+    } else {
+      if (!this.secrets.keys?.[r.account.epoch]) await this.#fetchKey();
+      await this.#prove(r);
+    }
+  }
+
+  async #fetchKey() {
+    const k = await this.#call("GET", "/v1/keys");
+    if (!k.wrap) return false;
+    const signer = (this.state.devices ?? []).find((d) => d.id === k.wrap.by);
+    if (!signer || signer.status === "revoked" || !verifyJson(signer.signPub, { device: this.id, epoch: k.epoch, sealed: k.wrap.sealed }, k.wrap.sig)) throw fail(502, "The sync key wasn't signed by one of your devices. Orbit won't use it.");
+    // The key changed: only a device this one already knew may have done that.
+    const known = this.state.verified ?? [];
+    if (known.length && k.wrap.by !== this.id && !known.includes(k.wrap.by)) throw fail(502, `${signer.name} changed the account's key, and this computer has never seen it before. If ${signer.name} is yours, sign out here and in again.`, "keys_changed");
+    const key = open(this.keys.encPriv, k.wrap.sealed, `${this.state.account}:${k.epoch}`).toString("utf8");
+    this.#newKey(k.epoch, key);
+    this.state.epoch = k.epoch;
+    this.state.verified = [...new Set([...known, this.id, k.wrap.by])];
+    this.#save();
+    return true;
+  }
+
+  // The key before this one is kept for a day after it changed: messages that waited, here or on the relay, were sealed
+  // with it (relay-client.mjs). Nothing new is sealed with it, and it goes with the sign-in.
+  #newKey(epoch, key) {
+    const old = this.#recent();
+    for (const [e, k] of Object.entries(this.secrets.keys ?? {})) if (Number(e) < epoch) old[e] = { key: k, at: this.now() };
+    this.secrets.keys = { [epoch]: key }; this.secrets.old = old; this.#saveSecrets();
+  }
+  #recent() { return Object.fromEntries(Object.entries(this.secrets.old ?? {}).filter(([, o]) => Math.abs(this.now() - o.at) < OLD_KEY_MS)); }
+  #syncKey() { return this.secrets.keys?.[this.state.epoch] ?? null; }
+
+  // What the Link relay client needs (relay-client.mjs): null until this device is signed in, trusted, holds the
+  // account's sync key and the account is on the Link plan.
+  // Orbit Plus reaches every computer; on the free plan only the one computer the account's phones reach uses the relay.
+  #relayAllowed() { const l = this.state.licence; return planName(l?.plan) === "plus" || (Boolean(l?.phone) && l.phone === this.id); }
+  relayAccess() {
+    const key = this.#syncKey(), me = (this.state.devices ?? []).find((d) => d.id === this.id);
+    if (!this.url || !this.secrets.token || !key || me?.status !== "trusted" || !this.#relayAllowed()) return null;
+    return { url: this.url, token: this.secrets.token, account: this.state.account, device: this.id, epoch: this.state.epoch, key,
+      old: Object.fromEntries(Object.entries(this.#recent()).map(([e, o]) => [e, o.key])),
+      names: Object.fromEntries((this.state.devices ?? []).filter((d) => d.status === "trusted").map((d) => [d.id, d.name])),
+      // Phones and browsers running the Orbit app: they drive this computer but never run work (link/remote-view.mjs).
+      viewers: (this.state.devices ?? []).filter((d) => d.status === "trusted" && d.kind === "viewer").map((d) => d.id) };
+  }
+
+  // This computer's own signature, and a check of another approved device's: how two computers that connect to each
+  // other directly prove which device they are (link/direct.mjs).
+  signAs(bytes) { return sign(null, bytes, this.keys.signPriv); }
+  signedBy(device, bytes, signature) {
+    const d = (this.state.devices ?? []).find((x) => x.id === device && x.status === "trusted" && x.kind !== "viewer");
+    try { return Boolean(d) && deviceId(d.signPub, d.encPub) === device && verify(null, bytes, publicKey("ed25519", d.signPub), signature); } catch { return false; }
+  }
+
+  // Shown once, right after the account is made; the person writes it down.
+  recoveryCode() { return { code: this.secrets.recoveryToShow ?? null }; }
+  recoveryCodeSeen() { delete this.secrets.recoveryToShow; this.#saveSecrets(); return { ok: true }; }
+
+  async refresh() {
+    if (!this.secrets.token) return this.status();
+    const r = await this.#call("GET", "/v1/account");
+    this.#take(r);
+    await this.#afterAccount(r);
+    const me = r.devices.find((d) => d.id === this.id);
+    if (this.autoName && me?.name && me.name === legacyName(this.platform) && me.name !== this.deviceName) await this.rename(this.id, this.deviceName).catch(() => {});
+    return this.status();
+  }
+
+  // ---------- devices ----------
+  async approve(id) {
+    await this.refresh();
+    const key = this.#syncKey();
+    if (!key) throw fail(409, "This device can't approve others until it has been approved itself.");
+    const target = this.state.devices.find((d) => d.id === id && d.status === "pending");
+    if (!target) throw fail(404, "That device isn't waiting for approval.");
+    const epoch = this.state.epoch, sealed = seal(target.encPub, key, `${this.state.account}:${epoch}`);
+    this.#take(await this.#call("POST", "/v1/devices/approve", { device: id, epoch, sealed, sig: signJson(this.keys.signPriv, { device: id, epoch, sealed }), proof: deviceProof(key, this.state.account, epoch, id) }));
+    return this.status();
+  }
+
+  async rename(id, name) {
+    this.#take(await this.#call("POST", "/v1/devices/rename", { device: id, name }));
+    return this.status();
+  }
+
+  async remove(id) {
+    if (id === this.id) {
+      await this.#call("POST", "/v1/devices/revoke", { device: id });
+      delete this.secrets.token; this.secrets.keys = {}; delete this.secrets.old; this.#saveSecrets();
+      this.state = { slots: {} }; this.#save();
+      return this.status();
+    }
+    this.#take(await this.#call("POST", "/v1/devices/revoke", { device: id }));
+    await this.#rotate();
+    return this.status();
+  }
+
+  // After a device is removed it still knows the old key, so the account moves to a new one: sealed to each device
+  // still trusted and to the recovery key, with every synced setting encrypted again. A device this one can't tell
+  // belongs gets no key and has to be approved again.
+  async #rotate() {
+    const r = await this.#call("GET", "/v1/account");
+    this.#take(r);
+    const epoch = r.account.epoch + 1, key = newSyncKey(), aad = `${r.account.id}:${epoch}`;
+    const wraps = {}, proofs = {}, drop = [], known = new Set([this.id, ...(this.state.verified ?? [])]);
+    for (const d of r.devices.filter((x) => x.status === "trusted")) {
+      if (!known.has(d.id)) { drop.push(d.id); this.log(`link: ${d.name} has no proof that it belongs; it needs approving again`); continue; }
+      proofs[d.id] = deviceProof(key, r.account.id, epoch, d.id);
+      const sealed = seal(d.encPub, key, aad);
+      wraps[d.id] = { sealed, sig: signJson(this.keys.signPriv, { device: d.id, epoch, sealed }) };
+    }
+    // Stamps carry over by setting name, so a newer change another device makes meanwhile still wins.
+    const oldStamp = new Map(Object.values(this.state.slots).map((s) => [`${s.doc}\0${s.field}`, s.hlc]));
+    const slots = {}, ops = [];
+    for (const v of this.#localValues().values()) {
+      const hlc = oldStamp.get(`${v.doc}\0${v.field}`) ?? this.clock.tick(), op = this.#encrypt(key, epoch, v.doc, v.field, v.value, hlc);
+      slots[op.slot] = { doc: v.doc, field: v.field, hash: hash(v.value), hlc };
+      ops.push(op);
+    }
+    const r2 = await this.#call("POST", "/v1/keys/rotate", { epoch, wraps, proofs, drop, recoverySealed: seal(r.account.recovery.encPub, key, aad), ops });
+    this.#newKey(epoch, key);
+    this.state.slots = slots; this.state.seq = 0;
+    this.#take(r2);
+    await this.sync();
+  }
+
+  async recover(code) {
+    const rk = keysFromSeed(recoverySeed(code));
+    await this.refresh();
+    const r = await this.#call("POST", "/v1/recover", { proof: signJson(rk.signPriv, { purpose: "recover", account: this.state.account, device: this.id }) });
+    const key = open(rk.encPriv, r.sealed, `${r.account.id}:${r.epoch}`).toString("utf8");
+    this.#newKey(r.epoch, key);
+    const sealed = seal(this.keys.encPub, key, `${r.account.id}:${r.epoch}`);
+    await this.#call("POST", "/v1/keys/self", { epoch: r.epoch, sealed, sig: signJson(this.keys.signPriv, { device: this.id, epoch: r.epoch, sealed }) });
+    this.#take(r);
+    await this.sync();
+    return this.status();
+  }
+
+  // ---------- settings sync ----------
+  #localValues() {
+    const out = new Map();
+    const k = this.#syncKey(); if (!k) return out;
+    const slotKey = syncKeys(k).slot;
+    for (const entry of this.docs) for (const [field, value] of readFields(entry) ?? []) {
+      const slot = slotId(slotKey, entry.doc, field);
+      out.set(slot, { slot, doc: entry.doc, field, value });
+    }
+    return out;
+  }
+  #encrypt(key, epoch, doc, field, value, hlc, deleted = false) {
+    const { data, slot: slotKey } = syncKeys(key), slot = slotId(slotKey, doc, field);
+    return { slot, hlc, ct: aead(data, JSON.stringify({ doc, field, value, hlc, deleted }), `${slot}:${epoch}`) };
+  }
+
+  // The account moved to a new sync key: start over as on a first round, so the account's values win. Except over what
+  // was changed here and hasn't gone out yet (`carry`: settings have other names under another key).
+  #resetSync() {
+    const carry = [...(this.state.carry ?? []), ...Object.values(this.state.slots).filter((s) => s.unsent)];
+    Object.assign(this.state, { slots: {}, seq: 0, lastSync: null, carry }); this.#save();
+  }
+
+  // Notes what changed here since the last look. Each change stays `unsent` until the service has it, however long this
+  // computer is offline. On a device's first round its current settings count as oldest, so the account's settings win
+  // over a fresh install's defaults.
+  #noteLocal(first) {
+    const slots = this.state.slots, local = this.#localValues(), carry = this.state.carry ?? [];
+    for (const v of local.values()) {
+      const h = hash(v.value), s = slots[v.slot], kept = carry.find((c) => c.doc === v.doc && c.field === v.field);
+      if (s && s.hash === h && !s.deleted) continue;
+      slots[v.slot] = { doc: v.doc, field: v.field, hash: h, ...(kept ? { hlc: kept.hlc, unsent: true } : first ? { hlc: ZERO } : { hlc: this.clock.tick(s?.hlc), unsent: true }) };
+    }
+    delete this.state.carry;
+    for (const entry of this.docs) {
+      const known = Object.entries(slots).filter(([, s]) => s.doc === entry.doc && !s.deleted), gone = known.filter(([slot]) => !local.has(slot));
+      if (!gone.length || !readFields(entry)) continue;
+      // The whole file is gone, or most of it: lost or damaged, not one setting after another taken back by the person.
+      // The account still has them.
+      if (gone.length === known.length ? gone.length > 1 || !existsSync(entry.file) : gone.length > 2 && gone.length > known.length / 2) { for (const [slot] of gone) delete slots[slot]; this.state.seq = 0; continue; }
+      for (const [, s] of gone) Object.assign(s, { deleted: true, hash: null, hlc: this.clock.tick(s.hlc), unsent: true });
+    }
+    return local;
+  }
+
+  // One round: take newer changes from other devices, send ours. Safe to call any time.
+  sync() { this.busy ??= this.#sync().finally(() => { this.busy = null; }); return this.busy; }
+  async #sync() {
+    if (!this.secrets.token || !this.state.signedIn) return this.status();
+    const first = !this.state.seq && !this.state.lastSync;
+    let noted = false;
+    try {
+      if (!this.#syncKey()) { await this.refresh(); if (!this.#syncKey()) return this.status(); }
+      const key = this.#syncKey(), epoch = this.state.epoch;
+      let pulled = await this.#call("GET", `/v1/sync/pull?after=${this.state.seq ?? 0}`);
+      if (pulled.epoch !== epoch) { if (!first) this.#noteLocal(false); this.#resetSync(); this.state.epoch = pulled.epoch; this.#save(); await this.#fetchKey(); return this.#sync(); }
+      // 1. What changed here, noted now that the answer is here (nobody can change a setting between this and step 2).
+      const after = this.state.seq ?? 0;
+      this.#noteLocal(first); noted = true;
+      if ((this.state.seq ?? 0) !== after) { pulled = await this.#call("GET", "/v1/sync/pull?after=0"); if (pulled.epoch !== epoch) return this.status(); this.#noteLocal(first); }
+      const slots = this.state.slots, { data } = syncKeys(key);
+      let seq = pulled.seq;
+      // 2. Newer changes from other devices win, field by field.
+      for (const op of pulled.ops) {
+        this.clock.observe(op.hlc);
+        let v;
+        try { v = JSON.parse(unaead(data, op.ct, `${op.slot}:${op.epoch}`).toString("utf8")); } catch { this.log("link: a synced setting couldn't be decrypted; skipped"); continue; }
+        if (slotId(syncKeys(key).slot, v.doc, v.field) !== op.slot || v.hlc !== op.hlc) continue;
+        const mine = slots[op.slot];
+        if (mine && mine.hlc >= op.hlc) continue;
+        // Its time can't be true (that computer's clock was wrong), so it doesn't show that it came after the change here.
+        if (mine?.unsent && this.clock.ahead(op.hlc)) { mine.hlc = this.clock.tick(op.hlc); continue; }
+        const entry = this.docs.find((d) => d.doc === v.doc);
+        try { if (!entry || !writeField(entry, v.field, v.value, v.deleted)) continue; }
+        catch (error) { if (error.code !== "unreadable") throw error; seq = Math.min(seq, op.seq - 1); this.log(`link: ${error.message}`); continue; } // asked for again next time
+        slots[op.slot] = { doc: v.doc, field: v.field, hash: v.deleted ? null : hash(v.value), hlc: op.hlc, ...(v.deleted ? { deleted: true } : {}) };
+      }
+      // 3. What only this device has (all of it on the first round) goes up with a fresh stamp, and what changed here.
+      const local = this.#localValues(), out = [];
+      for (const [slot, s] of Object.entries(slots)) {
+        if (s.hlc === ZERO) Object.assign(s, { hlc: this.clock.tick(), unsent: true });
+        if (!s.unsent) continue;
+        const v = local.get(slot);
+        if (s.deleted) out.push([s, this.#encrypt(key, epoch, s.doc, s.field, null, s.hlc, true)]);
+        else if (v) { s.hash = hash(v.value); out.push([s, this.#encrypt(key, epoch, s.doc, s.field, v.value, s.hlc)]); }
+      }
+      Object.assign(this.state, { seq, lastSync: this.now() }); this.#save();
+      if (out.length) await this.#call("POST", "/v1/sync/push", { epoch, ops: out.map(([, op]) => op) });
+      for (const [s, op] of out) if (s.hlc === op.hlc) delete s.unsent;
+      this.state.syncError = null;
+      this.#save();
+    } catch (error) {
+      // Offline: noted now all the same, so a change made today isn't taken for one made when the line is back.
+      if (!noted && !first && this.secrets.token && this.#syncKey()) this.#noteLocal(false);
+      if (error.code === "epoch") this.#resetSync();
+      this.state.syncError = error.message; this.#save();
+      if (error.status !== 503) this.log(`link: sync failed: ${error.message}`);
+    }
+    return this.status();
+  }
+
+  // Background rounds while Orbit runs.
+  start() {
+    if (!this.url || this.timer) return;
+    let n = 0;
+    const tick = async () => {
+      try { if (n++ % Math.round(REFRESH_EVERY_MS / SYNC_EVERY_MS) === 0 && this.secrets.token) await this.refresh(); } catch { /* shown in status on the next sync */ }
+      await this.sync();
+    };
+    this.timer = setInterval(tick, SYNC_EVERY_MS); this.timer.unref?.();
+    setTimeout(tick, 2000).unref?.();
+  }
+  stop() { clearInterval(this.timer); this.timer = null; }
+}

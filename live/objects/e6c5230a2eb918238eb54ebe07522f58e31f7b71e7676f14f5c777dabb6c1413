@@ -1,0 +1,182 @@
+// The update notice in the sidebar, and Settings > App > Updates: whether Orbit is up to date, checking and installing, and which Orbit this is. The desktop
+// app does the updating (desktop/electron/main.cjs, updateState); this page shows its state and asks it to act.
+import { row } from "./settings-parts.js";
+import { $, IS_MAC, THIS_COMPUTER, ago, api, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { copyText, showMenu } from "./menus.js";
+import { modal } from "./overlays.js";
+
+const SITE = "https://orbitharness.ai", SUPPORT = "support@orbitharness.ai";
+const bridge = () => older ?? window.orbitShell?.updates;
+
+// Mac apps up to 0.11.6 don't restart into updates reliably, and 0.11.5 can't be asked from here at all. Orbit's server
+// does it for those (mac-updater.mjs), with the same questions and answers.
+let older = null;
+async function findOlder() {
+  if (!window.orbitShell || !IS_MAC) return;
+  const shell = window.orbitShell.updates, first = await api("/api/app-update").catch(() => null);
+  if (!first?.supported) return;
+  let listener = null, last = "", installs = false;
+  // Everything but the install stays with the app, where it can answer (0.11.6): channels, the switch, live updates.
+  const join = async ({ problem, ...mine }) => {
+    const u = { ...mine, error: problem }, app = await shell?.state().catch(() => null);
+    installs = u.phase === "ready" || !app;
+    if (!app) return u;
+    if (installs) return { ...app, phase: "ready", next: u.next, important: u.important, whenIdle: u.whenIdle, error: u.error };
+    return app.phase === "ready" ? { ...app, phase: "downloading", percent: 99 } : app; // still being unpacked
+  };
+  const tell = (u) => { const now = JSON.stringify(u); if (now !== last) { last = now; listener?.(u); } return u; };
+  const ask = (what, more = {}) => api("/api/app-update", { do: what, ...more }).then(join).then(tell);
+  const state = () => api("/api/app-update").then(join);
+  const check = async () => { await shell?.check(); return ask("check"); };
+  older = { state, check, download: async () => { await shell?.download(); return ask("check"); }, whenIdle: (on) => ask("when-idle", { on }),
+    apply: () => (installs ? ask("restart", { window: { x: window.screenX, y: window.screenY, width: window.outerWidth, height: window.outerHeight } }) : shell.apply()),
+    ...(shell ? { setAuto: (on) => shell.setAuto(on).then(state), ...(shell.setChannel ? { setChannel: (name) => shell.setChannel(name).then(state) } : {}) } : {}),
+    onChange: (f) => { listener = f; shell?.onChange(() => state().then(tell).catch(() => { /* asked again */ })); } };
+  setInterval(() => state().then(tell).catch(() => { /* asked again */ }), 20_000);
+}
+
+const updatesPaneHtml = (card, head) => head("Updates")
+  + card("", "", '<div id="up-box"><p class="s-empty"><span>Checking…</span></p></div>')
+  + card("About this build", "", '<div id="up-about"></div>',
+    `<span class="s-hint grow">Include these details when you write to <a href="mailto:${SUPPORT}">${SUPPORT}</a>.</span><button class="btn sm" id="up-copy" disabled>Copy details</button>`)
+  + card("", "", `<div class="up-links"><a href="${SITE}" target="_blank" rel="noopener">Website</a><a href="${SITE}/terms" target="_blank" rel="noopener">Terms</a><a href="${SITE}/privacy" target="_blank" rel="noopener">Privacy Policy</a></div>`);
+
+const checkedText = (at) => {
+  const when = ago(at);
+  return !when ? "" : when === "now" ? "Last checked just now." : /^\d+[mhd]$/.test(when) ? `Last checked ${when} ago.` : `Last checked ${when}.`;
+};
+
+// The headline, the line under it, and the one button for where things stand.
+function updateView(u) {
+  const checked = checkedText(u.checkedAt), next = u.next ? `Orbit ${u.next}` : "The new Orbit";
+  switch (u.phase) {
+    case "ready": if (u.whenIdle) return { mark: "download", title: `${next} installs when your agents pause`, note: "Orbit restarts by itself once your agents are done and you're not using it.", act: "apply", button: "Restart now", idle: "Cancel" };
+      return { mark: "download", title: `${next} is ready to install`, note: `Orbit closes, updates and opens again.${u.onQuit ? " Or it installs the next time you quit." : ""}`, act: "apply", button: "Restart and update", ...(u.onQuit ? { idle: "When agents pause" } : {}) };
+    case "reload": return { mark: "download", title: "An update is ready", note: "Orbit reloads in a few seconds. Your chats stay as they are.", act: "apply", button: "Reload and update" };
+    case "downloading": return { mark: "download", title: `Downloading ${next}`, note: "You can keep working.", percent: u.percent };
+    case "checking": return { mark: "refresh", title: "Checking for updates…", note: "", act: "check", button: "Check for updates", busy: true };
+    case "available": return { mark: "download", title: `${next} is available`, note: "You can keep working while it downloads.", act: "download", button: "Download" };
+    default: return u.checkedAt && !u.error
+      ? { mark: "check", title: "Orbit is up to date", note: checked, act: "check", button: "Check for updates" }
+      : { mark: "refresh", title: u.version ? `Orbit ${u.version}` : "Orbit", note: checked || (u.error ? "" : "Not checked yet since Orbit opened."), act: "check", button: "Check for updates" };
+  }
+}
+
+function statusHtml(v, error) {
+  return `<div class="up-status"><span class="up-mark ${v.mark === "check" ? "ok" : ""}">${icon(v.mark, 20)}</span>
+    <div class="set-text" role="status"><b>${esc(v.title)}</b>${v.note ? `<span>${esc(v.note)}</span>` : ""}${error ? `<span class="warn">${esc(error)}</span>` : ""}${v.percent === undefined ? "" : `<progress max="100" value="${Number(v.percent) || 0}" aria-label="Download progress"></progress>`}</div>
+    ${v.idle ? `<button class="btn sm" id="up-idle">${esc(v.idle)}</button>` : ""}
+    ${v.button ? `<button class="btn sm ${v.act === "check" ? "" : "primary"}" id="up-act" ${v.busy ? "disabled" : ""}>${esc(v.button)}</button>` : ""}</div>`;
+}
+
+const WHEN_PAUSED = "Restart when agents pause";
+
+// Switching to an update stops whatever is running, so that is asked about first.
+async function applyUpdate() {
+  const go = () => bridge().apply().catch(fail);
+  const busy = await api("/api/busy").then((r) => r.busy, () => true);
+  if (!busy) return go();
+  const u = await bridge().state().catch(() => ({}));
+  const wait = u.phase === "ready" && u.onQuit && !u.whenIdle && bridge().whenIdle;
+  modal({ title: "Update now?", body: `<p>Orbit is still working on something. Updating now stops it.${wait ? " Or let Orbit restart by itself at the next pause, when no agent is running." : ""}</p>`, confirm: "Update now", onConfirm: go,
+    ...(wait ? { also: { label: WHEN_PAUSED, run: () => bridge().whenIdle(true) } } : {}) });
+}
+
+// Testers and developers can choose how early their updates are (main.cjs, updates-channel). Apps from before this exist
+// without `channels`.
+const CHANNEL_LABEL = { stable: "Released", beta: "Beta", dev: "Developer" };
+const CHANNEL_NOTE = { stable: "Updates everyone gets.", beta: "New versions first, before they are released.", dev: "Every change as it is made. Expect rough edges." };
+const channelRow = (u) => ((u.channels?.length ?? 0) < 2 ? "" : row("Which updates you get", `${CHANNEL_NOTE[u.channel]}${u.channel !== u.channels.at(-1) ? " An early version you already have stays until a newer one is released." : ""}`, `<span class="seg" id="up-channel" role="group" aria-label="Which updates you get">${u.channels.map((c) => `<button data-c="${esc(c)}" class="${c === u.channel ? "on" : ""}" aria-pressed="${c === u.channel}">${CHANNEL_LABEL[c] ?? esc(c)}</button>`).join("")}</span>`));
+
+function paintStatus(box, u) {
+  const v = updateView(u);
+  const focused = document.activeElement?.id;
+  box.innerHTML = statusHtml(v, u.error)
+    + (!bridge().setAuto ? "" : row("Update automatically", u.auto ? "Orbit finds and downloads updates on its own." : "Orbit only looks for updates when you ask.", `<input type="checkbox" class="switch" id="up-auto" aria-label="Update automatically" ${u.auto ? "checked" : ""}>`)) + channelRow(u);
+  box.querySelectorAll("#up-channel button").forEach((b) => (b.onclick = () => bridge().setChannel(b.dataset.c).then((next) => { if (box.isConnected) paintStatus(box, next); }).catch(fail)));
+  const act = $("#up-act", box);
+  if (act) act.onclick = () => {
+    if (v.act === "apply") { applyUpdate(); return; }
+    act.disabled = true;
+    bridge()[v.act]().then((next) => { if (box.isConnected) paintStatus(box, next); }).catch(fail);
+  };
+  const idle = $("#up-idle", box);
+  if (idle) idle.onclick = () => bridge().whenIdle(!u.whenIdle).then((next) => { if (box.isConnected) paintStatus(box, next); }).catch(fail);
+  const auto = $("#up-auto", box);
+  if (auto) auto.onchange = () => bridge().setAuto(auto.checked).then((next) => { toast(next.auto ? "Orbit will update itself" : "Orbit will only update when you ask"); if (box.isConnected) paintStatus(box, next); }).catch(fail);
+  if (focused === "up-act" || focused === "up-auto") $(`#${focused}`, box)?.focus();
+}
+
+// An Orbit app from before this page can't be asked, and a browser tab has no app: say where updating happens instead.
+function paintWithoutBridge(box) {
+  const shell = window.orbitShell, menu = shell?.showMenu;
+  const note = !shell ? "The Orbit app updates itself. This page is open in a browser, so check from the app."
+    : IS_MAC ? "This version is updated from the Orbit menu: choose Orbit, then Check for Updates or Restart to Update. You can also download the newest Orbit and open it."
+      : "To check now, open the menu and choose Help, then Check for Updates.";
+  box.innerHTML = `<div class="up-status"><span class="up-mark">${icon("refresh", 20)}</span><div class="set-text"><b>Orbit updates itself</b><span>${note}</span></div>${shell ? `<a class="btn sm" href="${SITE}" target="_blank" rel="noopener">Download</a>` : ""}${menu ? '<button class="btn sm primary" id="up-menu">Check for updates</button>' : ""}</div>`;
+  const btn = $("#up-menu", box);
+  if (btn) btn.onclick = () => { const r = btn.getBoundingClientRect(); shell.showMenu(r.left, r.bottom + 4); };
+}
+
+// The notice in the sidebar when a new Orbit is ready. It covers nothing and takes no focus: restart now, once nothing is
+// running, or be reminded later (not offered for an important update).
+const HOUR = 3600_000;
+const later = () => store.get("updateLater", null); // { version, until }
+let cardTimer = null;
+function paintCard(u) {
+  const card = $("#update-card");
+  if (!card) return;
+  clearTimeout(cardTimer);
+  const put = later(), wait = !u.important && !u.whenIdle && put?.version === u.next ? put.until - Date.now() : 0;
+  const show = u.phase === "ready" && !(wait > 0);
+  $("#btn-menu")?.classList.toggle("has-update", show && !u.whenIdle);
+  if (wait > 0) cardTimer = setTimeout(() => paintCard(u), Math.min(wait, 24 * HOUR));
+  if (!show) { card.innerHTML = ""; return; }
+  const about = u.error ? esc(u.error) : u.whenIdle ? "Restarts by itself when your agents pause and you're not using it." : u.important ? "An important update. Please restart soon." : u.onQuit ? "It installs when you quit Orbit." : "Restart to install it.";
+  const html = `<div class="up-card ${u.important ? "important" : ""}"><div class="up-card-t">${icon(u.important ? "alert" : "download", 15)}<b>Orbit ${esc(u.next)} is ready</b></div><p>${about}</p>
+    <div class="up-card-b"><button class="btn sm ${u.whenIdle ? "" : "primary"}" data-up="now">Restart now</button>${u.whenIdle ? '<button class="btn sm ghost" data-up="cancel">Cancel</button>' : u.important ? "" : '<button class="btn sm ghost" data-up="later" aria-haspopup="menu">Later</button>'}</div>
+    ${u.onQuit && !u.whenIdle ? `<button class="btn sm up-card-idle" data-up="idle">${WHEN_PAUSED}</button>` : ""}</div>`;
+  if (card.dataset.html === html && card.firstChild) return; // the same: keep the focus and any open menu's anchor
+  card.dataset.html = html;
+  card.innerHTML = html;
+  const on = (name, act) => { const b = $(`[data-up="${name}"]`, card); if (b) b.onclick = () => act(b); };
+  on("now", applyUpdate);
+  on("idle", () => bridge().whenIdle(true).catch(fail));
+  on("cancel", () => bridge().whenIdle(false).catch(fail));
+  on("later", (b) => {
+    const remind = (hours) => () => { store.set("updateLater", { version: u.next, until: Date.now() + hours * HOUR }); paintCard(u); };
+    const r = b.getBoundingClientRect();
+    showMenu(r.left, r.top - 84, [{ icon: "clock", label: "Remind me in an hour", run: remind(1) }, { icon: "clock", label: "Remind me tomorrow", run: remind(24) }]);
+  });
+}
+
+// One listener for as long as the window is open: the notice, and the Settings page if it is showing.
+async function startUpdateNotice() {
+  await findOlder();
+  if (!bridge()?.whenIdle) return;
+  const paint = (u) => { if (!u.supported) return; paintCard(u); const shown = $("#up-box"); if (shown) paintStatus(shown, u); };
+  bridge().onChange(paint);
+  bridge().state().then(paint).catch(() => { /* the next change paints it */ });
+}
+
+async function wireUpdatesPane(root) {
+  const box = $("#up-box", root), about = $("#up-about", root), copy = $("#up-copy", root);
+  api("/api/about").then((a) => {
+    if (!about.isConnected) return;
+    const rows = [["Version", a.version ?? "Development copy"], ["Build", a.build], ["Released", a.builtAt ? new Date(a.builtAt).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" }) : null], [IS_MAC ? "Mac" : "Computer", IS_MAC ? a.computer.replace(/^Mac \((.*)\)$/, "$1") : a.computer]].filter(([, value]) => value);
+    about.innerHTML = `<dl class="up-about">${rows.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`;
+    copy.disabled = false;
+    copy.onclick = () => copyText([`Orbit ${a.version ?? "(development copy)"}`, ...(a.build ? [`Build ${a.build}`] : []), a.computer].join("\n"), "Details").catch(fail);
+  }).catch(() => { if (about.isConnected) about.innerHTML = '<p class="s-empty"><span>Couldn’t load the details.</span></p>'; });
+  if (!older) await findOlder();
+  if (!bridge()) { paintWithoutBridge(box); return; }
+  try {
+    const u = await bridge().state();
+    if (!box.isConnected) return;
+    if (u.supported) paintStatus(box, u);
+    else box.innerHTML = `<p class="s-empty"><b>This is a development copy</b><span>Only the installed Orbit app updates itself on ${THIS_COMPUTER}.</span></p>`;
+  } catch (error) { fail(error); }
+}
+
+export { startUpdateNotice, updatesPaneHtml, updateView, wireUpdatesPane };

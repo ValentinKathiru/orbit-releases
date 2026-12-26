@@ -1,0 +1,128 @@
+// Themes, settings dialog, command palette, new thread.
+import { IS_MAC, $, $$, ago, api, esc, keys, store } from "./util.js";
+import { icon } from "./icons.js";
+import { THEMES, applyTheme } from "./themes.js";
+import { S, codeProjects, engineAvailability, home, kindIcon, projectName, refresh, threadHref } from "./state.js";
+import { settingsPages } from "./settings-view.js";
+import { isChatThread } from "./chat.js";
+import { HERMES_GROUPS, HERMES_NAV } from "./hermes-controls.js";
+import { parseRoute, route } from "./router.js";
+import { newTaskDialog } from "./tasks.js";
+import { addProjectDialog, giveBack, modal } from "./overlays.js";
+import { openWelcome } from "./connect.js";
+import { cloneRepoDialog } from "./repos-settings.js";
+import { feedbackDialog } from "./beta-settings.js";
+
+// Every keyboard shortcut, in one place: the help sheet (press ?) and Settings show this list.
+const SHORTCUTS = [
+  [["⌘", "K"], "Search and jump anywhere"],
+  [["⌘", "⇧", "O"], "New chat"],
+  [["⌘", "1"], "Go to Chat"], [["⌘", "2"], "Go to Code"], [["⌘", "3"], "Go to Agents"],
+  [["⌘", "⇧", "S"], "See all chats"],
+  [["⌘", "B"], "Hide or show the chat list"],
+  [["⌘", ","], "Settings"],
+  [["/"], "Jump to the message box"],
+  [["?"], "Show these shortcuts"],
+  [["Esc"], "Close a menu, or stop Orbit while it works"],
+  [["↵"], "Send. While it works: add to what it is doing"],
+  [["⌘", "↵"], "Stop and send now"], [["⌥", "↵"], "Send after it finishes"],
+  [["Double-click"], "Rename a chat or project in the sidebar"],
+  [["Drag"], "Move a chat onto a project, or reorder projects"],
+  [["Right-click"], `More options for a chat or project (hold ${IS_MAC ? "⌥" : "Alt"} for technical ones)`],
+];
+const shortcutRows = (k) => SHORTCUTS.map(([combo, what]) => `<span>${combo.map((c) => (c.length > 2 ? `<kbd>${c}</kbd>` : k(c))).join(" ")}</span><span>${what}</span>`).join("");
+function shortcutsDialog() {
+  const k = (c) => `<kbd>${IS_MAC ? c : c.replace("⌘", "Ctrl").replace("⌥", "Alt").replace("⇧", "Shift")}</kbd>`;
+  modal({ title: "Keyboard shortcuts", body: `<div class="kv set-keys">${shortcutRows(k)}</div>` });
+}
+// Settings is a page (settings-view.js); `tab` is a page of it.
+function settingsDialog(tab) { location.hash = `#/settings/${typeof tab === "string" ? tab : "profile"}`; }
+
+function palette() {
+  const overlay = document.createElement("div"), opener = document.activeElement;
+  overlay.className = "overlay";
+  overlay.innerHTML = `<div class="modal palette" role="dialog" aria-modal="true" aria-label="Search"><input placeholder="Search chats, folders, tasks, or actions…" aria-label="Search chats, folders, tasks, or actions"><div class="res" role="listbox"></div></div>`;
+  document.body.append(overlay);
+  const input = $("input", overlay), res = $(".res", overlay);
+  let index = 0, items = [];
+  // `more` ones only show once you type, so the list opens with the everyday ones and your recent chats.
+  const actions = [
+    { icon: icon("compose", 16), label: "New chat", run: () => newThread() },
+    { icon: icon("tasks", 16), label: "Work on a copy of a folder", run: () => newTaskDialog(S.draft.project) },
+    { icon: icon("folder", 16), label: "Add a project folder", run: () => addProjectDialog() },
+    { icon: icon("home", 16), label: "Go to Chat", run: () => (location.hash = "#/") },
+    { icon: icon("code", 16), label: "Go to Code", run: () => (location.hash = "#/code") },
+    { icon: icon("tasks", 16), label: "All chats", run: () => (location.hash = "#/tasks") },
+    { more: true, icon: icon("sidebar", 16), label: "Hide or show the chat list", run: () => dispatchEvent(new Event("orbit:list")) },
+    { icon: icon("terminal", 16), label: "Terminal", run: () => (location.hash = "#/terminal") },
+    { icon: icon("agents", 16), label: "Go to Agents", run: () => (location.hash = "#/agents") },
+    ...(engineAvailability("hermes").available ? [
+      ...HERMES_NAV.flatMap(([, ids]) => ids).map((id) => HERMES_GROUPS.find((g) => g.id === id)).filter(Boolean)
+        .map((g) => ({ more: true, icon: icon(g.icon, 16), label: `Agent settings: ${g.name}`, run: () => (location.hash = `#/agents/manage/${g.id}`) })),
+    ] : []),
+    { icon: icon("download", 16), label: "Get a model for this computer", run: () => (location.hash = "#/library") },
+    { more: true, icon: icon("key", 16), label: "Connect a model account", run: () => (location.hash = "#/settings/models/add") },
+    { more: true, icon: icon("branch", 16), label: "Clone a repository", run: () => cloneRepoDialog() },
+    { more: true, icon: icon("branch", 16), label: "Link GitHub, GitLab or another code host", run: () => (location.hash = "#/settings/repos/add") },
+    { more: true, icon: icon("user", 16), label: "Welcome tour", run: () => openWelcome() },
+    { icon: icon("settings", 16), label: "Settings", run: () => settingsDialog() },
+    { more: true, icon: icon("user", 16), label: "Sign out", run: () => import("./auth.js").then((m) => m.signOutFlow()) },
+    ...(S.beta?.feedback ? [{ more: true, icon: icon("message", 16), label: "Send feedback", run: () => feedbackDialog() }] : []),
+    ...settingsPages().map(([id, label, ic]) => ({ more: true, icon: icon(ic, 16), label: `Settings: ${label}`, run: () => settingsDialog(id) })),
+    ...(S.admin ? [{ icon: icon("key", 16), label: "Admin", run: () => (location.hash = "#/admin") }] : []),
+    { more: true, icon: icon("lab", 16), label: "Lab: where your usage goes", run: () => (location.hash = "#/lab") },
+    { more: true, icon: icon("lab", 16), label: "Lab: what Orbit has learned", run: () => (location.hash = "#/lab/learning") },
+    { more: true, icon: icon("lab", 16), label: "Lab: compare models", run: () => (location.hash = "#/lab/compare") },
+    ...THEMES.map((th) => ({ more: true, icon: icon("palette", 16), label: `Theme: ${th.name}`, run: () => applyTheme(th.id) })),
+  ];
+  const paint = () => {
+    const q = input.value.trim().toLowerCase();
+    const m = (s) => !q || String(s).toLowerCase().includes(q);
+    const groups = [
+      ["Actions", actions.filter((a) => (q || !a.more) && m(a.label))],
+      ["Projects", codeProjects().filter((p) => m(p.name + " " + p.path)).slice(0, 8).map((p) => ({ icon: kindIcon(p), label: p.name, detail: `${home(p.path)}${p.hidden ? " · hidden" : ""}`, run: async () => { if (p.hidden) { await api("/api/projects", { path: p.path, hidden: false }); refresh(); } location.hash = `#/p/${encodeURIComponent(p.path)}`; } }))],
+      ["Chats", S.data.threads.filter((t) => m(t.title + " " + (t.preview || ""))).slice(0, q ? 20 : 8).map((t) => ({ icon: icon("message", 16), label: t.title, detail: `${isChatThread(t) ? t.chatProject || "Chat" : projectName(t.project)} · ${ago(t.mtime)}`, run: () => (location.hash = threadHref(t)) }))],
+      ["Tasks", S.data.tasks.filter((t) => m(t.prompt)).slice(0, 6).map((t) => ({ icon: icon("tasks", 16), label: t.prompt.split("\n")[0], detail: t.status, run: () => (location.hash = `#/task/${encodeURIComponent(t.id)}`) }))],
+    ].filter(([, list]) => list.length);
+    items = groups.flatMap(([, list]) => list);
+    index = Math.min(index, Math.max(0, items.length - 1));
+    let n = 0;
+    res.innerHTML = groups.map(([g, list]) => `<div class="grp">${g}</div>${list.map((it) => `<div class="it ${n === index ? "on" : ""}" role="option" id="pal-${n}" aria-selected="${n === index}" data-i="${n++}"><span class="ic">${it.icon}</span><span class="ellipsis">${esc(it.label)}</span>${it.detail ? `<span class="d">${esc(it.detail)}</span>` : ""}</div>`).join("")}`).join("") || '<div class="empty">No matches.</div>';
+    input.setAttribute("aria-activedescendant", `pal-${index}`);
+    $$(".it", res).forEach((el) => (el.onclick = () => pick(Number(el.dataset.i))));
+  };
+  const close = () => { overlay.remove(); giveBack(opener); };
+  const pick = (i) => { const it = items[i]; close(); it?.run(); };
+  input.addEventListener("input", () => { index = 0; paint(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { index = (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % Math.max(1, items.length); paint(); $(".it.on", res)?.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+    if (e.key === "Enter") { e.preventDefault(); pick(index); }
+    if (e.key === "Tab") e.preventDefault(); // the list moves with the arrow keys
+    if (e.key === "Escape") { e.stopPropagation(); close(); }
+  });
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+  paint();
+  input.focus();
+}
+
+function newThread() {
+  if (S.section === "chat") {
+    S.draft.chatProject = null;
+    if (location.hash === "#/" || location.hash === "" || location.hash === "#") { S.view?.composer?.focus(); return; }
+    location.hash = "#/";
+    return;
+  }
+  if (S.section === "agents") {
+    S.draft.chatProject = null;
+    location.hash = "#/"; return;
+  }
+  if (S.draft.engine === "hermes") { S.draft.engine = "pi"; store.set("engine", "pi"); }
+  if (location.hash === "#/code") { route(); S.view?.composer?.focus(); return; }
+  const r = parseRoute();
+  if (r.name === "project") { S.view?.composer?.focus(); return; }
+  if (r.name === "thread" && S.thread) { S.draft.engine = S.thread.engine || "pi"; store.set("engine", S.draft.engine); }
+  if (r.name === "thread" && S.thread?.project) S.draft.project = S.thread.project === S.general ? null : S.thread.project;
+  location.hash = "#/code";
+}
+
+export { newThread, palette, settingsDialog, shortcutRows, shortcutsDialog };

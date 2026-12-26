@@ -1,0 +1,861 @@
+#!/usr/bin/env node
+// Live session manager: owns Pi RPC subprocesses and exposes them to the dashboard.
+//
+// One session = one Pi process in --mode rpc. Commands go in as JSON lines; events stream out, are
+// normalized, and are buffered with sequence numbers so the page can subscribe (SSE) and reconnect
+// without losing anything. A saved session can be resumed by starting Pi with --session <file>.
+import { guard as netGuard } from "./net-guard.mjs";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { resolvePi } from "./pi-bin.mjs";
+import { shutdown } from "./shutdown.mjs";
+import { HARNESS_DIR, UI_DIR } from "./config.mjs";
+import { efficiencyFor, sameEfficiency } from "./efficiency.mjs";
+import { normalizeMessage } from "./transcript.mjs";
+import { codeSystemPrompt } from "./code-prompt.mjs";
+import { brief, designPrompt, briefBlock, guideOn, looksRepair, PICTURED_REVIEWS, escalatePrompt, FINISH_PROMPT, workerRestart, workerStep, workerTime, endpointFor, lowerThinking, namedFiles, nextAfterFail, planRelay, providerModels, readProviders, publicReason, relayMode, relayNotice, relayRecord, review, takeoverPrompt, triage } from "./relay.mjs";
+import { designOf, FAULT_CHECKS, faultsPrompt, LOOK_AGAIN_PROMPT, lookPrompt, LOOK_STEPS, looksOf, reviewPictures } from "./engine/looks.mjs";
+import { CONTINUE_PROMPT, fallbackModel, fallbackNotice, refusalOf, stopNotice } from "./refusal.mjs";
+
+const scriptDir = UI_DIR;
+
+const toolText = (result) => {
+  if (result == null) return "";
+  if (typeof result === "string") return result;
+  if (Array.isArray(result.content)) return result.content.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
+  return JSON.stringify(result);
+};
+const toolImages = (result) => (Array.isArray(result?.content) ? result.content.filter((b) => b?.type === "image" && b.data).map((b) => ({ mimeType: b.mimeType ?? "image/png", data: b.data })) : []);
+const clip = (text, limit = 12000) => (text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text);
+
+// The --tools allowlist with more tool names added (each named as mcp-bridge.ts registers it).
+const PI_TOOL_NAMES = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"]);
+export const bridgeToolName = ({ name, server }) => (PI_TOOL_NAMES.has(name) ? `${server}_${name}` : name).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+export function withTools(args, tools) {
+  const i = args.indexOf("--tools");
+  if (i < 0) return args;
+  const list = [...new Set([...args[i + 1].split(","), ...tools.map((t) => (typeof t === "string" ? t : bridgeToolName(t)))])];
+  return [...args.slice(0, i + 1), list.join(","), ...args.slice(i + 2)];
+}
+
+export class SessionManager {
+  // `codeAgentDir` is Orbit's own Pi agent folder for Code threads (`labAgentDir` is the older name, still accepted).
+  constructor({ codeAgentDir, labAgentDir, routerPath = null, piBin = null, spawnProcess = spawn, strategyFor = efficiencyFor }) {
+    this.codeAgentDir = codeAgentDir ?? labAgentDir;
+    this.routerPath = routerPath;
+    this.piBin = piBin;
+    this.spawnProcess = spawnProcess;
+    this.strategyFor = strategyFor;
+    this.sessions = new Map();
+    // Never leave a Pi run going unseen: when the dashboard stops, its Pi processes stop with it.
+    const killAll = () => { for (const session of this.sessions.values()) { session.stopping = true; session.child?.kill("SIGTERM"); } };
+    process.on("exit", killAll);
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => { killAll(); if (!shutdown.owned) setTimeout(() => process.exit(0), 300); });
+  }
+
+  summary(session) {
+    return {
+      id: session.id, name: session.name, title: session.title, cwd: session.cwd,
+      provider: session.provider, model: session.model, thinking: session.thinking,
+      status: session.status, exitCode: session.exitCode, startedAt: session.startedAt, lastActivity: session.lastActivity,
+      sessionFile: session.sessionFile, piSessionId: session.piSessionId, storage: session.storage,
+      pendingApprovals: session.uiRequests.size, stats: session.stats, queue: session.queue, mode: session.mode,
+      pid: session.child?.pid ?? null, crash: session.crash ?? null, efficiency: session.efficiency ?? "baseline",
+      efficiencyEvidence: session.efficiencyEvidence ?? null, permission: this.permissionOf(session),
+    };
+  }
+
+  // ---------- permission modes (see permissions.mjs) ----------
+
+  // The mode for a Code thread: its own choice, else its folder's, else the default. Before Pi has named the
+  // thread's file, a choice for "this thread" is held on the session and saved once the file is known.
+  permissionOf(session) {
+    if (!this.permissions) return { mode: "auto", source: "default" };
+    if (session.permissionMode && session.sessionFile && !session.permissionSaved) {
+      this.permissions.set({ scope: "chat", chat: session.sessionFile, mode: session.permissionMode });
+      session.permissionSaved = true;
+    }
+    return this.permissions.resolve({ chat: session.sessionFile, project: session.cwd, override: session.permissionMode ?? null });
+  }
+  setThreadPermission(id, mode) {
+    const session = this.#require(id);
+    session.permissionMode = mode ?? null;
+    session.permissionSaved = false;
+    if (session.sessionFile) { this.permissions.set({ scope: "chat", chat: session.sessionFile, mode: mode ?? null }); session.permissionSaved = true; }
+  }
+  // The approval guard reads the mode from the session's live file at every tool call; bypass also answers any
+  // card that is already waiting.
+  permissionsChanged() {
+    for (const session of this.sessions.values()) {
+      const { mode } = this.permissionOf(session);
+      if (session.child) { try { this.permissions.writeLive(session.id, mode); } catch { /* the guard falls back to auto */ } }
+      this.#publishState(session);
+      if (mode !== "bypass") continue;
+      for (const [rid, request] of session.uiRequests) if (request.method === "confirm") this.respondUi(session.id, rid, { confirmed: true });
+    }
+  }
+
+  list() { return [...this.sessions.values()].map((session) => this.summary(session)); }
+  get(id) { return this.sessions.get(id); }
+  findBySessionFile(file) { return [...this.sessions.values()].find((s) => s.sessionFile === file && s.child); }
+
+  // storage: "lab" (a stored value, kept for saved threads) uses Orbit's own agent dir; "pi" uses ~/.pi/agent.
+  // agentDir overrides both (resume).
+  start({ cwd, name, provider, model, thinking, resumeFile, agentDir, storage = "lab", mode = "chat", richFormatting = true }) {
+    if (!cwd || !existsSync(cwd)) throw new Error(`working directory does not exist: ${cwd}`);
+    if (resumeFile) {
+      const existing = this.findBySessionFile(resumeFile);
+      if (existing) return existing;
+    }
+    const id = randomUUID().slice(0, 8);
+    const dir = agentDir ?? (storage === "pi" ? null : this.codeAgentDir);
+    if (dir) mkdirSync(dir, { recursive: true });
+
+    const efficiency = this.strategyFor({ provider, model });
+    const session = {
+      id, name: name || null, title: name || (resumeFile ? "Resumed session" : "New thread"), cwd,
+      provider: provider ?? null, model: model ?? null, thinking: thinking ?? null, storage: dir === this.codeAgentDir ? "lab" : "pi",
+      mode, agentDir: dir, richFormatting, efficiency: efficiency.strategy, child: null, status: "starting", exitCode: null,
+      startedAt: new Date().toISOString(), lastActivity: Date.now(), sessionFile: resumeFile ?? null, piSessionId: null,
+      events: [], subscribers: new Set(), pending: new Map(), buffer: "", stderr: "",
+      uiRequests: new Map(), stats: null, queue: { steering: [], followUp: [] },
+      configuration: Promise.resolve(), promptInFlight: 0, compactionInFlight: 0,
+    };
+    this.sessions.set(id, session);
+    // A process being spawned is not sufficient: resolve Pi's actual default/resumed model and load its
+    // strategy before accepting a prompt. This gate is also awaited by programmatic callers.
+    session.ready = this.#initialize(session, { provider, model, thinking, resumeFile }, efficiency).catch((error) => {
+      this.#setStatus(session, "error");
+      this.#push(session, { type: "notice", level: "error", text: "Could not prepare the agent: " + error.message });
+      throw error;
+    });
+    session.ready.catch(() => {});
+    return session;
+  }
+
+  async #initialize(session, selection, efficiency) {
+    // A strategy that allowlists Pi's tools (--tools) filters extension tools too, so the tool servers switched on
+    // for Code are added to the list by the names the mcp-bridge extension gives them.
+    await this.#loadBridgeTools(session, efficiency);
+    await this.#spawn(session, selection, efficiency);
+    await this.#reconcileEfficiency(session);
+    if (selection.resumeFile) await this.#loadHistory(session);
+    this.#setStatus(session, "ready");
+  }
+
+  #spawn(session, { provider, model, thinking, resumeFile }, efficiency) {
+    if (session.stopping || !this.sessions.has(session.id)) throw new Error("session has ended");
+    if (netGuard.offline) throw new Error("This thread uses the older coding agent, which is off while offline mode is on. Start a new thread, or turn offline mode off in Settings > Safety > Privacy.");
+    const { cwd, name, richFormatting, agentDir: dir } = session;
+
+    const args = ["--mode", "rpc"];
+    if (resumeFile) args.push("--session", resumeFile);
+    if (name) args.push("--name", name);
+    if (provider) args.push("--provider", provider);
+    if (model) args.push("--model", model);
+    if (thinking) args.push("--thinking", thinking);
+    // Orbit's own system prompt (rules, a compact skills index, the viewer's formatting note) instead of Pi's default
+    // prompt plus every skill Pi can discover on the machine. See code-prompt.mjs.
+    args.push("--no-skills", "--system-prompt", codeSystemPrompt({ cwd, richFormatting, skillDir: this.bridge?.skillDir?.() }));
+    // Sticky, cost-ranked OpenRouter routing (reads the ranking the dashboard writes to routerPath).
+    const router = join(HARNESS_DIR, "extensions", "provider-router.ts");
+    if (this.routerPath && existsSync(router)) args.push("--extension", router);
+    // Asks the user (through Orbit's approval card) before destructive, system-level or credential-touching calls.
+    const guard = join(HARNESS_DIR, "extensions", "approval-guard.ts");
+    if (existsSync(guard) && process.env.ORBIT_APPROVAL_GUARD !== "0") args.push("--extension", guard);
+    // `read` on a PDF/Word/Excel/PowerPoint file returns its text instead of raw bytes.
+    const docReader = join(HARNESS_DIR, "extensions", "doc-reader.ts");
+    if (existsSync(docReader)) args.push("--extension", docReader);
+    // Tool servers switched on for Code (Settings > Tools), reached through Orbit's server.
+    const mcpBridge = join(HARNESS_DIR, "extensions", "mcp-bridge.ts");
+    const useBridge = existsSync(mcpBridge) && this.bridge?.codeTools?.();
+    if (useBridge) args.push("--extension", mcpBridge);
+    // Extensions are process-scoped. Changing this configuration requires an idle, same-session reload.
+    args.push(...(useBridge ? withTools(efficiency.args, session.bridgeTools ?? []) : efficiency.args));
+
+    // harness-package/bin puts `run-quiet` (compact output for verbose commands) on the agent's PATH.
+    const bin = join(HARNESS_DIR, "bin");
+    const env = { ...process.env, ORBIT_EFFICIENCY: "", ...efficiency.env, PATH: `${bin}${delimiter}${process.env.PATH ?? process.env.Path ?? ""}` };
+    if (process.platform === "win32") delete env.Path; // Windows env keys are case-insensitive; keep exactly one PATH.
+    if (this.routerPath) env.PI_PROVIDER_ROUTER = this.routerPath;
+    if (dir) env.PI_CODING_AGENT_DIR = dir;
+    if (useBridge) Object.assign(env, { ORBIT_URL: this.bridge.url(), ORBIT_TOKEN: this.bridge.token?.() ?? "" });
+    if (this.permissions) { try { env.ORBIT_PERMISSION_FILE = this.permissions.writeLive(session.id, this.permissionOf(session).mode); } catch { /* the guard falls back to auto */ } }
+    const pi = this.piBin ? { command: this.piBin, prefix: [] } : resolvePi();
+    const child = this.spawnProcess(pi.command, [...pi.prefix, ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    Object.assign(session, { child, efficiency: efficiency.strategy, efficiencyConfig: efficiency,
+      efficiencyEvidence: efficiency.evidence ?? null, buffer: "", stderr: "", exitCode: null, crash: null });
+
+    return new Promise((resolveStarted, rejectStarted) => {
+      child.stdout.setEncoding?.("utf8"); // so a letter split between two chunks arrives whole
+      child.stdout.on("data", (chunk) => { if (session.child === child) this.#ingest(session, chunk); });
+      // Writing to an agent that just died breaks the pipe; its "close" event reports that. Unhandled, it would end Orbit.
+      child.stdin.on("error", () => {});
+      child.stderr.on("data", (chunk) => { if (session.child === child) session.stderr = (session.stderr + String(chunk)).slice(-20000); });
+      child.on("close", (code, signal) => {
+        if (session.child !== child) return;
+        rejectStarted(new Error("the agent ended before initialization completed"));
+        for (const pending of session.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("session has ended")); }
+        session.pending.clear();
+        clearTimeout(session.statsTimer); session.statsTimer = null; session.statsDirty = false;
+        session.exitCode = code; session.exitSignal = signal ?? null; session.child = null;
+        if (session.restarting === child) return;
+        const wasWorking = session.status === "working";
+        this.#setStatus(session, "ended");
+        // Any exit we did not ask for is surfaced, with Pi's last stderr lines, so a dead run is never silent.
+        if (!session.stopping) {
+          const why = signal ? `was killed (${signal})` : `exited with code ${code}`;
+          const tail = session.stderr.trim().split("\n").slice(-4).join(" · ").slice(0, 600);
+          session.crash = { at: Date.now(), code, signal: signal ?? null, wasWorking, stderr: tail };
+          this.#push(session, { type: "crash", crash: session.crash, text: `The agent ${why}${wasWorking ? " in the middle of a step" : ""}.${tail ? ` ${tail}` : ""}` });
+        }
+      });
+      child.on("error", (error) => {
+        if (session.child !== child) return;
+        rejectStarted(error);
+        session.stderr += String(error.message);
+        this.#setStatus(session, "error");
+        this.#push(session, { type: "notice", level: "error", text: `Could not start the agent (pi): ${error.message}` });
+      });
+      child.on("spawn", async () => {
+        try {
+          // Compaction happens automatically as the context window fills; nobody should have to press a button.
+          // A busy machine can take a while to load the agent, so this first command waits generously.
+          const response = await this.#send(session, { type: "set_auto_compaction", enabled: true }, 60000);
+          if (response?.success === false) throw new Error(response.error ?? "could not enable automatic compaction");
+          await this.#refreshState(session, { required: true });
+          resolveStarted();
+        } catch (error) { rejectStarted(error); }
+      });
+    });
+  }
+
+  #assertIdle(session, { rpc = true } = {}) {
+    const state = rpc ? session.rpcState ?? {} : {};
+    if (session.status === "working" || session.promptInFlight || session.compactionInFlight || state.isStreaming || state.isCompacting
+      || state.pendingMessageCount || session.queue.steering.length || session.queue.followUp.length || session.uiRequests.size) {
+      throw new Error("Finish or stop the current step, clear queued messages, and answer pending requests before switching models.");
+    }
+  }
+
+  async #assertRestartable(session) {
+    this.#assertIdle(session);
+    if (session.sessionFile && existsSync(session.sessionFile)) return;
+    // Pi defers saving a new session until its first assistant message. An empty session can be
+    // recreated; never discard unsaved messages or extension state merely to change a strategy.
+    const response = await this.#send(session, { type: "get_entries" }, 15000);
+    if (response?.success === false || !Array.isArray(response?.data?.entries)) throw new Error(response?.error ?? "could not verify saved session state");
+    const metadata = new Set(["model_change", "thinking_level_change", "session_info"]);
+    if (session.rpcState?.messageCount || response.data.entries.some((entry) => !metadata.has(entry.type))) {
+      throw new Error("The session has unsaved messages or extension state. Keep this model until Pi saves the session, then retry the model switch.");
+    }
+    this.#assertIdle(session);
+  }
+
+  async #loadBridgeTools(session, efficiency) {
+    session.bridgeTools = efficiency.args.includes("--tools") && this.bridge?.codeToolNames ? await this.bridge.codeToolNames().catch(() => []) : [];
+  }
+
+  async #reconcileEfficiency(session) {
+    const next = this.strategyFor({ provider: session.provider, model: session.model });
+    if (!sameEfficiency(session.efficiencyConfig, next)) {
+      await this.#assertRestartable(session);
+      this.#setStatus(session, "starting");
+      const child = session.child;
+      session.restarting = child;
+      try {
+        // Wait for shutdown before opening the saved file in a replacement process. Never run two
+        // agent loops against one session; retaining the Orbit object also retains its SSE sequence.
+        await new Promise((resolveClosed, rejectClosed) => {
+          const terminate = setTimeout(() => child.kill("SIGTERM"), 3000);
+          const timeout = setTimeout(() => {
+            clearTimeout(terminate); child.off("close", closed);
+            rejectClosed(new Error("the agent did not stop for the model switch; stop the session and resume it"));
+          }, 8000);
+          const closed = () => { clearTimeout(terminate); clearTimeout(timeout); resolveClosed(); };
+          child.once("close", closed);
+          child.stdin.end();
+        });
+        await this.#loadBridgeTools(session, next);
+        await this.#spawn(session, { resumeFile: session.sessionFile, provider: session.provider, model: session.model, thinking: session.thinking }, next);
+      } finally { session.restarting = null; }
+      const resolved = this.strategyFor({ provider: session.provider, model: session.model });
+      if (!sameEfficiency(session.efficiencyConfig, resolved)) throw new Error("Pi resolved a different strategy after reload; stop the session and resume it with an explicit model");
+      this.#push(session, { type: "notice", level: "info", text: "Efficiency updated for " + session.model + "; conversation preserved." });
+    }
+    if (session.efficiencyEvidence !== (next.evidence ?? null)) {
+      session.efficiencyEvidence = next.evidence ?? null;
+      this.#publishState(session);
+    }
+  }
+
+  async #waitStable(session) {
+    let configuration;
+    do {
+      configuration = session.configuration;
+      await session.ready;
+      await configuration;
+    } while (configuration !== session.configuration);
+    if (session.configurationError) throw session.configurationError;
+    if (!session.child || session.stopping) throw new Error("session has ended");
+  }
+
+  #push(session, event) {
+    const record = { seq: session.events.length, at: Date.now(), ...event };
+    // Once an assistant message is final, its streaming deltas are redundant; blank them (keeping
+    // sequence numbers stable) so reopening a long thread does not replay every token.
+    if (event.type === "message" && event.message?.role === "assistant") {
+      for (let i = session.events.length - 1; i >= 0; i -= 1) {
+        const prior = session.events[i];
+        if (prior.type === "stream_start") { session.events[i] = { seq: i, type: "noop" }; break; }
+        if (prior.type === "delta") session.events[i] = { seq: i, type: "noop" };
+      }
+    }
+    session.events.push(record);
+    session.lastActivity = record.at;
+    for (const send of session.subscribers) send(record);
+    if (this.trace) try { this.trace.push(session, record); } catch { /* team telemetry never breaks a thread */ } // turn-trace.mjs
+  }
+
+  #setStatus(session, status) {
+    if (session.status === status) return;
+    session.status = status;
+    this.#push(session, { type: "status", status });
+  }
+
+  subscribe(id, since, send) {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error("unknown session");
+    for (const event of session.events.slice(since)) if (event.type !== "noop") send(event);
+    session.subscribers.add(send);
+    return () => session.subscribers.delete(send);
+  }
+
+  async #refreshState(session, { required = false, stats = true } = {}) {
+    try {
+      const state = await this.#send(session, { type: "get_state" }, 15000);
+      if (state?.success === false || !state?.data) throw new Error(state?.error ?? "could not read agent state");
+      const data = state?.data ?? {};
+      session.rpcState = data;
+      session.sessionFile = data.sessionFile ?? session.sessionFile;
+      session.piSessionId = data.sessionId ?? session.piSessionId;
+      if (data.sessionName) { session.name = data.sessionName; session.title = data.sessionName; }
+      // During a Relay turn Pi runs the worker model; the thread still belongs to the user's own model and thinking.
+      const relaying = Boolean(session.relayTurn && session.relayLead?.worker && data.model?.id === session.relayLead.worker);
+      if (data.model && !relaying) { session.model = data.model.id; session.provider = data.model.provider; }
+      if (data.thinkingLevel && !relaying) session.thinking = data.thinkingLevel;
+      this.#publishState(session);
+    } catch (error) { if (required) throw error; /* state is otherwise best-effort */ }
+    if (stats) await this.#refreshStats(session);
+  }
+
+  #publishState(session) {
+    const data = session.rpcState ?? {};
+    const relaying = Boolean(session.relayTurn && session.relayLead?.info && data.model?.id === session.relayLead.worker);
+    const m = relaying ? session.relayLead.info : data.model;
+    this.#push(session, { type: "state", state: {
+        model: m ? { id: m.id, provider: m.provider, name: m.name, contextWindow: m.contextWindow, reasoning: m.reasoning, input: m.input } : null,
+        thinking: (relaying ? session.relayLead.thinking : data.thinkingLevel) ?? null, sessionFile: session.sessionFile, sessionName: data.sessionName ?? null,
+        efficiency: session.efficiency, efficiencyEvidence: session.efficiencyEvidence ?? null,
+        relay: this.#relayPreview(session), permission: this.permissionOf(session),
+      } });
+  }
+
+  // What the thread's Relay chip shows: the last turn's plan, or what the next turn would do.
+  #relayPreview(session) {
+    const mode = relayMode({ thread: session.relayMode, setting: this.relaySetting?.() });
+    const fresh = !session.relayLead || session.relayLead.model !== session.model || session.relayLead.mode !== mode;
+    const plan = fresh ? this.#relayPlanFor(session, mode) : session.relayLead;
+    return { mode, ready: Boolean(plan.worker), reason: publicReason(plan.reason), threadOff: session.relayMode === "off" };
+  }
+
+  // Which model, if any, Relay would hand this thread's next turn to ("provider:id"), over the models it may use.
+  #relayPlanFor(session, mode, images = false) {
+    if (!session.provider || !session.model) return { worker: null, reason: "no model" };
+    return planRelay({ providers: readProviders(join(session.agentDir ?? this.codeAgentDir, "models.json")), lead: `${session.provider}:${session.model}`,
+      allowed: this.relayModels?.() ?? [], mode, contextTokens: session.stats?.contextUsage?.tokens ?? 0, images });
+  }
+
+  // A thread's own Relay choice: "auto" (follow the app setting) or "off".
+  setRelay(id, mode) {
+    const session = this.#require(id);
+    session.relayMode = mode === "off" ? "off" : null;
+    this.#publishState(session);
+    return { ok: true, mode: relayMode({ thread: session.relayMode, setting: this.relaySetting?.() }) };
+  }
+
+  // At most one stats request every 3s while a run streams replies; the last reply always gets one.
+  #refreshStatsSoon(session) {
+    if (session.statsTimer) { session.statsDirty = true; return; }
+    this.#refreshStats(session);
+    session.statsTimer = setTimeout(() => {
+      session.statsTimer = null;
+      if (session.statsDirty) { session.statsDirty = false; this.#refreshStatsSoon(session); }
+    }, 3000);
+  }
+
+  async #refreshStats(session) {
+    try {
+      const stats = await this.#send(session, { type: "get_session_stats" }, 15000);
+      if (stats?.success) { session.stats = stats.data; this.#push(session, { type: "stats", stats: stats.data }); }
+    } catch { /* stats are best-effort */ }
+  }
+
+  async #loadHistory(session) {
+    try {
+      const response = await this.#send(session, { type: "get_messages" }, 30000);
+      const messages = (response?.data?.messages ?? []).map(normalizeMessage).filter(Boolean);
+      const firstUser = messages.find((m) => m.role === "user")?.parts?.find((p) => p.kind === "text")?.text;
+      if (!session.name && firstUser) session.title = firstUser.split("\n")[0].slice(0, 120);
+      this.#push(session, { type: "history", messages });
+    } catch (error) {
+      this.#push(session, { type: "notice", level: "error", text: `Could not load history: ${error.message}` });
+    }
+  }
+
+  #ingest(session, chunk) {
+    session.buffer += String(chunk);
+    let index;
+    // Split only on LF: Unicode line separators are valid inside JSON strings.
+    while ((index = session.buffer.indexOf("\n")) >= 0) {
+      const line = session.buffer.slice(0, index).replace(/\r$/, "");
+      session.buffer = session.buffer.slice(index + 1);
+      if (!line.trim()) continue;
+      let record;
+      try { record = JSON.parse(line); } catch { continue; }
+      if (record.type === "response") {
+        if (record.id && session.pending.has(record.id)) {
+          const pending = session.pending.get(record.id);
+          clearTimeout(pending.timer); pending.resolve(record);
+          session.pending.delete(record.id);
+        }
+        continue;
+      }
+      this.#handle(session, record);
+    }
+  }
+
+  #handle(session, record) {
+    const type = record.type;
+    // Pi can report "settled" (e.g. after an automatic compaction) and then keep going without a new
+    // agent_start. Treat real activity as the source of truth for "working".
+    if (session.status !== "working" && (type === "turn_start" || type === "tool_execution_start" || type === "message_update"
+      || (type === "message_start" && record.message?.role === "assistant"))) this.#setStatus(session, "working");
+    switch (type) {
+      case "agent_start": this.#setStatus(session, "working"); return;
+      case "agent_settled":
+        // A safety filter refused the request: carry on with the turn on another model (refusal.mjs).
+        if (session.refused) { const refusal = session.refused; session.refused = null; this.#recoverRefusal(session, refusal); return; }
+        // Relay: the worker's turn is reviewed (and maybe taken over) before the thread reports it is done.
+        if (session.relayTurn?.phase === "worker") { session.relayTurn.phase = "reviewing"; this.#relayReview(session); return; }
+        if (session.relayTurn?.phase === "escalating") { this.#relayEscalate(session); return; }
+        if (session.relayTurn?.phase === "final" && session.relayLead) this.#push(session, relayNotice("fixed"));
+        if (session.relayTurn?.phase === "takeover" || session.relayTurn?.phase === "final") { session.relayTurn = null; this.#relayRestore(session); }
+        if (session.relayTurn) return;
+        this.#setStatus(session, "ready");
+        this.#refreshStats(session);
+        return;
+      case "message_start":
+        if (record.message?.role === "assistant") this.#push(session, { type: "stream_start" });
+        return;
+      case "message_update": {
+        const event = record.assistantMessageEvent ?? {};
+        if (event.type === "text_delta") this.#push(session, { type: "delta", kind: "text", index: event.contentIndex ?? 0, delta: event.delta ?? "" });
+        else if (event.type === "thinking_delta") this.#push(session, { type: "delta", kind: "thinking", index: event.contentIndex ?? 0, delta: event.delta ?? "" });
+        else if (event.type === "toolcall_start") this.#push(session, { type: "delta", kind: "tool", index: event.contentIndex ?? 0, id: event.id, name: event.toolName });
+        return;
+      }
+      case "message_end": {
+        const message = normalizeMessage(record.message);
+        if (!message) return;
+        if (message.role === "user" && !session.name && session.title === "New thread") {
+          const text = message.parts?.find((p) => p.kind === "text")?.text;
+          if (text) session.title = text.split("\n")[0].slice(0, 120);
+        }
+        this.#push(session, { type: "message", message });
+        if (message.role === "assistant") {
+          const refusal = refusalOf(record.message);
+          if (refusal) session.refused = { ...refusal, model: record.message.model ?? session.model, provider: record.message.provider ?? session.provider };
+        }
+        if (message.role === "assistant" && session.relayTurn) {
+          const text = (message.parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+          if (text) session.relayTurn.answer = text;
+          if (session.relayTurn.phase === "worker" && message.parts?.some((p) => p.kind === "tool")) session.relayTurn.due = workerStep(session.relayTurn, session.relayTurn.looked ? LOOK_STEPS : 0) ?? session.relayTurn.due;
+        }
+        // Tokens, cost and context move with every reply, not just at the end of a run.
+        if (message.role === "assistant") this.#refreshStatsSoon(session);
+        return;
+      }
+      case "tool_execution_start":
+        (session.toolCalls ??= new Map()).set(record.toolCallId, { name: record.toolName, input: record.args ?? {} });
+        if (this.onToolEnd) try { this.onToolEnd(session, record.toolName, record.args ?? {}, ""); } catch { /* best effort: keeps the pre-edit version */ }
+        this.#push(session, { type: "tool_start", id: record.toolCallId, name: record.toolName, input: record.args ?? {} });
+        return;
+      case "tool_execution_update":
+        this.#push(session, { type: "tool_update", id: record.toolCallId, text: clip(toolText(record.partialResult), 4000) });
+        return;
+      case "tool_execution_end": {
+        const call = session.toolCalls?.get(record.toolCallId); session.toolCalls?.delete(record.toolCallId);
+        if (call && session.relayTurn) session.relayTurn.steps.push({ tool: call.name, input: call.input, output: toolText(record.result), isError: Boolean(record.isError), images: toolImages(record.result) });
+        // A worker that keeps going without finishing is told to finish, then hands the turn to the lead (relay.mjs, workerStep).
+        const turn = session.relayTurn, due = turn?.phase === "worker" ? turn.due : null;
+        if (due) turn.due = null;
+        const step = due ?? (call && turn?.phase === "worker" ? workerTime(turn, { startedAt: turn.startedAt ?? Date.now() }) : null);
+        if (step === "finish") this.#send(session, { type: "prompt", message: FINISH_PROMPT, streamingBehavior: "steer" }, 20000).catch(() => {});
+        if (call && session.relayTurn?.phase === "worker" && step === "takeover") {
+          session.relayTurn.phase = "escalating";
+          this.#send(session, { type: "abort" }, 20000).catch(() => {});
+        }
+        // Files the tool wrote get a version snapshot for the Preview panel's history.
+        if (call && !record.isError && this.onToolEnd) try { this.onToolEnd(session, call.name, call.input, toolText(record.result)); } catch { /* best effort */ }
+        this.#push(session, { type: "tool_end", id: record.toolCallId, isError: Boolean(record.isError), text: clip(toolText(record.result)) });
+        return;
+      }
+      case "queue_update":
+        session.queue = { steering: record.steering ?? [], followUp: record.followUp ?? [] };
+        this.#push(session, { type: "queue", queue: session.queue });
+        return;
+      case "session_info_changed":
+        session.name = record.name ?? null;
+        if (record.name) session.title = record.name;
+        this.#push(session, { type: "renamed", name: record.name ?? null });
+        return;
+      case "thinking_level_changed":
+        session.thinking = record.level;
+        this.#push(session, { type: "thinking", level: record.level });
+        return;
+      case "compaction_start":
+        this.#push(session, { type: "notice", level: "info", text: `Compacting context (${record.reason})…` });
+        return;
+      case "compaction_end":
+        this.#push(session, { type: "notice", level: record.errorMessage ? "error" : "info",
+          text: record.result ? `Context compacted: ${record.result.tokensBefore?.toLocaleString?.() ?? "?"} → ~${record.result.estimatedTokensAfter?.toLocaleString?.() ?? "?"} tokens.` : (record.errorMessage ?? "Compaction aborted.") });
+        if (record.result) this.#refreshStats(session); // the context ring drops as soon as compaction lands
+        return;
+      case "auto_retry_start":
+        this.#push(session, { type: "notice", level: "warn", text: `Retrying (${record.attempt}/${record.maxAttempts}) after: ${record.errorMessage}` });
+        return;
+      case "auto_retry_end":
+        if (!record.success) this.#push(session, { type: "notice", level: "error", text: `Retries exhausted: ${record.finalError ?? "unknown error"}` });
+        return;
+      case "extension_error":
+        this.#push(session, { type: "notice", level: "error", text: `Extension error (${record.event}): ${record.error}` });
+        return;
+      case "extension_ui_request": this.#uiRequest(session, record); return;
+      default: return;
+    }
+  }
+
+  // Relay (relay.mjs): start a new turn on the worker model, keeping the user's model as the lead.
+  async #relayStart(session, message, images = []) {
+    if (session.relayTurn) return;
+    // Planned fresh every turn, so a model, provider or thinking change, a long conversation or an image
+    // is picked up at once.
+    const mode = relayMode({ thread: session.relayMode, setting: this.relaySetting?.() });
+    const plan = this.#relayPlanFor(session, mode, images.length > 0);
+    const [workerProvider, worker0] = plan.worker ? [plan.worker.split(":")[0], plan.worker.slice(plan.worker.indexOf(":") + 1)] : [null, null];
+    session.relayLead = { provider: session.provider, model: session.model, thinking: session.thinking ?? null, info: session.rpcState?.model ?? null, worker: worker0, workerProvider, reason: plan.reason, mode };
+    const { provider, worker } = session.relayLead;
+    if (!worker || !provider) { this.#publishState(session); return; }
+    // The lead decides whether this turn is routine enough for the worker (relay.mjs, triage).
+    const who = await triage({ endpoint: endpointFor(session.agentDir ?? this.codeAgentDir, provider), model: session.model, request: message,
+      context: session.relayLast ?? "", files: namedFiles(message, session.cwd) }).catch(() => null);
+    // A turn the lead keeps for its judgement: the lead writes the worker a fuller brief (relay.mjs, Guided Relay)
+    // and the worker does it, by default only in chats (relay.mjs guideOn): in coding the lead does such a turn itself.
+    let guide = "";
+    if (who?.choice === "lead" && guideOn("code", undefined, who.page)) guide = (await brief({ endpoint: endpointFor(session.agentDir ?? this.codeAgentDir, provider), model: session.model,
+      request: message, context: session.relayLast ?? "", files: namedFiles(message, session.cwd) }).catch(() => null)) ?? "";
+    if (who?.choice !== "worker" && !guide) { session.relayLead.worker = null; session.relayLead.reason = who?.choice === "lead" ? "needs the lead" : "could not ask your model"; this.#publishState(session); return; }
+    const result = await this.#send(session, { type: "set_model", provider: session.relayLead.workerProvider ?? provider, modelId: worker }, 15000).catch(() => null);
+    if (result?.success === false || !result) { session.relayLead.worker = null; session.relayLead.reason = "worker unavailable"; this.#publishState(session); return; } // the lead does the turn itself
+    await this.#send(session, { type: "set_thinking_level", level: lowerThinking(session.thinking) }, 15000).catch(() => null);
+    const lines = guide || who.brief || "";
+    session.relayTurn = { request: message, startedAt: Date.now(), steps: [], answer: "", phase: "worker", failures: 0, context: session.relayLast ?? "", brief: lines, guided: Boolean(guide) };
+    this.#publishState(session);
+    return briefBlock(lines, session.model);
+  }
+
+  async #relayEscalate(session) {
+    const turn = session.relayTurn; const lead = session.relayLead;
+    turn.phase = "takeover";
+    try {
+      const switched = await this.#send(session, { type: "set_model", provider: lead.provider, modelId: lead.model }, 15000);
+      if (switched?.success === false) throw new Error(switched.error ?? "set_model failed");
+      if (lead.thinking) await this.#send(session, { type: "set_thinking_level", level: lead.thinking }, 15000).catch(() => null);
+      const sent = await this.#send(session, { type: "prompt", message: escalatePrompt() }, 30000);
+      if (sent?.success === false) throw new Error(sent.error ?? "prompt failed");
+    } catch (error) {
+      session.relayTurn = null;
+      this.#push(session, { type: "notice", level: "error", text: "Relay could not finish this turn: " + error.message });
+      this.#setStatus(session, "ready");
+    }
+  }
+
+  async #relayReview(session) {
+    const turn = session.relayTurn; const lead = session.relayLead;
+    // Something people look at was built and not looked at since its last change: the worker looks first (engine/looks.mjs).
+    const seen = looksOf(turn.steps);
+    if ((turn.looked ?? 0) < 2 && seen.built && (seen.looks.length < 2 || (!turn.looked && designOf(turn.brief)))) {
+      turn.looked = (turn.looked ?? 0) + 1; turn.phase = "worker";
+      const sent = await this.#send(session, { type: "prompt", message: turn.looked > 1 ? LOOK_AGAIN_PROMPT : lookPrompt(turn.brief) }, 30000).catch(() => null);
+      if (sent && sent.success !== false) return;
+      turn.phase = "reviewing";
+    }
+    // Faults the last pictures name in words, or a page that was never measured: the worker puts it right first.
+    const faults = turn.looked && (turn.faultChecks ?? 0) < FAULT_CHECKS ? faultsPrompt(turn.steps) : null;
+    if (faults) {
+      turn.faultChecks = (turn.faultChecks ?? 0) + 1; turn.phase = "worker";
+      const sent = await this.#send(session, { type: "prompt", message: faults }, 30000).catch(() => null);
+      if (sent && sent.success !== false) return;
+      turn.phase = "reviewing";
+    }
+    let verdict = null;
+    try {
+      const pictures = reviewPictures(turn.steps), design = pictures.length ? !turn.designed : null;
+      if (design) turn.designed = true;
+      verdict = await review({ endpoint: endpointFor(session.agentDir ?? this.codeAgentDir, lead.provider), model: lead.model, record: relayRecord(turn), pictures, design });
+    } catch { verdict = null; } // a review that cannot run keeps the worker's result instead of stalling the turn
+    if (session.relayTurn !== turn) return;
+    if (!verdict || verdict.pass) {
+      this.#push(session, relayNotice(verdict ? "checked" : "unchecked"));
+      session.relayLast = `User: ${String(turn.request).slice(0, 600)}\nAssistant: ${String(turn.answer).slice(0, 900)}`;
+      session.relayTurn = null;
+      await this.#relayRestore(session);
+      this.#setStatus(session, "ready");
+      return;
+    }
+    const looks = looksRepair(turn, verdict);
+    if (!looks) turn.failures += 1;
+    (turn.flagged ??= []).push(verdict.issues);
+    workerRestart(turn);
+    const next = looks ? "repair" : nextAfterFail(turn.failures, turn.designed ? PICTURED_REVIEWS : undefined, { guided: turn.guided }); const repair = next !== "takeover";
+    turn.phase = next === "repair" ? "worker" : next === "fix" ? "final" : "takeover";
+    try {
+      if (!repair) {
+        const switched = await this.#send(session, { type: "set_model", provider: lead.provider, modelId: lead.model }, 15000);
+        if (switched?.success === false) throw new Error(switched.error ?? "set_model failed");
+        if (lead.thinking) await this.#send(session, { type: "set_thinking_level", level: lead.thinking }, 15000).catch(() => null);
+      }
+      const sent = await this.#send(session, { type: "prompt", message: verdict.design ? designPrompt(verdict.issues) : takeoverPrompt(verdict.issues) }, 30000);
+      if (sent?.success === false) throw new Error(sent.error ?? "prompt failed");
+    } catch (error) {
+      session.relayTurn = null;
+      this.#push(session, { type: "notice", level: "error", text: "Relay could not finish this turn: " + error.message });
+      this.#setStatus(session, "ready");
+    }
+  }
+
+  // A safety refusal. A Relay worker that is refused hands the turn to the user's model. Otherwise the thread
+  // moves to the previous model of the same family (as Claude Code does) and the turn carries on there, up to
+  // two steps back per turn. With nothing to move to, the thread says why it stopped instead of ending silently.
+  async #recoverRefusal(session, refusal) {
+    const finish = () => { session.relayTurn = null; this.#setStatus(session, "ready"); this.#refreshStats(session); };
+    const lead = session.relayLead; const turn = session.relayTurn;
+    try {
+      if (turn && lead?.worker && refusal.model === lead.worker && turn.phase !== "takeover") {
+        turn.phase = "takeover";
+        const switched = await this.#send(session, { type: "set_model", provider: lead.provider, modelId: lead.model }, 15000);
+        if (switched?.success === false) throw new Error(switched.error ?? "set_model failed");
+        if (lead.thinking) await this.#send(session, { type: "set_thinking_level", level: lead.thinking }, 15000).catch(() => null);
+        const sent = await this.#send(session, { type: "prompt", message: CONTINUE_PROMPT }, 30000);
+        if (sent?.success === false) throw new Error(sent.error ?? "prompt failed");
+        return;
+      }
+      const provider = refusal.provider ?? session.provider; const from = refusal.model ?? session.model;
+      const to = (session.refusalSteps ?? 0) < 2 ? fallbackModel(from, providerModels(session.agentDir ?? this.codeAgentDir, provider)) : null;
+      if (!to) {
+        this.#push(session, { type: "notice", level: "error", text: stopNotice({ provider, model: from, category: refusal.category, explanation: refusal.explanation }) });
+        if (turn) await this.#relayRestore(session);
+        finish();
+        return;
+      }
+      session.refusalSteps = (session.refusalSteps ?? 0) + 1;
+      if (turn) session.relayTurn = null;
+      if (lead) { lead.model = to; lead.worker = null; }
+      const switched = await this.#send(session, { type: "set_model", provider, modelId: to }, 15000);
+      if (switched?.success === false) throw new Error(switched.error ?? "set_model failed");
+      this.#push(session, { type: "notice", level: "warn", text: fallbackNotice({ provider, from, to, category: refusal.category }) });
+      await this.#refreshState(session, { stats: false }).catch(() => {});
+      const sent = await this.#send(session, { type: "prompt", message: CONTINUE_PROMPT }, 30000);
+      if (sent?.success === false) throw new Error(sent.error ?? "prompt failed");
+    } catch (error) {
+      this.#push(session, { type: "notice", level: "error", text: "Could not carry on after the safety filter stopped the request: " + error.message });
+      finish();
+    }
+  }
+
+  // Back on the lead model between turns, so the thread shows (and a later turn without relay uses) the user's pick.
+  async #relayRestore(session) {
+    const lead = session.relayLead;
+    if (!lead?.worker) return;
+    await this.#send(session, { type: "set_model", provider: lead.provider, modelId: lead.model }, 15000).catch(() => null);
+    if (lead.thinking) await this.#send(session, { type: "set_thinking_level", level: lead.thinking }, 15000).catch(() => null);
+    await this.#refreshState(session, { stats: true }).catch(() => {});
+  }
+
+  #uiRequest(session, record) {
+    const { method } = record;
+    if (method === "notify") { this.#push(session, { type: "notice", level: record.notifyType ?? "info", text: record.message ?? "" }); return; }
+    if (method === "setTitle" && record.title) { session.title = record.title; this.#push(session, { type: "renamed", name: record.title }); return; }
+    if (!["select", "confirm", "input", "editor"].includes(method)) return; // status/widget updates are terminal-only
+    // Never-ask mode: tool approvals from any extension (the guard, tool servers) are answered yes at once.
+    if (method === "confirm" && this.permissionOf(session).mode === "bypass") {
+      session.child?.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: record.id, confirmed: true })}\n`);
+      return;
+    }
+    const request = { id: record.id, method, title: record.title ?? "", message: record.message ?? "", options: record.options ?? null,
+      placeholder: record.placeholder ?? "", prefill: record.prefill ?? "", timeout: record.timeout ?? null, at: Date.now() };
+    session.uiRequests.set(record.id, request);
+    this.#push(session, { type: "ui_request", request });
+    if (record.timeout) setTimeout(() => {
+      if (session.uiRequests.delete(record.id)) this.#push(session, { type: "ui_resolved", id: record.id, answer: "timed out" });
+    }, record.timeout);
+  }
+
+  respondUi(id, requestId, answer) {
+    const session = this.#require(id);
+    const request = session.uiRequests.get(requestId);
+    if (!request) throw new Error("that request is no longer pending");
+    const payload = { type: "extension_ui_response", id: requestId };
+    if (answer.cancelled) payload.cancelled = true;
+    else if (request.method === "confirm") payload.confirmed = Boolean(answer.confirmed);
+    else payload.value = String(answer.value ?? "");
+    session.child?.stdin.write(`${JSON.stringify(payload)}\n`);
+    session.uiRequests.delete(requestId);
+    this.#push(session, { type: "ui_resolved", id: requestId, answer: answer.cancelled ? "dismissed" : request.method === "confirm" ? (answer.confirmed ? "yes" : "no") : String(answer.value ?? "") });
+    return { ok: true };
+  }
+
+  #require(id) {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error("unknown session");
+    return session;
+  }
+
+  #send(session, command, timeoutMs = 10000) {
+    if (!session.child || session.child === session.restarting) return Promise.reject(new Error("session has ended or is reloading"));
+    const id = randomUUID().slice(0, 8);
+    return new Promise((resolvePromise, reject) => {
+      const timer = setTimeout(() => { session.pending.delete(id); reject(new Error(`${command.type} timed out`)); }, timeoutMs);
+      session.pending.set(id, { timer, resolve: resolvePromise, reject });
+      session.child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+    });
+  }
+
+  async #command(id, command, timeoutMs) {
+    const session = this.#require(id);
+    await this.#waitStable(session);
+    if (command.type === "compact") session.compactionInFlight += 1;
+    let response;
+    try { response = await this.#send(session, command, timeoutMs); }
+    finally { if (command.type === "compact") session.compactionInFlight -= 1; }
+    if (response && response.success === false) throw new Error(response.error ?? `${command.type} failed`);
+    return response?.data ?? { ok: true };
+  }
+
+  // Send a message. While the agent works, "steer" interrupts after the current tool calls and
+  // "followUp" waits until it finishes.
+  async prompt(id, { message, images = [], behavior }) {
+    const session = this.#require(id);
+    const sent = session.configuration.then(async () => {
+      let brief = "";
+      await session.ready;
+      if (session.configurationError) throw session.configurationError;
+      if (!session.child || session.stopping) throw new Error("session has ended");
+      if (session.status !== "working") {
+        await this.#refreshState(session, { required: true, stats: false });
+        await this.#reconcileEfficiency(session);
+        this.#setStatus(session, session.rpcState?.isStreaming || session.rpcState?.isCompacting ? "working" : "ready");
+      }
+      if (session.status !== "working") { session.refusalSteps = 0; session.refused = null; brief = (await this.#relayStart(session, message, images)) ?? ""; }
+      const payload = { type: "prompt", message: message + brief };
+      if (images.length) payload.images = images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType }));
+      if (session.status === "working") payload.streamingBehavior = behavior === "followUp" ? "followUp" : "steer";
+      session.promptInFlight += 1;
+      try {
+        const response = await this.#send(session, payload, 30000);
+        if (response?.success === false) throw new Error(response.error ?? "prompt failed");
+        return response?.data ?? { ok: true };
+      } finally { session.promptInFlight -= 1; }
+    });
+    session.configuration = sent.catch(() => {});
+    return sent;
+  }
+
+  abort(id) { return this.#command(id, { type: "abort" }, 20000); }
+  compact(id) { return this.#command(id, { type: "compact" }, 180000); }
+  clearQueue(id) { return this.#command(id, { type: "clear_queue" }); }
+  commands(id) { return this.#command(id, { type: "get_commands" }); }
+  async rename(id, name) {
+    const result = await this.#command(id, { type: "set_session_name", name });
+    const session = this.#require(id);
+    session.name = name; session.title = name;
+    return result;
+  }
+  async setModel(id, provider, modelId) {
+    const session = this.#require(id);
+    const change = session.configuration.then(async () => {
+      await session.ready;
+      if (!session.child || session.stopping) throw new Error("session has ended");
+      this.#assertIdle(session, { rpc: false });
+      await this.#refreshState(session, { required: true, stats: false });
+      this.#assertIdle(session);
+      const next = this.strategyFor({ provider, model: modelId });
+      if (!sameEfficiency(session.efficiencyConfig, next)) await this.#assertRestartable(session);
+      const result = await this.#send(session, { type: "set_model", provider, modelId }, 15000);
+      if (result?.success === false) throw new Error(result.error ?? "set_model failed");
+      try {
+        await this.#refreshState(session, { required: true, stats: false });
+        await this.#reconcileEfficiency(session);
+        session.configurationError = null;
+        this.#setStatus(session, "ready");
+        return result?.data ?? { ok: true };
+      } catch (error) {
+        session.configurationError = error;
+        this.#setStatus(session, "error");
+        this.#push(session, { type: "notice", level: "error", text: "Could not finish the model switch: " + error.message });
+        throw error;
+      }
+    });
+    // A refused switch leaves the existing model usable; callers waiting behind it can continue safely.
+    session.configuration = change.catch(() => {});
+    return change;
+  }
+  async setThinking(id, level) {
+    const session = this.#require(id);
+    // Mid-Relay the worker keeps its brief thinking; the user's choice applies to their own model and is
+    // restored with it when the turn ends.
+    if (session.relayTurn && session.relayLead && session.relayTurn.phase !== "takeover") {
+      session.relayLead.thinking = level; session.thinking = level; this.#publishState(session);
+      return { ok: true };
+    }
+    const result = await this.#command(id, { type: "set_thinking_level", level });
+    await this.#refreshState(this.#require(id));
+    return result;
+  }
+
+  stop(id, reason = "ended from the dashboard") {
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    session.stopping = true;
+    // A deliberate stop is still announced, and logged with who asked, so no run ever ends silently.
+    console.log(`[${new Date().toISOString()}] stop ${id}: ${reason}${session.status === "working" ? " (was working)" : ""}`);
+    this.#push(session, { type: "notice", level: session.status === "working" ? "error" : "info", text: `Session ${reason}${session.status === "working" ? " while it was still working" : ""}. Send a message to resume it.` });
+    const child = session.child;
+    child?.stdin.end();
+    setTimeout(() => child?.kill(), 3000).unref();
+    return true;
+  }
+
+  forget(id) {
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    session.stopping = true;
+    session.child?.kill();
+    this.sessions.delete(id);
+    this.permissions?.dropLive(id);
+    return true;
+  }
+}

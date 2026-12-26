@@ -1,0 +1,115 @@
+// The privacy controls the person sets (Settings > Safety > Privacy, docs/privacy.md): offline mode, no retention,
+// hiding private details, private web searches, deleting old chats, and folders whose chats stay on this computer.
+// The connections themselves are held by net-guard.mjs; the chat loop asks here before it sends anything.
+import { basename, join, resolve, sep } from "node:path";
+import { isChatGPTBridge } from "./chatgpt.mjs";
+import { DEAD_PROXY, guard as theGuard, isLocalHost, sandboxKind } from "./net-guard.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+import { cleanWords } from "./private-details.mjs";
+
+export const KEEP_DAYS = [0, 7, 30, 90, 365];
+const DEFAULTS = { offline: false, noRetention: false, hideDetails: false, privateSearch: false, words: [], deleteAfter: 0, localEndpoints: [], localOnly: [] };
+const bool = (v) => Boolean(v);
+const CLEAN = { offline: bool, noRetention: bool, hideDetails: bool, privateSearch: bool, words: cleanWords,
+  deleteAfter: (v) => (KEEP_DAYS.includes(Number(v)) ? Number(v) : 0),
+  localEndpoints: (v) => [...new Set((Array.isArray(v) ? v : []).map(String))].slice(0, 50) };
+
+const fold = (path) => (process.platform === "linux" ? path : path.toLowerCase());
+const inside = (path, root) => { const p = fold(resolve(path)), r = fold(resolve(root)); return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep); };
+
+export class Privacy {
+  constructor({ dir = null, guard = theGuard, env = process.env } = {}) {
+    Object.assign(this, { guard, env });
+    this.file = dir ? join(dir, "privacy.json") : null;
+    this.logFile = dir ? join(dir, "network-log.json") : null;
+    this.value = { ...DEFAULTS, ...(this.file ? readJsonFile(this.file) : {}) };
+    this.rev = 0; // counts changes, so an open window knows to look again
+    this.listeners = new Set(); // (settings, before) after a change
+    const log = this.logFile ? readJsonFile(this.logFile) : {};
+    if (log.hosts) { for (const [h, r] of Object.entries(log.hosts)) guard.hosts.set(h, r); guard.since = log.since ?? guard.since; }
+    if (this.logFile) guard.onChange = () => { this.logTimer ??= setTimeout(() => this.flushLog(), 3000).unref?.() ?? null; };
+    this.#apply();
+  }
+
+  flushLog() {
+    clearTimeout(this.logTimer); this.logTimer = null;
+    if (this.logFile) try { writeFileSafe(this.logFile, JSON.stringify({ since: this.guard.since, hosts: Object.fromEntries(this.guard.hosts) })); } catch { /* a full disk: the list in memory is still right */ }
+  }
+
+  settings() { return this.value; }
+  get offline() { return this.value.offline; }
+
+  save(patch = {}) {
+    const before = this.value, next = { ...before };
+    for (const [k, clean] of Object.entries(CLEAN)) if (patch[k] !== undefined) next[k] = clean(patch[k]);
+    if (patch.localOnly !== undefined) next.localOnly = patch.localOnly;
+    if (this.file) writeFileSafe(this.file, JSON.stringify(next, null, 1));
+    this.value = next; this.rev += 1;
+    this.#apply();
+    for (const fn of this.listeners) fn(next, before);
+    return next;
+  }
+
+  // Programs Orbit starts from now on inherit the environment: git, installers and agents then fail fast offline.
+  #apply() {
+    this.guard.noRetention = this.value.noRetention;
+    if (this.value.offline && !this.envBefore) {
+      this.envBefore = Object.fromEntries(Object.keys(DEAD_PROXY).map((k) => [k, this.env[k]]));
+      Object.assign(this.env, DEAD_PROXY);
+    } else if (!this.value.offline && this.envBefore) {
+      for (const [k, v] of Object.entries(this.envBefore)) if (v === undefined) delete this.env[k]; else this.env[k] = v;
+      this.envBefore = null;
+    }
+    this.guard.setOffline(this.value.offline);
+  }
+
+  // ---------- folders whose chats stay on this computer ----------
+  localOnly(cwd) { return Boolean(cwd) && this.value.localOnly.some((root) => inside(cwd, root)); }
+  setLocalOnly(path, on) {
+    const full = resolve(path), rest = this.value.localOnly.filter((p) => fold(p) !== fold(full));
+    return this.save({ localOnly: on ? [...rest, full] : rest });
+  }
+  // A folder that was renamed or moved keeps its setting.
+  moved(from, to) { if (this.value.localOnly.some((p) => fold(p) === fold(resolve(from)))) this.save({ localOnly: this.value.localOnly.map((p) => (fold(p) === fold(resolve(from)) ? resolve(to) : p)) }); }
+
+  // ---------- where a model runs ----------
+  // "here": this computer's own engine. "device": another of the person's computers. "program": an address on this
+  // computer that belongs to another program, which may pass messages on. "online": anywhere else. An address the person
+  // marked as running its models here counts as "here". `cloud` is LocalSessionManager.cloud(model).
+  placeOf(cloud) {
+    if (!cloud) return "here";
+    if (cloud.remote) return "device";
+    let host = "";
+    try { host = new URL(cloud.completionsUrl ?? cloud.url).hostname; } catch { return "online"; }
+    // Orbit's own way to the person's ChatGPT account has an address here, but what is sent there goes to OpenAI.
+    if (!isLocalHost(host) || isChatGPTBridge(cloud.completionsUrl ?? cloud.url)) return "online";
+    return this.value.localEndpoints.includes(cloud.provider) ? "here" : "program";
+  }
+
+  // What offline mode really holds back on this computer, for the words next to the switch.
+  enforcement() { return { platform: process.platform, commands: sandboxKind() ? "blocked" : "asked", shell: this.env.ORBIT_SHELL_OFFLINE === "1" }; }
+}
+
+// Names for the addresses Orbit's own parts use. Anything else is shown by its address alone.
+const KNOWN = [["openrouter.ai", "OpenRouter (models and prices)"], ["api.anthropic.com", "Anthropic (Claude models)"], ["api.openai.com", "OpenAI (models)"], ["chatgpt.com", "OpenAI (ChatGPT plan)"], ["auth.openai.com", "OpenAI (sign-in)"],
+  ["generativelanguage.googleapis.com", "Google (Gemini models)"], ["huggingface.co", "Hugging Face (local models)"], ["hf.co", "Hugging Face (downloads)"], ["orbitharness.ai", "Orbit (account, sync and updates)"],
+  ["api.github.com", "GitHub"], ["github.com", "GitHub (downloads and updates)"], ["githubusercontent.com", "GitHub (downloads and updates)"], ["api.telegram.org", "Telegram"], ["registry.npmjs.org", "npm (tool installs)"], ["pypi.org", "PyPI (tool installs)"], ["pythonhosted.org", "PyPI (tool installs)"]];
+export function hostLabel(host, providers = {}) {
+  for (const [slug, p] of Object.entries(providers)) { try { if (new URL(p.baseUrl).hostname.toLowerCase() === host) { const name = p.name || slug; return name.endsWith(")") ? name : `${name} (models)`; } } catch { /* no address */ } }
+  return KNOWN.find(([domain]) => host === domain || host.endsWith(`.${domain}`))?.[1] ?? null;
+}
+
+// ---------- deleting old chats ----------
+// Chats nobody used for `days`: not pinned, not open in a turn, not a helper's (those go with the chat they belong to).
+// `until` is the moment the chat became old enough: a computer where it was used later keeps it (link/chat-sync.mjs).
+export function oldChats({ local, days, pinned = () => false, now = Date.now() }) {
+  if (!days) return [];
+  const out = [];
+  for (const id of local.savedIds()) {
+    const d = local.readSaved(id);
+    if (!d || d.origin === "helper" || pinned(id) || local.get(id)?.running) continue;
+    const used = Date.parse(d.updatedAt ?? d.createdAt ?? "");
+    if (Number.isFinite(used) && used + days * 86_400_000 < now) out.push({ id, until: new Date(used + days * 86_400_000).toISOString(), title: d.name || d.title || basename(String(d.cwd ?? "")) || "Chat" });
+  }
+  return out;
+}

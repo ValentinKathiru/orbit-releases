@@ -1,0 +1,81 @@
+// Tool servers (MCP) in Code threads.
+//
+// Pi has no MCP client of its own. Orbit already runs the user's tool servers for Chat, so this extension asks
+// Orbit which tools are switched on for Code (Settings > Tools) when the thread starts, registers each one
+// as a Pi tool, and runs calls through Orbit's server. One copy of each tool server serves every thread.
+// Orbit passes its address and the per-launch token in ORBIT_URL and ORBIT_TOKEN. A tool that says it can change or
+// delete things (MCP's destructiveHint) asks the user first, like the approval guard does for risky commands.
+// The person's own browser and apps ask as they do in Chat: once per browser or app, and each time for a terminal
+// (computer-tools/policy.mjs, asked through Orbit so there is one set of rules).
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+type RemoteTool = { name: string; description?: string; parameters?: Record<string, unknown>; server: string; annotations?: { title?: string; readOnlyHint?: boolean; destructiveHint?: boolean } | null };
+
+// Pi's own tools keep their names; a tool server's tool of the same name is registered as <server>_<name>.
+const PI_TOOLS = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"]);
+const MAX_CHARS = 40_000;
+const CONTROL = new Set(["browser_use", "computer_look", "computer_act"]);
+
+async function orbit(path: string, init: RequestInit = {}, timeoutMs = 60_000, stop?: AbortSignal): Promise<any> {
+  const base = process.env.ORBIT_URL;
+  if (!base) throw new Error("Orbit's address is missing (ORBIT_URL)");
+  const res = await fetch(`${base}${path}`, {
+    ...init, signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(stop ? [stop] : [])]),
+    headers: { "content-type": "application/json", "x-orbit-token": process.env.ORBIT_TOKEN ?? "", ...(init.headers ?? {}) },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body?.error ?? `Orbit answered ${res.status}`);
+  return body;
+}
+
+function permissionMode(): string {
+  try { return String(JSON.parse(readFileSync(process.env.ORBIT_PERMISSION_FILE ?? "", "utf8")).mode); } catch { return "auto"; }
+}
+
+export default async function (pi: ExtensionAPI) {
+  let listing: { tools: RemoteTool[]; errors: string[] };
+  try { listing = await orbit("/api/capabilities/tools?mode=code", {}, 120_000); }
+  catch { return; } // Orbit unreachable: the thread runs with Pi's own tools.
+
+  const used = new Set<string>(), granted = new Set<string>(); // granted: the apps and browsers this chat got a yes for
+  const chat = `code-${randomUUID()}`; // keeps this chat's browser apart from another chat's
+  for (const tool of listing.tools ?? []) {
+    let name = PI_TOOLS.has(tool.name) ? `${tool.server}_${tool.name}` : tool.name;
+    name = name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    if (used.has(name)) continue;
+    used.add(name);
+    const risky = tool.annotations?.destructiveHint === true && tool.annotations?.readOnlyHint !== true;
+    pi.registerTool({
+      name,
+      label: tool.annotations?.title ?? `${tool.server}: ${tool.name}`,
+      description: (tool.description ?? "").slice(0, 2000) || `${tool.name} from the ${tool.server} tool server.`,
+      parameters: Type.Unsafe(tool.parameters ?? { type: "object", properties: {} }),
+      async execute(_id, params, signal, _onUpdate, ctx) {
+        // Manual permission mode (Orbit's per-thread file) asks before any tool that does not say it only reads;
+        // never-ask mode is answered by Orbit itself.
+        // A picture of an address opens that page first, so it asks as opening one does.
+        const looksOnly = tool.annotations?.readOnlyHint === true && !(tool.name === "browser_screenshot" && (params as any)?.url);
+        const mode = permissionMode();
+        const control = CONTROL.has(tool.name) ? (await orbit("/api/capabilities/ask", { method: "POST", body: JSON.stringify({ tool: tool.name, args: params ?? {} }) }, 60_000, signal)).control : null;
+        const asks = control && (control.every || !(granted.has(control.key) || granted.has(control.also)));
+        // Orbit's own browser again (browser_use "orbit") needs no yes, and neither does more work in an app that has one.
+        if (asks || (!CONTROL.has(tool.name) && risky) || (!looksOnly && mode === "manual")) {
+          if (!ctx.hasUI) throw new Error(`${tool.name} can change or delete things and needs the user's approval; no one is available to approve it.`);
+          const ok = await ctx.ui.confirm(asks ? control.title : `Let ${tool.server} run ${tool.annotations?.title ?? tool.name}?`, asks ? control.message : JSON.stringify(params, null, 2).slice(0, 1500));
+          if (!ok) throw new Error(`The user declined ${tool.name}. Do not retry it another way; ask what they want instead.`);
+          if (asks && !control.every && mode !== "bypass") granted.add(control.key); // never-ask answers by itself: nobody said yes
+        }
+        if (signal?.aborted) throw new Error("stopped");
+        const result = await orbit("/api/capabilities/call", { method: "POST", body: JSON.stringify({ server: tool.server, tool: tool.name, args: params ?? {}, chat }) }, 600_000, signal);
+        let text = String(result.text ?? "");
+        if (text.length > MAX_CHARS) text = `${text.slice(0, MAX_CHARS)}\n… (${text.length - MAX_CHARS} more characters cut)`;
+        if (result.isError) throw new Error(text || `${tool.name} failed`);
+        const images = Array.isArray(result.images) ? result.images.filter((im: any) => im?.data).map((im: any) => ({ type: "image" as const, data: String(im.data), mimeType: String(im.mimeType ?? "image/png") })) : [];
+        return { content: [{ type: "text", text: text || "(no output)" }, ...images], details: undefined };
+      },
+    });
+  }
+}

@@ -1,0 +1,77 @@
+// Settings > Safety: when Orbit asks before it acts, where commands can write, and the projects that chose their own.
+import { THIS_COMPUTER, $, $$, api, esc, fail } from "./util.js";
+import { icon } from "./icons.js";
+import { home } from "./state.js";
+import { PERMISSION_CHOICES, pickProject } from "./pickers.js";
+import { chooseFolderDialog } from "./overlays.js";
+import { row, toggle } from "./settings-parts.js";
+
+const foldersPaneHtml = (card, head) => head("Projects and folders")
+  + card("Ask me before", "A project here has its own choice for all its chats. Every other project uses the default.", '<div id="perm-projects"><p class="muted">Loading…</p></div>', `<span class="grow"></span><button class="btn sm" id="perm-add">${icon("plus", 14)}Choose a project</button>`)
+  + card("Where commands can write", "", '<div id="perm-fence"><p class="muted">Loading…</p></div>');
+
+const FENCE_NOTE = "Commands Orbit runs can change files only in the project's folder, temporary folders and the caches of package managers. They can still read other files. When a command has to change something elsewhere, “Ask me before” decides whether Orbit asks you.";
+const NO_FENCE = `Orbit can't hold commands to a folder on ${THIS_COMPUTER}. On Windows that needs Windows 11 24H2 with recent updates. It still asks before the risky ones it recognizes.`;
+async function wireFence(box, state = null) {
+  try { state ??= await api("/api/command-fence"); } catch (error) { box.innerHTML = `<p class="muted">${esc(error.message)}</p>`; return; }
+  if (!state.held && state.settingUp) {
+    box.innerHTML = `<p class="muted">Orbit is setting this up on ${THIS_COMPUTER}. It takes a minute and happens once.</p>`;
+    setTimeout(() => { if (box.isConnected) wireFence(box); }, 5000);
+    return;
+  }
+  if (!state.held) { box.innerHTML = `<p class="muted">${NO_FENCE}</p>`; return; }
+  const save = (patch) => api("/api/command-fence", patch).then((next) => wireFence(box, next), (error) => { fail(error); wireFence(box, state); });
+  const folders = state.on ? state.folders : [];
+  box.innerHTML = row("Stay in the project", FENCE_NOTE, toggle("perm-fence-on", "Stay in the project", state.on))
+    + folders.map((f, i) => row(esc(f.split(/[\\/]/).pop() || f), "Every project's commands can write here.", `<button class="btn sm ghost" data-fence-drop="${i}">Remove</button>`, { now: esc(home(f)) })).join("")
+    + (state.on ? row("Another folder", "For a place your projects write to often, like a shared output folder.", `<button class="btn sm" id="perm-fence-add">${icon("plus", 14)}Allow a folder</button>`) : "");
+  $("input", box).onchange = (e) => save({ on: e.target.checked });
+  $$("[data-fence-drop]", box).forEach((b) => (b.onclick = () => save({ remove: folders[Number(b.dataset.fenceDrop)] })));
+  const add = $("#perm-fence-add", box);
+  if (add) add.onclick = () => chooseFolderDialog({ title: "Which folder can commands write in?", confirm: "Allow this folder", onPick: async (path) => wireFence(box, await api("/api/command-fence", { add: path })) });
+}
+
+// Settings > Safety: "Ask me before" and "Stay in the project".
+const ASKS = [["manual", "Everything", "shield"], ["auto", "Risky things", "alert"], ["bypass", "Nothing", "relay"]];
+const askTilesHtml = `<h3 class="s-sub">Ask me before<span class="s-default">Default</span></h3><div class="s-tiles three" id="perm-default" role="group" aria-label="Ask me before">${ASKS.map(([v, label, ico]) => `<button class="s-tile" data-mode="${v}" aria-pressed="false" aria-describedby="perm-says">${icon(ico, 22)}<span>${label}</span></button>`).join("")}</div><p class="s-says" id="perm-says">&nbsp;</p>`;
+async function wireAskTiles(root) {
+  const box = $("#perm-default", root), says = $("#perm-says", root);
+  const paint = (mode) => {
+    $$("[data-mode]", box).forEach((b) => { const on = b.dataset.mode === mode; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+    says.textContent = PERMISSION_CHOICES.find(([v]) => v === mode)?.[2] ?? "";
+    says.classList.toggle("warn", mode === "bypass");
+  };
+  $$("[data-mode]", box).forEach((b) => (b.onclick = async () => {
+    try { paint((await api("/api/permissions", { scope: "default", mode: b.dataset.mode })).default); } catch (error) { fail(error); }
+  }));
+  try { paint((await api("/api/permissions")).default); } catch (error) { says.textContent = error.message; }
+}
+async function wireFenceSwitch(root) {
+  const box = $("#set-fence", root), line = box.closest(".set-row");
+  let state;
+  try { state = await api("/api/command-fence"); } catch { line.classList.add("hidden"); return; }
+  if (!state.held) { box.replaceWith(Object.assign(document.createElement("span"), { className: "set-value", textContent: state.settingUp ? "Setting up…" : "Not on this computer" })); if (!state.settingUp) $(".s-about", line).innerHTML = `<p>${NO_FENCE}</p>`; return; }
+  box.disabled = false; box.checked = state.on;
+  box.onchange = () => api("/api/command-fence", { on: box.checked }).catch((error) => { box.checked = !box.checked; fail(error); });
+}
+
+async function wireFoldersPane(root) {
+  const list = $("#perm-projects", root);
+  if (!list) return;
+  wireFence($("#perm-fence", root));
+  let state;
+  try { state = await api("/api/permissions"); } catch (error) { list.innerHTML = `<p class="muted">${esc(error.message)}</p>`; return; }
+  const paint = () => {
+    const projects = Object.entries(state.projects ?? {});
+    list.innerHTML = projects.length
+      ? projects.map(([path, mode]) => { const name = esc(path.split(/[\\/]/).pop() || path); return row(name, "", `<select data-perm="${esc(path)}" aria-label="Ask me before, in ${name}">${ASKS.map(([v, label]) => `<option value="${v}" ${v === mode ? "selected" : ""}>${label}</option>`).join("")}<option value="">Use the default</option></select>`, { now: esc(home(path)) }); }).join("")
+      : '<p class="muted">Every project uses the default.</p>';
+  };
+  paint();
+  const set = async (project, mode) => { try { state = await api("/api/permissions", { scope: "project", project, mode }); } catch (error) { fail(error); } paint(); };
+  list.onchange = (e) => { const s = e.target.closest("[data-perm]"); if (s) set(s.dataset.perm, s.value || null); };
+  const add = $("#perm-add", root); // starts at the default, ready to be changed
+  add.onclick = () => pickProject(add, null, async (path) => { if (!path || state.projects?.[path]) return; await set(path, state.default); $(`[data-perm="${CSS.escape(path)}"]`, list)?.focus(); });
+}
+
+export { FENCE_NOTE, askTilesHtml, foldersPaneHtml, wireAskTiles, wireFenceSwitch, wireFoldersPane };

@@ -1,0 +1,245 @@
+// Agents section (Hermes): overview, teams, activity, manage.
+import { $, ago, api, esc, fail, morph, pageHead, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, engineAvailability, loadEngines, modelLabel } from "./state.js";
+import { hermesControls } from "./hermes-controls.js";
+import { route, topbar } from "./router.js";
+import { answerHermesRequest, wipeApprovalFields } from "./thread.js";
+import { syncApprovalCards } from "./timeline.js";
+import { modal } from "./overlays.js";
+import { newJobDialog } from "./agents-settings.js";
+
+// ================= agents =================
+// One page for everything agents do: what needs you, jobs, teams and past work. A team and a piece of work each
+// open on a page of their own (#/agents/teams/<id>, #/agents/activity/<id>); settings are under Manage.
+const AGENT_TABS = [["overview", "Agents"], ["teams", "Team"], ["activity", "Work"], ["manage", "Agent settings"]];
+function AgentsView(r) {
+  const tab = r.tab || "overview";
+  if (tab === "manage") { topbar('<div class="crumbs"><a href="#/agents/overview">Agents</a><span class="sep">/</span><span class="title">Agent settings</span></div>'); return AgentManage(r); }
+  if (tab === "teams" && r.sub) return AgentTeam(r.sub);
+  if (tab === "activity" && r.sub) return AgentRun(r.sub);
+  topbar('<span class="spacer"></span>');
+  return AgentOverview();
+}
+const agentCrumbs = (title) => topbar(`<div class="crumbs"><a href="#/agents/overview">Agents</a><span class="sep">/</span><span class="title">${esc(title)}</span></div>`);
+// Agent pages load on first use. Without `mount` running to the end the page says so and offers another try.
+function agentPage(html, file, mount) {
+  $("#view").innerHTML = html;
+  const root = $("#view").firstElementChild;
+  let active = true, page = null;
+  import(file).then((mod) => { if (active) page = mount(root, mod); }).catch((error) => {
+    if (!active) return;
+    root.innerHTML = `<div class="empty" role="alert">This page could not load. ${esc(error.message)}<p><button type="button" class="btn sm" data-retry>Try again</button></p></div>`;
+    $("[data-retry]", root).onclick = route;
+  });
+  return { update() {}, unmount() { active = false; page?.dispose(); } };
+}
+
+// Start an agent conversation from the home composer. A chosen profile brings its own model.
+function startHermesDraft(profile = "") {
+  if (!profile) { S.draft.chatProject = null; location.hash = "#/"; return; } // Orbit's own Chat: memory, tools, helpers
+  S.draft.engine = "hermes"; S.draft.mode = "chat";
+  if (profile) S.draft.hermes = { provider: "", model: "", thinking: null, profile };
+  store.set("engine", "hermes"); store.set("hermesModel", S.draft.hermes);
+  location.hash = "#/code";
+}
+
+// Questions a team's workers ask, answered on the team's own page.
+const teamRequests = (requestsOf) => ({
+  renderRequests: (requests, box, respond) => {
+    const pending = new Map(requestsOf(requests).map((request) => [String(request.id), { ...request, id: String(request.id) }]));
+    syncApprovalCards(pending, box, true);
+    box.onclick = (event) => { const button = event.target.closest("[data-ap]"); if (!button || button.type === "submit") return; const request = pending.get(button.dataset.ap), card = button.closest("[data-ap-card]"); if (request) answerHermesRequest(request, button.dataset.answer, button, card, (answer) => respond(request, answer)); };
+    box.onsubmit = (event) => { const form = event.target.closest("[data-ap-form]"); if (!form) return; event.preventDefault(); const request = pending.get(form.dataset.apForm), button = $('[data-answer="submit"]', form), card = form.closest("[data-ap-card]"); if (request) answerHermesRequest(request, "submit", button, card, (answer) => respond(request, answer)); };
+  },
+  clearRequests: (box) => { wipeApprovalFields(box); box.innerHTML = ""; },
+});
+
+function AgentTeam(teamId) {
+  agentCrumbs("Team");
+  return agentPage('<div class="page workers-workspace"><div class="empty" role="status"><span class="spin"></span>Opening the team…</div></div>', "/workers.js", (root, { createWorkersRenderer, createWorkersWorkspace, workersUiRequests }) => {
+    const draw = createWorkersRenderer(root, document), saved = store.get("workersSelection", {});
+    return createWorkersWorkspace({ root, api, initial: { hostId: saved.hostId, workerId: saved.teamId === teamId ? saved.workerId : null, teamId },
+      render: (snapshot, state, ...rest) => { draw(snapshot, state, ...rest); const team = snapshot.teams.find((item) => item.id === state.teamId); if (team) agentCrumbs(team.name); },
+      onSelection: (selection) => store.set("workersSelection", selection),
+      onOpen: (href) => { location.hash = href; }, openDialog: modal, ...teamRequests(workersUiRequests) });
+  });
+}
+
+function AgentRun(runId) {
+  agentCrumbs("Work");
+  return agentPage('<div class="page narrow agents-run"></div>', "/agents.js", (root, { createAgentRun }) =>
+    createAgentRun({ root, api, runId, onOpen: (href) => { location.hash = href; }, onNewThread: startHermesDraft, onTitle: agentCrumbs }));
+}
+
+function AgentManage(r) {
+  // Without the Hermes engine, agent settings are Orbit's own (Settings > Tools > Jobs).
+  if (!engineAvailability("hermes").available) { location.replace("#/settings/agents"); return { update() {}, unmount() {} }; }
+  $("#view").innerHTML = '<div class="agents-manage" id="agents-manage"></div>';
+  const mount = $("#agents-manage");
+  hermesControls(r.sub || "", "", { mount });
+  // Leaving the page disconnects the mount; the request poll stops itself. Clear secrets first.
+  return { update() {}, unmount() { wipeApprovalFields(mount); } };
+}
+
+// setup.runtime_check reports failure as { ok: false, error }, which api() raises; normalize both.
+const hermesRuntimeCheck = () => api("/api/hermes/rpc", { method: "setup.runtime_check", params: {} }).then((value) => ({ ...value, ok: value?.ok !== false }), (error) => ({ ok: false, error: error.message }))
+  .then((check) => check.ok ? check : { ...check, problem: /not connected to any (AI )?provider/i.test(check.error || "") ? "no model provider is connected. Connect one under Models & accounts." : check.error || "the provider check failed." });
+
+// Cached for the composer's model menu. Only providers with credentials are listed.
+async function hermesModelChoices(force = false) {
+  if (!force && S.hermesModels && Date.now() - S.hermesModels.at < 60000) return S.hermesModels;
+  const data = await api("/api/hermes/rpc", { method: "model.options", params: { explicit_only: true } });
+  S.hermesModels = { at: Date.now(), providers: (data.providers || []).filter((p) => p.authenticated), model: data.model || "", provider: data.provider || "" };
+  return S.hermesModels;
+}
+
+function AgentOverview() {
+  const hermes = engineAvailability("hermes").available;
+  $("#view").innerHTML = `<div class="page agents-home">
+    ${pageHead("Agents", "Orbit works on its own: jobs in the background, on a schedule or when something happens, helpers that split a big job, and conversations from your phone.",
+      `${hermes ? `<button type="button" class="btn sm" data-ov="chat">${icon("compose", 14)}New agent chat</button>` : ""}<button type="button" class="btn sm primary" data-ov="job">${icon("plus", 14)}New job</button>`)}
+    <div id="ov-notes"></div><div id="ov-waiting"></div><div id="ov-jobs"><div class="empty" role="status"><span class="spin"></span>Loading…</div></div>
+    ${hermes ? '<section id="ov-teams"></section><section id="ov-work" class="hidden"></section>' : ""}
+    ${moreHtml(hermes)}</div>`;
+  const root = $(".agents-home"), slot = (id) => $(`#ov-${id}`, root);
+  let alive = true, jobs = [], agents = null, problem = "", check = null, scheduler = null, lib = null, teams = null;
+  const filter = { query: "", status: "all", ownerId: "", all: false };
+
+  const paint = () => {
+    if (!alive) return;
+    morph(slot("notes"), hermes ? notesHtml({ check, scheduler, agents, problem }) : "");
+    morph(slot("waiting"), waitingHtml(jobs, agents, lib));
+    morph(slot("jobs"), jobsHtml(jobs, agents?.jobs ?? []));
+    paintWork();
+  };
+  const paintWork = () => {
+    if (!hermes || !agents || !lib) return;
+    const box = slot("work");
+    box.classList.remove("hidden");
+    // The search box is made once, so typing is never interrupted by a refresh.
+    if (!box.firstChild) box.innerHTML = '<div class="ov-section-head"><h2>Past and current work</h2><div class="ov-filters"></div></div><div class="ov-work-list"></div>';
+    morph($(".ov-filters", box), agents.runs?.length ? workFiltersHtml(agents.roster ?? [], filter) : "");
+    morph($(".ov-work-list", box), workHtml(lib.visibleAgentRuns(agents, filter).filter((run) => !lib.agentWaiting(run)), filter, lib) + boardHtml(agents.tasks ?? []));
+  };
+
+  const loadJobs = () => api("/api/jobs").then((d) => { jobs = d.jobs ?? []; }, () => {});
+  const loadAgents = () => api("/api/agents").then((d) => { agents = d; problem = ""; }, (error) => { problem = error.message; });
+  const load = async () => {
+    await Promise.all([loadJobs(), ...(hermes ? [loadAgents()] : [])]);
+    paint();
+  };
+  const loadSetup = async () => {
+    const [runtime, cron] = await Promise.allSettled([hermesRuntimeCheck(), api("/api/hermes/scheduler")]);
+    check = runtime.status === "fulfilled" ? runtime.value : { ok: false, problem: runtime.reason?.message };
+    scheduler = cron.status === "fulfilled" ? cron.value : null;
+    paint();
+  };
+  load();
+  // Opened before Orbit knew what is installed: ask, and draw the page again if agents turn out to be there.
+  if (!S.engines.length) loadEngines().then(() => { if (alive && engineAvailability("hermes").available !== hermes) route(); });
+  if (hermes) {
+    loadSetup();
+    import("/agents.js").then((mod) => { lib = mod; paint(); }).catch(fail);
+    import("/workers.js").then(({ createWorkersWorkspace, teamsSectionHtml }) => {
+      if (!alive) return;
+      // The same source as a team's own page, drawn as a list. A new team opens as soon as it exists.
+      teams = createWorkersWorkspace({ root: slot("teams"), api, initial: { hostId: store.get("workersSelection", {}).hostId }, openDialog: modal,
+        render: (snapshot, state, _detail, _channel, hosts) => morph(slot("teams"), teamsSectionHtml(snapshot, state, hosts)),
+        onSelection: (selection) => { store.set("workersSelection", selection); if (alive && selection.teamId) location.hash = `#/agents/teams/${encodeURIComponent(selection.teamId)}`; } });
+    }).catch(fail);
+  }
+
+  root.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-ov]");
+    if (!button) return;
+    const act = button.dataset.ov;
+    if (act === "chat") startHermesDraft();
+    if (act === "job") newJobDialog(load);
+    if (act === "status") { filter.status = button.dataset.status; paintWork(); }
+    if (act === "all") { filter.all = true; paintWork(); }
+    if (act === "account") {
+      button.disabled = true;
+      try { const r = await api("/api/hermes/use-provider", {}); toast(`Agents now use ${r.name || "your account"}`); check = null; await loadSetup(); }
+      catch (error) { fail(/not found/i.test(error.message) ? new Error("Orbit needs a restart first. Quit Orbit and open it again.") : error); button.disabled = false; }
+    }
+  });
+  root.addEventListener("input", (event) => { if (event.target.id === "ov-search") { filter.query = event.target.value; paintWork(); } });
+  root.addEventListener("change", (event) => { if (event.target.id === "ov-owner") { filter.ownerId = event.target.value; paintWork(); } });
+  const timer = setInterval(() => { if (!document.hidden) load(); }, 15000);
+  return { update() {}, unmount() { alive = false; clearInterval(timer); teams?.dispose(); } };
+}
+
+const jobHref = (job) => job.threadId ? `#/t/${encodeURIComponent(`local:${job.threadId}`)}` : "#/settings/agents";
+const row = (href, title, meta, right = "") => `<a class="li" href="${esc(href)}"><div class="grow"><div class="main-t">${esc(title)}</div><div class="meta">${esc(meta.filter(Boolean).join(" · "))}</div></div>${right ? `<div class="right">${right}</div>` : ""}</a>`;
+const nextRun = (at) => at ? `next ${new Date(at).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "";
+
+// Setup problems, one at a time and only while there is one.
+function notesHtml({ check, scheduler, agents, problem }) {
+  const note = (title, text, action = "") => `<div class="ov-note"><div><b>${title}</b><p>${text}</p></div>${action}</div>`;
+  if (check && !check.ok) {
+    const own = S.models.some((m) => m.engine === "pi" && m.provider !== "lmstudio" && m.runs !== false);
+    const none = /no model provider/.test(check.problem || "");
+    return note(none ? "Agents need a model" : "Agents can’t run yet", none ? "Connect one of your accounts or an API key, and teams and agent chats can start." : esc(check.problem || "The model check failed."),
+      own ? '<div class="row"><a class="btn sm" href="#/agents/manage/providers">Other options</a><button type="button" class="btn sm primary" data-ov="account">Use my connected account</button></div>' : '<a class="btn sm primary" href="#/settings/models">Connect an account</a>');
+  }
+  if (problem && !agents) return note("Agent work could not be read", esc(problem));
+  const waiting = (agents?.jobs ?? []).filter((job) => job.enabled !== false && !["paused", "disabled"].includes(job.status));
+  if (waiting.length && scheduler && scheduler.running !== true) return note(waiting.length === 1 ? "An agent job is waiting" : `${waiting.length} agent jobs are waiting`,
+    "Jobs made in an agent chat only run while the agent scheduler is on. Jobs you add here with New job don’t need it.",
+    '<details class="ov-help"><summary>How to turn it on</summary><p>In a terminal in the Orbit folder. It stops when you close the terminal:</p><div class="codewrap"><pre class="mono">npm run hermes -- gateway run</pre><button type="button" class="btn sm" data-copy="npm run hermes -- gateway run" data-label="Copy">Copy</button></div></details>');
+  return "";
+}
+
+const NEEDS_YOU = '<span class="pill warn">Needs you</span>';
+// Everything stopped until you answer. Not shown at all when nothing is.
+function waitingHtml(jobs, agents, lib) {
+  const rows = [...jobs.filter((job) => job.status === "waiting_for_approval").map((job) => row(jobHref(job), job.name, ["Job", "waiting for your approval"], NEEDS_YOU)),
+    ...(lib && agents?.runs ? agents.runs.filter(lib.agentWaiting) : []).map((run) => runRow(run, lib))];
+  return rows.length ? `<h2>Needs you</h2><div class="list ov-waiting">${rows.join("")}</div>` : "";
+}
+
+// Orbit's own jobs, then the ones an agent made for itself in a chat.
+function jobsHtml(jobs, agentJobs) {
+  const label = { scheduled: "On", paused: "Paused", done: "Done", waiting_for_limit: "Waiting for a usage limit" };
+  const pill = { running: '<span class="pill accent">Running</span>', waiting_for_approval: NEEDS_YOU, failed: '<span class="pill bad">Failed</span>' };
+  const rows = [...jobs.map((job) => row(jobHref(job), job.name, [pill[job.status] ? "" : label[job.status] ?? job.status, job.when ?? job.schedule?.text ?? "Runs once", job.enabled ? nextRun(job.nextRun) : "", job.on ? `on ${job.on.name}` : ""], pill[job.status])),
+    ...agentJobs.map((job) => row("#/agents/manage/jobs", job.title, [job.enabled === false || ["paused", "disabled"].includes(job.status) ? "Paused" : "On", /^[\d*/,\s-]+$/.test(job.schedule || "") ? "" : job.schedule, nextRun(job.nextRunAt), "made by an agent"], /fail|error/i.test(job.lastStatus || "") ? pill.failed : ""))];
+  return `<div class="ov-section-head"><h2>Jobs</h2>${rows.length ? '<a class="btn sm" href="#/settings/agents">Manage jobs</a>' : ""}</div>
+    <div class="list">${rows.join("") || '<div class="empty">Reports, checks and digests that run on their own: once, on a schedule, or when an email or file arrives. No jobs yet.</div>'}</div>`;
+}
+
+function workFiltersHtml(roster, filter) {
+  const status = [["all", "All"], ["active", "Running"]];
+  return `<input id="ov-search" type="search" placeholder="Search work…" aria-label="Search work" autocomplete="off">
+    ${roster.length > 1 ? `<select id="ov-owner" aria-label="Agent"><option value="">Every agent</option>${roster.map((o) => `<option value="${esc(o.id)}" ${o.id === filter.ownerId ? "selected" : ""}>${esc(o.name || o.profile)}</option>`).join("")}</select>` : ""}
+    <div class="seg">${status.map(([id, name]) => `<button type="button" data-ov="status" data-status="${id}" class="${filter.status === id ? "on" : ""}" aria-pressed="${filter.status === id}">${name}</button>`).join("")}</div>`;
+}
+
+const WORK_SHOWN = 8;
+function runRow(run, lib) {
+  // Something waiting opens where you can answer it; the rest opens its record.
+  const href = lib.agentWaiting(run) && lib.agentConversationHref(run) || `#/agents/activity/${encodeURIComponent(run.id)}`;
+  const state = lib.agentStatus(run.status), at = Date.parse(run.updatedAt || run.startedAt);
+  const plain = !run.pendingApprovals && !state.tone; // saved, ended, idle: nothing worth a label
+  return row(href, run.title || run.name || "Untitled", [run.profile === "default" ? "" : run.profile, run.model ? modelLabel(run.model) : "", run.agentCount ? `${run.agentCount} helpers` : "", at ? ago(at) : ""],
+    plain ? "" : lib.agentWaiting(run) ? NEEDS_YOU : `<span class="pill ${state.tone}">${esc(state.label)}</span>`);
+}
+function workHtml(runs, filter, lib) {
+  if (!runs.length) return `<div class="list"><div class="empty">${filter.query || filter.status !== "all" || filter.ownerId ? "Nothing matches." : "Agent chats, helpers and team work show up here."}</div></div>`;
+  const shown = filter.all || filter.query ? runs : runs.slice(0, WORK_SHOWN);
+  return `<div class="list">${shown.map((run) => runRow(run, lib)).join("")}</div>${shown.length < runs.length ? `<button type="button" class="btn sm ghost ov-more" data-ov="all">Show all ${runs.length}</button>` : ""}`;
+}
+
+// The agent's own task board lives in its settings; say when there is something on it.
+const boardHtml = (tasks) => tasks.length ? `<p class="muted small"><a href="#/agents/manage/workspaces">${tasks.length} ${tasks.length === 1 ? "task" : "tasks"} on the agent board</a></p>` : "";
+
+const moreHtml = (hermes) => `<div class="ov-section-head"><h2>Do more with agents</h2></div>
+  <div class="ov-actions">
+    ${hermes ? "" : `<button type="button" class="ov-action" data-ov="chat"><span class="st-ico">${icon("message", 18)}</span><b>Agent chat</b><small>Orbit with memory, tools and skills. Ask it to use helpers for big jobs.</small></button>`}
+    <a class="ov-action" href="${hermes ? "#/agents/manage/channels" : "#/settings/agents"}"><span class="st-ico">${icon("globe", 18)}</span><b>Talk from your phone</b><small>${hermes ? "Reach agents from Telegram, Slack, Discord and more." : "Reach Orbit from Telegram."}</small></a>
+    <a class="ov-action" href="#/settings/tools"><span class="st-ico">${icon("agents", 18)}</span><b>Helpers</b><small>Orbit splits big jobs across helpers that work at the same time. Turn it on or off here.</small></a>
+    ${hermes ? `<a class="ov-action" href="#/agents/manage/profiles"><span class="st-ico">${icon("cpu", 18)}</span><b>Agent profiles</b><small>Give each agent its own model, personality, skills and memory.</small></a>` : ""}
+  </div>`;
+
+export { AGENT_TABS, AgentsView, hermesModelChoices, hermesRuntimeCheck };

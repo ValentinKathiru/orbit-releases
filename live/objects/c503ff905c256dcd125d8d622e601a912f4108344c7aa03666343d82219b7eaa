@@ -1,0 +1,66 @@
+// The themes: their names, the cards to choose one from (Settings > Look and the welcome), and switching.
+import { $$, api, esc } from "./util.js";
+import { icon } from "./icons.js";
+import { initMermaid, mermaidCache, rerenderRich } from "./markdown.js";
+
+// Each theme is a set of CSS tokens ([data-theme=…]) in app.css or themes.css; swatches are [sidebar, background, accent].
+const THEMES = [
+  { id: "system", name: "Match computer", note: "Light or dark, like your computer", sw: ["#111113", "#fafaf9", "#3a5bd9"] },
+  { id: "arc", name: "Quant Arc", tone: "dark", note: "Night-sky navy with the arc gradient", sw: ["#090d15", "#070a11", "#4d7fff"] },
+  { id: "dark", name: "Dark", tone: "dark", note: "Neutral graphite", sw: ["#111113", "#141415", "#7d94ff"] },
+  { id: "black", name: "Black", tone: "dark", note: "True black, soft white", sw: ["#000000", "#000000", "#bebebe"] },
+  { id: "midnight", name: "Midnight", tone: "dark", note: "Ink navy", sw: ["#0b1220", "#0f1524", "#7aa2ff"] },
+  { id: "forest", name: "Forest", tone: "dark", note: "Deep green sidebar, calm dark page", sw: ["#0e3b2d", "#1a1d21", "#4cc38a"] },
+  { id: "aubergine", name: "Aubergine", tone: "dark", note: "Plum sidebar, dark page", sw: ["#3f0e40", "#1a1d21", "#e2a0d8"] },
+  { id: "slate", name: "Slate", tone: "dark", note: "Cool blue gray", sw: ["#171e26", "#1c242b", "#67b5e1"] },
+  { id: "frost", name: "Frost", tone: "dark", note: "Icy blue over steel", sw: ["#222b3a", "#273140", "#8ad1e3"] },
+  { id: "ocean", name: "Ocean", tone: "dark", note: "Deep teal water", sw: ["#00181e", "#021d24", "#3bcddc"] },
+  { id: "moss", name: "Moss", tone: "dark", note: "Dark olive green", sw: ["#10170d", "#151c11", "#a2ce72"] },
+  { id: "neon", name: "Neon", tone: "dark", note: "Near black with electric lime", sw: ["#07060b", "#0b0a10", "#c0f447"] },
+  { id: "violet", name: "Violet", tone: "dark", note: "Deep purple", sw: ["#130c23", "#181128", "#ba93fb"] },
+  { id: "wine", name: "Wine", tone: "dark", note: "Dark red, warm pink", sw: ["#1d090d", "#220d12", "#f58397"] },
+  { id: "ember", name: "Ember", tone: "dark", note: "Charcoal with glowing orange", sw: ["#140d0b", "#19120f", "#fc8c45"] },
+  { id: "cocoa", name: "Cocoa", tone: "dark", note: "Warm brown and cream", sw: ["#21160e", "#271b12", "#e5bd86"] },
+  { id: "light", name: "Light", tone: "light", note: "Clean and bright", sw: ["#f4f4f2", "#fafaf9", "#3a5bd9"] },
+  { id: "paper", name: "Paper", tone: "light", note: "White with black ink", sw: ["#f2f2f2", "#fcfcfc", "#222222"] },
+  { id: "sand", name: "Sand", tone: "light", note: "Warm paper", sw: ["#ece3d2", "#f7f2e8", "#a35a2a"] },
+  { id: "stone", name: "Stone", tone: "light", note: "Quiet warm gray", sw: ["#e8e6e2", "#f2f0ed", "#625245"] },
+  { id: "sky", name: "Sky", tone: "light", note: "Airy blue", sw: ["#e4eff6", "#f0f8fe", "#016dad"] },
+  { id: "mint", name: "Mint", tone: "light", note: "Fresh green", sw: ["#e2f1ea", "#effaf4", "#047554"] },
+  { id: "sage", name: "Sage", tone: "light", note: "Soft gray green", sw: ["#e0eadb", "#ebf3e7", "#406733"] },
+  { id: "butter", name: "Butter", tone: "light", note: "Pale yellow", sw: ["#f5edd0", "#fdf7e1", "#8d5e00"] },
+  { id: "peach", name: "Peach", tone: "light", note: "Soft orange", sw: ["#fbe7da", "#fef3eb", "#b54302"] },
+  { id: "coral", name: "Coral", tone: "light", note: "Warm red on white", sw: ["#f9e8e7", "#fff4f3", "#ca232c"] },
+  { id: "rose", name: "Rose", tone: "light", note: "Soft pink", sw: ["#f7e6ec", "#fff1f6", "#bc2c75"] },
+  { id: "lavender", name: "Lavender", tone: "light", note: "Pale purple", sw: ["#ede8f9", "#f6f3ff", "#7447c8"] },
+  { id: "harbor", name: "Harbor", tone: "light", note: "Navy sidebar, white page", sw: ["#152c48", "#f6f9fb", "#1467c2"] },
+  { id: "pine", name: "Pine", tone: "light", note: "Evergreen sidebar, white page", sw: ["#0e3929", "#f7f9f7", "#027048"] },
+  { id: "plum", name: "Plum", tone: "light", note: "Plum sidebar, white page", sw: ["#401a3e", "#faf7fa", "#9a3289"] },
+];
+const DEFAULT_THEME = "arc";
+function currentTheme() { try { return localStorage.getItem("pi.theme") || DEFAULT_THEME; } catch { return DEFAULT_THEME; } }
+function applyTheme(id, { save = true } = {}) {
+  if (save) api("/api/prefs", { theme: id }).catch(() => {});
+  if (id === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = id;
+  try { localStorage.setItem("pi.theme", id); } catch { /* storage unavailable */ }
+  if (window.mermaid) { initMermaid(); mermaidCache.clear(); rerenderRich(); }
+}
+
+// Dark ones or light ones, starting with the kind in use. "Match computer" is in both.
+const toneOf = (id) => THEMES.find((t) => t.id === id)?.tone ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+const card = (t, active) => `<button class="theme-card" data-theme-id="${t.id}" aria-pressed="${t.id === active}" title="${esc(t.note)}">
+  <span class="tc-preview ${t.tone ?? "dark both"}" style="--tc-side:${t.sw[0]};--tc-bg:${t.sw[1]};--tc-accent:${t.sw[2]}"><i></i><i></i><i></i></span><span class="tc-name">${esc(t.name)}${icon("check", 14)}</span></button>`;
+const themeCards = (active) => { const tone = toneOf(active); return `<div class="theme-pick"><span class="seg" role="group" aria-label="Kind of theme">${["dark", "light"].map((k) => `<button data-tone="${k}" class="${k === tone ? "on" : ""}" aria-pressed="${k === tone}">${k === "dark" ? "Dark" : "Light"}</button>`).join("")}</span>
+  ${["dark", "light"].map((k) => `<div class="themes ${k === tone ? "" : "hidden"}" data-themes="${k}" role="group" aria-label="Theme">${THEMES.filter((t) => !t.tone || t.tone === k).map((t) => card(t, active)).join("")}</div>`).join("")}</div>`; };
+function wireThemeCards(root) {
+  $$("[data-tone]", root).forEach((b) => (b.onclick = () => {
+    $$("[data-tone]", root).forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); });
+    $$("[data-themes]", root).forEach((x) => x.classList.toggle("hidden", x.dataset.themes !== b.dataset.tone));
+  }));
+  $$("[data-theme-id]", root).forEach((b) => (b.onclick = () => {
+    applyTheme(b.dataset.themeId);
+    $$("[data-theme-id]", root).forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.themeId === b.dataset.themeId)));
+  }));
+}
+
+export { THEMES, applyTheme, currentTheme, themeCards, wireThemeCards };

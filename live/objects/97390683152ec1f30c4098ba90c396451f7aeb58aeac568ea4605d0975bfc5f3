@@ -1,0 +1,371 @@
+// Connecting models: the first-run welcome, Settings > Models > Accounts and Settings > Models > On this computer share this.
+//
+// Four ways in, easiest first: sign in (only where the provider allows other apps to: ChatGPT and OpenRouter), paste a key,
+// run a model on this computer, or (advanced) point Orbit at an endpoint the person runs themselves. Orbit does not
+// provide or set up proxies; the custom option is a plain address-and-key form with a clear warning.
+import { $, $$, IS_MAC, api, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { logo } from "./logos.js";
+import { S, loadModels, loadProviders } from "./state.js";
+import { mountWorld } from "./auth-world.js";
+import { modal } from "./overlays.js";
+import { currentTheme, themeCards, wireThemeCards } from "./themes.js";
+import { balancedModel } from "./model-names.js";
+
+// The three key providers with a tile; every other one is in the searchable list behind "More".
+const TILES = ["anthropic", "openai", "google"];
+// Which provider a pasted key belongs to, from how it starts. Saves a click. A bare "sk-" is shared by several
+// providers, so it only picks OpenAI when nothing else is chosen.
+function guessKind(key, current) {
+  const k = String(key || "").trim();
+  const known = [[/^sk-or-/, "openrouter"], [/^sk-ant-/, "anthropic"], [/^AIza/, "google"], [/^gsk_/, "groq"], [/^xai-/, "xai"], [/^hf_/, "huggingface"], [/^csk-/, "cerebras"], [/^fw_/, "fireworks"]];
+  for (const [re, id] of known) if (re.test(k)) return id;
+  if (/^sk-/.test(k) && !["deepseek", "moonshot", "qwen", "openai"].includes(current)) return "openai";
+  return null;
+}
+const fmtGB = (bytes) => `${(bytes / 1e9).toFixed(1)} GB`;
+
+// ---------- signing in through the browser (ChatGPT, OpenRouter, Hugging Face) ----------
+// The provider's page opens in the person's own browser (the Mac app hands it over). When they approve, the
+// provider sends that browser to Orbit's own server (/auth/.../callback), which finishes the sign-in by itself. This
+// page only waits and asks the server how it went, so nothing has to come back through the browser tab.
+const SIGN_IN_WAIT = 10 * 60 * 1000;
+async function signInBrowser(which) {
+  const { url, state } = await api(`/api/providers/${which}/start`, {});
+  window.open(url, "_blank");
+  return state;
+}
+const MANAGE_USAGE = "https://chatgpt.com/settings/usage";
+
+// After a provider is connected: if nothing is picked for chat yet (or the pick no longer exists), use a balanced
+// model from it, so the very next message works.
+function adoptDefaults(provider) {
+  if (!provider?.modelIds?.length) return;
+  const ids = provider.modelIds;
+  const released = new Map(S.models.filter((m) => m.provider === provider.slug).map((m) => [m.id, m.released]));
+  const pick = balancedModel(ids.map((id) => ({ id, released: released.get(id) ?? 0 }))).id;
+  const chatHas = S.draft.localModel && S.models.some((m) => m.runs !== false && (m.engine === "local" ? m.id : `${m.provider}:${m.id}`) === S.draft.localModel);
+  const hasLocal = S.models.some((m) => m.engine === "local");
+  if (!chatHas && !hasLocal) { S.draft.localModel = `${provider.slug}:${pick}`; store.set("localModel", S.draft.localModel); }
+  if (!S.draft.model) { S.draft.model = `${provider.slug}/${pick}`; store.set("model", S.draft.model); }
+}
+
+// ---------- the chooser ----------
+// mountConnect(root, { onAdded(provider), compact }) draws the four options into root and handles each one.
+function mountConnect(root, { onAdded = () => {}, start = "choose" } = {}) {
+  let step = start, kind = "anthropic", busy = false, error = "", detected = null, agreed = false, poll = null, status = S.providerStatus;
+  let picking = false, query = "", signing = null, chatState = null, scan = null, localPick = null;
+  const presets = () => status?.presets ?? [];
+  const presetOf = (id) => presets().find((p) => p.id === id);
+  const done = async (provider) => {
+    await loadModels();
+    status = (await loadProviders()) ?? status;
+    adoptDefaults(provider);
+    toast(`${provider?.label || "Account"} connected`);
+    onAdded(provider);
+  };
+  const back = `<button class="btn ghost sm ob-back" data-act="back">${icon("arrowLeft", 14)}Back</button>`;
+  const err = () => (error ? `<div class="ob-alert bad" role="alert">${icon("alert", 15)}<span>${esc(error)}</span></div>` : "");
+  const spin = (label) => `<span class="spin"></span>${label}`;
+  // Who gets what the person sends, with that company's own terms: said before they connect it.
+  const legalLinks = (l) => `<a href="${esc(l.terms)}" target="_blank" rel="noopener" aria-label="${esc(l.company)} terms">Terms</a> and <a href="${esc(l.privacy)}" target="_blank" rel="noopener" aria-label="${esc(l.company)} privacy policy">Privacy Policy</a>`;
+  const legal = (id) => { const l = status?.legal?.[id]; return l ? `<p class="ob-muted ob-legal">Your messages, and files the AI reads, go to ${esc(l.company)} under its ${legalLinks(l)}.</p>` : ""; };
+  const signInLegal = () => {
+    const all = ["chatgpt", "openrouter", ...(status?.signIns?.huggingface ? ["huggingface"] : [])].map((id) => status?.legal?.[id]).filter(Boolean);
+    return all.length ? `<p class="ob-muted ob-center ob-legal">Your messages, and files the AI reads, go to the company you pick, under its own terms.${all.map((l) => `<span>${esc(l.company)}: ${legalLinks(l)}</span>`).join("")}</p>` : "";
+  };
+  const views = {
+    // One screen: sign in, or paste a key, or one of the two other ways. Shaped like shadcn's "Create an account".
+    choose: () => {
+      // What's already connected shows ticked and green, so it's clear which paths are done.
+      // A provider can be connected more than once (several keys, accounts or endpoints): one tick per connection,
+      // or a single tick with a number once there are more than fit on the card.
+      const count = new Map();
+      for (const p of status?.providers ?? []) count.set(p.kind, (count.get(p.kind) ?? 0) + 1);
+      const have = { has: (id) => (count.get(id) ?? 0) > 0 };
+      const localOn = (status?.local?.models ?? 0) > 0 || have.has("ollama");
+      const tick = (n) => {
+        n = n === true ? 1 : Number(n) || 0;
+        if (!n) return "";
+        const label = `aria-label="${n} connected"`;
+        if (n > 3) return `<span class="ob-ticks" ${label}><span class="ob-tick n">${icon("check", 11)}${n}</span></span>`;
+        return `<span class="ob-ticks" ${label}>${Array.from({ length: n }, () => `<span class="ob-tick">${icon("check", 12)}</span>`).join("")}</span>`;
+      };
+      const on = (id) => (have.has(id) ? " done" : "");
+      // On a connected card, hovering offers to add another of the same.
+      const again = (text = "Add another") => `<span class="ob-again">${icon("plus", 13)}${esc(text)}</span>`;
+      const preset = presetOf(kind);
+      const fourth = TILES.includes(kind) ? null : preset;
+      const tile = (p, extra = "") => `<button class="ob-kind ${p.id === kind ? "on" : ""}${on(p.id)}" role="radio" aria-checked="${p.id === kind}" data-kind="${p.id}" ${have.has(p.id) ? `title="Add another ${esc(p.short)} key"` : ""} ${extra}>${tick(count.get(p.id))}${logo(p.id, 18, p.short)}<span class="ob-label">${esc(p.short)}</span>${have.has(p.id) ? again() : ""}</button>`;
+      const more = presets().filter((p) => p.group === "more" || p.id === "openrouter");
+      const q = query.trim().toLowerCase();
+      const shown = more.filter((p) => !q || `${p.label} ${p.note}`.toLowerCase().includes(q));
+      const moreOn = more.filter((p) => !TILES.includes(p.id)).reduce((n, p) => n + (count.get(p.id) ?? 0), 0);
+      const nCustom = count.get("custom") ?? 0;
+      return `<div class="ob-stack"><button class="btn outline block${on("chatgpt")}" data-act="chatgpt">${logo("chatgpt", 16)}${have.has("chatgpt") ? "ChatGPT connected" : "Continue with ChatGPT"}${tick(count.get("chatgpt"))}</button>
+        <button class="btn outline block${on("openrouter")}" data-act="signin">${logo("openrouter", 16)}<span class="ob-label">${have.has("openrouter") ? "OpenRouter connected" : "Continue with OpenRouter"}</span>${have.has("openrouter") ? again("Add another OpenRouter account") : ""}${tick(count.get("openrouter"))}</button>
+        ${status?.signIns?.huggingface ? `<button class="btn outline block${on("huggingface")}" data-act="${have.has("huggingface") ? "hf-another" : "huggingface"}">${logo("huggingface", 16)}<span class="ob-label">${have.has("huggingface") ? "Hugging Face connected" : "Continue with Hugging Face"}</span>${have.has("huggingface") ? again("Add another with a token") : ""}${tick(count.get("huggingface"))}</button>` : ""}</div>
+        <p class="ob-muted ob-center">ChatGPT uses your ChatGPT plan. OpenRouter is one account for Claude, Gemini and more.${status?.signIns?.huggingface ? " Hugging Face runs open models." : ""}</p>
+        ${signInLegal()}
+        <div class="ob-sep"><span>or paste an API key</span></div>
+        <div class="ob-kinds" role="radiogroup" aria-label="Key from">${TILES.map((id) => presetOf(id)).filter(Boolean).map((p) => tile(p)).join("")}${fourth ? tile(fourth, 'data-act="more"') : `<button class="ob-kind ${picking ? "open" : ""}${moreOn ? " done" : ""}" data-act="more" aria-expanded="${picking}">${tick(moreOn)}${icon("more", 18)}<span>${moreOn ? `${moreOn} connected` : `${more.length} more`}</span></button>`}</div>
+        ${picking ? `<div class="ob-picker"><div class="ob-search">${icon("search", 14)}<input id="ob-q" placeholder="Search providers" autocomplete="off" spellcheck="false" value="${esc(query)}"></div>
+          <div class="ob-options" role="listbox">${shown.map((p) => `<button class="ob-option ${p.id === kind ? "on" : ""}" role="option" aria-selected="${p.id === kind}" data-pick="${p.id}"><span class="ob-mark sm">${logo(p.id, 14, p.short)}</span><b>${esc(p.label)}</b><span>${have.has(p.id) ? `${count.get(p.id) > 1 ? `${count.get(p.id)} connected` : "Connected"} · add another` : esc(p.note || "")}</span>${p.id === kind || have.has(p.id) ? icon("check", 14) : ""}</button>`).join("") || '<p class="ob-muted ob-center">No provider by that name. Try “Custom endpoint” below.</p>'}</div></div>` : ""}
+        <div class="ob-field"><label for="ob-key">${have.has(kind) ? "Another " : ""}${esc(preset?.short || "API")} key</label><div class="ob-input-wrap"><input id="ob-key" type="password" autocomplete="off" spellcheck="false" placeholder="${esc(preset?.keyHint ? `${preset.keyHint}…` : "Paste your API key")}"><button class="ob-peek" data-act="peek" title="Show key" aria-label="Show key">${icon("eye", 15)}</button></div>
+          <p class="ob-muted">Kept ${IS_MAC ? "in your Mac's Keychain" : "on this computer"}.${preset?.keyUrl ? ` <a href="${esc(preset.keyUrl)}" target="_blank" rel="noopener">Get your ${esc(preset.short)} key</a>` : ""}</p>${legal(kind)}</div>
+        <button class="btn primary block" data-act="save-key" ${busy ? "disabled" : ""}>${busy ? spin("Checking key") : have.has(kind) ? `Add another ${esc(preset?.short || "")} key` : "Connect"}</button>
+        ${err()}
+        <div class="ob-sep"><span>or</span></div>
+        <div class="ob-two"><button class="btn outline${localOn ? " done" : ""}" data-act="local">${icon("cpu", 15)}On this computer${tick(localOn)}</button><button class="btn outline${on("custom")}" data-act="custom">${icon("link", 15)}<span class="ob-label">Custom endpoint</span>${nCustom ? again("Add another endpoint") : ""}${tick(nCustom)}</button></div>`;
+    },
+    local: () => {
+      const l = status?.local ?? {};
+      const d = l.download;
+      const choices = l.choices ?? [];
+      const chosen = choices.find((c) => c.id === (localPick ?? l.recommended)) ?? choices[0];
+      const pct = d && d.total ? Math.min(100, Math.round((d.got / d.total) * 100)) : 0;
+      let body;
+      if (d?.state === "running") body = `<div class="ob-item"><div class="grow"><b>${d.phase === "engine" ? "Getting the model engine" : `Downloading ${esc(d.model)}`}</b><span>${fmtGB(d.got)} of ${fmtGB(d.total)}. You can keep using Orbit.</span></div><span class="ob-muted">${pct}%</span></div>
+          <div class="ob-progress"><span style="width:${pct}%"></span></div>
+          <button class="btn outline block" data-act="cancel-dl">Stop</button>`;
+      else {
+        const rows = choices.map((c) => `<button class="ob-choice ${c.id === chosen?.id ? "on" : ""}" role="radio" aria-checked="${c.id === chosen?.id}" data-local="${c.id}">
+            <span class="ob-radio"></span><span class="grow"><b>${esc(c.name)}${c.id === l.recommended ? ' <em class="ob-badge">Best for this computer</em>' : ""}</b><span>${c.installed ? "Downloaded" : esc(c.fits ? c.note : `Needs more than this computer's ${l.memGB} GB of memory`)}</span></span><span class="ob-size">${c.installed ? icon("check", 14) : fmtGB(c.bytes)}</span></button>`).join("");
+        const ready = chosen?.installed && l.engineReady;
+        body = `<div class="ob-choices" role="radiogroup" aria-label="Model">${rows}</div>
+          <button class="btn primary block" data-act="${ready ? "local-use" : "download"}">${ready ? `Use ${esc(chosen.name)}` : `Set up ${esc(chosen?.name || "")}`}</button>
+          <p class="ob-muted">${ready ? "Already on this computer." : `Downloads ${fmtGB((chosen?.installed ? 0 : chosen?.bytes || 0) + (l.engineReady ? 0 : 3e7))} once${l.engineReady ? "" : ", including the free llama.cpp engine"}. After that it works without internet.`}</p>`;
+      }
+      const ollama = scan?.found?.find((f) => f.id === "ollama" && (f.models || f.connected)); // an empty Ollama is just noise here
+      const apps = ollama ? `<div class="ob-item"><span class="ob-mark sm">${logo("ollama", 14)}</span><div class="grow"><b>Ollama</b><span>${ollama.connected ? "Connected" : ollama.models ? `Running, ${ollama.models} model${ollama.models === 1 ? "" : "s"}` : "Running, but no models yet. Get one with <code>ollama pull qwen3</code>"}</span></div>${ollama.connected ? icon("check", 16) : !ollama.models ? "" : `<button class="btn sm outline" data-act="ollama" ${busy ? "disabled" : ""}>${busy ? spin("") : "Connect"}</button>`}</div>`
+        : "";
+      return `${start === "local" ? "" : back}<div class="ob-subhead"><h3>${start === "local" ? "Quick setup" : "On this computer"}</h3><p>Free. The model runs here, so your messages aren’t sent to an AI company. Web search and connected apps still go online.</p></div>${apps}${body}${d?.state === "failed" ? `<div class="ob-alert bad">${icon("alert", 15)}<span>${esc(d.error || "The download failed.")}</span></div>` : ""}${err()}`;
+    },
+    custom: () => `${back}<div class="ob-subhead"><h3>Custom endpoint</h3><p>Any server that speaks the OpenAI API, like a local model server or a company gateway.</p></div>
+        <div class="ob-alert">${icon("alert", 15)}<div><b>Use at your own risk</b><span>Orbit doesn't provide or support proxy tools. Some providers' terms don't allow using a subscription through a proxy and may suspend accounts that do. Only connect services you're allowed to use.</span>
+          <label class="ob-check"><input type="checkbox" id="ob-agree" ${agreed ? "checked" : ""}>I understand</label></div></div>
+        <div class="ob-field"><label for="ob-url">Address</label><input id="ob-url" placeholder="http://localhost:8080/v1" autocomplete="off" spellcheck="false"></div>
+        <div class="ob-field"><label for="ob-ckey">API key <span class="ob-muted">optional</span></label><input id="ob-ckey" type="password" autocomplete="off" spellcheck="false"></div>
+        <div class="ob-field"><label for="ob-name">Name <span class="ob-muted">optional</span></label><input id="ob-name" placeholder="My server" autocomplete="off" maxlength="40"></div>
+        <p class="ob-muted">Your messages, and files the AI reads, go to whoever runs this address. Check their terms and privacy policy first.</p>
+        ${detected ? `<div class="ob-item">${icon("check", 16)}<div class="grow"><b>${detected.models.length} model${detected.models.length === 1 ? "" : "s"} found</b><span>${esc(detected.models.slice(0, 5).map((m) => m.id).join(", "))}${detected.models.length > 5 ? "…" : ""}</span></div></div>` : ""}
+        ${err()}
+        ${detected ? `<button class="btn primary block" data-act="save-custom" ${busy ? "disabled" : ""}>${busy ? spin("Connecting") : "Connect"}</button>`
+          : `<button class="btn primary block" data-act="detect" ${busy ? "disabled" : ""}>${busy ? spin("Looking for models") : "Find models"}</button>`}`,
+    waiting: () => `<div class="ob-subhead ob-center"><span class="spin lg"></span><h3>Finish in your browser</h3><p>${signing === "chatgpt" ? "Sign in to ChatGPT and allow Orbit." : signing === "huggingface" ? "Sign in to Hugging Face and allow Orbit." : "Sign in to OpenRouter and press Authorize."} Orbit continues by itself when you're done.</p></div>
+        <div class="ob-two"><button class="btn outline" data-act="${signing}">Open the page again</button><button class="btn ghost" data-act="back">Cancel</button></div>${err()}`,
+  };
+  // Keep what the person typed when the panel redraws.
+  const keep = () => Object.fromEntries(["ob-key", "ob-url", "ob-ckey", "ob-name"].map((id) => [id, $(`#${id}`, root)?.value]).filter(([, v]) => v != null));
+  const paint = () => {
+    const kept = keep();
+    root.innerHTML = `<div class="ob-connect" data-step="${step}">${views[step]()}</div>`;
+    for (const [id, v] of Object.entries(kept)) { const el = $(`#${id}`, root); if (el && v) el.value = v; }
+    const keyInput = $("#ob-key", root);
+    if (keyInput) {
+      keyInput.oninput = () => { const g = guessKind(keyInput.value, kind); if (g && g !== kind) { kind = g; picking = false; error = ""; paint(); $("#ob-key", root)?.focus(); } };
+      keyInput.onkeydown = (e) => { if (e.key === "Enter") $('[data-act="save-key"]', root)?.click(); };
+      if (!kept["ob-key"] && step !== "choose") keyInput.focus();
+    }
+    $$("[data-kind]:not([data-act])", root).forEach((b) => (b.onclick = () => { kind = b.dataset.kind; picking = false; error = ""; paint(); $("#ob-key", root)?.focus(); }));
+    $$("[data-local]", root).forEach((b) => (b.onclick = () => { localPick = b.dataset.local; paint(); }));
+    $$("[data-pick]", root).forEach((b) => (b.onclick = () => { kind = b.dataset.pick; picking = false; query = ""; error = ""; paint(); $("#ob-key", root)?.focus(); }));
+    const q = $("#ob-q", root);
+    if (q) {
+      q.oninput = () => { query = q.value; const at = q.selectionStart; paint(); const n = $("#ob-q", root); n.focus(); n.setSelectionRange(at, at); };
+      q.onkeydown = (e) => { if (e.key === "Enter") $("[data-pick]", root)?.click(); if (e.key === "Escape") { picking = false; paint(); } };
+    }
+    const agree = $("#ob-agree", root); if (agree) agree.onchange = () => { agreed = agree.checked; };
+    const url = $("#ob-url", root); if (url) url.oninput = () => { if (detected) { detected = null; const v = url.value; paint(); const u = $("#ob-url", root); u.value = v; u.focus(); } };
+  };
+  const refreshStatus = async () => { status = await loadProviders(); };
+  // A model on this computer is ready: make it the chat model and move on, no extra click.
+  const useLocal = async (modelId, name) => {
+    await loadModels();
+    const m = S.models.find((x) => x.engine === "local" && String(x.id).toLowerCase() === String(modelId).toLowerCase());
+    if (m) { S.draft.localModel = m.id; store.set("localModel", m.id); }
+    toast(`${name || "The model"} is ready`);
+    onAdded({ kind: "local", label: name || "This computer" });
+  };
+  const watchDownload = () => {
+    clearInterval(poll);
+    poll = setInterval(async () => {
+      if (!root.isConnected) { clearInterval(poll); return; }
+      await refreshStatus();
+      const d = status?.local?.download;
+      if (step === "local") paint();
+      if (d?.state !== "running") { clearInterval(poll); if (d?.state === "done") useLocal(d.modelId, d.model); }
+    }, 1500);
+  };
+  // Asks the server every 1.5 s until the browser sign-in finishes, fails, is given up (Back), or takes too long.
+  const waitForBrowser = () => {
+    clearInterval(poll);
+    const which = signing, state = chatState, since = Date.now();
+    poll = setInterval(async () => {
+      if (!root.isConnected || step !== "waiting" || signing !== which || chatState !== state) { clearInterval(poll); return; }
+      if (Date.now() - since > SIGN_IN_WAIT) { clearInterval(poll); error = "The sign-in took too long. Try again."; step = "choose"; return paint(); }
+      const r = await api(`/api/providers/${which}/poll`, { state }).catch(() => null);
+      if (!r?.done || step !== "waiting" || chatState !== state) return;
+      clearInterval(poll);
+      try { window.focus(); } catch { /* not allowed here */ }
+      if (!r.ok) { error = r.reason || "The sign-in did not finish."; step = "choose"; return paint(); }
+      await refreshStatus();
+      done(r.provider);
+    }, 1500);
+  };
+  root.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-act]"); if (!b) return;
+    const act = b.dataset.act;
+    error = "";
+    if (act === "back") { step = "choose"; detected = null; chatState = null; clearInterval(poll); return paint(); }
+    if (act === "signin" || act === "openrouter" || act === "chatgpt" || act === "huggingface") {
+      const which = act === "signin" ? "openrouter" : act;
+      try { chatState = await signInBrowser(which); signing = which; step = "waiting"; waitForBrowser(); } catch (x) { error = x.message; } return paint();
+    }
+    if (act === "hf-another") { kind = "huggingface"; picking = false; paint(); $("#ob-key", root)?.focus(); return; }
+    if (act === "more") { picking = !picking; query = ""; paint(); $("#ob-q", root)?.focus(); return; }
+    if (act === "ollama") {
+      busy = true; paint();
+      try { const r = await api("/api/providers/add", { kind: "ollama" }); busy = false; await refreshStatus(); return done(r.provider); }
+      catch (x) { busy = false; error = x.message; return paint(); }
+    }
+    if (act === "local") { step = "local"; paint(); await refreshStatus(); scan = await api("/api/providers/local/scan", {}).catch(() => ({ found: [] })); if (status?.local?.download?.state === "running") watchDownload(); return paint(); }
+    if (act === "custom") { step = "custom"; return paint(); }
+    if (act === "peek") { const k = $("#ob-key", root); k.type = k.type === "password" ? "text" : "password"; return; }
+    if (act === "save-key") {
+      const key = $("#ob-key", root).value.trim();
+      if (!key) { error = "Paste your key first."; paint(); $("#ob-key", root)?.focus(); return; }
+      busy = true; paint();
+      try { const r = await api("/api/providers/add", { kind, key }); busy = false; await refreshStatus(); return done(r.provider); }
+      catch (x) { busy = false; error = x.message; return paint(); }
+    }
+    if (act === "download") { try { await api("/api/providers/local/download", { model: localPick ?? status?.local?.recommended }); await refreshStatus(); watchDownload(); } catch (x) { error = x.message; } return paint(); }
+    if (act === "local-use") { const c = status?.local?.choices?.find((x) => x.id === (localPick ?? status.local.recommended)); return useLocal(c?.modelId, c?.name); }
+    if (act === "cancel-dl") { await api("/api/providers/local/cancel", {}).catch(fail); await refreshStatus(); return paint(); }
+    if (act === "local-done") { await loadModels(); return onAdded({ kind: "local", label: "This computer" }); }
+    if (act === "detect" || act === "save-custom") {
+      if (!agreed) { error = "Tick “I understand” first."; return paint(); }
+      const baseUrl = $("#ob-url", root).value.trim(), key = $("#ob-ckey", root).value.trim(), label = $("#ob-name", root).value.trim();
+      if (!baseUrl) { error = "Type the address first."; return paint(); }
+      busy = true; paint();
+      try {
+        if (act === "detect") { detected = await api("/api/providers/detect", { baseUrl, key }); busy = false; return paint(); }
+        const r = await api("/api/providers/add", { kind: "custom", baseUrl: detected?.base || baseUrl, key, label });
+        busy = false; await refreshStatus(); return done(r.provider);
+      } catch (x) { busy = false; detected = act === "detect" ? null : detected; error = x.message; return paint(); }
+    }
+  });
+  paint();
+  if (start === "local") api("/api/providers/local/scan", {}).then((r) => { scan = r; paint(); }).catch(() => {});
+  if (!status) refreshStatus().then(() => paint());
+  return { reset() { step = "choose"; detected = null; error = ""; paint(); } };
+}
+
+// ---------- Settings > Models > Accounts (and the apps on this computer, like Ollama, in Settings > Models > On this computer) ----------
+function connectedListHtml(providers) {
+  const mark = (p) => (p.kind === "custom" ? icon("link", 16) : logo(p.kind, 16, p.label));
+  const how = (p) => (p.kind === "chatgpt" ? `Using your ChatGPT plan · <a href="${MANAGE_USAGE}" target="_blank" rel="noopener">Manage usage</a>`
+    : p.kind === "ollama" ? "On this computer" : p.via === "signin" ? "Signed in" : p.kind === "custom" ? esc(p.baseUrl || "Custom endpoint") : "API key");
+  const rows = providers.map((p) => `<div class="ob-row" data-slug="${esc(p.slug)}"><span class="ob-mark">${mark(p)}</span>
+      <div class="grow"><b>${esc(p.label)}</b><span>${p.models} model${p.models === 1 ? "" : "s"} · ${how(p)}</span></div>
+      <button class="btn sm ghost" data-remove="${esc(p.slug)}">Disconnect</button></div>`).join("");
+  return `<div class="ob-list">${rows}</div>`;
+}
+function wireConnectedList(root, after) {
+  $$("[data-remove]", root).forEach((b) => (b.onclick = async () => {
+    const slug = b.dataset.remove;
+    const label = S.providers.find((p) => p.slug === slug)?.label || "this account";
+    modal({ title: `Disconnect ${label}?`, body: '<p style="margin:0">Orbit forgets its key. You can connect it again any time.</p>', confirm: "Disconnect", danger: true,
+      onConfirm: async () => { await api("/api/providers/remove", { slug }); await loadProviders(); await loadModels(); toast(`${label} disconnected`); after?.(); } });
+  }));
+}
+
+// ---------- the first-run welcome ----------
+const IDEAS = ["Explain black holes like I'm nine", "Help me plan a science project", "Write a short story about a robot"];
+// A full-screen card, four short steps: hello, a theme, connect a model, done. "Later" closes it; Settings can open it again.
+function openWelcome({ start = 0, note = "", added = null } = {}) {
+  if ($(".ob-overlay")) return;
+  const overlay = document.createElement("div");
+  overlay.className = "ob-overlay";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-label", "Welcome to Orbit");
+  document.body.append(overlay);
+  // The same particle world as the sign-in screen: the form on the left, worlds orbiting on the right. Each model
+  // provider connected turns one world green.
+  overlay.classList.add("ob-world");
+  const world = mountWorld(overlay);
+  const paintGreens = () => loadProviders().then((st) => world.green((st?.providers?.length ?? 0) + ((st?.local?.models ?? 0) > 0 ? 1 : 0))).catch(() => {});
+  const close = () => { world.destroy(); overlay.remove(); };
+  let step = start, name = "", first = true;
+  // The name comes from this computer, or else from the Orbit account (set on another computer, or by Google/GitHub).
+  api("/api/prefs").then(async (prefs) => {
+    name = prefs.profile?.name || (await api("/api/link/security").catch(() => ({}))).name || "";
+    const i = $("#ob-you", overlay); if (i && !i.value) i.value = name;
+  }).catch(() => {});
+  const finish = async (text = "") => {
+    await api("/api/providers/onboarded", { value: true }).catch(() => {});
+    close();
+    location.hash = "#/";
+    // Put the chosen idea in the message box, ready to send.
+    setTimeout(() => {
+      const box = $("#view textarea");
+      if (box && text) { box.value = text; box.dispatchEvent(new Event("input", { bubbles: true })); }
+      box?.focus();
+    }, 150);
+  };
+  const paint = () => {
+    const head = (title, sub) => `<div class="ob-head"><h1>${title}</h1><p>${sub}</p></div>`;
+    const steps = [
+      () => `${head("Welcome to Orbit", "Chat, write, code and research with AI. Setup takes about a minute.")}
+          <div class="ob-field"><label for="ob-you">Your name</label><input id="ob-you" placeholder="What should Orbit call you?" autocomplete="given-name" maxlength="60" value="${esc(name)}"></div>
+          <button class="btn primary block" data-w="next">Continue</button>`,
+      () => `${head("Pick your look", "You can change it any time in Settings.")}${themeCards(currentTheme())}
+          <button class="btn primary block" data-w="look">Continue</button>`,
+      () => `${head("Connect a model", added ? "Add another if you like, or carry on. You can add more later in Settings." : "Orbit needs an AI model to answer you. You can add more later in Settings.")}${added ? `<div class="ob-alert ok">${icon("check", 15)}<span><b>${esc(added.label || "Model")} connected</b></span></div><button class="btn primary block" data-w="go-done">Continue</button>` : ""}${note ? `<div class="ob-alert bad">${icon("alert", 15)}<span>${esc(note)}</span></div>` : ""}<div id="ob-connect"></div>`,
+      () => `${head(`You're all set${name ? `, ${esc(name)}` : ""}`, added?.kind === "local" ? `${esc(added.label && added.label !== "This computer" ? added.label : "Your model")} runs right here on this computer.` : added?.kind === "chatgpt" ? `You're using your ChatGPT plan. <a href="${MANAGE_USAGE}" target="_blank" rel="noopener">Manage usage</a>` : `Connected to ${esc(added?.label || "your account")}.`)}
+          <p class="ob-label">Try asking</p>
+          <div class="ob-ideas">${IDEAS.map((t) => `<button class="btn outline block" data-w="idea" data-text="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+          <button class="btn primary block" data-w="finish">Start chatting</button>`,
+    ];
+    const canvas = overlay.querySelector(".aw-canvas");
+    overlay.innerHTML = `<header class="ob-top"><span class="ob-brand"><img class="mark" src="brand/mark.svg" alt="" width="20" height="20">Orbit</span>${step < 3 ? '<button class="btn ghost sm" data-w="later">Skip for now</button>' : ""}</header>
+      <main class="ob-main${first ? " enter" : ""}">${steps[step]()}</main>
+      <footer class="ob-foot">${step > 0 && step < 3 ? '<button class="btn ghost sm" data-w="prev">Back</button>' : "<span></span>"}<span>Step ${step + 1} of 4</span></footer>`;
+    if (canvas) overlay.prepend(canvas);
+    first = false;
+    world.shape(step < 2 ? "planet" : "orbits");
+    paintGreens();
+    if (step === 0) { const i = $("#ob-you", overlay); i.focus(); i.onkeydown = (e) => { if (e.key === "Enter") $('[data-w="next"]', overlay).click(); }; }
+    if (step === 1) wireThemeCards(overlay);
+    if (step === 2) mountConnect($("#ob-connect", overlay), { onAdded: (p) => { added = p; world.burst(); paint(); } });
+  };
+  overlay.addEventListener("click", async (e) => {
+    const w = e.target.closest("[data-w]")?.dataset.w; if (!w) return;
+    if (w === "next") {
+      const typed = $("#ob-you", overlay)?.value.trim();
+      if (typed && typed !== name) { try { const prefs = await api("/api/prefs"); await api("/api/prefs", { profile: { ...(prefs.profile || {}), name: typed } }); window.dispatchEvent(new Event("orbit:profile")); api("/api/link/name", { name: typed }).catch(() => {}); } catch { /* optional */ } }
+      name = typed || name;
+      step = 1; note = ""; paint();
+    }
+    if (w === "look") { step = 2; paint(); }
+    if (w === "prev") { step--; paint(); }
+    if (w === "go-done") { step = 3; paint(); }
+    if (w === "later") { await api("/api/providers/onboarded", { value: true }).catch(() => {}); close(); }
+    if (w === "finish") finish();
+    if (w === "idea") finish(e.target.closest("[data-text]").dataset.text);
+  });
+  paint();
+  return overlay;
+}
+
+// Should the welcome open by itself? Only for someone with nothing to talk to and who hasn't closed it before.
+async function maybeWelcome() {
+  const status = await loadProviders();
+  if (!status || status.onboarded) return;
+  const hasCloud = (status.providers ?? []).length > 0;
+  const hasLocal = (status.local?.models ?? 0) > 0;
+  if (!hasCloud && !hasLocal) openWelcome();
+}
+
+export { connectedListHtml, guessKind, maybeWelcome, mountConnect, openWelcome, wireConnectedList };
