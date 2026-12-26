@@ -1,0 +1,243 @@
+// What a shell command does on another computer over ssh, scp, sftp or rsync: only look, or change something there. Auto
+// asks before the second (command-check.mjs). Whatever isn't known to only look counts as a change. A script that calls
+// ssh itself can't be seen from here.
+
+const PROGRAMS = /^(?:.*[\\/])?(ssh|autossh|scp|sftp|rsync|ssh-copy-id)(?:\.exe)?$/i;
+const NAMED = /\b(ssh|scp|sftp|rsync|ssh-copy-id)\s/;
+const SHELLS = /^(?:.*\/)?(sh|bash|zsh|dash|ksh|eval|pwsh|powershell|cmd)(?:\.exe)?$/i;
+// Programs that start the one named behind them, and words of the shell that stand before a command.
+const STARTS_ANOTHER = new Set("env nohup timeout gtimeout time nice ionice setsid stdbuf caffeinate command exec sudo doas sshpass xargs parallel watch find builtin".split(" "));
+const BEFORE = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"]);
+const ALONE = new Set(["done", "fi", "esac", "}", "for", "break", "continue"]);
+
+// ---------- reading a command line ----------
+
+// The simple commands in it, those in $(…) and `…` too: { words: [{ text, start, end, bare }], fed, writes }. `fed`:
+// something is sent to its input; `writes`: its output goes to a file. The text of a here-document is data, not commands.
+function parse(source, offset = 0, found = []) {
+  let words = [], word = null, fed = false, writes = false, target = null, i = 0;
+  const docs = [];
+  const open = () => (word ??= { text: "", start: offset + i, end: 0, bare: true });
+  const endWord = () => {
+    if (!word) return;
+    word.end = offset + i;
+    if (target === ">") { if (!/^(\/dev\/null|&?\d|&-|\$null)$/i.test(word.text)) writes = true; }
+    else if (target !== "<") words.push(word);
+    word = null; target = null;
+  };
+  const endCommand = (piped = false) => {
+    endWord();
+    if (words.length || fed || writes) found.push({ words, fed, writes });
+    words = []; fed = piped; writes = false; target = null;
+  };
+  // $(…) or `…`: what is in it runs here. The word keeps it as it was written.
+  const inner = (from, to, until) => { parse(source.slice(from, to), offset + from, found); open().text += source.slice(i, until); i = until; };
+  const substitution = () => {
+    if (source[i] === "`") {
+      const end = source.indexOf("`", i + 1);
+      if (end < 0) return false;
+      inner(i + 1, end, end + 1); return true;
+    }
+    if (source[i] !== "$" || source[i + 1] !== "(") return false;
+    let depth = 0, quote = null, k = i + 1;
+    for (; k < source.length; k += 1) {
+      const c = source[k];
+      if (c === "\\") { k += 1; continue; }
+      if (quote) { if (c === quote) quote = null; continue; }
+      if (c === "'" || c === '"') quote = c;
+      else if (c === "(") depth += 1;
+      else if (c === ")" && (depth -= 1) === 0) break;
+    }
+    inner(i + 2, k, Math.min(k + 1, source.length)); return true;
+  };
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "\\" && i + 1 < source.length && !/[\w.]/.test(source[i + 1])) { open().text += source[i + 1]; i += 2; continue; }
+    if (c === "'") {
+      const end = source.indexOf("'", i + 1), stop = end < 0 ? source.length : end;
+      open().text += source.slice(i + 1, stop); word.bare = false; i = Math.min(stop + 1, source.length); continue;
+    }
+    if (c === '"') {
+      open().bare = false; i += 1;
+      while (i < source.length && source[i] !== '"') {
+        if (source[i] === "\\" && /["\\$`]/.test(source[i + 1] ?? "")) { word.text += source[i + 1]; i += 2; } else if (!substitution()) { word.text += source[i]; i += 1; }
+      }
+      i += 1; continue;
+    }
+    if (substitution()) continue;
+    if (c === "#" && !word) { while (i < source.length && source[i] !== "\n") i += 1; continue; }
+    if (c === "<" || c === ">") {
+      if (word && /^\d$/.test(word.text)) word = null; else endWord(); // 2>
+      const doc = /^<<(-?)\s*(["']?)([\w.-]+)\2/.exec(source.slice(i));
+      if (doc) { docs.push(doc[3]); fed = true; i += doc[0].length; continue; }
+      if (source[i + 1] === "(") { i += 1; if (c === "<") fed = true; continue; } // <(…) runs what is in it
+      if (source.startsWith("<<<", i)) { fed = true; target = "<"; i += 3; continue; }
+      target = c; if (c === "<") fed = true;
+      i += source[i + 1] === c || source[i + 1] === "|" ? 2 : 1;
+      if (source[i] === "&") { open().text += "&"; i += 1; }
+      continue;
+    }
+    if (c === "\n" && docs.length) {
+      endCommand(); i += 1;
+      for (const name of docs.splice(0)) for (let line = null; i < source.length && line !== name;) { const end = source.indexOf("\n", i), stop = end < 0 ? source.length : end; line = source.slice(i, stop).trim(); i = Math.min(stop + 1, source.length); }
+      continue;
+    }
+    if (c === "&" && source[i + 1] === ">") { endWord(); i += 1; continue; } // &> file
+    if (";&|\n()".includes(c)) {
+      const two = source.slice(i, i + 2), piped = c === "|" && two !== "||";
+      endCommand(piped); i += two === "||" || two === "&&" || two === "|&" ? 2 : 1; continue;
+    }
+    if (/\s/.test(c)) { endWord(); i += 1; continue; }
+    open().text += c; i += 1;
+  }
+  i = source.length; endCommand();
+  return found;
+}
+
+// Names given a value on the way (HOST=prod; ssh $HOST …) read as that value; SSH="ssh -p 22 prod" as its words.
+function filledIn(commands) {
+  const values = new Map(), assigned = /^(?:export\s+)?([A-Za-z_]\w*)=([^]*)$/;
+  for (const { words } of commands) for (const w of words[0]?.text === "export" ? words.slice(1) : words) { const m = assigned.exec(w.text); if (!m) break; values.set(m[1], m[2]); }
+  const fill = (text) => text.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (all, a, b) => values.get(a ?? b) ?? all);
+  return commands.map((c) => ({ ...c, words: c.words.flatMap((w) => {
+    const text = fill(w.text);
+    return w.bare && text !== w.text && /\s/.test(text.trim()) ? text.trim().split(/\s+/).map((part) => ({ ...w, text: part })) : [{ ...w, text }];
+  }) }));
+}
+
+// ---------- commands that only look ----------
+
+const words = (list) => new Set(list.split(" "));
+const LOOK = words("ls pwd cat tac nl head tail less more wc grep egrep fgrep zgrep zcat stat which type whoami id groups uname arch uptime df du free ps pgrep echo printf w who last lscpu lsblk lsof netstat vmstat iostat nproc dig nslookup host ping printenv test [ true false : cd cut tr md5sum sha1sum sha256sum jq column basename dirname realpath readlink cmp diff getent sleep exit set seq lsb_release dir tasklist systeminfo");
+const first = (list, takes = /^$/) => { for (let i = 0; i < list.length; i += 1) { if (takes.test(list[i])) i += 1; else if (!list[i].startsWith("-")) return [list[i], list.slice(i + 1)]; } return ["", []]; };
+const oneOf = (list, takes) => { const set = words(list); return (args) => set.has(first(args, takes)[0]); };
+const without = (re) => (args) => !re.test(` ${args.join(" ")}`);
+const compose = oneOf("ps logs ls images top version port", /^(-f|-p|--file|--project-name|--env-file|--profile|--project-directory)$/);
+const docker = (args) => {
+  const [what, rest] = first(args, /^(-c|--context|-l|--log-level)$/);
+  if (args.some((a) => /^(-H|--host)/.test(a))) return false;
+  if (what === "compose") return compose(rest);
+  return ["container", "image", "volume", "network", "system", "service", "node", "stack"].includes(what) ? oneOf("ls list ps inspect logs df info top stats port history")(rest) : words("ps logs images inspect stats info version top port diff history events").has(what);
+};
+const LOOKS = {
+  find: without(/\s-(delete|exec|ok|fprint|fls)/), tree: without(/\s-\w*o/), file: without(/\s(-\w*C|--compile)/), rg: without(/\s--(pre\b|hostname-bin)/), sort: without(/\s(-\w*o|--output|--compress-program)/), date: without(/\s(-s|--set)|\s\d{8}/),
+  ss: without(/\s(-\w*K|--kill)/), dmesg: without(/\s(-\w*[cCDEn]\b|--(clear|read-clear|console))/), uniq: (args) => args.filter((a) => !a.startsWith("-")).length < 2, hostname: (args) => args.every((a) => /^-[a-zA-Z]$/.test(a) && !/^-[Fb]$/.test(a)),
+  top: (args) => args.some((a) => /^-\w*b/.test(a)), sed: (args) => /^-n[Er]?$/.test(args[0] ?? "") && /^([\d,$]+|\/[^/]*\/)p$/.test(args[1] ?? "") && !args.slice(2).some((a) => a.startsWith("-")), awk: without(/system|getline|[>|]|\s-(i|f)\b/),
+  curl: (args) => !/\s-[a-zA-Z]*[XdDFTOoKcQ]|\s--(request|data|form|upload|output|remote|json|config|cookie-jar|dump-header|quote|url-query)/.test(` ${args.join(" ")}`.replace(/\s-(\w*)o\s*\/dev\/null\b/g, " -$1").replace(/\s-X\s*GET\b/g, "")),
+  systemctl: (args) => /^(status|show|cat|get-default|is-\S+|list-\S+)$/.test(first(args, /^(-n|-o|-p|-t|--lines|--output|--property|--type)$/)[0]) || (args.length > 0 && args.every((a) => a.startsWith("--"))), service: (args) => args[1] === "status" || args[0] === "--status-all",
+  journalctl: without(/\s--(vacuum|rotate|flush|sync|relinquish|smart|update|setup|cursor-file)/), docker, podman: docker, "docker-compose": compose,
+  kubectl: (args) => { const [what, rest] = first(args, /^(-n|--namespace|--context|--kubeconfig|--cluster|--user)$/); return what === "config" ? oneOf("view current-context get-contexts")(rest) : words("get describe logs top version explain api-resources cluster-info events").has(what); },
+  git: (args) => { const [what, rest] = first(args, /^(-C|--git-dir|--work-tree)$/); return !args.some((a) => /^(-c|--output|--ext-diff|--textconv)/.test(a)) && (words("status diff log show rev-parse ls-files ls-remote describe blame shortlog").has(what) || (what === "remote" && rest.every((a) => a === "-v")) || (what === "branch" && rest.every((a) => /^(-a|-r|-v+|--all|--list|--show-current)$/.test(a)))); },
+  pm2: oneOf("ls list status logs show describe info jlist"), supervisorctl: oneOf("status"), ufw: oneOf("status"), nginx: (args) => args.length > 0 && args.every((a) => /^-[tTvVq]$/.test(a)), crontab: (args) => args.length === 1 && args[0] === "-l",
+  apt: oneOf("list show policy search"), "apt-cache": oneOf("show policy search"), dpkg: (args) => /^-(l|L|s|S)$/.test(args[0] ?? ""), npm: oneOf("ls list view outdated"), ip: without(/\s(a(dd?)?ppend|add|del(ete)?|set|flush|change|replace|exec|netns)\b/),
+};
+
+function looks({ words: list, writes }) {
+  if (writes) return false;
+  let w = list.map((x) => x.text);
+  for (;;) {
+    if (!w.length || ALONE.has(w[0])) return true;
+    if (BEFORE.has(w[0]) || /^(LC_\w+|LANG|TZ|COLUMNS)=/.test(w[0])) w = w.slice(1);
+    else if (w[0] === "timeout" && /^\d+[smh]?$/.test(w[1] ?? "")) w = w.slice(2);
+    else if (w[0] === "sudo") w = w.slice(w[1] === "-n" ? 2 : 1); // as administrator, but still only looking
+    else break;
+  }
+  const name = w[0].replace(/^\/(usr\/)?(local\/)?s?bin\//, ""), args = w.slice(1);
+  if (/^(ba|z|da)?sh$/.test(name) && /^-l?c$/.test(args[0] ?? "") && args.length === 2) return filledIn(parse(args[1])).every(looks);
+  if ((name === "command" && /^-[vV]$/.test(args[0] ?? "")) || (name === "env" && !args.length)) return true;
+  if (/^(Get-\w+|Select-(Object|String)|Format-(Table|List)|Measure-Object)$/i.test(name)) return true; // PowerShell
+  return LOOK.has(name) || Boolean(Object.hasOwn(LOOKS, name) && LOOKS[name](args)) || (args.length === 1 && /^(--version|-v|-V|version)$/.test(args[0]) && /^[\w.+-]+$/.test(name));
+}
+
+// ---------- what each program does over there ----------
+
+// The words that aren't options. `short`: letters of the options that take a value; `long`: the same for --options.
+function sorted(list, short, long = null) {
+  const plain = [], flags = new Set(), values = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const t = list[i].text;
+    if (t === "--") { plain.push(...list.slice(i + 1)); break; }
+    if (!/^-./.test(t)) { plain.push(list[i]); continue; }
+    if (t.startsWith("--")) { flags.add(t.split("=")[0]); if (long?.test(t)) i += 1; continue; }
+    for (let k = 1; k < t.length; k += 1) {
+      flags.add(t[k]);
+      if (short.includes(t[k])) { values.push(t.slice(k + 1) || list[i + 1]?.text || ""); if (k + 1 >= t.length) i += 1; break; }
+    }
+  }
+  return { plain, flags, values };
+}
+const elsewhere = ({ text }) => /^(\[[^\]]+\]|[^/\\:]+):/.test(text) && !(process.platform === "win32" && /^[a-z]:/i.test(text));
+const unknown = ({ text }) => /^["']?\$(?!\{?(HOME|PWD|OLDPWD|TMPDIR)\b|\()/.test(text);
+// Files go there when a place on another computer comes behind one that isn't, or is the last.
+const sends = (plain) => plain.length > 1 && (elsewhere(plain.at(-1)) || plain.some((p, i) => i > 0 && elsewhere(p) && !elsewhere(plain[i - 1])) || (unknown(plain.at(-1)) && !plain.some(elsewhere)));
+
+// { changes, there }: whether it may change something on the other computer, and the words that are about that computer.
+function remote(name, list, { fed }) {
+  if (name === "ssh-copy-id") return { changes: true, there: [] };
+  if (name === "sftp") return { changes: fed || sorted(list, "BbcDFiJloPRSsX").flags.has("b"), there: [] };
+  if (name === "scp") { const { plain } = sorted(list, "cDFiJloPSX"); return { changes: sends(plain), there: plain.filter(elsewhere) }; }
+  if (name === "rsync") {
+    const { plain, flags } = sorted(list, "efBMT", /^--(exclude|include|exclude-from|include-from|files-from|filter|rsh|rsync-path|bwlimit|port|timeout|contimeout|log-file|backup-dir|compare-dest|copy-dest|link-dest|temp-dir|max-size|min-size|chmod|chown|info|out-format|password-file|suffix|partial-dir|max-delete)$/);
+    if (flags.has("n") || flags.has("--dry-run") || flags.has("--list-only")) return { changes: false, there: plain.filter(elsewhere) };
+    return { changes: sends(plain) || (flags.has("--remove-source-files") && plain.some(elsewhere)), there: plain.filter(elsewhere) };
+  }
+  // ssh: options may stand before and after the host; the first word behind it that is none starts the command.
+  const takes = `BbcDEeFIiJLlmOoPpQRSWw${name === "autossh" ? "M" : ""}`;
+  let host = false, k = 0, opens = false;
+  for (; k < list.length; k += 1) {
+    const t = list[k].text;
+    if (t === "--") { if (host) { k += 1; break; } continue; }
+    if (!/^-./.test(t)) { if (host) break; host = true; continue; }
+    const at = [...t.slice(1)].findIndex((c) => takes.includes(c)), letter = at < 0 ? "" : t[at + 1];
+    const value = at < 0 ? "" : t.slice(at + 2) || list[k += 1]?.text || "";
+    if (letter === "R" || (letter === "o" && /^\s*(RemoteCommand|RemoteForward)\b/i.test(value))) opens = true; // a port opened there
+  }
+  const there = list.slice(k), command = there.map((w) => w.text).join(" ");
+  if (!there.length) return { changes: host && (opens || fed), there };
+  return { changes: opens || !filledIn(parse(command)).every(looks), there };
+}
+
+// Saying which key to use (ssh -i ~/.ssh/work …, GIT_SSH_COMMAND="ssh -i …") neither reads nor changes it.
+function withoutKeys(text, commands) {
+  let out = text;
+  const blank = (start, end) => { out = out.slice(0, start) + " ".repeat(end - start) + out.slice(end); };
+  for (const { words: list } of commands) {
+    const at = list.findIndex((w) => /^(?:.*[\\/])?(ssh|autossh|scp|sftp)(?:\.exe)?$/i.test(w.text));
+    for (const w of list) if (/^(?:\w+=)?(?:ssh|scp)\s/.test(w.text)) for (const m of text.slice(w.start, w.end).matchAll(/\s-i\s*[^\s"']+/g)) blank(w.start + m.index, w.start + m.index + m[0].length);
+    if (at < 0 || (at > 0 && !STARTS_ANOTHER.has(list[0].text) && !BEFORE.has(list[0].text) && !/^\w+=/.test(list[0].text))) continue;
+    const there = new Set(remote(PROGRAMS.exec(list[at].text)[1].toLowerCase(), list.slice(at + 1), {}).there);
+    list.forEach((w, i) => { if (i > at && !there.has(w) && (list[i - 1].text === "-i" || /^(-i.|(-o)?IdentityFile=)/i.test(w.text))) blank(w.start, w.end); });
+  }
+  return out;
+}
+
+// { changes, rest, here }: whether the command may change something on another computer; the command without what only
+// looks there; and without anything said to that computer, so a path over there isn't taken for one here.
+export function remoteWork(command) {
+  const text = String(command ?? ""), out = { changes: false, rest: text, here: text };
+  if (!/\b(ssh|scp|sftp|rsync)\b/i.test(text)) return out;
+  const blank = (s, spans) => spans.reduce((t, { start, end }) => t.slice(0, start) + " ".repeat(end - start) + t.slice(end), s);
+  let read;
+  try { read = parse(text); } catch { return { ...out, changes: true }; } // brackets thousands deep
+  out.rest = out.here = withoutKeys(text, read);
+  for (const c of filledIn(read)) {
+    let list = c.words;
+    while (list.length && (BEFORE.has(list[0].text) || /^[A-Za-z_]\w*=/.test(list[0].text) || (/^\$\w+$/.test(list[0].text) && list[1]?.text === "="))) list = list.slice(list[1]?.text === "=" ? 2 : 1);
+    if (!list.length) continue;
+    if (SHELLS.test(list[0].text)) {
+      for (const w of list.slice(1)) if (NAMED.test(w.text) && remoteWork(w.text).changes) out.changes = true;
+      continue;
+    }
+    if (STARTS_ANOTHER.has(list[0].text)) {
+      const at = list.findIndex((w) => PROGRAMS.test(w.text));
+      if (at < 0) { for (const w of list.slice(1)) if (NAMED.test(w.text) && remoteWork(w.text).changes) out.changes = true; continue; }
+      list = list.slice(at);
+    }
+    const name = PROGRAMS.exec(list[0].text)?.[1].toLowerCase();
+    if (!name) continue;
+    const { changes, there } = remote(name, list.slice(1), c);
+    out.here = blank(out.here, there);
+    if (changes) out.changes = true; else out.rest = blank(out.rest, there);
+  }
+  return out;
+}
