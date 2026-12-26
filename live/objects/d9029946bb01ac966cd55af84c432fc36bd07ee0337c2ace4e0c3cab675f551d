@@ -1,0 +1,102 @@
+// The record of AI use an Academic (or Locked) project keeps, and the statement made from it.
+//
+// Journals ask for the tool or model, its version, its maker, what it was used for and who checked the result (Elsevier's
+// policy, read 2026-12-26; others are alike). Nobody remembers that months later, so every answer adds one line to
+// `.orbit/ai-record.jsonl`, inside the project's encrypted container. A line holds no text of the chat, only fingerprints
+// (SHA-256) of the question and the answer: enough to show later that a kept text is the one that was given.
+// Each line carries the fingerprint of the line before it, so a line changed or taken out by accident shows. It is no proof
+// against someone who rewrites the whole file, and the words around it must not say so.
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const FILE = "ai-record.jsonl";
+const lines = (file) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : []);
+
+// `dir`: the project's own `.orbit` folder. `entry`: { chat, model, maker, format, engine, orbit, thinking, tools, question, answer }.
+export function addToRecord(dir, { question, answer, ...entry }, now = new Date()) {
+  const file = join(dir, FILE), last = lines(file).at(-1);
+  mkdirSync(dirname(file), { recursive: true });
+  const line = JSON.stringify({ at: now.toISOString(), ...entry, question: sha(question), answer: sha(answer), before: last ? sha(last) : null });
+  appendFileSync(file, `${line}\n`);
+}
+
+// { entries, whole }: `whole` is false when a line was changed, added or taken out in between.
+export function readRecord(dir) {
+  const all = lines(join(dir, FILE)), entries = [];
+  let whole = true;
+  all.forEach((text, i) => {
+    let e = null;
+    try { e = JSON.parse(text); } catch { whole = false; return; }
+    if (e.before !== (i ? sha(all[i - 1]) : null)) whole = false;
+    entries.push(e);
+  });
+  return { entries, whole };
+}
+
+const day = (iso) => String(iso).slice(0, 10);
+const cell = (v) => { const t = String(v ?? ""); const safe = /^[=+\-@\t\r]/.test(t) ? `'${t}` : t; return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe; };
+export function recordCsv(entries) {
+  const cols = [["at", "Time (UTC)"], ["chat", "Chat"], ["model", "Model"], ["maker", "Published by"], ["format", "Format"], ["engine", "Runs on"], ["orbit", "Orbit"], ["thinking", "Thinking"], ["tools", "Tools used"], ["question", "Question (SHA-256)"], ["answer", "Answer (SHA-256)"]];
+  return `${[cols.map(([, h]) => h), ...entries.map((e) => cols.map(([k]) => (Array.isArray(e[k]) ? e[k].join(" ") : e[k])))].map((r) => r.map(cell).join(",")).join("\r\n")}\r\n`;
+}
+
+// A draft for the paper. What Orbit can't know is left as [brackets] for the author.
+export function statement({ project, createdAt, fromPlain, entries, whole }) {
+  const models = new Map();
+  for (const e of entries) {
+    const m = models.get(e.model) ?? { ...e, n: 0, first: e.at, last: e.at, engines: new Set(), tools: new Set() };
+    m.n += 1; m.last = e.at; if (e.engine) m.engines.add(e.engine); for (const t of e.tools ?? []) m.tools.add(t);
+    models.set(e.model, m);
+  }
+  const list = [...models.values()], names = list.map((m) => m.model);
+  const said = names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  const period = entries.length ? `${day(entries[0].at)} to ${day(entries.at(-1).at)}` : "";
+  return `# AI use statement: ${project}
+
+This is a draft. Fill in the parts in [brackets] and check your journal's or university's own rules.
+
+## For the paper
+
+During the preparation of this work the author(s) used ${said || "[no AI model yet]"}, run on the author's own computer with Orbit, in order to [what it was used for]. ${entries.length ? `It was used from ${period}. ` : ""}The author(s) reviewed and edited the output as needed and take full responsibility for the content of the publication.
+
+## For the methods section
+
+| Model | Published by | Format | Ran on | Answers | First and last used | Tools it used |
+|---|---|---|---|---|---|---|
+${list.map((m) => `| ${m.model} | ${m.maker ?? "[maker]"} | ${m.format ?? ""} | ${[...m.engines].join(", ")} | ${m.n} | ${day(m.first)} to ${day(m.last)} | ${[...m.tools].join(", ") || "none"} |`).join("\n") || "| | | | | 0 | | |"}
+
+## How the data was handled
+
+- Since ${day(createdAt)}, Orbit has kept this project's files and chats in an encrypted container (AES-256) and sent its chats only to models on this computer. In this project it refused online models, web search and connected apps, and synced nothing.
+${fromPlain ? `- The project was an ordinary one before ${day(createdAt)}. This record says nothing about what happened before.\n` : ""}- Not covered: other programs on this computer, and work done outside this project.
+- The full record is in "AI use record.csv": one line for each answer, with fingerprints of the question and the answer but not their text.${whole ? "" : "\n- **The record has a gap: a line in it was changed or removed.**"}
+`;
+}
+
+// Writes both files into the project's outputs folder.
+export function exportRecord({ dir, outputs, project, createdAt, fromPlain }) {
+  const { entries, whole } = readRecord(dir);
+  mkdirSync(outputs, { recursive: true });
+  const files = [join(outputs, "AI use statement.md"), join(outputs, "AI use record.csv")];
+  writeFileSync(files[0], statement({ project, createdAt, fromPlain, entries, whole }));
+  writeFileSync(files[1], recordCsv(entries));
+  return { files, answers: entries.length, whole, names: files.map((f) => basename(f)) };
+}
+
+// What a person keeps after destroying a project on purpose: many data agreements ask for one. It says what was done, and
+// what this computer can't know.
+export function destructionNote({ project, level, createdAt, destroyedAt, endDate, files, fromPlain }) {
+  return `# Record of destruction
+
+- Project: ${project}
+- Destroyed: ${destroyedAt}
+- Encrypted since: ${createdAt}
+${endDate ? `- Planned end date: ${endDate}\n` : ""}${files === null ? "" : `- Files in it: ${files}\n`}- Method: the encryption key was deleted, then the encrypted container (AES-256, APFS disk image). NIST SP 800-88 calls this cryptographic erase. Orbit's encryption has not been validated to FIPS 140.
+
+Not covered, as far as Orbit knows:
+- ${level === "academic" ? "Time Machine and other backups of this Mac may still hold an encrypted copy with its key. Delete them there too if your agreement asks for it." : "Backups other than Time Machine, and snapshots macOS made of the disk before."}
+- Copies made outside this project: exports, emails, files saved elsewhere.
+${fromPlain ? `- The project was an ordinary, unencrypted one before ${day(createdAt)}. Traces from that time may still be on the disk.\n` : ""}`;
+}

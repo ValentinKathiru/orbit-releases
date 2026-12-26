@@ -1,0 +1,204 @@
+// Encryption at rest for Orbit's data folder.
+//
+// When it is on, everything in DATA_DIR (chats, Code history, agent memory and sessions, sign-ins, uploads) lives in
+// one encrypted container, and Orbit's memory file moves in with it:
+//   - macOS: an encrypted APFS disk image (`<DATA_DIR>.vault.sparsebundle`, AES-256). Its key is a random 32-byte
+//     value kept in the login Keychain. Orbit mounts it at DATA_DIR when the server starts and ejects it when the
+//     server stops, so every engine (Chat, Pi, Hermes, tool servers) keeps reading and writing ordinary files.
+//     Backups and cloud copies only ever see the encrypted image.
+//   - Windows: the folder is encrypted with Windows' own file encryption (EFS), tied to the user's sign-in.
+//   - Elsewhere: not offered yet.
+// Because the engines see plain files while Orbit runs, agents can still look up other sessions, and a future sync
+// can read the same folder and send it end-to-end encrypted.
+//
+// Turning it on or off is recorded in `<DATA_DIR>.vault-pending.json` and done the next time the server starts,
+// before anything opens a file in DATA_DIR. `boot()` runs from vault-boot.mjs, the server's first import.
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { shutdown } from "./shutdown.mjs";
+
+const SERVICE = "Orbit private data";
+
+export function vaultPaths(dataDir) {
+  return { dataDir, image: `${dataDir}.vault.sparsebundle`, marker: `${dataDir}.vault.json`, pending: `${dataDir}.vault-pending.json`,
+    staging: `${dataDir}.vault-moving`, memory: join(dataDir, "memory", "memory.jsonl") };
+}
+const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+const account = (dataDir) => createHash("sha256").update(dataDir).digest("hex").slice(0, 16);
+export const vaultKind = (platform = process.platform) => (platform === "darwin" ? "apfs" : platform === "win32" ? "efs" : null);
+
+// ---------- macOS Keychain ----------
+// Commands go to `security -i` on stdin so the key never appears in a process list.
+// (locked-projects.mjs keeps its own keys the same way, under another `service`.)
+export function keychainSave({ service, account, key, about, keychain = null }) {
+  const line = `add-generic-password -U -s "${service}" -a ${account} -l "${service}" -j "${about}" -w ${key}${keychain ? ` "${keychain}"` : ""}\n`;
+  const r = spawnSync("/usr/bin/security", ["-i"], { input: line, encoding: "utf8" });
+  if (r.status !== 0 || /error|denied/i.test(r.stderr ?? "")) throw new Error(`Keychain refused to save Orbit's key: ${(r.stderr || "").trim()}`);
+}
+const keychainSet = (dataDir, key, keychain) => keychainSave({ service: SERVICE, account: account(dataDir), key, about: "Opens Orbit's encrypted data. Deleting it makes that data unreadable.", keychain });
+function keychainGet(dataDir, keychain) {
+  const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account(dataDir), "-w", ...(keychain ? [keychain] : [])], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error("Orbit's key is missing from your Keychain, so its encrypted data can't be opened.");
+  return r.stdout.trim();
+}
+function keychainDelete(dataDir, keychain) {
+  spawnSync("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account(dataDir), ...(keychain ? [keychain] : [])], { encoding: "utf8" });
+}
+
+// ---------- macOS disk image ----------
+export const mountedAt = (dir) => { try { return statSync(dir).dev !== statSync(dirname(dir)).dev; } catch { return false; } };
+export function attach(image, mountpoint, key) {
+  mkdirSync(mountpoint, { recursive: true });
+  const r = spawnSync("/usr/bin/hdiutil", ["attach", "-stdinpass", "-nobrowse", "-noautoopen", "-owners", "on", "-mountpoint", mountpoint, image], { input: `${key}\0`, encoding: "utf8" });
+  if (r.status !== 0 || !mountedAt(mountpoint)) throw new Error(`Couldn't open Orbit's encrypted data: ${(r.stderr || r.stdout || "").trim()}`);
+  try { writeFileSync(join(mountpoint, ".metadata_never_index"), ""); } catch { /* Spotlight hint only */ }
+}
+export function detach(mountpoint) {
+  if (!mountedAt(mountpoint)) return true;
+  // Engines that were just told to stop may still be closing files: try politely a few times, then force.
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  for (const args of [["detach", mountpoint], ["detach", mountpoint], ["detach", mountpoint], ["detach", "-force", mountpoint]]) {
+    if (spawnSync("/usr/bin/hdiutil", args, { encoding: "utf8" }).status === 0 && !mountedAt(mountpoint)) return true;
+    sleep(400);
+  }
+  return false;
+}
+export function createImage(image, key) {
+  const r = spawnSync("/usr/bin/hdiutil", ["create", "-size", "500g", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-encryption", "AES-256", "-stdinpass", "-volname", "Orbit", image], { input: `${key}\0`, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`Couldn't create the encrypted container: ${(r.stderr || r.stdout || "").trim()}`);
+}
+// An empty, read-only mount point: if the container isn't open, nothing can quietly write plain files under it.
+export function lockMountpoint(dir) { mkdirSync(dir, { recursive: true }); try { chmodSync(dir, 0o555); } catch { /* best effort */ } }
+export function unlockMountpoint(dir) { try { chmodSync(dir, 0o755); } catch { /* not there */ } }
+
+// Copy a folder's contents to `to` and check every file arrived with the same size.
+function copyAll(from, to) {
+  cpSync(from, to, { recursive: true, force: true, verbatimSymlinks: true, preserveTimestamps: true,
+    filter: (src) => !/\.metadata_never_index$|\.Spotlight-V100|\.fseventsd|\.Trashes/.test(src) });
+  const walk = (dir, rel = "") => {
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      const r = join(rel, d.name);
+      if (/^(\.metadata_never_index|\.Spotlight-V100|\.fseventsd|\.Trashes)$/.test(d.name)) continue;
+      if (d.isDirectory()) walk(join(dir, d.name), r);
+      else if (d.isFile() && statSync(join(dir, d.name)).size !== (() => { try { return statSync(join(to, r)).size; } catch { return -1; } })())
+        throw new Error(`Copying ${r} into the encrypted container failed.`);
+    }
+  };
+  walk(from);
+}
+const emptyDir = (dir) => { for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true }); };
+
+// ---------- status and requests ----------
+export function vaultStatus(dataDir, { platform = process.platform, lastBoot = null } = {}) {
+  const p = vaultPaths(dataDir), marker = readJson(p.marker), pending = readJson(p.pending);
+  const kind = vaultKind(platform);
+  return { supported: Boolean(kind), kind, on: Boolean(marker), open: marker?.kind === "apfs" ? mountedAt(dataDir) : Boolean(marker),
+    pending: pending ? pending.want : null, error: lastBoot?.error ?? null };
+}
+export function requestVault(dataDir, want, { platform = process.platform } = {}) {
+  const p = vaultPaths(dataDir), s = vaultStatus(dataDir, { platform });
+  if (!s.supported) throw Object.assign(new Error("Encryption isn't available on this computer yet."), { status: 400 });
+  if (Boolean(want) === s.on) { rmSync(p.pending, { force: true }); return vaultStatus(dataDir, { platform }); }
+  writeFileSync(p.pending, JSON.stringify({ want: Boolean(want), at: new Date().toISOString() }));
+  return vaultStatus(dataDir, { platform });
+}
+
+// ---------- start-up ----------
+// Returns what happened, for the log. Throws only when Orbit must not start (its data is locked and can't be opened).
+export function boot({ dataDir, memoryFile, platform = process.platform, keychain = null, onExit = (fn) => process.on("exit", fn) } = {}) {
+  const p = vaultPaths(dataDir), kind = vaultKind(platform);
+  const pending = readJson(p.pending), marker = readJson(p.marker);
+  if (!kind) { if (pending) rmSync(p.pending, { force: true }); return { action: "unsupported" }; }
+
+  if (kind === "efs") return bootEfs({ p, pending, marker, memoryFile });
+
+  // Turn on: build the container, copy everything in, check it, then remove the plain copies.
+  if (pending?.want === true && !marker) {
+    const key = randomBytes(32).toString("base64url");
+    keychainSet(dataDir, key, keychain);
+    if (keychainGet(dataDir, keychain) !== key) throw new Error("Keychain didn't keep Orbit's key; nothing was changed.");
+    rmSync(p.image, { recursive: true, force: true });
+    createImage(p.image, key);
+    try {
+      attach(p.image, p.staging, key);
+      if (existsSync(dataDir)) copyAll(dataDir, p.staging);
+      if (memoryFile && existsSync(memoryFile) && memoryFile !== p.memory) { mkdirSync(join(p.staging, "memory"), { recursive: true }); cpSync(memoryFile, join(p.staging, "memory", "memory.jsonl")); }
+      if (!detach(p.staging)) throw new Error("Couldn't close the new encrypted container.");
+    } catch (error) {
+      detach(p.staging); rmSync(p.staging, { recursive: true, force: true }); rmSync(p.image, { recursive: true, force: true }); keychainDelete(dataDir, keychain);
+      rmSync(p.pending, { force: true });
+      return { action: "failed", error: error.message };
+    }
+    rmSync(p.staging, { recursive: true, force: true });
+    writeFileSync(p.marker, JSON.stringify({ kind, account: account(dataDir), since: new Date().toISOString() }));
+    if (existsSync(dataDir)) emptyDir(dataDir);
+    if (memoryFile && memoryFile !== p.memory) rmSync(memoryFile, { force: true });
+    rmSync(p.pending, { force: true });
+  }
+  const on = readJson(p.marker);
+  if (!on) { rmSync(p.pending, { force: true }); return { action: "off" }; }
+
+  // Open it (it may already be open if a previous server crashed).
+  let mountedHere = false;
+  if (!mountedAt(dataDir)) {
+    const key = keychainGet(dataDir, keychain);
+    if (existsSync(dataDir) && readdirSync(dataDir).length) {
+      // Something wrote plain files while the container was closed: keep them, beside the folder, for the person to see.
+      unlockMountpoint(dataDir);
+      renameSync(dataDir, `${dataDir}.found-${Date.now()}`);
+    }
+    lockMountpoint(dataDir);
+    attach(p.image, dataDir, key);
+    mountedHere = true;
+  }
+
+  // Turn off: copy everything back out, then remove the container and its key.
+  if (pending?.want === false) {
+    const out = `${dataDir}.vault-out`;
+    rmSync(out, { recursive: true, force: true });
+    copyAll(dataDir, out);
+    if (!detach(dataDir)) { rmSync(out, { recursive: true, force: true }); return { action: "busy", error: "Orbit's data is still in use; try again after a restart." }; }
+    unlockMountpoint(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+    renameSync(out, dataDir);
+    rmSync(p.image, { recursive: true, force: true });
+    keychainDelete(dataDir, keychain);
+    rmSync(p.marker, { force: true }); rmSync(p.pending, { force: true });
+    return { action: "turned-off" };
+  }
+  if (mountedHere) {
+    onExit(() => detach(dataDir));
+    // A signal would end the process without "exit" handlers; turn it into a normal exit so the container closes.
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) if (!process.listenerCount(sig)) process.on(sig, () => { if (!shutdown.owned) process.exit(0); });
+  }
+  return { action: pending?.want ? "turned-on" : "opened", mountedHere };
+}
+
+function bootEfs({ p, pending, marker, memoryFile }) {
+  const cipher = (flag) => execFileSync("cipher.exe", [flag, "/s:" + p.dataDir], { stdio: "pipe", windowsHide: true });
+  try {
+    if (pending?.want === true && !marker) {
+      mkdirSync(p.dataDir, { recursive: true });
+      if (memoryFile && existsSync(memoryFile) && memoryFile !== p.memory) { mkdirSync(dirname(p.memory), { recursive: true }); cpSync(memoryFile, p.memory); rmSync(memoryFile, { force: true }); }
+      cipher("/e");
+      writeFileSync(p.marker, JSON.stringify({ kind: "efs", since: new Date().toISOString() }));
+      rmSync(p.pending, { force: true });
+      return { action: "turned-on" };
+    }
+    if (pending?.want === false && marker) { cipher("/d"); rmSync(p.marker, { force: true }); rmSync(p.pending, { force: true }); return { action: "turned-off" }; }
+  } catch (error) {
+    rmSync(p.pending, { force: true });
+    return { action: "failed", error: "Windows file encryption isn't available here (it needs Windows Pro, Enterprise or Education)." };
+  }
+  if (pending) rmSync(p.pending, { force: true });
+  return { action: marker ? "opened" : "off" };
+}
+
+// Where the memory file lives when the data folder is encrypted (so the memory tool server finds it inside).
+export function encryptedMemoryFile(dataDir) {
+  const p = vaultPaths(dataDir);
+  return existsSync(p.marker) || existsSync(p.memory) || readJson(p.pending)?.want === true ? p.memory : null;
+}
+export const _test = { keychainGet, keychainSet, keychainDelete, mountedAt, detach };

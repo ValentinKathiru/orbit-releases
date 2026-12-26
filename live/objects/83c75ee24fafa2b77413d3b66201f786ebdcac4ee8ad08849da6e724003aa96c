@@ -1,0 +1,163 @@
+// Seeing what text can't tell: the pages of a scanned PDF and the pictures in a video, for the read tools of Chat and
+// Code. Model agnostic: any model that takes images gets them, and the words beside them say how to look further.
+//
+//   scans   pages as JPEGs, MAX_PAGES a call. Poppler's pdftoppm when it is installed, else pypdfium2, added once to
+//           Orbit's Python kit. `offset` is the page to go on from.
+//   videos  one sheet of frames spread over the clip, with the time of each. "clip.mp4#t=30,45" (the web's own way of
+//           naming part of a recording) looks at that part, "#t=30" at one moment in full size.
+//   ffmpeg  the one on this computer, else the one in the imageio-ffmpeg package, added once to the kit.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import { findExecutable } from "../mcp-install.mjs";
+
+export const MAX_PAGES = 4;
+const PAGE_SIDE = 1568; // the longest side models look at without shrinking a page further
+const COLS = 3, ROWS = 3, TILE = 512;
+const VIDEO = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp"]);
+
+export const isVideo = (path) => VIDEO.has(extname(String(path)).toLowerCase());
+// A scan with a page number or a stamp typed on it is still a scan.
+export const looksScanned = (text) => String(text).replace(/\s+/g, "").length < 40;
+
+function run(cmd, args, { timeoutMs = 120_000, anyExit = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let out = "", err = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.setEncoding("utf8"); child.stdout.on("data", (d) => { out = (out + d).slice(-100_000); });
+    child.stderr.setEncoding("utf8"); child.stderr.on("data", (d) => { err = (err + d).slice(-100_000); });
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    child.on("close", (code) => { clearTimeout(timer); code === 0 || anyExit ? resolve({ out, err }) : reject(new Error(err.trim().split("\n").at(-1)?.slice(0, 300) || `exit ${code}`)); });
+  });
+}
+
+const jpeg = (file) => ({ mimeType: "image/jpeg", data: readFileSync(file).toString("base64") });
+// Pictures made on the way go to the system's temporary folder, or for a chat of an encrypted project into its container.
+const temp = new AsyncLocalStorage();
+export const withTemp = (dir, work) => (dir ? temp.run(dir, work) : work());
+async function inTemp(work) {
+  const dir = mkdtempSync(join(temp.getStore() ?? tmpdir(), "orbit-see-"));
+  try { return await work(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+const PDFIUM = `import sys, pypdfium2 as p
+d = p.PdfDocument(sys.argv[1]); a = int(sys.argv[2]); n = int(sys.argv[3]); side = int(sys.argv[4])
+print(len(d))
+for i in range(a - 1, min(len(d), a - 1 + n)):
+    g = d[i]; g.render(scale=side / max(g.get_size())).to_pil().convert("RGB").save(f"{sys.argv[5]}/p-{i + 1:06d}.jpg", quality=80)`;
+
+const stamp = (t) => { const s = Math.floor(t), h = Math.floor(s / 3600), rest = `${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; return h ? `${h}:${rest}` : rest; };
+const seconds = (v) => { const parts = String(v).split(":").map(Number); return parts.length <= 3 && parts.every((n) => Number.isFinite(n) && n >= 0) ? parts.reduce((a, n) => a * 60 + n, 0) : null; };
+
+// "clip.mp4#t=30,45" -> { path, from: 30, to: 45 }. A file really named that way is itself.
+export function mediaPart(path) {
+  const m = /^(.*)#t=([\d:.]*)(?:,([\d:.]+))?$/.exec(String(path ?? ""));
+  if (!m || !isVideo(m[1]) || existsSync(path)) return { path, from: null, to: null };
+  return { path: m[1], from: m[2] ? seconds(m[2]) : 0, to: m[3] ? seconds(m[3]) : null };
+}
+
+export class Eyes {
+  // kit: Orbit's Python kit (python-kit.mjs), or null; find: where a program is on this computer.
+  constructor({ kit = () => null, find = findExecutable } = {}) { Object.assign(this, { kit, find }); }
+
+  async ffmpeg() {
+    const have = this.find("ffmpeg");
+    if (have) return have;
+    const python = await this.kit()?.extra("imageio-ffmpeg", "imageio_ffmpeg");
+    if (!python) return null;
+    const { out } = await run(python, ["-I", "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"]);
+    return out.trim() || null;
+  }
+
+  // Pages of a PDF as pictures: { images, first, last, total }.
+  async pages(file, first = 1, count = MAX_PAGES) {
+    const from = Math.max(1, Math.floor(Number(first)) || 1), n = Math.min(MAX_PAGES, Math.max(1, Math.floor(Number(count)) || MAX_PAGES));
+    return inTemp(async (dir) => {
+      let total;
+      const poppler = this.find("pdftoppm"), info = this.find("pdfinfo");
+      if (poppler && info) {
+        total = Number(/^Pages:\s*(\d+)/m.exec((await run(info, [file])).out)?.[1]);
+        if (from <= total) await run(poppler, ["-jpeg", "-jpegopt", "quality=80", "-scale-to", String(PAGE_SIDE), "-f", String(from), "-l", String(Math.min(total, from + n - 1)), file, join(dir, "p")]);
+      } else {
+        const python = await this.kit()?.extra("pypdfium2", "pypdfium2");
+        if (!python) throw new Error("Orbit is still setting up what it needs to see scanned pages. Try again in a minute.");
+        total = Number((await run(python, ["-I", "-c", PDFIUM, file, String(from), String(n), String(PAGE_SIDE), dir])).out.trim());
+      }
+      const images = readdirSync(dir).filter((f) => f.endsWith(".jpg")).sort().map((f) => jpeg(join(dir, f)));
+      return { images, first: from, last: from + images.length - 1, total };
+    });
+  }
+
+  // What the read tools answer for a PDF without text.
+  async readScan(file, name, { offset, limit } = {}) {
+    try {
+      const r = await this.pages(file, offset, limit);
+      if (!r.images.length) return { text: `${name} has only ${r.total} page${r.total === 1 ? "" : "s"}.`, isError: true };
+      const more = r.last < r.total ? ` For the next pages, read it again with offset=${r.last + 1} (a page number for this file).` : "";
+      return { text: `${name} is a scan: it has no text, so here ${r.images.length === 1 ? `is page ${r.first}` : `are pages ${r.first} to ${r.last}`} of ${r.total} as pictures.${more}`, isError: false, images: r.images };
+    } catch (error) { return { text: `${name} is a scan (it has no text), and its pages couldn't be shown: ${String(error.message).split("\n")[0]}`, isError: true }; }
+  }
+
+  // Frames of a video: { images, text }, or null when there is no picture in it.
+  async frames(file, { from = null, to = null } = {}) {
+    const ffmpeg = await this.ffmpeg();
+    if (!ffmpeg) return null;
+    const { err } = await run(ffmpeg, ["-hide_banner", "-nostdin", "-i", file], { anyExit: true });
+    const m = /Duration: (\d+):(\d+):([\d.]+)/.exec(err);
+    if (!/Stream #.*Video:/.test(err)) return null;
+    const length = m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : 0;
+    if (from != null && length && from >= length) throw new Error(`it is only ${stamp(length)} long`);
+    return inTemp(async (dir) => {
+      const one = from != null && to == null;
+      const start = from ?? 0, end = Math.min(length || Infinity, to ?? (length || start));
+      if (!one && to != null && !(end > start)) throw new Error("the end of the part has to come after its start");
+      const span = one || !Number.isFinite(end) ? 0 : end - start;
+      const n = span ? Math.max(2, Math.min(COLS * ROWS, Math.ceil(span))) : 1;
+      const times = Array.from({ length: n }, (_, i) => (n === 1 ? start : start + (span * (i + 0.5)) / n));
+      const shots = [];
+      // One seek per frame: a two-hour film takes as long as a short clip.
+      for (const [i, t] of times.entries()) {
+        const out = join(dir, `f-${String(i).padStart(2, "0")}.jpg`), side = n === 1 ? PAGE_SIDE : TILE;
+        const fit = `scale=w='min(${side},iw)':h='min(${side},ih)':force_original_aspect_ratio=decrease`;
+        const pad = n === 1 ? "" : `,pad=${TILE}:ih:(ow-iw)/2:0`;
+        await run(ffmpeg, ["-nostdin", "-y", "-v", "error", "-ss", t.toFixed(3), "-i", file, "-frames:v", "1", "-vf", fit + pad, "-q:v", "3", out]);
+        if (existsSync(out)) shots.push({ t, out });
+      }
+      if (!shots.length) return null;
+      if (shots.length === 1) return { images: [jpeg(shots[0].out)], text: `The picture shows the video at ${stamp(shots[0].t)}.` };
+      const sheet = join(dir, "sheet.jpg"), cols = Math.min(COLS, shots.length);
+      shots.forEach((s, i) => { s.in = join(dir, `s-${String(i).padStart(2, "0")}.jpg`); });
+      for (const s of shots) renameSync(s.out, s.in);
+      await run(ffmpeg, ["-nostdin", "-y", "-v", "error", "-framerate", "1", "-i", join(dir, "s-%02d.jpg"), "-frames:v", "1", "-vf", `tile=${cols}x${Math.ceil(shots.length / cols)}:padding=6:color=white`, "-q:v", "3", sheet]);
+      return { images: [jpeg(sheet)], text: `The picture shows ${shots.length} moments of the video, left to right and top to bottom: ${shots.map((s) => stamp(s.t)).join(", ")}. To look closer, read the same path with #t=START,END added (seconds or mm:ss), or #t=TIME for one moment in full size.` };
+    });
+  }
+}
+
+// Reading a recording, for the read tools: what is said (a transcript made on this computer) and, for a video, what is
+// seen. `read(file)` pages the transcript the way the calling tool does. Either half can fail and the other still counts.
+export async function readMedia({ path, resolve, transcribe, eyes = null, read, offset = 0 }) {
+  const part = mediaPart(path), full = resolve(part.path), name = part.path;
+  if (!existsSync(full)) return { text: `No such file: ${name}`, isError: true };
+  const partly = part.from != null || part.to != null;
+  const look = eyes && isVideo(name) && (partly || !(Number(offset) > 1)) ? eyes.frames(full, part).catch((error) => ({ failed: String(error.message).split("\n")[0] })) : null;
+  const [seen, heard] = await Promise.all([look, transcribe ? transcribe(full).catch((error) => ({ error })) : { error: new Error("transcription is not available here") }]);
+  let said, isError = false;
+  if (heard.error) { said = `Couldn't transcribe ${name}: ${heard.error.message}`; isError = !seen?.images; }
+  else if (!heard.text.trim()) said = `${name} has no speech Orbit could hear.`;
+  else if (partly) {
+    const to = part.to ?? part.from + 1;
+    const lines = heard.text.split("\n").map((line) => ({ line, at: seconds(/^\[([\d:]+)\]/.exec(line)?.[1] ?? "x") }));
+    const words = lines.filter((l, i) => l.at != null && l.at < to && (lines[i + 1]?.at ?? Infinity) > (part.from ?? 0)).map((l) => l.line).join("\n");
+    said = words ? `[what is said around then]\n${words}` : "Nothing is said then.";
+  } else {
+    const r = read(heard.file);
+    isError = Boolean(r.isError);
+    said = `[transcript of ${name}, made on this computer; [mm:ss] marks where each part starts]\n${r.text.split(heard.file).join(name)}`;
+  }
+  const pictures = seen?.images ? `${seen.text}\n` : seen?.failed ? `The video's pictures couldn't be shown: ${seen.failed}\n` : "";
+  return { text: pictures + said, isError, ...(seen?.images ? { images: seen.images } : {}) };
+}
