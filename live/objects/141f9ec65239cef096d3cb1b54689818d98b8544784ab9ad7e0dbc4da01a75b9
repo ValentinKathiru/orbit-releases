@@ -1,0 +1,167 @@
+// The person's computers: "Send to…" and "Keep on a computer…" in the menus, the computer a new chat runs on, and the line
+// above the message box that says where a chat is being worked on (link/placement.mjs, link/send-to.mjs). None of it shows
+// until another computer is linked.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { popover } from "./pickers.js";
+import { showMenu } from "./menus.js";
+import { paintThreadChrome, renderSettled } from "./timeline.js";
+
+const enc = encodeURIComponent;
+const LIST_EVERY = 60_000, LOOK_EVERY = 4000;
+
+// [{ id, name, online, me }], this computer first; empty when no other computer is linked.
+async function loadComputers() {
+  try { S.computers = (await api("/api/link/computers")).computers ?? []; } catch { /* Orbit is restarting: the last known ones */ }
+  return S.computers;
+}
+const linked = () => S.computers.length > 1;
+const chatId = (t) => (t?.temporary ? null : t?.file?.startsWith("local:") ? t.file.slice(6) : t?.engine === "local" ? t.liveId : null);
+
+// A list of computers to pick from. rows: extra choices above them, [{ value, label, note }]. value: the one ticked.
+function pickComputer(anchor, { value = null, title = "Computer", rows = [], me = true, onPick }) {
+  const at = anchor.getBoundingClientRect ? anchor : { getBoundingClientRect: () => new DOMRect(anchor.x, anchor.y, 0, 0) };
+  const op = (v, ic, label, note) => `<div class="op model-op" data-value="${esc(v)}"><span class="check">${v === (value ?? "") ? "✓" : ""}</span><span class="mo-ico">${icon(ic, 15)}</span><span class="mo-body"><span class="mo-name">${esc(label)}</span>${note ? `<span class="mo-note">${esc(note)}</span>` : ""}</span></div>`;
+  popover(at, { width: 310, render: () => `<div class="og">${esc(title)}</div>${rows.map((r) => op(r.value, r.icon, r.label, r.note)).join("")}${S.computers.filter((c) => me || !c.me)
+    .map((c) => op(c.id, c.me ? "laptop" : "monitor", c.name, c.me ? "This computer" : c.online ? "On right now" : "Off right now")).join("")}`, onPick });
+}
+
+// ---------- a chat goes to another computer ----------
+async function sendTo(t, x, y) {
+  await loadComputers();
+  const id = chatId(t), now = await api(`/api/link/chat?id=${enc(id)}`);
+  pickComputer({ x, y }, { title: "Send this chat to", me: Boolean(now.on), value: now.on?.device ?? null, onPick: async (device) => {
+    try {
+      const r = await api("/api/link/send", { id, device }), here = S.computers.find((c) => c.id === device)?.me;
+      toast(here ? "Moving it here" : r.already ? `It is already on ${r.name}` : r.running ? `Moving to ${r.name} after this step` : r.online ? `Sent to ${r.name}. It’s ready to open there.` : `${r.name} is off. The chat is there when it’s back on.`);
+      look();
+    } catch (error) { fail(error); }
+  } });
+}
+
+// ---------- a chat or project stays on one computer ----------
+const FOLLOW = { value: "", icon: "message", label: "Wherever I am", note: "Runs on the computer you type on" };
+async function keepOn(what, x, y, { done = null } = {}) {
+  await loadComputers();
+  const chat = what.chat ?? null;
+  const place = chat ? { project: true, pin: (await api(`/api/link/chat?id=${enc(chat)}`)).pin } : await api(`/api/link/place?${what.project ? `project=${enc(what.project)}` : `cwd=${enc(what.cwd)}`}`);
+  if (!place.project) return toast("This folder isn’t a project, so it can’t be kept on one computer. A single chat can.");
+  const wide = chat && place.pin?.scope === "project";
+  pickComputer({ x, y }, { title: chat ? "Run this chat on" : "Run this project’s chats on", rows: [wide ? { ...FOLLOW, label: `As its project: ${place.pin.name}`, note: "Chosen for the whole project" } : FOLLOW],
+    value: wide ? "" : place.pin?.device ?? "", onPick: async (device) => {
+      try {
+        await api("/api/link/pin", { ...what, device: device || null });
+        const c = S.computers.find((x2) => x2.id === device), it = chat ? "This chat" : "This project";
+        toast(!c ? (wide ? "This chat follows its project" : `${it} runs wherever you are`) : `${it} now runs on ${c.name}, whichever computer you type on.${c.online || c.me ? "" : " It’s off right now, so messages wait for it."}`);
+        places.clear(); done?.(); look(); paintComposers();
+      } catch (error) { fail(error); }
+    } });
+}
+
+// Items for the "..." and right-click menus.
+const chatItems = (t, x, y) => (!linked() || !chatId(t) || t.origin ? [] : [
+  { icon: "share", label: "Send to…", run: () => sendTo(t, x, y) },
+  { icon: "monitor", label: "Keep on a computer…", run: () => keepOn({ chat: chatId(t) }, x, y) }]);
+// The button at the top of an open chat.
+const chatButton = (t) => (chatItems(t).length ? `<button class="icon-btn" id="t-computer" title="Send this chat to another computer, or keep it on one" aria-label="Computers">${icon("monitor", 16)}</button>` : "");
+function chatMenu(t, button) { const r = button.getBoundingClientRect(); showMenu(r.left, r.bottom + 4, chatItems(t, r.left, r.bottom + 4)); }
+const projectItems = (what, x, y, done) => (linked() ? [{ icon: "monitor", label: "Keep on a computer…", run: () => keepOn(what, x, y, { done }) }] : []);
+
+// ---------- a new chat ----------
+// Where the project of a new chat runs: { pin: the computer it is kept on, stays: it never leaves this one }. Known a
+// moment later, then `changed` is called.
+const places = new Map();
+const placeUrl = ({ cwd, project }) => `/api/link/place?${project ? `project=${enc(project)}` : `cwd=${enc(cwd)}`}`;
+function placeOf({ cwd, project }, changed) {
+  const key = project ? `p:${project}` : cwd ? `d:${cwd}` : null;
+  if (!key || !linked()) return {};
+  const known = places.get(key);
+  if (!known || Date.now() - known.at > LIST_EVERY) {
+    places.set(key, { at: Date.now(), pin: known?.pin ?? null, stays: known?.stays ?? false });
+    api(placeUrl({ cwd, project })).then(({ pin, stays }) => {
+      places.set(key, { at: Date.now(), pin, stays });
+      if (JSON.stringify([pin, stays]) !== JSON.stringify([known?.pin ?? null, known?.stays ?? false])) changed?.();
+    }).catch(() => {});
+  }
+  return places.get(key);
+}
+// A project was kept on a computer, or set to stay here: asked again, and painted by the page as it is after that change.
+const paintComposers = () => { S.view?.composer?.paint?.(); S.threadComposer?.paint?.(); };
+const placesChanged = () => { places.clear(); paintComposers(); };
+const whereOf = (draft, chat) => (chat ? { project: draft.chatProject } : { cwd: draft.project });
+// What the chip in the message box says. For a new chat: the computer it will run on. In a chat: only when it is kept on one.
+function computerChip(composer, { thread, draft, chat, changed }) {
+  if (!linked()) return null;
+  if (thread) { const pin = thread.runsOn; return pin ? { name: pin.name, title: `This chat runs on ${pin.name}, whichever computer you type on. Click to change.` } : null; }
+  const { pin, stays } = placeOf(whereOf(draft, chat), changed);
+  if (stays) return { name: "This computer", here: true, title: "This project stays on this computer" };
+  const c = S.computers.find((x) => x.id === (draft.computer ?? pin?.device)) ?? S.computers[0];
+  return { name: c.me ? "This computer" : c.name, here: Boolean(c.me), title: c.me ? "Runs on this computer" : `Runs on ${c.name}${c.online ? "" : ", which is off right now: it starts when that computer is on"}` };
+}
+function pickForNew(anchor, { draft, chat, changed }) {
+  const { pin, stays } = placeOf(whereOf(draft, chat));
+  if (stays) return toast("This project stays on this computer, so its chats run here.");
+  pickComputer(anchor, { title: "Run this chat on", value: draft.computer ?? pin?.device ?? S.computers[0]?.id, onPick: (id) => { draft.computer = id; changed(); } });
+}
+// The new chat was made here: note the computer that was picked for it, before its first message goes out.
+async function placeNew(live, { draft, chat }) {
+  const picked = draft.computer; draft.computer = null;
+  if (!picked || !linked()) return;
+  const where = whereOf(draft, chat);
+  // Asked again: the project may have been set to stay here since the computer was picked.
+  const { pin, stays } = where.project || where.cwd ? await api(placeUrl(where)) : {};
+  if (stays) return;
+  if ((pin?.device ?? S.computers[0].id) === picked) return;
+  if ((live.engine ?? "local") !== "local") { toast("The coding agent you chose can’t run on another computer yet, so this chat runs here."); return; }
+  await api("/api/link/pin", { chat: live.id, device: picked });
+}
+
+// ---------- the line above the message box ----------
+// A chat that is only being read here has no live connection to the server: its new messages from the other computer.
+async function reread(t) {
+  try {
+    const { messages } = await api(`/api/thread?file=${enc(t.file)}`);
+    if (t !== S.thread || t.es || !messages) return;
+    t.messages = messages; renderSettled(true);
+  } catch { /* at the next look */ }
+}
+let timer = null, looking = false;
+async function look() {
+  clearTimeout(timer);
+  timer = setTimeout(look, LOOK_EVERY);
+  const t = S.thread, box = $("#computer-bar"), id = chatId(t);
+  if (!box || !id || !linked() || document.hidden || looking) { if (box && !linked()) box.innerHTML = ""; return; }
+  looking = true;
+  let s; try { s = await api(`/api/link/chat?id=${enc(id)}`); } catch { return; } finally { looking = false; }
+  if (t !== S.thread || !box.isConnected) return;
+  if (t.runsOn?.device !== s.pin?.device) { t.runsOn = s.pin; S.threadComposer?.paint?.(); }
+  if (!t.es && t.file && !t.external && t.shows !== s.messages && (t.shows !== undefined || s.on)) await reread(t);
+  t.shows = s.messages;
+  const w = s.waiting;
+  const line = s.on ? { text: `${s.on.name} is working on this now.`, act: "Continue here", busy: true }
+    : w ? { text: w.why ?? (w.online ? `Sending to ${w.name}…` : `Waiting for ${w.name}, which is off. It starts when ${w.name} is back on.`), act: w.online && !w.why ? null : "Run here this once", busy: w.online && !w.why } : null;
+  const html = line ? `<div class="sync-bar">${line.busy ? '<span class="spin"></span>' : icon("monitor", 16)}<span>${esc(line.text)}</span>${line.act ? `<button class="btn sm" type="button">${esc(line.act)}</button>` : ""}</div>` : "";
+  if (box._html === html) return;
+  box.innerHTML = box._html = html;
+  const button = $("button", box);
+  if (button) button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const live = t.liveId ? { id: t.liveId } : await api("/api/threads", { resumeFile: t.file });
+      const r = await api("/api/live/continue", { id: live.id, here: true, attended: true });
+      if (r.reason === "finished") toast("It was finished in the meantime.");
+    } catch (error) { fail(error); }
+    box._html = null; look();
+  };
+}
+const lookSoon = () => { clearTimeout(timer); timer = setTimeout(look, 300); };
+
+function startComputers() {
+  const list = async () => { const before = JSON.stringify(S.computers); await loadComputers(); if (JSON.stringify(S.computers) !== before) { paintThreadChrome(); S.view?.composer?.paint?.(); lookSoon(); } };
+  list(); setTimeout(list, 6000); setInterval(() => { if (!document.hidden) list(); }, LIST_EVERY / 4);
+  document.addEventListener("visibilitychange", lookSoon);
+  lookSoon();
+}
+
+export { chatButton, chatItems, chatMenu, computerChip, keepOn, loadComputers, lookSoon, pickComputer, pickForNew, placeNew, placesChanged, projectItems, startComputers };
