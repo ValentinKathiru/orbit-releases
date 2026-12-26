@@ -1,0 +1,191 @@
+// Chat section: home, chat list, chat projects.
+import { recordMenu, recordingOffered } from "./recorder.js";
+import { $, $$, ago, api, emptyState, esc, fail, morphRows, pageHead, pageStays, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { md } from "./markdown.js";
+import { S, refresh, threadHref, threadStatus } from "./state.js";
+import { route, topbar } from "./router.js";
+import { Composer, startChat } from "./composer.js";
+import { greeting, threadList } from "./home.js";
+import { modal } from "./overlays.js";
+import { chatProjectMenu, showMenu } from "./menus.js";
+import { dragAttrs } from "./moving.js";
+import { listLabel } from "./sidebar.js";
+import { TEMPORARY } from "./privacy-controls.js";
+import { bindLevels, closedPage, encryptedOf, levelsHtml, lockNow, lockedItems } from "./locked-projects.js";
+
+// ================= chat (Claude-style) =================
+const CHAT_CHIPS = [
+  ["edit", "Write", "Help me write "],
+  ["file", "Analyze a file", "Read the attached file and give me the key points, numbers and action items."],
+  ["globe", "Research", "Research this and cite your sources: "],
+  ["code", "Code", "Write a Python script that "],
+];
+// A local-engine thread is a chat unless it was started in Code (with or without a folder), or runs inside a code
+// folder the user added there.
+const inCodeFolder = (cwd) => Boolean(cwd) && S.data.projects.some((p) => p.added && p.path !== S.general && p.path === cwd);
+// The Chat project a folder belongs to (<workspace>/Projects/<name>), or null. Someone's own ~/Projects doesn't count.
+const chatProjectOf = (cwd) => (S.chatWorkspace && String(cwd ?? "").startsWith(S.chatWorkspace) ? String(cwd).slice(S.chatWorkspace.length).match(/^[\\/]Projects[\\/]([^\\/]+)/)?.[1] ?? null : null);
+// Threads started by a job, a helper or the phone live under Agents.
+const isChatThread = (t) => t.engine === "local" && !t.origin && t.kind !== "code" && !inCodeFolder(t.cwd);
+function chatBuckets(threads) {
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  const day = 86400000, t0 = start.getTime();
+  const buckets = [["Today", []], ["Yesterday", []], ["Previous 7 days", []], ["Previous 30 days", []], ["Older", []]];
+  for (const t of threads) {
+    const m = t.mtime || 0;
+    const i = m >= t0 ? 0 : m >= t0 - day ? 1 : m >= t0 - 7 * day ? 2 : m >= t0 - 30 * day ? 3 : 4;
+    buckets[i][1].push(t);
+  }
+  return buckets.filter(([, list]) => list.length);
+}
+function renderChatSidebar() {
+  const route = location.hash;
+  const chats = S.data.threads.filter((t) => !t.archived && isChatThread(t)).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.mtime || 0) - (a.mtime || 0));
+  const row = (t) => `<div data-ctx-thread="${esc(t.file || "")}" ${dragAttrs(t)} class="trow ${route === threadHref(t) || (S.thread && ((t.file && S.thread.file === t.file) || (t.liveId && S.thread.liveId === t.liveId))) ? "active" : ""}" data-href="${esc(threadHref(t))}" tabindex="0" role="link" title="${esc(t.chatProject ? `${t.title} · ${t.chatProject}` : t.title)}">
+    <span class="sdot ${threadStatus(t)}"></span><span class="tt">${esc(t.title)}</span>${t.temporary ? `<span class="pin-mark" title="Temporary: not saved">${icon("clock", 12)}</span>` : ""}${t.pinned ? `<span class="pin-mark">${icon("pin", 12)}</span>` : ""}</div>`;
+  const pinned = chats.filter((t) => t.pinned);
+  const rest = chats.filter((t) => !t.pinned);
+  const html = [...(pinned.length ? [["Pinned", pinned]] : []), ...chatBuckets(rest).map(([label, list]) => [label, list.slice(0, 40)])]
+    .map(([label, list], i) => `${i ? `<div class="side-label"><span>${label}</span></div>` : listLabel(label)}${list.map(row).join("")}`).join("");
+  morphRows($("#side-projects"), html || `<div class="side-empty">${icon("message", 18)}<span>Your chats will show up here.</span></div>`);
+}
+
+function ChatHomeView() {
+  S.draft.chatProject = null;
+  const temp = Boolean(S.draft.temporary);
+  topbar(`<span class="spacer"></span><button class="btn sm ${temp ? "" : "ghost"}" id="chat-temp" aria-pressed="${temp}" title="${temp ? "Go back to a chat that is saved" : "Start a chat that isn’t saved"}">${icon("clock", 15)}Temporary chat</button>`);
+  $("#view").innerHTML = `<div class="chat-home">
+    <div class="chat-hero"><img class="mark hero-mark" src="/brand/mark.svg" alt=""><h1>${temp ? "Temporary chat" : greeting()}</h1></div>${temp ? `<p class="chat-temp-note">${TEMPORARY}</p>` : ""}
+    <div id="chat-composer"></div>
+    <div class="chat-chips" id="chat-chips">${CHAT_CHIPS.map(([ic, label], i) => `<button class="chat-chip" data-i="${i}">${icon(ic, 15)}${esc(label)}</button>`).join("")}${!temp && recordingOffered() ? `<button class="chat-chip" id="chat-record" title="Record a meeting, or teach Orbit a task">${icon("record", 15)}Record</button>` : ""}</div>
+    <div class="chat-recent" id="chat-recent"></div>
+  </div>`;
+  const composer = Composer({ context: "chat", placeholder: "How can I help you today?", draftKey: temp ? null : "new:chat" });
+  $("#chat-temp").onclick = () => { S.draft.temporary = !temp; route(); };
+  composer.onSubmit = startChat;
+  $("#chat-composer").append(composer.el);
+  $("#chat-record")?.addEventListener("click", (e) => recordMenu(e.currentTarget));
+  $$("#chat-chips [data-i]").forEach((b) => (b.onclick = () => composer.setText(CHAT_CHIPS[b.dataset.i][2])));
+  setTimeout(() => composer.focus(), 30);
+  const update = () => {
+    const recent = S.data.threads.filter((t) => !t.archived && isChatThread(t)).slice(0, 5);
+    $("#chat-recent").innerHTML = recent.length ? `<div class="chat-recent-h">Recent chats</div>${recent.map((t) => `<div class="chat-recent-row" data-href="${esc(threadHref(t))}" data-ctx-thread="${esc(t.file || "")}" ${dragAttrs(t)} tabindex="0" role="link"><span class="tt">${esc(t.title)}</span><span class="faint">${t.chatProject ? esc(t.chatProject) + " · " : ""}${ago(t.mtime)}</span></div>`).join("")}` : "";
+  };
+  update();
+  return { update, composer };
+}
+
+function newChatProjectDialog(onCreated) {
+  const m = modal({ title: "New project", confirm: "Create project",
+    body: `<label class="field"><span>Name</span><input id="cp-name" placeholder="e.g. Quarterly report" maxlength="80"></label>
+      <label class="field"><span>Instructions <span class="faint">(optional): how the model should work in this project</span></span><textarea id="cp-instr" rows="7" placeholder="Tone, audience, facts to always use, formats you want…"></textarea></label>`,
+    onConfirm: async () => {
+      const name = $("#cp-name", m.el).value.trim();
+      if (!name) throw new Error("Give the project a name.");
+      const p = await api("/api/chat-projects", { name, instructions: $("#cp-instr", m.el).value });
+      onCreated?.(p);
+    } });
+  setTimeout(() => $("#cp-name", m.el)?.focus(), 30);
+}
+
+function ChatProjectsView() {
+  topbar('<span class="spacer"></span>');
+  $("#view").innerHTML = `<div class="page narrow">${pageHead("Projects", "Give the model standing instructions and reference files for a piece of work. Every chat in a project uses them.", `<button class="btn sm primary" id="cp-new">${icon("plus", 14)}New project</button>`)}<div id="cp-grid" class="cp-grid"><div class="empty"><span class="spin"></span></div></div></div>`;
+  const here = pageStays();
+  const load = async () => {
+    try {
+      const { projects } = await api("/api/chat-projects");
+      if (!here()) return;
+      S.chatProjects = projects;
+      const chats = (name) => S.data.threads.filter((t) => t.chatProject === name && !t.archived).length;
+      $("#cp-grid").innerHTML = projects.length ? projects.map((p) => `<div class="cp-card" ${p.encrypted ? "" : `data-ctx-chat-project="${esc(p.name)}" data-drop="chat-project" data-value="${esc(p.name)}"`} data-href="#/cp/${encodeURIComponent(p.name)}" tabindex="0" role="link">
+          <div class="cp-name">${icon(p.encrypted ? "lock" : "folder", 16)}${esc(p.name)}</div><div class="cp-desc">${p.encrypted && !p.encrypted.open ? (p.encrypted.state === "ready" ? "Locked" : "Destroyed") : esc(p.description || "No instructions yet")}</div>
+          <div class="cp-meta">${p.encrypted && !p.encrypted.open ? "" : `${p.files} file${p.files === 1 ? "" : "s"} · ${chats(p.name)} chat${chats(p.name) === 1 ? "" : "s"} · ${ago(p.mtime)}`}</div></div>`).join("")
+        : emptyState("folder", "No projects yet", "A project keeps instructions and reference files together, so every chat in it starts with the right context.", `<button class="btn primary" id="cp-new-2">${icon("plus", 14)}Create a project</button>`);
+      $("#cp-new-2")?.addEventListener("click", create);
+    } catch (error) { if (here()) $("#cp-grid").innerHTML = `<div class="empty">${esc(error.message)}</div>`; }
+  };
+  const create = () => newChatProjectDialog((p) => { location.hash = `#/cp/${encodeURIComponent(p.name)}`; });
+  $("#cp-new").onclick = create;
+  load();
+  return { update() {} };
+}
+
+function ChatProjectView({ project }) {
+  S.draft.chatProject = project; S.draft.temporary = false;
+  const sealed = encryptedOf(project);
+  if (sealed && !sealed.open) {
+    topbar(`<div class="crumbs"><a href="#/cp">Projects</a><span class="sep">/</span><span class="title">${esc(project)}</span></div>`);
+    closedPage($("#view"), sealed, route);
+    return { update() { if (encryptedOf(project)?.open) route(); } };
+  }
+  topbar(`<div class="crumbs"><a href="#/cp">Projects</a><span class="sep">/</span><span class="title">${esc(project)}</span></div><span class="spacer"></span>${sealed?.level === "locked" ? `<button class="btn sm" id="cp-lock">${icon("lock", 14)}Lock</button>` : ""}<button class="icon-btn" id="cp-more" title="More" aria-label="More">${icon("more", 16)}</button>`);
+  if ($("#cp-lock")) $("#cp-lock").onclick = () => lockNow(sealed);
+  $("#cp-more").onclick = (e) => {
+    e.stopPropagation();
+    const r = $("#cp-more").getBoundingClientRect(), x = r.right - 180, y = r.bottom + 4, again = () => { if (here()) route(); };
+    const first = [{ icon: "folder", label: "Open folder", run: () => data && api("/api/reveal", { path: data.path }).catch(fail) }, ...(data?.files.length ? [{ icon: "search", label: "Index files again", run: reindex }] : []), "-"];
+    // An encrypted one can't be renamed, and is destroyed instead of deleted.
+    if (sealed) showMenu(x, y, [...first, ...lockedItems(project, encryptedOf(project) ?? sealed, again)]); else chatProjectMenu(project, x, y, first);
+  };
+  const section = (title, id, name, act) => `<section><div class="cp-sec-h"><h3>${title}</h3><button class="icon-btn" id="${id}" title="${act}" aria-label="${act}">${icon(name, 14)}</button></div>`;
+  $("#view").innerHTML = `<div class="cp-page"><div class="cp-main"><h1 class="cp-title">${esc(project)}</h1><div id="cp-composer"></div><div id="cp-chats"></div></div>
+    <aside class="cp-side">${section("Instructions", "cp-edit-instr", "edit", "Edit instructions")}<div class="cp-text" id="cp-instr"></div></section>
+      ${section("Files", "cp-upload", "plus", "Add files")}<div id="cp-files"></div><input type="file" multiple class="hidden" id="cp-file-input"></section>
+      ${section("Notes", "cp-edit-notes", "edit", "Edit notes")}<div class="cp-text" id="cp-notes"></div></section>
+      <section><div class="cp-sec-h"><h3>Privacy</h3></div><div id="cp-privacy"></div></section></aside></div>`;
+  const composer = Composer({ context: "chat", placeholder: `Start a chat in ${project}…`, draftKey: sealed ? null : `new:chat-project:${project}` });
+  composer.onSubmit = (payload) => { S.draft.chatProject = project; return startChat(payload); };
+  $("#cp-composer").append(composer.el);
+  let data = null;
+  const here = pageStays();
+  const paint = () => {
+    if (!data || !here()) return;
+    $("#cp-instr").innerHTML = data.instructions ? md(data.instructions) : "";
+    const box = $("#cp-privacy"), stamp = JSON.stringify([data.encrypted && { ...data.encrypted, waitMs: 0 }, data.localOnly]);
+    if (box.dataset.stamp !== stamp) { box.innerHTML = levelsHtml(data); box.dataset.stamp = stamp; bindLevels(box, project, data, () => { if (here()) route(); }); }
+    $("#cp-notes").innerHTML = data.notes ? md(data.notes) : "";
+    const shown = allFiles ? data.files : data.files.slice(0, 5);
+    $("#cp-files").innerHTML = shown.map((f) => `<div class="cp-file"><span class="ico">${icon("file", 14)}</span><span class="ellipsis" title="${esc(f.path)}, ${Math.max(1, Math.round(f.size / 1024))} KB">${esc(f.name)}</span><button class="icon-btn" data-rm-file="${esc(f.name)}" title="Remove" aria-label="Remove ${esc(f.name)}">${icon("x", 13)}</button></div>`).join("")
+      + (shown.length < data.files.length ? `<button class="linkish" id="cp-all-files">Show all ${data.files.length}</button>` : "")
+      + (data.files.length && indexStatus?.indexing ? '<div class="cp-index faint"><span class="spin"></span> Reading files…</div>' : "");
+    if ($("#cp-all-files")) $("#cp-all-files").onclick = () => { allFiles = true; paint(); };
+    const chats = S.data.threads.filter((t) => t.chatProject === project && !t.archived);
+    $("#cp-chats").innerHTML = chats.length ? `<h2>Chats</h2>${threadList(chats, { showProject: false })}` : "";
+  };
+  // Project files are indexed for search (passages + embeddings) so chats can pull the relevant parts.
+  let indexStatus = null, indexTimer = null, allFiles = false;
+  const pollIndex = async () => {
+    clearTimeout(indexTimer);
+    try { indexStatus = await api(`/api/chat-project/index?name=${encodeURIComponent(project)}`); paint(); } catch { /* optional */ }
+    if (indexStatus?.indexing && here()) indexTimer = setTimeout(pollIndex, 1500);
+  };
+  const reindex = async () => {
+    indexStatus = { ...(indexStatus || {}), indexing: true }; paint();
+    try { const r = await api("/api/chat-project/reindex", { name: project }); if (r.errors?.length) toast(`Some files could not be indexed: ${r.errors.join("; ").slice(0, 200)}`, "error"); } catch (error) { fail(error); }
+    pollIndex();
+  };
+  const load = async () => { try { data = await api(`/api/chat-project?name=${encodeURIComponent(project)}`); if (data.encrypted && !data.encrypted.open) { await refresh(); if (here() && encryptedOf(project)?.open === false) route(); return; } paint(); pollIndex(); } catch (error) { if (here()) $("#cp-chats").innerHTML = `<div class="empty">${esc(error.message)}</div>`; } };
+  const editText = (field, title) => {
+    const m = modal({ title, wide: true, confirm: "Save", body: `<textarea id="cp-edit" rows="16" style="width:100%">${esc(data?.[field] ?? "")}</textarea>`,
+      onConfirm: async () => { data = await api("/api/chat-project/update", { name: project, [field]: $("#cp-edit", m.el).value }); paint(); toast("Saved"); } });
+  };
+  $("#cp-edit-instr").onclick = () => editText("instructions", "Project instructions");
+  $("#cp-edit-notes").onclick = () => editText("notes", "Notes");
+  $("#cp-upload").onclick = () => $("#cp-file-input").click();
+  $("#cp-file-input").onchange = async (e) => {
+    for (const file of [...e.target.files]) {
+      if (file.size > 22 * 1024 * 1024) { toast(`${file.name} is larger than 22 MB`, "error"); continue; }
+      const b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.readAsDataURL(file); });
+      try { await api("/api/upload", { name: file.name, data: b64, project }); } catch (error) { fail(error); }
+    }
+    e.target.value = ""; load();
+  };
+  $("#cp-files").addEventListener("click", async (e) => { const b = e.target.closest("[data-rm-file]"); if (!b) return; try { await api("/api/chat-project/remove-file", { name: project, file: b.dataset.rmFile }); load(); } catch (error) { fail(error); } });
+  load();
+  setTimeout(() => composer.focus(), 30);
+  return { update() { const e = encryptedOf(project); if (sealed ? !e?.open : e) route(); else paint(); }, composer };
+}
+
+export { ChatHomeView, ChatProjectView, ChatProjectsView, chatProjectOf, inCodeFolder, isChatThread, renderChatSidebar };

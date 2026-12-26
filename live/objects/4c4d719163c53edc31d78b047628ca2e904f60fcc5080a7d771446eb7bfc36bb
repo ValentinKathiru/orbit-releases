@@ -1,0 +1,214 @@
+// The four privacy levels of a Chat project, and the screens of the encrypted ones: the passcode page, their settings, and
+// destroying one. The server side is locked-projects.mjs and ai-record.mjs; docs/privacy.md says what each level covers.
+// The words here must never promise more than that.
+import { $, $$, THIS_COMPUTER, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, refresh } from "./state.js";
+import { modal } from "./overlays.js";
+import { saveDraft } from "./drafts.js";
+import { changeStays } from "./privacy-controls.js";
+import { about } from "./settings-parts.js";
+
+const encryptedOf = (name) => (name ? (S.data.encrypted ?? []).find((p) => p.name.toLowerCase() === String(name).toLowerCase()) ?? null : null);
+// The encrypted project a chat or the page now open belongs to, or null.
+const encryptedAt = (cwd) => (cwd ? (S.data.encrypted ?? []).find((p) => cwd === p.path || cwd.startsWith(`${p.path}/`)) ?? null : null);
+const here = () => (S.route?.name === "chatProject" ? encryptedOf(S.route.project) : S.route?.name === "thread" ? encryptedAt(S.thread?.cwd) : null);
+const dayText = (d) => new Date(d.length === 10 ? `${d}T00:00:00` : d).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+const minutes = (ms) => { const n = Math.ceil(ms / 60_000); return `${n} minute${n === 1 ? "" : "s"}`; };
+
+// The scale: name, what it means in one line. The last two need an encrypted container (a Mac for now).
+const LEVELS = [
+  ["usual", "Standard", "Any model you connected can answer."],
+  ["stays", THIS_COMPUTER.replace(/^t/, "T"), `Only models on ${THIS_COMPUTER} answer. No web or sync.`],
+  ["academic", "Academic", "Encrypted, with a record of AI use for your paper."],
+  ["locked", "Locked", "Encrypted, behind a passcode."],
+];
+const levelOf = (data) => data.encrypted?.level ?? (data.localOnly ? "stays" : "usual");
+const ONLINE = `When this is on, OpenRouter models can answer too, but only from companies that say they don’t keep or train on what they get. Orbit asks for that with every request. The company still reads a message to answer it.`;
+
+function levelsHtml(data) {
+  const now = levelOf(data), e = data.encrypted, list = e || data.canEncrypt ? LEVELS : LEVELS.slice(0, 2), at = list.findIndex(([id]) => id === now);
+  const [ask, text] = about("Online models", ONLINE);
+  // An encrypted project only goes up the scale.
+  return `<div class="scale" role="radiogroup" aria-label="Privacy" style="--stops:${list.length};--at:${at}">${list.map(([id, name], i) => `<label class="${i <= at ? "on" : ""}${i === at ? " now" : ""}" ${e && i < at ? 'title="Encryption can’t be undone"' : ""}><input type="radio" name="cp-level" value="${id}" ${i === at ? "checked" : ""} ${e && i < at ? "disabled" : ""}><i></i><span>${name}</span></label>`).join("")}</div>
+    <p class="scale-says">${list[at][2]}</p>
+    ${e ? `<div class="cp-line"><span>Online models${ask}</span><input type="checkbox" class="switch" id="lv-cloud" aria-label="Online models" ${e.cloud ? "checked" : ""}></div>${text}` : ""}
+    ${e?.ended ? `<p class="lv-warn">Its end date was ${esc(dayText(e.endDate))}. <button class="linkish danger" id="lv-destroy">Destroy project…</button></p>` : ""}`;
+}
+// `done()` draws the page again with what is true now.
+function bindLevels(root, project, data, done) {
+  const now = levelOf(data), e = data.encrypted;
+  $$('[name="cp-level"]', root).forEach((b) => (b.onchange = () => {
+    const to = b.value;
+    if (to === now) return;
+    if (to === "usual" || to === "stays") return changeStays(project, to === "stays", () => done());
+    return to === "academic" ? academicDialog(project, data, done) : passcodeDialog(project, { e, data, done });
+  }));
+  if (!e) return;
+  $("#lv-cloud", root).onchange = (ev) => cloudDialog(project, e, ev.target.checked, done);
+  const gone = $("#lv-destroy", root); if (gone) gone.onclick = () => destroyDialog(e, done);
+}
+// What else can be done with an encrypted project, for the page's "..." menu.
+function lockedItems(project, e, done) {
+  return [
+    { icon: "file", label: "Make AI use statement", run: async () => { try { const r = await api("/api/locked/record", { id: e.id }); await api("/api/reveal", { path: r.files[0] }).catch(() => {}); toast("Saved in the project’s outputs folder"); } catch (error) { fail(error); } } },
+    { icon: "clock", label: e.endDate ? `End date: ${dayText(e.endDate)}` : "Set an end date…", run: () => endDialog(e, done) },
+    ...(e.level === "locked" ? [{ icon: "lock", label: "Change how it locks…", run: () => changeDialog(project, e, done) }] : []),
+    "-",
+    { icon: "trash", label: "Destroy project…", danger: true, run: () => destroyDialog(e, done) },
+  ];
+}
+
+const passField = (id, label, auto = "new-password") => `<label class="field"><span>${label}</span><input type="password" id="${id}" autocomplete="${auto}" autocapitalize="none" spellcheck="false"></label>`;
+const choice = (id, label, options, now) => `<label class="field"><span>${label}</span><select id="${id}">${options.map(([v, t]) => `<option value="${v}" ${v === now ? "selected" : ""}>${t}</option>`).join("")}</select></label>`;
+const TRIES = [[5, "5 wrong tries"], [10, "10 wrong tries"], [20, "20 wrong tries"], [0, "Never"]], AFTER = [[5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"]];
+const hasContent = (data) => Boolean(data?.files?.length || data?.outputs?.length || S.data.threads.some((t) => t.chatProject === data?.name));
+// What a project held before stays readable where it was: said before it is encrypted, not after.
+const FROM_PLAIN = "<p>What’s in it now was saved unencrypted, so traces can stay on this disk, in backups and on your other computers. An empty project is safest.</p>";
+function twice(m) {
+  const a = $("#lk-pass", m.el).value, b = $("#lk-again", m.el).value;
+  if (a.length < 8) throw new Error("Use at least 8 characters.");
+  if (a !== b) throw new Error("The two passcodes aren’t the same.");
+  return a;
+}
+// Making the container takes some seconds, and telling Time Machine about a Locked one ten more.
+const waiting = async (m, text, run) => {
+  const ok = $("[data-ok]", m.el), was = ok.textContent; ok.innerHTML = `<span class="spin"></span>${text}`;
+  try { return await run(); } finally { ok.textContent = was; }
+};
+const made = async (project, r, done) => {
+  saveDraft(`new:chat-project:${project}`, { text: "", images: [], files: [] }); // what was typed there and not sent is kept in plain
+  toast(r.localModel ? "This project is encrypted" : "This project is encrypted. Download a local model to chat in it."); await refresh(); done();
+};
+
+function academicDialog(project, data, done) {
+  const m = modal({ title: `Make ${project} an Academic project?`, confirm: "Encrypt project", onClose: done, body: `<div class="lk-text">
+    <p><b>This can’t be undone.</b> Its files and chats stay encrypted, open with Orbit, and never sync.</p>
+    ${hasContent(data) ? FROM_PLAIN : ""}</div>
+    <label class="field"><span>End date <span class="faint">(optional): Orbit reminds you to destroy it, and never does so by itself.</span></span><input type="date" id="lk-end"></label>`,
+    onConfirm: async () => made(project, await waiting(m, "Encrypting…", () => api("/api/locked/create", { name: project, level: "academic", endDate: $("#lk-end", m.el).value || null })), done) });
+}
+// Locks an ordinary project, or adds a passcode to an Academic one (`e`).
+function passcodeDialog(project, { e = null, data = null, done }) {
+  const m = modal({ title: `Lock ${project}?`, confirm: "Lock project", danger: true, onClose: done, body: `<div class="lk-text">
+    <p><b>This can’t be undone, and nobody can reset the passcode.</b> If you forget it, everything in this project is gone. There is no sync and no Time Machine copy.</p>
+    ${e ? "<p>Backups made while it was Academic can still be opened without the passcode.</p>" : hasContent(data) ? FROM_PLAIN : ""}
+    <p>While it’s open, other programs on ${THIS_COMPUTER} can read its files.</p></div>
+    ${passField("lk-pass", "Passcode <span class=\"faint\">(8 or more characters; several words are best)</span>")}${passField("lk-again", "Passcode again")}
+    <div class="lk-two">${choice("lk-limit", "Destroy it after", TRIES, 10)}${choice("lk-after", "Lock it after no use for", AFTER, 15)}</div>
+    <label class="lk-sure"><input type="checkbox" id="lk-sure"><span>I understand that too many wrong tries destroy it for good.</span></label>`,
+    onConfirm: async () => {
+      const passcode = twice(m), limit = Number($("#lk-limit", m.el).value), lockAfter = Number($("#lk-after", m.el).value);
+      if (!$("#lk-sure", m.el).checked) throw new Error("Tick the box to go on.");
+      if (!e) return made(project, await waiting(m, "Encrypting, about 20 seconds…", () => api("/api/locked/create", { name: project, level: "locked", passcode, limit, lockAfter })), done);
+      await waiting(m, "Locking, about 15 seconds…", () => api("/api/locked/change", { id: e.id, level: "locked", newPasscode: passcode, limit, lockAfter }));
+      toast("This project has a passcode now"); await refresh(); done();
+    } });
+}
+function changeDialog(project, e, done) {
+  const m = modal({ title: `Change how ${project} is locked`, confirm: "Save", body: `${passField("lk-now", "Passcode now", "current-password")}
+    ${passField("lk-pass", "New passcode <span class=\"faint\">(leave empty to keep it)</span>")}${passField("lk-again", "New passcode again")}
+    <div class="lk-two">${choice("lk-limit", "Destroy it after", TRIES, e.limit)}${choice("lk-after", "Lock it after no use for", AFTER, e.lockAfter)}</div><p class="faint">A wrong passcode here counts as a try too.</p>`,
+    onConfirm: async () => {
+      const next = $("#lk-pass", m.el).value || $("#lk-again", m.el).value ? twice(m) : undefined;
+      await api("/api/locked/change", { id: e.id, passcode: $("#lk-now", m.el).value, newPasscode: next, limit: Number($("#lk-limit", m.el).value), lockAfter: Number($("#lk-after", m.el).value) });
+      toast("Saved"); await refresh(); done();
+    } });
+}
+function cloudDialog(project, e, on, done) {
+  const save = async (more) => { await api("/api/locked/change", { id: e.id, cloud: on, ...more }); await refresh(); done(); };
+  if (!on) return save().catch((error) => { fail(error); done(); });
+  const m = modal({ title: `Let ${project} use online models?`, confirm: "Allow, strictly", onClose: done, body: `<div class="lk-text">
+    <p><b>Only OpenRouter models, and only from companies that say they don’t keep or train on what they get.</b> If none offers a model that way, nothing is sent.</p>
+    <p>The company still reads each message to answer it, with the parts of your files the model looks at. Orbit hides emails, phone numbers and similar details, but not names or pictures.</p>
+    <p>Also set OpenRouter’s own privacy settings to zero data retention only. Accounts can allow “Safety Retention” by default.</p></div>${e.level === "locked" ? passField("lk-now", "Passcode", "current-password") : ""}`,
+    onConfirm: () => save({ passcode: $("#lk-now", m.el)?.value }) });
+}
+function endDialog(e, done) {
+  const m = modal({ title: "End date", confirm: "Save", body: `<label class="field"><span>Orbit reminds you on this day to destroy the project. It never deletes by itself.</span><input type="date" id="lk-end" value="${esc(e.endDate ?? "")}"></label>`,
+    onConfirm: async () => { await api("/api/locked/change", { id: e.id, endDate: $("#lk-end", m.el).value || null }); await refresh(); done(); } });
+}
+function destroyDialog(e, done) {
+  const m = modal({ title: `Destroy ${e.name}?`, danger: true, confirm: "Destroy for good", body: `<div class="lk-text"><p>Orbit deletes this project’s key, then its files and chats. After that nobody can open them. There is no undo.</p>
+    ${e.level === "academic" ? "<p>Time Machine and other backups may still hold an encrypted copy with its key. Delete them there too if your agreement asks for it.</p>" : ""}</div>
+    <label class="field"><span>Type <b>${esc(e.name)}</b> to go on</span><input id="lk-name" autocomplete="off" spellcheck="false"></label>`,
+    onConfirm: async () => {
+      const r = await api("/api/locked/destroy", { id: e.id, name: $("#lk-name", m.el).value });
+      await refresh(); done();
+      if (e.level === "academic") setTimeout(() => noteDialog(e, r.note), 0); else toast(`${e.name} was destroyed`);
+    } });
+}
+// The record of destruction exists only here: the person keeps it or it is gone.
+function noteDialog(e, note) {
+  const m = modal({ title: `${e.name} was destroyed`, confirm: "Save the record", body: `<div class="lk-text"><p>Some data agreements ask for a record of this. Orbit doesn’t keep one.</p></div><pre class="lk-note">${esc(note)}</pre>`,
+    onConfirm: () => { const a = document.createElement("a"), url = URL.createObjectURL(new Blob([note], { type: "text/markdown" })); a.href = url; a.download = `Record of destruction, ${e.name}.md`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 10_000); } });
+  $(".modal-f [data-x]", m.el).textContent = "Don’t save";
+}
+
+async function lockNow(e) {
+  try { await api("/api/locked/close", { id: e.id }); await leaveLocked(e); toast(`${e.name} is locked`); } catch (error) { fail(error); }
+}
+// Whatever the window still shows of it goes.
+async function leaveLocked(e) {
+  if (S.thread && encryptedAt(S.thread.cwd)?.id === e.id) { S.thread.es?.close(); S.thread = null; }
+  const to = `#/cp/${encodeURIComponent(e.name)}`, was = location.hash;
+  await refresh();
+  if (was !== to && here()?.id !== e.id && S.route?.name !== "thread") return;
+  if (was === to) dispatchEvent(new HashChangeEvent("hashchange")); else location.hash = to;
+}
+
+// ================= the page of a closed or destroyed one =================
+function closedPage(root, e, reload) {
+  if (e.state === "destroyed" || e.state === "destroying") {
+    root.innerHTML = `<div class="lk-page">${icon("lock", 28)}<h1>${esc(e.name)} was destroyed</h1><p>${e.state === "destroying" ? "Its key is deleted. Orbit removes the last of its files the next time it starts." : `${e.why === "tries" ? `After ${e.tries ?? "too many"} wrong tries, on` : "On"} ${esc(dayText(e.destroyedAt))}. Its key is gone, so nothing in it can be opened any more.`}</p>${e.state === "destroyed" ? '<button class="btn" id="lk-forget">Remove from the list</button>' : ""}</div>`;
+    const b = $("#lk-forget", root); if (b) b.onclick = async () => { try { await api("/api/locked/forget", { id: e.id }); await refresh(); location.hash = "#/cp"; } catch (error) { fail(error); } };
+    return;
+  }
+  const locked = e.level === "locked";
+  root.innerHTML = `<form class="lk-page" id="lk-form">${icon("lock", 28)}<h1>${esc(e.name)}</h1>
+    <p>${locked ? "This project is locked." : "This project is encrypted and closed."}</p>
+    ${locked ? '<input type="password" id="lk-code" placeholder="Passcode" aria-label="Passcode" aria-describedby="lk-said" autocomplete="off" autocapitalize="none" spellcheck="false">' : ""}
+    <button class="btn primary" id="lk-open">${locked ? "Unlock" : "Open"}</button>
+    <p id="lk-said" class="lk-said" role="alert"></p><button type="button" class="linkish danger" id="lk-destroy">Destroy project…</button></form>`;
+  const code = $("#lk-code", root), open = $("#lk-open", root), said = $("#lk-said", root);
+  let timer = null;
+  const wait = (ms, text) => {
+    clearTimeout(timer);
+    if (!root.isConnected || !open.isConnected) return;
+    const on = ms > 0;
+    open.disabled = on; if (code) code.disabled = on;
+    said.textContent = [text, on ? `Try again in ${minutes(ms)}.` : ""].filter(Boolean).join(" ");
+    if (on) timer = setTimeout(() => wait(ms - 5000, text), Math.min(ms, 5000)); else if (text) code?.focus();
+  };
+  const left = (p) => (p.left == null || !p.wrong ? "" : p.left === 1 ? "One try left before this project is destroyed." : `${p.left} tries left before this project is destroyed.`);
+  wait(e.waitMs ?? 0, left(e));
+  $("#lk-form", root).onsubmit = async (ev) => {
+    ev.preventDefault();
+    const passcode = code?.value; if (code && !passcode) return;
+    open.disabled = true; said.textContent = "";
+    try { await api("/api/locked/open", { id: e.id, passcode }); if (code) code.value = ""; await refresh(); reload(); }
+    catch (error) {
+      if (code) code.value = "";
+      await refresh();
+      const now = encryptedOf(e.name);
+      if (!now || now.state !== "ready") return reload();
+      wait(now.waitMs ?? 0, error.message.replace(/ ?Wait \d+ minutes? before the next try\./, ""));
+    }
+  };
+  $("#lk-destroy", root).onclick = () => destroyDialog(e, reload);
+  setTimeout(() => { if (code && !code.disabled) code.focus(); }, 30);
+}
+
+// ================= in use =================
+// Locks by itself without use, so typing and clicking in it count as use. Set up once, in main.js.
+let told = 0;
+function watchUse() {
+  const used = () => {
+    const e = here();
+    if (!e?.open || e.level !== "locked" || Date.now() - told < 30_000) return;
+    told = Date.now(); api("/api/locked/used", { id: e.id }).catch(() => {});
+  };
+  for (const kind of ["keydown", "pointerdown", "wheel"]) addEventListener(kind, used, { passive: true, capture: true });
+}
+
+export { bindLevels, closedPage, encryptedAt, encryptedOf, leaveLocked, levelsHtml, lockedItems, lockNow, watchUse };
