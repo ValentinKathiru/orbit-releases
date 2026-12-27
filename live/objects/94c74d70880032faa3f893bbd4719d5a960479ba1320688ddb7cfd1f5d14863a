@@ -1,0 +1,317 @@
+// Meetings: a chat with a live transcript beside it (engine/meetings.mjs writes it down). The list of meetings, starting
+// and pausing the recording, the transcript, and the small bar that stays while a meeting is recorded and another page is open.
+import { $, $$, ago, api, emptyState, esc, fail, morph, pageHead, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, refresh, threadHref } from "./state.js";
+import { topbar } from "./router.js";
+import { popover } from "./pickers.js";
+import { copyText, deleteChat, showMenu } from "./menus.js";
+import { ensureLive } from "./thread.js";
+import { scrollToBottom } from "./timeline.js";
+import { canRecord, holding, joinPcm, b64, listen, micProblem, openMic, openSound, sender } from "./sound.js";
+import { ensureSetup, refused } from "./voice-setup.js";
+
+const TELL = "Tell everyone you're recording, and get their OK first.";
+const two = (n) => String(n).padStart(2, "0");
+const clock = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ""}${two(Math.floor((s % 3600) / 60))}:${two(Math.floor(s % 60))}`;
+const idOf = (t) => t.liveId || String(t.file ?? "").replace(/^local:/, "");
+
+// ---------- recording ----------
+let rec = null; // the meeting this window records: { id, at, base, level, alone, over }
+const recordingHere = (id) => Boolean(rec && rec.id === id);
+
+// The microphone and what this computer plays. The computer's sound first, while the click still counts for it.
+async function openEars() {
+  let sound = null, mic;
+  try { sound = await openSound(); } catch { /* not allowed, or none here: the microphone alone */ }
+  try { mic = await openMic(); }
+  catch (error) { sound?.getTracks().forEach((t) => t.stop()); throw Object.assign(new Error(micProblem(error)), { missing: refused(error) ? "microphone" : null }); }
+  sound?.getVideoTracks().forEach((t) => t.stop());
+  const live = sound?.getAudioTracks().filter((t) => t.readyState === "live") ?? []; // on a Mac that refused it, it has ended already
+  return { mic, sound: live.length ? new MediaStream(live) : null, close: () => [mic, sound].forEach((s) => s?.getTracks().forEach((t) => { t.onended = null; t.stop(); })) };
+}
+
+// Records into a meeting: a new one, or on in the one with this `id`. Asks for what is missing first.
+let starting = false;
+async function startMeeting(id = null, { blocked = null } = {}) {
+  if (starting) return;
+  if (holding.what) { if (rec) location.hash = `#/l/${rec.id}`; else toast("Orbit is already recording. Finish that first."); return; }
+  starting = true;
+  let ears = null, made = null;
+  try {
+    if (!(await ensureSetup("meeting", { blocked }))) return;
+    ears = await openEars();
+    if (!id) {
+      const d = S.draft;
+      const live = await api("/api/threads", { engine: "local", provider: "lmstudio", meeting: true, model: d.localModel || undefined, thinking: d.localThinking || undefined, contextLimit: d.localContext || undefined });
+      id = made = live.id; S.startingSession = { ...live, engine: "local" };
+      await record(id, ears);
+      made = null;
+      location.hash = `#/l/${id}`;
+      refresh();
+    } else await record(id, ears);
+  } catch (error) {
+    ears?.close();
+    if (made) api("/api/chat/delete", { file: `local:${made}` }).then(refresh, () => {}); // it never began: no empty meeting in the list
+    if (!error.missing) throw error;
+    starting = false;
+    await startMeeting(id, { blocked: error.missing });
+  } finally { starting = false; }
+}
+async function record(id, ears) {
+  const { part, before } = await api("/api/meetings/start", { id, alone: !ears.sound });
+  const mine = rec = { id, at: Date.now(), base: before, level: 0, alone: !ears.sound, stops: [], senders: [], ears };
+  holding.what = "meeting";
+  try {
+    for (const [track, stream] of [["you", ears.mic], ["others", ears.sound]]) {
+      if (!stream) continue;
+      const out = sender("/api/meetings/add", { id, part, track }, (error) => { if (rec === mine) { toast(`The recording stopped: ${error.message}`, "error"); pauseMeeting().catch(() => {}); } });
+      let parts = [];
+      const flush = () => { if (parts.length) { out.send(b64(joinPcm(parts))); parts = []; } };
+      const stop = await listen(stream, (pcm, level) => { parts.push(pcm); mine.level = Math.max(mine.level * 0.85, level); if (parts.length >= 10) flush(); });
+      mine.senders.push(out); mine.stops.push(() => { stop(); flush(); });
+    }
+  } catch (error) { await pauseMeeting().catch(() => {}); throw error; }
+  ears.mic.getAudioTracks()[0].onended = () => { if (rec === mine) { toast("The microphone was disconnected, so the meeting is paused.", "error"); pauseMeeting().catch(fail); } };
+  window.orbitShell?.voice?.recording?.(true);
+  mine.timer = setInterval(paintClock, 200);
+  mine.leave = () => fetch("/api/meetings/pause", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }), keepalive: true }).catch(() => {});
+  addEventListener("pagehide", mine.leave); // closed or loaded again: paused at once, not when the server misses the sound
+  paintClock();
+}
+// Stops listening (the microphone's light goes off). The words that are left are still written down.
+async function pauseMeeting() {
+  const r = rec; if (!r) return;
+  rec = null; clearInterval(r.timer); removeEventListener("pagehide", r.leave);
+  r.stops.forEach((f) => f()); r.ears.close();
+  window.orbitShell?.voice?.recording?.(false);
+  await Promise.all(r.senders.map((s) => s.done()));
+  holding.what = null;
+  paintClock();
+  await api("/api/meetings/pause", { id: r.id });
+}
+
+const bar = () => $("#meet-bar") ?? Object.assign(document.body.appendChild(document.createElement("div")), { id: "meet-bar", className: "rec-bar hidden" });
+const elapsed = () => rec.base + (Date.now() - rec.at) / 1000;
+// The time and the loudness, on the meeting's own page and in the bar other pages show.
+function paintClock() {
+  const el = bar(), away = Boolean(rec) && !(pane?.id === rec.id && pane.root.isConnected);
+  if (away !== !el.classList.contains("hidden")) {
+    el.classList.toggle("hidden", !away);
+    el.innerHTML = away ? `<span class="rec-dot"></span><b>Recording a meeting</b><span class="rec-time"></span><button class="btn sm" data-meet="pause">${icon("pause", 13)}Pause</button><button class="btn sm primary" data-meet="open">Open</button>` : "";
+    if (away) { $('[data-meet="pause"]', el).onclick = () => pauseMeeting().catch(fail); $('[data-meet="open"]', el).onclick = () => { location.hash = `#/l/${rec.id}`; }; }
+  }
+  if (!rec) return;
+  for (const box of [el, pane?.root].filter(Boolean)) {
+    const time = $(".rec-time", box), text = clock(elapsed());
+    if (time && time.textContent !== text) time.textContent = text;
+    $(".rec-dot", box)?.style.setProperty("--level", Math.min(1, rec.level * 8).toFixed(2));
+  }
+}
+
+// ---------- the page of all meetings ----------
+function MeetingsView() {
+  topbar('<span class="spacer"></span>');
+  const can = canRecord();
+  $("#view").innerHTML = `<div class="page narrow">${pageHead("Meetings", can ? TELL : "This version of Orbit can't record. Update the app to start a meeting here.", can ? `<button class="btn primary" id="mt-new">${icon("record", 15)}Start meeting</button>` : "")}<div id="mt-list"></div></div>`;
+  $("#mt-new")?.addEventListener("click", () => startMeeting().catch(fail));
+  const update = () => {
+    const all = S.data.threads.filter((t) => t.meeting && !t.archived).sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    morph($("#mt-list"), all.length ? all.map((t) => `<div class="mt-row" data-href="${esc(threadHref(t))}" data-ctx-thread="${esc(t.file || "")}" tabindex="0" role="link"><span class="mt-row-ico">${icon("meeting", 17)}</span><span class="mt-row-txt"><b>${esc(t.title)}</b>${t.preview ? `<span>${esc(t.preview.replace(/[*#_`>]+/g, "").slice(0, 160))}</span>` : ""}</span>${rec && rec.id === idOf(t) ? '<span class="mt-now"><span class="rec-dot"></span>Recording</span>' : `<span class="faint">${ago(t.mtime)}</span>`}</div>`).join("")
+      : emptyState("meeting", "No meetings yet", "Orbit writes down who says what, live. You can pause, and pick a meeting up again days later."));
+  };
+  update();
+  return { update };
+}
+
+// ---------- a meeting's own page: the transcript, beside its chat ----------
+let pane = null;
+function mountMeeting(t) {
+  const thread = $("#view .thread"), view = $("#view");
+  const wrap = document.createElement("div"); wrap.className = "mt";
+  wrap.innerHTML = `<div class="mt-tabs seg" role="tablist" aria-label="Show">${[["said", "Transcript"], ["chat", "Chat"]].map(([id, label], i) => `<button role="tab" data-tab="${id}" class="${i ? "" : "on"}" aria-selected="${!i}">${label}</button>`).join("")}</div>
+    <section class="mt-pane" aria-label="Transcript"><div class="mt-scroll" id="mt-scroll"><div class="mt-lines" id="mt-lines"></div></div><button class="btn sm mt-jump hidden" id="mt-jump">${icon("down", 13)}Newest</button><div class="mt-dock" id="mt-dock"></div></section>`;
+  thread.replaceWith(wrap); wrap.append(thread);
+  view.classList.add("has-meeting");
+  const id = idOf(t), root = wrap;
+  let m = null, es = null, busy = null, spot = null, settings = null, over = false; // busy: "start" | "notes"; spot: the line the keyboard is on
+  const scroll = $("#mt-scroll", root), lines = $("#mt-lines", root), dock = $("#mt-dock", root), jump = $("#mt-jump", root);
+  pane = { id, root };
+
+  const tab = (name) => { root.classList.toggle("on-chat", name === "chat"); $$("[data-tab]", root).forEach((b) => { const on = b.dataset.tab === name; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); }); if (name === "chat") scrollToBottom(true); };
+  $(".mt-tabs", root).onclick = (e) => { const b = e.target.closest("[data-tab]"); if (b) tab(b.dataset.tab); };
+
+  // ----- what was said -----
+  const nearEnd = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+  const speaker = (who) => m.speakers.find((s) => s.id === who);
+  const starts = () => { let at = 0; const out = {}; for (const p of m.parts) { out[p.id] = at; at += p.seconds ?? 0; } return out; };
+  const partLabel = (p, i) => {
+    const d = new Date(p.at), before = i && new Date(m.parts[i - 1].at), time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    return `${i ? "Resumed" : "Started"} ${before && before.toDateString() === d.toDateString() ? `at ${time}` : `${d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}, ${time}`}`;
+  };
+  function linesHtml() {
+    const clocks = starts(), focus = m.lines.some((x) => x.id === spot) ? spot : m.lines.at(-1)?.id;
+    const out = [];
+    m.parts.forEach((p, i) => {
+      const said = m.lines.filter((x) => x.part === p.id);
+      if (!said.length && p.id !== m.part) return;
+      out.push(`<div class="mt-part" id="mt-p-${p.id}"><span>${esc(partLabel(p, i))}</span></div>`);
+      let last = null;
+      for (const x of said) {
+        const s = speaker(x.who), at = clocks[p.id] + x.at, n = m.speakers.indexOf(s) % 6;
+        if (!last || last.who !== x.who || x.at - last.at > 90) {
+          out.push(`<div class="mt-who" id="mt-w-${x.id}">${s ? `<button class="mt-name" data-name="${s.id}" title="Name this person"><i class="mt-tone-${n}"></i>${esc(s.name)}</button>` : ""}<time>${clock(at)}</time></div>`);
+          last = { who: x.who, at: x.at };
+        }
+        out.push(`<div class="mt-line" id="mt-l-${x.id}"><p contenteditable="plaintext-only" spellcheck="false" role="textbox" data-line="${x.id}" tabindex="${x.id === focus ? 0 : -1}" aria-label="${esc(`${s?.name ?? "Someone"}, ${clock(at)}`)}">${esc(x.text)}</p>${m.speakers.length ? `<button class="mt-swap" data-swap="${x.id}" tabindex="${x.id === focus ? 0 : -1}" title="Someone else said this" aria-label="Someone else said this">${icon("user", 13)}</button>` : ""}</div>`);
+      }
+    });
+    const now = Object.values(m.partial ?? {})[0];
+    if (now) out.push(`<p class="mt-partial" id="mt-partial">${esc(now.replace(/[.…]+$/, ""))}…</p>`);
+    if (!m.lines.length && !now) out.push(`<div class="mt-empty" id="mt-empty">${m.state === "on" ? `<b>Listening</b><p>Words show up here as people speak.</p>` : m.state === "finishing" || m.left ? "" : m.parts.length ? `<b>Nothing was heard</b><p>Resume to try again. The dot moves when Orbit hears something.</p>` : `<b>Ready when you are</b><p>${TELL}</p>`}</div>`);
+    return out.join("");
+  }
+  // Whether the line being typed in keeps its place: morph() goes by position and would replace it otherwise.
+  function stays(html) {
+    const tpl = document.createElement("template"), at = document.activeElement.closest(".mt-line"); tpl.innerHTML = html;
+    return tpl.content.children[[...lines.children].indexOf(at)]?.id === at?.id;
+  }
+  let queued = false, follow = true;
+  function paint() {
+    if (over || !m) return;
+    follow = nearEnd() || follow && !lines.childElementCount;
+    const typing = lines.contains(document.activeElement) && document.activeElement.isContentEditable;
+    const html = linesHtml();
+    if (!typing || stays(html)) morph(lines, html);
+    if (follow && !typing) scroll.scrollTop = scroll.scrollHeight;
+    jump.classList.toggle("hidden", nearEnd() || m.state !== "on");
+    paintDock();
+  }
+  const soon = () => { if (!queued) { queued = true; setTimeout(() => { queued = false; paint(); }, document.hasFocus() ? 60 : 250); } };
+  scroll.addEventListener("scroll", () => { follow = nearEnd(); if (follow) jump.classList.add("hidden"); }, { passive: true });
+  jump.onclick = () => { follow = true; scroll.scrollTop = scroll.scrollHeight; jump.classList.add("hidden"); };
+
+  // ----- correcting it -----
+  const take = (view) => { m = { ...m, ...view }; soon(); };
+  const said = (el) => m.lines.find((x) => x.id === el.dataset.line);
+  lines.addEventListener("focusin", (e) => { const p = e.target.closest("[data-line]"); if (p) { spot = p.dataset.line; p.parentElement.classList.add("editing"); } });
+  lines.addEventListener("focusout", async (e) => {
+    const p = e.target.closest("[data-line]"); if (!p) return;
+    p.parentElement.classList.remove("editing");
+    const was = said(p), text = p.textContent.replace(/\s+/g, " ").trim();
+    if (was && text !== was.text) { try { take(await api("/api/meetings/edit", { id, line: was.id, text })); } catch (error) { fail(error); } }
+    soon();
+  });
+  lines.addEventListener("keydown", (e) => {
+    const p = e.target.closest("[data-line]"); if (!p) return;
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); p.blur(); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); p.textContent = said(p)?.text ?? p.textContent; p.blur(); }
+    // At the edge of a line the arrows go on to the next one.
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey) {
+      const sel = getSelection(), all = $$("[data-line]", lines), to = all[all.indexOf(p) + (e.key === "ArrowUp" ? -1 : 1)];
+      const at = sel.isCollapsed ? sel.getRangeAt(0).getBoundingClientRect() : null, box = p.getBoundingClientRect();
+      if (to && at && (!at.height || (e.key === "ArrowUp" ? at.top - box.top : box.bottom - at.bottom) < 12)) { e.preventDefault(); to.focus(); }
+    }
+  });
+  lines.addEventListener("click", (e) => {
+    const name = e.target.closest("[data-name]"), swap = e.target.closest("[data-swap]");
+    if (name) namePerson(name, name.dataset.name);
+    if (swap) whoSaid(swap, swap.dataset.swap);
+  });
+  const personOp = (s, note = "") => `<div class="op" data-value="is:${s.id}"><i class="mt-tone-${m.speakers.indexOf(s) % 6}"></i><span class="grow">${esc(s.name)}</span>${note}</div>`;
+  function namePerson(anchor, who) {
+    const s = speaker(who); if (!s) return;
+    const typed = () => (S.popover && $("input", S.popover)?.value.trim()) || "";
+    popover(anchor, { search: true, placeholder: s.named ? "New name" : `Who is ${s.name}?`, width: 260, render: (q) => {
+      const others = m.speakers.filter((x) => x !== s && (!q || x.name.toLowerCase().includes(q))), exact = others.some((x) => x.name.toLowerCase() === q);
+      return `${q && !exact ? `<div class="op" data-value="new">${icon("check", 14)}<span class="grow">Call them “${esc(typed())}”</span></div>` : ""}${others.length ? `<div class="og">Same person as</div>${others.map((x) => personOp(x)).join("")}` : ""}${!q && !others.length ? '<div class="og">Type a name</div>' : ""}`;
+    }, onPick: async (value) => {
+      const name = value === "new" ? lastTyped : speaker(value.slice(3))?.name;
+      try { take(await api("/api/meetings/rename", { id, speaker: who, name })); } catch (error) { fail(error); }
+    } });
+    let lastTyped = "";
+    $("input", S.popover)?.addEventListener("input", (e) => { lastTyped = e.target.value.trim(); });
+  }
+  function whoSaid(anchor, line) {
+    const x = m.lines.find((y) => y.id === line); if (!x) return;
+    popover(anchor, { width: 240, render: () => `<div class="og">Who said this?</div>${m.speakers.map((s) => personOp(s, `<span class="check">${s.id === x.who ? "✓" : ""}</span>`)).join("")}<div class="op" data-value="new">${icon("plus", 14)}<span class="grow">Someone else</span></div>`,
+      onPick: async (value) => { try { take(await api("/api/meetings/assign", { id, line, speaker: value === "new" ? null : value.slice(3) })); } catch (error) { fail(error); } } });
+  }
+
+  // ----- the controls -----
+  const wordsModel = () => settings?.models.find((x) => x.id === (settings.model ?? settings.usual));
+  function paintDock() {
+    const here = recordingHere(id), on = m.state === "on", any = m.lines.length > 0, clocks = m.parts.reduce((n, p) => n + (p.id === m.part ? 0 : p.seconds ?? 0), 0);
+    const state = busy === "start" ? "Starting" : on ? "Recording" : m.state === "finishing" ? "Writing down the last words" : m.parts.length ? "Paused" : "New meeting";
+    const pct = m.getting == null ? "" : ` ${Math.floor(m.getting * 100)}%`;
+    const note = m.getting != null ? `Getting speech ready, only this once…${pct}` : m.trouble ? "" : on && !here ? "In another window" : on && rec?.alone ? "Your microphone only" : on && m.waiting > 20 ? "Catching up…" : "";
+    const wait = m.state === "finishing" || busy;
+    const write = `<button class="btn ${!on && m.untold || on ? "primary" : ""}" data-do="notes" ${busy ? "disabled" : ""}>${busy === "notes" ? '<span class="spin"></span>' : icon("file", 14)}${on ? "Finish" : m.noted ? "Update notes" : "Write notes"}</button>`;
+    const go = on ? `<button class="btn" data-do="pause">${icon("pause", 14)}Pause</button>`
+      : canRecord() ? `<button class="btn ${any && m.untold ? "" : "primary"}" data-do="resume" ${wait ? "disabled" : ""}>${icon("record", 14)}${m.parts.length ? "Resume" : "Start"}</button>` : "";
+    const problem = m.trouble || !on && m.left ? `<div class="mt-trouble" role="alert">${icon("alert", 15)}<span>${esc(m.trouble || "Some of this meeting isn't written down yet.")} Nothing is lost.</span>${!on && m.left ? '<button class="btn sm" data-do="retry">Try again</button>' : ""}</div>` : "";
+    morph(dock, `${problem}<div class="mt-status"><span class="${on ? "rec-dot" : m.state === "finishing" || busy === "start" ? "spin" : "mt-still"}"></span><b role="status">${state}</b><span class="rec-time">${here ? clock(elapsed()) : m.parts.length ? clock(clocks + (on || m.state === "finishing" ? m.seconds : 0)) : ""}</span><span class="mt-note">${esc(note)}</span></div>
+      <div class="mt-bar">${go}${any || on ? write : ""}<span class="grow"></span><button class="chip mt-model" data-do="model" title="What writes the words down" aria-haspopup="listbox">${icon("sound", 15)}<span>${esc(wordsModel()?.short ?? "Speech")}</span></button><button class="icon-btn" data-do="more" title="More" aria-label="More">${icon("more", 16)}</button></div>`);
+  }
+  dock.addEventListener("click", (e) => { const b = e.target.closest("[data-do]"); if (b && !b.disabled) act[b.dataset.do](b)?.catch?.(fail); });
+  const act = {
+    async pause() { if (recordingHere(id)) await pauseMeeting(); else await api("/api/meetings/pause", { id }); },
+    async resume() { busy = "start"; paintDock(); follow = true; try { await startMeeting(id); } finally { busy = null; if (!over) paintDock(); } },
+    async notes() {
+      busy = "notes"; paintDock();
+      try {
+        if (m.state === "on") await act.pause();
+        await ensureLive();
+        await api("/api/meetings/notes", { id });
+        if (!over) tab("chat");
+      } finally { busy = null; if (!over) paintDock(); }
+    },
+    async retry() { await api("/api/meetings/retry", { id }); },
+    async model(b) {
+      settings = await api("/api/meetings/settings");
+      const now = settings.model ?? settings.usual, lang = LANGUAGES.find(([c]) => c === settings.language)?.[1] ?? settings.language;
+      popover(b, { width: 330, render: () => `<div class="og">Written down on this computer by</div>${settings.models.map((x) => `<div class="op model-op" data-value="m:${x.id}"><span class="mo-body"><span class="mo-name">${esc(x.name)}</span><span class="mo-note">${esc(x.note)} ${x.size}</span></span><span class="check">${x.id === now ? "✓" : ""}</span></div>`).join("")}<div class="og">Language</div><div class="op" data-value="lang">${icon("globe", 15)}<span class="grow">${esc(lang)}</span>${icon("chevron", 13)}</div>`,
+        onPick: (value) => { if (value === "lang") pickLanguage(b); else save({ model: value.slice(2) }).catch(fail); } });
+    },
+    more(b) {
+      const r = b.getBoundingClientRect(), row = S.data.threads.find((x) => x.file === `local:${id}`), text = () => api(`/api/meetings/text?id=${encodeURIComponent(id)}`).then((x) => x.text);
+      showMenu(r.right - 210, r.top - 150, [
+        { icon: "copy", label: "Copy the transcript", disabled: !m.lines.length, run: async () => copyText(await text(), "Transcript") },
+        { icon: "download", label: "Save as a file", disabled: !m.lines.length, run: async () => {
+          const a = document.createElement("a"), url = URL.createObjectURL(new Blob([await text()], { type: "text/plain" }));
+          a.href = url; a.download = `${(S.thread?.title || "Meeting").replace(/[\\/:*?"<>|]+/g, " ").trim()}.txt`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } },
+        "-", { icon: "trash", label: "Delete…", danger: true, disabled: !row, run: async () => { if (recordingHere(id)) await pauseMeeting(); deleteChat(row); } }]);
+    },
+  };
+  function pickLanguage(b) {
+    popover(b, { search: true, placeholder: "Language", width: 240, render: (q) => LANGUAGES.filter(([, name]) => name.toLowerCase().includes(q)).map(([code, name]) => `<div class="op" data-value="${code}"><span class="grow">${name}</span><span class="check">${code === settings.language ? "✓" : ""}</span></div>`).join(""),
+      onPick: (code) => save({ language: code }).catch(fail) });
+  }
+  const save = async (change) => { settings = { ...settings, ...await api("/api/meetings/settings", change) }; paintDock(); };
+  api("/api/meetings/settings").then((x) => { settings = x; if (m && !over) paintDock(); }).catch(() => {});
+
+  // ----- what the server says -----
+  function connect() {
+    es = new EventSource(`/api/meetings/stream?id=${encodeURIComponent(id)}`);
+    es.onmessage = ({ data }) => {
+      const { type, ...ev } = JSON.parse(data);
+      if (type === "all") m = { getting: null, waiting: 0, ...ev };
+      else if (!m) return;
+      else if (type === "line") { m.lines.push(ev.line); m.partial = {}; m.untold = true; sort(); }
+      else { if (ev.state && ev.state !== "on") m.partial = {}; Object.assign(m, ev); }
+      soon();
+    };
+    es.onerror = () => { es.close(); if (!over) setTimeout(() => { if (!over) connect(); }, 1500); };
+  }
+  function sort() { const n = new Map(m.parts.map((p, i) => [p.id, i])); m.lines.sort((a, b) => n.get(a.part) - n.get(b.part) || a.at - b.at); }
+  connect(); paintClock();
+  return { unmount() { over = true; es?.close(); view.classList.remove("has-meeting"); if (pane?.root === root) pane = null; setTimeout(paintClock, 0); } };
+}
+
+const LANGUAGES = [["auto", "Automatic"], ...Object.entries({ ar: "Arabic", bn: "Bengali", bg: "Bulgarian", ca: "Catalan", zh: "Chinese", hr: "Croatian", cs: "Czech", da: "Danish", nl: "Dutch", en: "English", et: "Estonian", fi: "Finnish", fr: "French", de: "German", el: "Greek", he: "Hebrew", hi: "Hindi", hu: "Hungarian", id: "Indonesian", it: "Italian", ja: "Japanese", ko: "Korean", lv: "Latvian", lt: "Lithuanian", ms: "Malay", no: "Norwegian", fa: "Persian", pl: "Polish", pt: "Portuguese", ro: "Romanian", ru: "Russian", sr: "Serbian", sk: "Slovak", sl: "Slovenian", es: "Spanish", sw: "Swahili", sv: "Swedish", tl: "Tagalog", ta: "Tamil", te: "Telugu", th: "Thai", tr: "Turkish", uk: "Ukrainian", ur: "Urdu", vi: "Vietnamese" })];
+
+// After the setup had to close and open Orbit: on with the meeting that is open, or a new one.
+const goOnMeeting = () => startMeeting(pane?.id ?? null);
+
+export { MeetingsView, goOnMeeting, mountMeeting, startMeeting };

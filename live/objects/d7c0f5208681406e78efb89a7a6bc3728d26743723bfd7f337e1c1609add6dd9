@@ -1,0 +1,168 @@
+// Recording a task to teach Orbit (engine/recordings.mjs): the bar shown while it records, and the chat that starts when it
+// is written up. Meetings have their own page (meeting.js); one recorded before that is still written up here.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { modal } from "./overlays.js";
+import { joinAttachments } from "./attachments.js";
+import { startChat } from "./composer.js";
+import { b64, canRecord, holding, joinPcm, listen, micProblem, openMic, sender } from "./sound.js";
+import { ensureSetup, refused } from "./voice-setup.js";
+
+const KINDS = {
+  meeting: { name: "Meeting notes", icon: "meeting",
+    prompt: `Write up this meeting from the attached transcript.
+
+Start with the two or three sentences someone who missed it needs. Then: what was decided, the to-dos (who, what, and by when if it was said), and questions left open. Leave out a part that has nothing in it. Use only what was said, and mark a name or number the transcript may have misheard.` },
+  task: { name: "Teach Orbit a task", icon: "eye",
+    body: `<p>Do the task once, the way you always do it, and say out loud what you are doing and why. Orbit records your screen and your voice.</p>
+      <p><b>Don't open passwords or anything private while it records.</b> The model you chose will see pictures of the screen.</p>
+      <p class="muted">Afterwards Orbit writes the steps down and shows them to you before it keeps them.</p>`,
+    prompt: `The attached recording shows me doing a task on my computer while I say what I'm doing. Learn it, so you can do it for me later.
+
+Read the recording first: you get what I said and an overview of the screen. Then look closer at each stretch where something happens (the same path with #t=START,END) until you know every step: which app or page, what was clicked or typed, and what decided it.
+
+If something would change from one time to the next, or a step isn't clear, ask me. Then save it with orbit_app, action add_skill: what it is for, what to ask for each time, the steps in order with the names of apps, pages and buttons, how to check it worked, and what to be careful about. Describe the goal of each step and not only where to click, because screens change. Never put a password or other secret you saw into it.` },
+};
+
+let now = null; // the recording under way: { id, kind, stop(), ... }
+const bar = () => $("#rec-bar") ?? Object.assign(document.body.appendChild(document.createElement("div")), { id: "rec-bar", className: "rec-bar hidden" });
+const clock = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ""}${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+async function askRecord(id, blocked = null) {
+  if (holding.what) { toast("Orbit is already recording. Finish that first."); return; }
+  if (!(await ensureSetup(id, { blocked }))) return;
+  const k = KINDS[id];
+  modal({ title: k.name, body: `<div class="rec-about">${k.body}</div>`, confirm: "Start watching", onConfirm: async () => {
+    try { await start(id); } catch (error) {
+      if (!error.missing) throw error;
+      askRecord(id, error.missing).catch(fail); // what to switch on, and where
+    }
+  } });
+}
+
+// Orbit restarted, or the disk is full: what was sent is safe, so end here and write that up.
+function lost(error) { if (now && !now.ending) { toast(`Recording stopped: ${error.message}`, "error"); finish(); } }
+
+async function start(kind) {
+  const close = [];
+  let mic = null, screen = null;
+  try {
+    // First, while the click still counts: browsers only ask for the screen right after one.
+    try {
+      screen = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 8 }, width: { max: 1920 } }, audio: false });
+      close.push(() => screen.getTracks().forEach((t) => t.stop()));
+    } catch (error) {
+      throw Object.assign(new Error(`The screen couldn't be recorded: ${error.message}`), { missing: refused(error) ? "screen" : null });
+    }
+    try { mic = await openMic(); close.push(() => mic.getTracks().forEach((t) => t.stop())); }
+    catch (error) { throw Object.assign(new Error(micProblem(error)), { missing: refused(error) ? "microphone" : null }); }
+    const r = await api("/api/recordings/start", { kind });
+    now = { id: r.id, kind, at: Date.now(), level: 0, senders: [], flush: [] };
+    holding.what = kind;
+    const track = async (stream, name) => {
+      const out = sender("/api/recordings/add", { id: r.id, track: name }, lost); now.senders.push(out);
+      let parts = [];
+      const flush = () => { if (parts.length) { out.send(b64(joinPcm(parts))); parts = []; } };
+      const stop = await listen(stream, (pcm, level) => { parts.push(pcm); now && (now.level = Math.max(now.level * 0.8, level)); if (parts.length >= 30) flush(); });
+      now.flush.push(() => { stop(); flush(); });
+    };
+    await track(mic, "you.wav");
+    const out = sender("/api/recordings/add", { id: r.id, track: "screen.webm" }, lost); now.senders.push(out);
+    const type = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((t) => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(new MediaStream(screen.getVideoTracks()), { mimeType: type, videoBitsPerSecond: 1_500_000 });
+    rec.ondataavailable = (e) => { if (e.data.size) out.send(e.data.arrayBuffer().then((a) => b64(new Uint8Array(a)))); };
+    rec.start(3000);
+    now.flush.push(() => new Promise((ok) => { if (rec.state === "inactive") return ok(); rec.onstop = ok; rec.stop(); }));
+    screen.getVideoTracks()[0].onended = () => finish(); // "Stop sharing" in the system's own bar
+    now.close = () => close.forEach((f) => f());
+    window.orbitShell?.voice?.recording?.(true);
+    paintNow();
+    now.timer = setInterval(paintNow, 250);
+  } catch (error) {
+    close.forEach((f) => f());
+    if (now) { const { id } = now; now = holding.what = null; api("/api/recordings/discard", { id }).catch(() => {}); }
+    throw error;
+  }
+}
+
+function paintNow() {
+  if (!now) return;
+  const el = bar(), k = KINDS[now.kind];
+  if (el.dataset.for !== now.id) {
+    el.dataset.for = now.id; el.className = "rec-bar";
+    el.innerHTML = `<span class="rec-dot"></span><b>Watching</b><span class="rec-time"></span><button class="btn sm primary" data-rec="stop">${icon("stop", 13)}Finish</button><button class="btn sm ghost" data-rec="drop" title="Throw this recording away">${icon("trash", 14)}</button>`;
+    el.setAttribute("aria-label", k.name);
+    $('[data-rec="stop"]', el).onclick = finish;
+    $('[data-rec="drop"]', el).onclick = () => modal({ title: "Throw this recording away?", body: "<p>Nothing of it is kept.</p>", confirm: "Throw away", danger: true, onConfirm: async () => { const r = await end(); if (r) { await api("/api/recordings/discard", { id: r.id }); hide(); } } });
+  }
+  $(".rec-time", el).textContent = clock((Date.now() - now.at) / 1000);
+  $(".rec-dot", el).style.setProperty("--level", Math.min(1, now.level * 8).toFixed(2));
+}
+const hide = () => { const el = bar(); el.className = "rec-bar hidden"; el.innerHTML = ""; delete el.dataset.for; };
+
+async function end() {
+  if (!now || now.ending) return null;
+  const r = now; r.ending = true;
+  clearInterval(r.timer);
+  await Promise.all(r.flush.map((f) => f()));
+  r.close();
+  await Promise.all(r.senders.map((s) => s.done()));
+  now = holding.what = null;
+  window.orbitShell?.voice?.recording?.(false);
+  return r;
+}
+async function finish() {
+  const r = await end();
+  if (r) writeUp({ id: r.id, kind: r.kind }).catch(fail);
+}
+
+const following = new Set();
+async function writeUp({ id, kind }) {
+  if (following.has(id)) return;
+  following.add(id);
+  const el = bar();
+  const say = (text, buttons = "") => { el.className = "rec-bar"; el.dataset.for = id; el.innerHTML = `${buttons ? icon("alert", 15) : '<span class="spin"></span>'}<span>${esc(text)}</span>${buttons}`; };
+  try {
+    await api("/api/recordings/finish", { id });
+    for (;;) {
+      const r = (await api("/api/recordings").catch(() => null))?.find((x) => x.id === id);
+      if (r?.state === "ready") { await open(r); return; }
+      if (r?.state === "failed") {
+        say(r.error, '<button class="btn sm primary" data-rec="again">Try again</button><button class="btn sm ghost" data-rec="drop">Throw away</button>');
+        $('[data-rec="again"]', el).onclick = () => { writeUp({ id, kind }).catch(fail); };
+        $('[data-rec="drop"]', el).onclick = () => { api("/api/recordings/discard", { id }).catch(fail); hide(); };
+        return;
+      }
+      if (r === undefined) { hide(); return; } // thrown away in another window
+      const ready = kind === "meeting" && await api("/api/voice").catch(() => null);
+      say(ready && ready.part != null ? `Getting speech ready, only this once (${Math.floor(ready.part * 100)}%)…` : kind === "task" ? "Putting the recording together…" : "Writing down what was said. Keep using Orbit; a chat opens when it's done.");
+      await new Promise((ok) => setTimeout(ok, 1500));
+    }
+  } finally { following.delete(id); }
+}
+
+// The chat that reads it. The recording's own record goes only once the chat is there.
+async function open(r) {
+  const before = { ...S.draft };
+  Object.assign(S.draft, { temporary: false });
+  try { await startChat({ text: joinAttachments(KINDS[r.kind].prompt, [{ path: r.out }]), images: [] }); }
+  finally { S.draft.temporary = before.temporary; }
+  await api("/api/recordings/discard", { id: r.id }).catch(() => {});
+  hide();
+}
+
+// Something recorded before Orbit closed or crashed: write it up, or throw it away.
+async function startRecorder() {
+  const left = await api("/api/recordings").catch(() => []);
+  const r = left.find((x) => x.state !== "recording");
+  if (!r || now) return;
+  if (r.state === "working") { writeUp(r).catch(fail); return; }
+  if (r.state === "cut-off" && r.seconds < 5) { api("/api/recordings/discard", { id: r.id }).catch(() => {}); return; }
+  const el = bar(); el.className = "rec-bar"; el.dataset.for = r.id;
+  el.innerHTML = `${icon(KINDS[r.kind].icon, 15)}<span>${r.kind === "task" ? "A task you showed Orbit" : "A meeting"} from ${esc(new Date(r.startedAt).toLocaleString(undefined, { weekday: "long", hour: "numeric", minute: "2-digit" }))} (${clock(r.seconds)}) isn't written up yet.</span><button class="btn sm primary" data-rec="again">Write it up</button><button class="btn sm ghost" data-rec="drop">Throw away</button>`;
+  $('[data-rec="again"]', el).onclick = () => { writeUp(r).catch(fail); };
+  $('[data-rec="drop"]', el).onclick = () => { api("/api/recordings/discard", { id: r.id }).catch(fail); hide(); };
+}
+
+export { askRecord, startRecorder };

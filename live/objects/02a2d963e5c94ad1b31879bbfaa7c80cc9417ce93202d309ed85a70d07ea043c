@@ -1,0 +1,94 @@
+// The microphone in the message box: click it and talk. The words appear in the box as they are said, and can change a
+// little until the end; click again (or press Enter), and they are there to read over before sending.
+// Speech is turned into text on this computer (engine/transcribe.mjs).
+import { api, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { ensureSetup, refused } from "./voice-setup.js";
+import { canHear, micProblem, startTalking, tellGettingReady } from "./sound.js";
+
+function addDictation({ el, ta, button }) {
+  if (!canHear()) { button.remove(); return; }
+  let talk = null, state = "off";
+  // Where the spoken words are in the box: they start at `at`, `shown` is what stands there now, `instead` what they replaced.
+  let spot = null, ours = false;
+  let thenSend = false; // Send, or Enter once more, before the last words were there
+  const put = (words, { back = false } = {}) => {
+    const { at, shown, instead } = spot, before = ta.value.slice(0, at), after = ta.value.slice(at + shown.length);
+    const text = !words ? (back ? instead : "") : (before && !/\s$/.test(before) ? " " : "") + words + (after && !/^\s/.test(after) ? " " : "");
+    if (text === shown) return;
+    const follow = ta.selectionStart === ta.selectionEnd && ta.selectionEnd === at + shown.length || spot.fresh;
+    ta.setRangeText(text, at, at + shown.length, "preserve");
+    if (follow) ta.setSelectionRange(at + text.length, at + text.length);
+    Object.assign(spot, { shown: text, fresh: false, was: ta.value });
+    ours = true; try { ta.dispatchEvent(new Event("input", { bubbles: true })); } finally { ours = false; }
+  };
+  // The person types while they talk. Around the spoken words that is fine; a change inside them makes them the person's
+  // own, and what is said next goes after them (nothing more does once the talking has ended).
+  ta.addEventListener("input", () => {
+    if (ours || !spot) return;
+    const { shown, was } = spot, now = ta.value, tail = was.slice(spot.at + shown.length);
+    if (now.startsWith(was.slice(0, spot.at) + shown)) { /* after them */ }
+    else if (now.endsWith(shown + tail)) spot.at = now.length - tail.length - shown.length;
+    else if (!talk) { spot = null; return; }
+    else { talk.keep(); Object.assign(spot, { at: now.endsWith(tail) ? now.length - tail.length : ta.selectionEnd, shown: "", instead: "", kept: true }); }
+    spot.was = now;
+  });
+  const hint = document.createElement("div"); hint.className = "mic-hint hidden"; hint.setAttribute("role", "status");
+  el.insertBefore(hint, button.closest(".c-bar"));
+  const paint = (next, words = "") => {
+    state = next;
+    button.classList.toggle("on", next === "on"); button.setAttribute("aria-pressed", String(next === "on"));
+    button.disabled = next === "opening" || next === "writing";
+    button.innerHTML = next === "writing" ? '<span class="spin"></span>' : icon(next === "on" ? "stop" : "mic", next === "on" ? 14 : 16);
+    button.title = next === "on" ? "Finish speaking (Enter)" : "Speak instead of typing";
+    button.setAttribute("aria-label", button.title);
+    hint.classList.toggle("hidden", !words); hint.textContent = words;
+  };
+  const leave = () => { if (!el.isConnected) { spot = null; cancel(); } }; // the words so far stay in that chat's draft
+  const cancel = () => { talk?.cancel(); talk = null; if (spot) put("", { back: true }); spot = null; window.removeEventListener("hashchange", leave); paint("off"); };
+  const start = async (blocked = null) => {
+    paint("opening");
+    if (!(await ensureSetup("speak", { blocked })) || !el.isConnected) return paint("off");
+    try { talk = await startTalking({ post: api, onLevel: (l) => button.style.setProperty("--level", Math.min(1, l * 8).toFixed(2)), onLimit: finish, onWords: (words) => { if (state === "on" && spot) put(words); } }); }
+    catch (error) { if (refused(error)) return start("microphone"); paint("off"); toast(micProblem(error), "error"); return; }
+    if (!el.isConnected) return cancel();
+    window.addEventListener("hashchange", () => setTimeout(leave, 0), { once: true });
+    const at = ta.selectionStart;
+    spot = { at, shown: ta.value.slice(at, ta.selectionEnd), instead: ta.value.slice(at, ta.selectionEnd), was: ta.value, fresh: true };
+    paint("on", "Listening. Press Enter when you're done, Esc to throw it away.");
+    ta.focus();
+  };
+  async function finish() {
+    if (state !== "on") return;
+    const done = talk; let go = false; talk = null;
+    paint("writing", "Writing it down…");
+    const stopTelling = tellGettingReady(api, (text) => paint("writing", text));
+    try {
+      const text = await done.finish();
+      if (!el.isConnected) return;
+      const kept = !spot || spot.kept;
+      if (spot) put(text, { back: true });
+      if (!text && !kept) toast("Orbit didn't hear anything. Check that the right microphone is chosen in your system's sound settings.");
+      go = thenSend && Boolean(ta.value.trim());
+    } catch (error) { fail(error); } finally { stopTelling(); spot = null; thenSend = false; paint("off"); if (el.isConnected) ta.focus(); }
+    if (go) el.querySelector('[data-c="send"]').click();
+  }
+  button.onclick = (e) => { e.stopPropagation(); if (state === "on") finish(); else if (state === "off") start(); };
+  // Before the box's own keys: while it listens, Enter ends the talking and Esc throws it away.
+  el.addEventListener("keydown", (e) => {
+    if (state === "writing" && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.target === ta) { e.preventDefault(); e.stopPropagation(); thenSend = true; return; }
+    if (state !== "on" || !["Enter", "Escape"].includes(e.key) || e.isComposing) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.key === "Enter") finish(); else cancel();
+  }, true);
+  // Send while it listens: the last words first, then it goes.
+  el.addEventListener("click", (e) => {
+    const send = e.target.closest?.('[data-c="send"]');
+    if (!send || !["on", "writing"].includes(state) || send.classList.contains("stop")) return;
+    e.preventDefault(); e.stopPropagation();
+    thenSend = true; finish();
+  }, true);
+  paint("off");
+}
+
+export { addDictation };

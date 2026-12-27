@@ -1,0 +1,320 @@
+// Setting up speaking and recording, one step at a time, in the words of the system the person is on: the microphone, the
+// computer's sound, the screen and speech recognition. Each step is tried for real before it gets its tick. Where Orbit
+// has to be closed and opened again (macOS), the setup carries on at the same step afterwards.
+// The app's half is desktop/electron/recording-setup.cjs; an app older than it gets the same steps without the buttons.
+import { $, $$, IS_MAC, api, esc, fail, store } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { keyCaps } from "./voice-settings.js";
+import { canRecord, chime, listen, micProblem, openMic, openSound } from "./sound.js";
+
+const voice = () => window.orbitShell?.voice;
+const bridge = () => voice()?.setup;
+const PENDING = "voiceSetupPending", TRIED = "voiceTried", RESUME_MS = 60 * 60_000;
+const tried = () => store.get(TRIED, {}); // what worked here once, or was put off: { microphone, sound, screen, speech, noSound }
+const remember = (o) => store.set(TRIED, { ...tried(), ...o });
+
+// What this system is and allows. `known`: the app can say so, and has the buttons.
+async function systemState() {
+  const s = await bridge()?.state().catch(() => null);
+  if (s) return { ...s, known: true };
+  const name = navigator.platform || navigator.userAgent;
+  const system = !window.orbitShell ? "browser" : IS_MAC ? "mac" : /Win/.test(name) ? "windows" : "linux";
+  return { system, microphone: "unknown", screen: system === "mac" ? "unknown" : "granted", sound: system === "mac" || system === "windows", pages: [], known: false };
+}
+
+// The steps for what the person wants to do: "speak", "meeting", "task" or "all".
+function stepsFor(purpose, sys) {
+  const steps = ["microphone"], shell = sys.system !== "browser" && canRecord();
+  // An app from before this setup hears the computer's sound only together with the screen.
+  const screenFirst = sys.system === "mac" && !sys.known;
+  if (shell && (purpose === "task" || purpose === "all" || (purpose === "meeting" && screenFirst && sys.sound))) steps.push("screen");
+  if (shell && sys.sound && (purpose === "meeting" || purpose === "all")) steps.push("sound");
+  return [...steps, "speech"];
+}
+
+// Whether something is missing for `purpose`, so the setup should come first. Quiet about what can't be known.
+async function needsSetup(purpose) {
+  const t = tried(), sys = await systemState();
+  if (["not-determined", "denied", "restricted"].includes(sys.microphone)) return true;
+  const need = stepsFor(purpose, sys);
+  if (sys.system === "mac") {
+    if (need.includes("screen") && (sys.known ? sys.screen !== "granted" : !t.screen) && !(purpose === "meeting" && t.noSound)) return true;
+    if (need.includes("sound") && !t.sound && !t.noSound) return true;
+  }
+  if (t.speech) return false;
+  const p = await api("/api/voice").catch(() => null);
+  return Boolean(p && !p.ready);
+}
+
+// ---------- the words, by system ----------
+const NAMES = { microphone: "Microphone", screen: "Screen", sound: "This computer's sound", speech: "Speech to text" };
+const SETTINGS = { mac: "System Settings", windows: "Windows Settings", linux: "your system's settings" };
+const go = (...path) => path.map((p) => `<b>${p}</b>`).join(" &gt; ");
+// How to switch each thing on by hand. `known`: there is a button that opens the right page.
+function howTo(step, sys, known) {
+  const first = (...path) => (known ? `Press <b>Open settings</b>. It opens ${go(...path)}.` : `Open ${go(...path)}.`);
+  if (sys === "mac") {
+    const privacy = ["System Settings", "Privacy &amp; Security"], touch = "macOS may ask for your password or Touch ID.";
+    if (step === "microphone") return [first(...privacy, "Microphone"), `Turn on the switch next to <b>Orbit</b>. ${touch}`];
+    if (step === "screen") return [first(...privacy, "Screen &amp; System Audio Recording"), `Turn on the switch next to <b>Orbit</b> in the upper list. ${touch} If Orbit isn't in the list, press <b>+</b> and choose it in Applications.`];
+    if (step === "sound") return [first(...privacy, "Screen &amp; System Audio Recording"), `Scroll down to <b>System Audio Recording Only</b> and turn on the switch next to <b>Orbit</b>. ${touch}`];
+  }
+  if (sys === "windows") {
+    if (step === "microphone") return [first("Settings", "Privacy &amp; security", "Microphone"), "Turn on <b>Microphone access</b>, <b>Let apps access your microphone</b> and, further down, <b>Let desktop apps access your microphone</b>."];
+    if (step === "sound") return [first("Settings", "System", "Sound"), "Under <b>Output</b>, choose the speakers or headphones you use, and make sure the volume isn't at zero."];
+  }
+  if (sys === "browser") return ["Click the icon at the left end of the address bar.", "Set <b>Microphone</b> to <b>Allow</b>.", "Reload the page if the browser asks for it."];
+  return ["Open your system's sound settings and check that a microphone is chosen under <b>Input</b> and isn't muted.", "If Orbit runs in a sandbox (Snap or Flatpak), allow it to use the microphone there."];
+}
+const list = (items) => `<ol class="vs-how">${items.map((i) => `<li>${i}</li>`).join("")}</ol>`;
+const button = (act, label, primary = false, off = false) => `<button class="btn ${primary ? "primary" : ""}" data-vs="${act}" ${off ? "disabled" : ""}>${label}</button>`;
+
+// ---------- the dialog ----------
+let open = null; // one at a time
+
+// `then`: what the person was about to do; the last button does it. `blocked`: a step that was just refused.
+async function voiceSetup({ purpose = "all", then = null, at = null, blocked = null, back = false, closed = null } = {}) {
+  if (open) { closed?.(); return; }
+  open = { close() {} };
+  let sys, steps, now, mode = "ask", mic = null, timer = null, ending = false, note = "", looked = null, speech = null, sound = null, heard = false;
+  const done = new Set();
+  const meeting = purpose !== "speak";
+  let m;
+  try {
+    sys = await systemState(); steps = stepsFor(purpose, sys);
+    m = modal({ title: "Set up speaking and recording", body: '<div class="vs"></div>', onClose: () => { ending = true; quiet(); clearInterval(timer); store.set(PENDING, null); removeEventListener("focus", look); open = null; closed?.(); } });
+    open = m;
+  } catch (error) { open = null; closed?.(); throw error; }
+  const root = $(".vs", m.el);
+
+  // Orbit may be closed any moment from here on, by the person or by macOS: this is where it carries on.
+  const pend = () => store.set(PENDING, { purpose, at: now, time: Date.now(), hash: location.hash });
+  const quiet = () => { mic?.(); mic = null; sound?.stop(); sound = null; };
+  const has = (page) => sys.pages.includes(page);
+
+  function enter(step, how = "ask") {
+    quiet(); now = step; mode = how; note = ""; heard = false;
+    pend(); paint();
+    $(`[data-vs].primary`, root)?.focus({ preventScroll: true });
+    if (step === "microphone" && how === "ask" && sys.microphone === "granted") tryMic();
+    if (step === "screen" && how === "ask" && sys.screen === "granted") tick("screen");
+    if (step === "speech") getSpeech();
+  }
+  function next() {
+    const step = steps.slice(steps.indexOf(now) + 1).find((s) => !done.has(s));
+    if (step) return enter(step);
+    quiet(); now = "end"; store.set(PENDING, null); paint(); $("[data-vs].primary", root)?.focus({ preventScroll: true });
+  }
+  function tick(step) {
+    if (ending || now !== step) return;
+    done.add(step); remember({ [step]: true, ...(step === "sound" ? { noSound: false } : {}) });
+    next();
+  }
+
+  // ---------- trying each one ----------
+  async function tryMic() {
+    mode = "trying"; paint();
+    let stream;
+    try { stream = await openMic(); }
+    catch (error) {
+      if (ending || now !== "microphone") return;
+      sys = await systemState();
+      const no = refused(error);
+      mode = no ? "blocked" : "failed"; note = no ? "" : micProblem(error); return paint();
+    }
+    const drop = () => stream.getTracks().forEach((t) => t.stop());
+    if (ending || now !== "microphone") return drop();
+    let sum = 0, stop = null;
+    mic = () => { stop?.(); drop(); };
+    mode = "listening"; paint();
+    const since = Date.now();
+    const off = await listen(stream, (_pcm, level) => {
+      if (now !== "microphone") return;
+      $(".vs-level span", root)?.style.setProperty("width", `${Math.min(100, Math.round(level * 700))}%`);
+      sum = level > 0.012 ? sum + 1 : Math.max(0, sum - 0.2);
+      if (sum >= 5 && !heard) { heard = true; paint(); setTimeout(() => { if (heard) tick("microphone"); }, 900); }
+      if (!heard && mode === "listening" && Date.now() - since > 8000) { mode = "silent"; paint(); }
+    }).catch((error) => { mode = "failed"; note = micProblem(error); quiet(); paint(); return null; });
+    if (!mic) off?.(); else stop = off; // closed while it was starting
+  }
+
+  // Plays a soft chime and listens whether it comes back. On a Mac this is also what makes macOS ask.
+  async function trySound() {
+    mode = "trying"; paint();
+    let stream = null, off = null, over = false;
+    const mine = { stop() { over = true; off?.(); stream?.getTracks().forEach((t) => t.stop()); } };
+    const no = () => { if (over || ending) return; quiet(); mode = "blocked"; paint(); };
+    sound = mine;
+    try { stream = await openSound(); } catch { return no(); }
+    if (over) return mine.stop();
+    const track = stream.getAudioTracks()[0];
+    if (track?.readyState !== "live") return no(); // refused: macOS only shows it by ending the sound
+    track.onended = no;
+    let loud = 0;
+    try { off = await listen(new MediaStream([track]), (_pcm, level) => { if (over) return; loud = level > 0.003 ? loud + 1 : loud; if (loud >= 3) { quiet(); tick("sound"); } }); } catch { return no(); }
+    if (over) return off();
+    // On a Mac the person first has to read what macOS asks, so the chime comes back a few times.
+    for (let i = 0; i < (sys.system === "mac" ? 8 : 3) && !over; i += 1) { chime(); await new Promise((r) => setTimeout(r, 2500)); }
+    no();
+  }
+
+  async function tryScreen() {
+    mode = "trying"; paint();
+    try {
+      const s = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      s.getTracks().forEach((t) => t.stop());
+      tick("screen");
+    } catch { if (!ending && now === "screen") { mode = "blocked"; paint(); } }
+  }
+
+  async function getSpeech() {
+    const which = `/api/voice${meeting ? "?meeting=1" : ""}`;
+    const read = () => api(which).catch(() => null);
+    speech = await read();
+    if (ending || now !== "speech") return;
+    if (speech?.ready && !speech.going) return tick("speech");
+    await api("/api/voice/prepare", { meeting }).catch(() => {});
+    while (!ending && now === "speech") {
+      speech = await read() ?? speech;
+      if (ending || now !== "speech") return;
+      if (speech?.problem) { mode = "failed"; note = speech.problem; return paint(); }
+      if (speech?.ready && !speech.going) return tick("speech");
+      mode = "getting"; paint();
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+
+  // The person switches it on in the system's settings, away from here: notice it without being told.
+  async function look() {
+    if (ending || !sys.known || !["blocked", "sent"].includes(mode) || !["microphone", "screen"].includes(now)) return;
+    const step = now, s = await systemState();
+    if (ending || now !== step || !["blocked", "sent"].includes(mode)) return;
+    sys = s;
+    if (s[step] !== "granted" || looked === step) return;
+    looked = step; // once: if it still doesn't work, the buttons are there
+    if (step === "microphone") tryMic(); else tick("screen");
+  }
+  timer = setInterval(look, 1500);
+  addEventListener("focus", look);
+
+  async function reopen() {
+    pend();
+    const busy = await api("/api/busy").catch(() => null);
+    if (busy?.busy && mode !== "busy") { mode = "busy"; return paint(); }
+    await bridge().reopen();
+  }
+
+  // ---------- drawing ----------
+  const mac = () => sys.system === "mac";
+  const reopenText = () => (sys.known ? "" : `<p class="vs-note">Still off? Quit Orbit with <kbd>⌘</kbd> <kbd>Q</kbd> and open it again. You carry on from here.</p>`);
+  const reopenButton = (primary = false) => (sys.known ? button("reopen", "Quit and reopen Orbit", primary) : "");
+  const settingsButton = (page, primary = true, label = "Open settings") => (has(page) ? button(`open:${page}`, label, primary) : "");
+  const problem = (text) => `<p class="vs-problem">${icon("alert", 15)}<span>${text}</span></p>`;
+  const wait = (text) => `<p class="vs-wait"><span class="spin"></span><span>${text}</span></p>`;
+  const row = (...b) => `<div class="vs-buttons">${b.filter(Boolean).join("")}</div>`;
+
+  const bodies = {
+    microphone() {
+      if (mode === "ask") return `<p>Orbit listens only when you tell it to.${mac() ? " Choose <b>Allow</b> when macOS asks." : sys.system === "browser" ? " Choose <b>Allow</b> when your browser asks." : ""}</p>${row(button("mic", "Turn on the microphone", true))}`;
+      if (mode === "trying") return wait(sys.system === "windows" || sys.system === "linux" ? "Starting the microphone…" : `Choose <b>Allow</b> when ${mac() ? "macOS" : "your browser"} asks.`);
+      if (mode === "listening" || mode === "silent") return `<p>${heard ? "Orbit hears you." : "<b>Say something.</b> The bar moves when Orbit hears you."}</p><div class="vs-level" aria-hidden="true"><span></span></div>
+        ${mode === "silent" && !heard ? `<p class="vs-note">Nothing yet. Is the right microphone chosen in ${SETTINGS[sys.system] ?? "your browser's settings"}, and not muted?</p>${row(settingsButton("input", false, "Open sound settings"), button("mic", "Try again"), button("skip", "Go on anyway"))}` : ""}`;
+      if (mode === "failed") return `${problem(esc(note))}${row(button("mic", "Try again", true), settingsButton("input", false, "Open sound settings"))}`;
+      return `${problem(sys.microphone === "restricted" ? "Whoever manages this computer has turned the microphone off." : back ? "The microphone is still off for Orbit." : "The microphone is off for Orbit.")}${list([...howTo("microphone", sys.system, has("microphone")), sys.known && !mac() ? "Come back here. Orbit notices by itself." : mac() ? "Come back here. If macOS wants Orbit reopened, that's fine: you carry on from here." : "Come back here and press <b>Try again</b>."])}
+        ${mac() ? reopenText() : ""}${row(settingsButton("microphone"), button("mic", "Try again", !has("microphone")), mac() ? reopenButton() : "")}`;
+    },
+    screen() {
+      if (mode === "trying") return wait("Checking the screen…");
+      if (!sys.known && mode === "ask") return `<p>${back ? "Welcome back. Orbit checks whether it can see the screen now." : "Orbit checks whether it can see the screen. If macOS asks, choose <b>Open System Settings</b>."}</p>${row(button("screen", "Check the screen", true), purpose === "task" ? "" : button("skip", "Not now"))}`;
+      const why = purpose === "meeting" ? "This version of Orbit hears the computer only together with the screen. The picture is thrown away." : "Orbit watches the screen only while you show it a task.";
+      const start = back && mode !== "sent" ? problem("Orbit still can't see the screen. Check that the switch next to Orbit is on.") : `<p>${why}</p>`;
+      return `${start}${list([...howTo("screen", "mac", has("screen")), sys.known ? "Come back and press <b>Quit and reopen Orbit</b>. You carry on from here." : `Quit Orbit with <kbd>⌘</kbd> <kbd>Q</kbd> and open it again. You carry on from here.`])}
+        ${row(settingsButton("screen", mode !== "sent", mode === "sent" ? "Open settings again" : "Open settings"), reopenButton(mode === "sent"), sys.known ? "" : button("screen", "Check again", true), purpose === "task" ? "" : button("skip", "Not now"))}`;
+    },
+    sound() {
+      const skip = button("skip", "Only record my microphone");
+      if (mode === "ask") return `<p>So the notes include everyone, in any meeting app. Orbit plays a soft chime and listens for it.${mac() ? " Choose <b>Allow</b> when macOS asks." : ""}</p>${row(button("sound", "Play the chime", true), skip)}`;
+      if (mode === "trying") return wait(`Listening for the chime…${mac() ? " Choose <b>Allow</b> if macOS asks." : ""}`);
+      return `${problem("Orbit didn't hear the chime.")}${mac() ? "<p>If you have just chosen Allow, press <b>Try again</b>. Otherwise:</p>" : ""}${list([...howTo("sound", sys.system, has("sound") || has("output")), "Come back here and press <b>Try again</b>."])}
+        ${mac() ? `<p class="vs-note">Still nothing? ${sys.known ? "Reopen Orbit" : "Quit Orbit with <kbd>⌘</kbd> <kbd>Q</kbd> and open it again"}. You carry on from here.</p>` : ""}
+        ${row(button("sound", "Try again", true), settingsButton(mac() ? "sound" : "output", false), mac() ? reopenButton() : "", skip)}`;
+    },
+    speech() {
+      if (mode === "failed") return `${problem(esc(note))}${row(button("speech", "Try again", true))}`;
+      const part = speech?.part;
+      return `<p>A one-time download. Your speech becomes text on this computer.</p>
+        ${part != null ? `<div class="ob-progress" role="progressbar" aria-label="Download" aria-valuenow="${Math.floor(part * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${Math.floor(part * 100)}%"></span></div><p class="vs-note">${Math.floor(part * 100)}%. You can close this; it carries on.</p>` : wait("Getting it ready…")}`;
+    },
+  };
+  const busyBody = () => `${problem("Orbit is still working on something. Reopening stops it.")}${row(button("reopen", "Reopen anyway", true), button("wait", "Wait"))}`;
+
+  let keysText = "";
+  voice()?.keys?.().then((k) => { if (k.keys && k.ok) keysText = keyCaps(k.keys); if (now === "end") paint(); }).catch(() => {});
+  function endBody() {
+    const left = steps.filter((s) => !done.has(s)), can = (s) => steps.includes(s) && done.has(s);
+    const lines = [`<li>${icon("mic", 16)}<span><b>Speak instead of typing</b> with the microphone in the message box${keysText ? `, or press ${keysText} in any app` : ""}.</span></li>`];
+    if (canRecord() && sys.system !== "browser" && purpose !== "speak") lines.push(`<li>${icon("record", 16)}<span><b>Record a meeting</b> on the Meetings page, in the list on the left.${can("sound") || purpose === "task" ? "" : sys.system === "linux" ? " On Linux it records your microphone only." : " For now it records your microphone only."}</span></li>`);
+    if (can("screen") && purpose !== "meeting") lines.push(`<li>${icon("eye", 16)}<span><b>Teach Orbit a task</b> with + in the message box of a new chat.</span></li>`);
+    return `<ul class="vs-ready">${lines.join("")}</ul>${left.length ? '<p class="vs-note">You can finish the rest any time in Settings &gt; App &gt; Shortcuts.</p>' : ""}${row(button("finish", { speak: "Start speaking", meeting: "Go on to the recording", task: "Go on to the recording" }[then ? purpose : ""] ?? "Done", true))}`;
+  }
+
+  // The bar that shows how loud it is moves by itself; everything else is drawn again only when it changed.
+  let drawn = "";
+  function paint() {
+    if (ending) return;
+    const html = now === "end" ? `<h4 class="vs-end">${icon("check", 17)}You're ready</h4>${endBody()}`
+      : `<ol class="vs-steps">${steps.map((s, i) => {
+        const at = s === now, ok = done.has(s), past = steps.indexOf(now) > i;
+        return `<li class="${at ? "now" : ""} ${ok ? "ok" : ""}" ${at ? 'aria-current="step"' : ""}><div class="vs-step"><span class="vs-dot">${ok ? icon("check", 13) : past ? icon("minus", 13) : i + 1}</span><b>${s === "sound" && mac() ? "This Mac's sound" : NAMES[s]}</b><span class="vs-why">${ok ? "Ready" : past ? "Not now" : ""}</span></div>${at ? `<div class="vs-body" role="status">${mode === "busy" ? busyBody() : bodies[s]()}</div>` : ""}</li>`;
+      }).join("")}</ol>`;
+    if (html === drawn) return;
+    const had = root.contains(document.activeElement) ? document.activeElement.dataset.vs : null;
+    root.innerHTML = drawn = html;
+    if (had) ($(`[data-vs="${had}"]`, root) ?? $("[data-vs].primary", root))?.focus({ preventScroll: true });
+    $$("[data-vs]", root).forEach((b) => (b.onclick = () => act(b.dataset.vs).catch(fail)));
+  }
+
+  async function act(what) {
+    if (what.startsWith("open:")) {
+      const page = what.slice(5);
+      if (now === "screen") mode = "sent";
+      back = false; pend(); paint();
+      await bridge().open(page);
+    } else if (what === "mic") { quiet(); await tryMic(); }
+    else if (what === "sound") await trySound();
+    else if (what === "screen") await tryScreen();
+    else if (what === "speech") { mode = "getting"; speech = null; paint(); await getSpeech(); }
+    else if (what === "reopen") await reopen();
+    else if (what === "wait") { mode = now === "screen" ? "sent" : "blocked"; paint(); }
+    else if (what === "skip") { if (now === "sound" || (now === "screen" && purpose === "meeting")) remember({ noSound: true }); if (now === "screen" && purpose === "meeting") steps = steps.filter((s) => s !== "sound"); next(); }
+    else if (what === "finish") { then?.(); m.close(); }
+  }
+
+  if (at && steps.includes(at)) for (const s of steps.slice(0, steps.indexOf(at))) if (tried()[s]) done.add(s);
+  const first = blocked && steps.includes(blocked) ? blocked : at && steps.includes(at) ? at : steps[0];
+  // After Orbit was opened again: a permission that is on now gets its tick at once, one that isn't shows the steps again.
+  const how = blocked || (back && first !== "speech" && (first === "microphone" ? sys.known && sys.microphone === "denied" : first === "screen" && sys.known && sys.screen !== "granted")) ? "blocked" : "ask";
+  enter(first, how);
+}
+
+// Orbit was closed in the middle of the setup, by its own button, by macOS or by the person: go on where it was.
+function resumeVoiceSetup(thenFor = () => null) {
+  const p = store.get(PENDING, null);
+  if (!p) return;
+  store.set(PENDING, null);
+  if (!(Date.now() - p.time < RESUME_MS)) return;
+  const hash = String(p.hash ?? "").replace(/\/setup$/, "");
+  if (hash.startsWith("#/") && location.hash !== hash) location.hash = hash;
+  voiceSetup({ purpose: p.purpose, at: p.at, back: true, then: thenFor(p.purpose) }).catch(fail);
+}
+
+// Before speaking or recording: true at once when nothing is missing, else once the person has gone through the steps;
+// false when they closed them. `blocked`: what the system has just refused ("microphone", "screen" or "sound").
+async function ensureSetup(purpose, { blocked = null } = {}) {
+  if (!blocked && !(await needsSetup(purpose))) return true;
+  return new Promise((done, no) => { voiceSetup({ purpose, blocked, then: () => done(true), closed: () => done(false) }).catch(no); });
+}
+
+const refused = (error) => ["NotAllowedError", "SecurityError"].includes(error?.name);
+export { ensureSetup, refused, resumeVoiceSetup, stepsFor, voiceSetup };

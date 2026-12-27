@@ -1,0 +1,65 @@
+// What the lists of chats and projects show and in what order: the filter and sort button above them, and the mark of a
+// chat that wrote up a meeting. The choice is kept per list, on this computer.
+import { S, threadStatus } from "./state.js";
+import { icon } from "./icons.js";
+import { esc, store } from "./util.js";
+import { popover } from "./pickers.js";
+import { renderSidebar } from "./sidebar.js";
+
+const WEEK = 7 * 86400000;
+const USED = ["used", "Last used"], NAME = ["name", "Name"];
+// The first of each is the usual one. A filter: [id, name, test, what an empty list says].
+const LISTS = {
+  chat: { all: "Show all chats",
+    show: [["all", "All chats"], ["meetings", "Meetings", (t) => t.meeting, "No meeting notes yet."], ["project", "In a project", (t) => t.chatProject, "No chats in a project yet."]],
+    sort: [USED, ["created", "Date created"], NAME] },
+  code: { all: "Show all projects",
+    show: [["all", "All projects"], ["week", "Used this week", (p) => p.lastActive > Date.now() - WEEK, "No project was used this week."]],
+    sort: [["mine", "My order"], USED, NAME] },
+  agents: { all: "Show all agent work",
+    show: [["all", "All agent work"], ["job", "Jobs", (t) => t.origin === "job", "No jobs have run yet."], ["helper", "Helpers", (t) => t.origin === "helper", "No helpers yet."], ["phone", "From your phone", (t) => t.origin === "phone", "No chats from your phone yet."]],
+    sort: [USED, NAME] },
+  sessions: { sort: [USED, NAME] },
+};
+const known = (options, id) => options?.find((o) => o[0] === id) ?? options?.[0];
+// The options in use: { show, sort } as [id, name, ...]. One that no longer exists counts as the usual one.
+function chosen(list) {
+  const kept = store.get("listView", {})?.[list];
+  return { show: known(LISTS[list].show, kept?.show), sort: known(LISTS[list].sort, kept?.sort) };
+}
+function choose(list, patch) {
+  const all = store.get("listView", {}) ?? {};
+  store.set("listView", { ...all, [list]: { ...all[list], ...patch } });
+  if (list === "sessions") S.view?.update?.(); else renderSidebar();
+}
+
+const byName = (a, b) => String(a.title ?? a.name ?? "").localeCompare(String(b.title ?? b.name ?? ""), undefined, { numeric: true, sensitivity: "base" });
+const usedAt = (x) => x.mtime ?? x.lastActive ?? x.at ?? 0;
+const createdAt = (x) => Date.parse(x.createdAt) || usedAt(x);
+const ORDERS = { used: (a, b) => usedAt(b) - usedAt(a), created: (a, b) => createdAt(b) - createdAt(a), name: byName };
+const filtered = (list, items) => { const test = chosen(list).show[2]; return test ? items.filter(test) : items; };
+const sorted = (list, items) => { const order = ORDERS[chosen(list).sort[0]]; return order ? [...items].sort(order) : items; };
+
+function viewButton(list) {
+  const { show, sort } = chosen(list), usual = show === LISTS[list].show?.[0] && sort === LISTS[list].sort[0];
+  const what = LISTS[list].show ? "Filter and sort" : "Sort", now = usual ? "" : `: ${[show !== LISTS[list].show?.[0] && show[1], sort[1]].filter(Boolean).join(", ")}`;
+  return `<button class="icon-btn list-view ${usual ? "" : "on"}" id="list-view-${list}" data-list-view="${list}" aria-haspopup="listbox" title="${esc(what + now)}" aria-label="${esc(what + now)}">${icon("sort", 15)}</button>`;
+}
+// Under the first label while a filter is on, so nobody wonders where the other chats went.
+function filterNote(list, empty) {
+  const { show } = chosen(list);
+  if (show === LISTS[list].show[0]) return "";
+  return `<button class="side-filter" data-list-all="${list}" title="${LISTS[list].all}" aria-label="${esc(`${show[1]}. ${LISTS[list].all}`)}">${esc(show[1])}${icon("x", 12)}</button>${empty ? `<div class="side-empty"><span>${esc(show[3])}</span></div>` : ""}`;
+}
+function openListView(button) {
+  const list = button.dataset.listView, { show, sort } = chosen(list);
+  const part = (key, title, options, now) => (options ? `<div class="og">${title}</div>${options.map((o) => `<div class="op" data-value="${key}:${o[0]}"><span class="check">${o === now ? "✓" : ""}</span>${esc(o[1])}</div>`).join("")}` : "");
+  popover(button, { width: 210, render: () => part("show", "Show", LISTS[list].show, show) + part("sort", "Sort by", LISTS[list].sort, sort),
+    onPick: (v) => { const [key, id] = v.split(":"); choose(list, { [key]: id }); } });
+}
+
+// The front of a chat's row: a dot while it works or needs you, else the mark of a meeting.
+const threadMark = (t) => (t.meeting && !["working", "attention"].includes(threadStatus(t))
+  ? `<span class="meet-mark" role="img" aria-label="Meeting" title="Meeting">${icon("meeting", 15)}</span>` : `<span class="sdot ${threadStatus(t)}"></span>`);
+
+export { choose, chosen, filterNote, filtered, openListView, sorted, threadMark, viewButton };

@@ -1,0 +1,117 @@
+# Who is speaking, on this computer: a small helper engine/voices.mjs keeps running while a meeting is written down.
+# One JSON request per line in, one JSON answer per line out. Sound is 16 kHz mono 16-bit; nothing of it is kept here.
+import base64, json, sys, wave
+import numpy as np
+import sherpa_onnx as so
+
+RATE = 16000
+args = json.loads(sys.argv[1])  # paths of the models, and how many threads to use
+threads = int(args.get("threads", 2))
+_embed = _talk = _words = None
+
+
+def embedder():
+    global _embed
+    if _embed is None:
+        _embed = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=args["voice"], num_threads=threads))
+    return _embed
+
+
+def print_of(audio):
+    """A voice as numbers of length 1, or None when there is too little of it."""
+    ex = embedder()
+    s = ex.create_stream()
+    s.accept_waveform(RATE, audio)
+    s.input_finished()
+    if not ex.is_ready(s):
+        return None
+    v = np.array(ex.compute(s))
+    n = float(np.linalg.norm(v))
+    return [round(float(x), 5) for x in v / n] if n > 0 else None
+
+
+def speech_in(audio):
+    """The stretches with a person talking, as (from, to) in samples."""
+    c = so.VadModelConfig()
+    c.silero_vad.model = args["speech"]
+    c.silero_vad.threshold = 0.45
+    c.silero_vad.min_speech_duration = 0.15
+    c.silero_vad.min_silence_duration = 0.25
+    c.sample_rate = RATE
+    vad = so.VoiceActivityDetector(c, buffer_size_in_seconds=max(30, len(audio) // RATE + 5))
+    w = c.silero_vad.window_size
+    for i in range(0, len(audio), w):
+        part = audio[i:i + w]
+        vad.accept_waveform(part if len(part) == w else np.pad(part, (0, w - len(part))))
+    vad.flush()
+    out = []
+    while not vad.empty():
+        out.append((vad.front.start, vad.front.start + len(vad.front.samples)))
+        vad.pop()
+    return out
+
+
+def who(r):
+    audio = sound(r)
+    talk = speech_in(audio)
+    seconds = sum(b - a for a, b in talk) / RATE
+    said = np.concatenate([audio[a:b] for a, b in talk]) if talk else audio[:0]
+    return {"speech": round(seconds, 2), "voice": print_of(said) if seconds >= 0.8 else None}
+
+
+def talkers(r):
+    """A whole recording: who spoke when, and each one's voice."""
+    global _talk
+    if _talk is None:
+        _talk = so.OfflineSpeakerDiarization(so.OfflineSpeakerDiarizationConfig(
+            segmentation=so.OfflineSpeakerSegmentationModelConfig(pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=args["turns"]), num_threads=threads),
+            embedding=so.SpeakerEmbeddingExtractorConfig(model=args["voice"], num_threads=threads),
+            clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.55), min_duration_on=0.3, min_duration_off=0.5))
+    with wave.open(r["file"], "rb") as w:
+        w.setpos(min(w.getnframes(), int(r.get("start", 0) * RATE)))
+        audio = floats(w.readframes(int(r["seconds"] * RATE) if r.get("seconds") else w.getnframes()))
+    if len(audio) < RATE:
+        return {"turns": [], "voices": {}}
+    turns = [(int(t.speaker), float(t.start), float(t.end)) for t in _talk.process(audio).sort_by_start_time()]
+    voices = {}
+    for k in {t[0] for t in turns}:
+        mine = sorted((t for t in turns if t[0] == k), key=lambda t: t[1] - t[2])
+        parts, n = [], 0
+        for _, a, b in mine:  # its longest stretches say most about a voice
+            parts.append(audio[int(a * RATE):int(b * RATE)])
+            n += len(parts[-1])
+            if n > 30 * RATE:
+                break
+        voices[k] = print_of(np.concatenate(parts))
+    return {"turns": [[k, round(a, 2), round(b, 2)] for k, a, b in turns], "voices": voices}
+
+
+def words(r):
+    global _words
+    if _words is None:
+        d = args["words"]
+        _words = so.OfflineRecognizer.from_transducer(encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx", joiner=f"{d}/joiner.int8.onnx",
+                                                      tokens=f"{d}/tokens.txt", num_threads=max(threads, 4), model_type="nemo_transducer")
+    s = _words.create_stream()
+    s.accept_waveform(RATE, sound(r))
+    _words.decode_stream(s)
+    return {"text": s.result.text.strip(), "tokens": list(s.result.tokens), "times": [round(float(t), 2) for t in s.result.timestamps]}
+
+
+def floats(raw):
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def sound(r):
+    return floats(base64.b64decode(r["pcm"]))
+
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stdin.reconfigure(encoding="utf-8")
+for line in sys.stdin:
+    r = json.loads(line)
+    try:
+        out = {"who": who, "talkers": talkers, "words": words}[r["do"]](r)
+    except Exception as e:  # one bad piece of sound must not end the meeting
+        out = {"error": str(e)[:300] or type(e).__name__}
+    print(json.dumps({"id": r["id"], **out}), flush=True)

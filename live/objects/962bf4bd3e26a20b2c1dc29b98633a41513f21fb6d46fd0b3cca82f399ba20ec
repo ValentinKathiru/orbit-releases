@@ -1,0 +1,108 @@
+// Telling speakers apart in a meeting, on this computer (voices.py does the listening, with sherpa-onnx in Orbit's Python
+// kit). Nothing is uploaded. The models are fetched once, about 38 MB in all:
+//   turns    pyannote segmentation 3.0 (MIT): when one person stops and another starts
+//   voice    3D-Speaker CAM++ (Apache-2.0): what a voice sounds like, as numbers that can be compared
+//   speech   Silero VAD (MIT): whether anyone is talking at all, so noise isn't written down as words
+//   words    NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0), only if the person picks it for the words (about 490 MB)
+// They come from the sherpa-onnx project's own releases and must match the sums here.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+const FROM = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
+export const FILES = {
+  turns: { url: `${FROM}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2`, sha: "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488", dir: "sherpa-onnx-pyannote-segmentation-3-0", file: "model.int8.onnx" },
+  voice: { url: `${FROM}/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`, sha: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b" },
+  speech: { url: `${FROM}/asr-models/silero_vad.onnx`, sha: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6" },
+  words: { url: `${FROM}/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2`, sha: "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d", dir: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", size: 488_140_948 },
+};
+const UNPACK = "import sys, tarfile\nwith tarfile.open(sys.argv[1]) as t: t.extractall(sys.argv[2], filter='data')";
+const IDLE_MS = 3 * 60_000;
+
+export class Voices {
+  //   dir: where the models are kept. kit(): python-kit.mjs.
+  constructor({ dir, kit, fetchImpl = fetch, spawnImpl = spawn, script = join(import.meta.dirname, "voices.py") }) {
+    Object.assign(this, { dir, kit, fetch: fetchImpl, spawn: spawnImpl, script });
+    this.next = 0; this.waiting = new Map(); this.child = null; this.getting = new Map(); this.progress = null;
+  }
+
+  #at(key) { const f = FILES[key]; return f.dir ? join(this.dir, f.dir, f.file ?? "") : join(this.dir, f.url.split("/").pop()); }
+  has(key) { return existsSync(this.#at(key)); }
+
+  // Fetches what is missing. Safe to call early and often.
+  async prepare({ words = false } = {}) {
+    const kit = this.kit();
+    await kit?.ensure?.();
+    this.python = await kit?.extra("sherpa-onnx", "sherpa_onnx");
+    if (!this.python) throw new Error("Orbit couldn't set up what tells speakers apart. It needs the internet for this once.");
+    for (const key of ["speech", "voice", "turns", ...(words ? ["words"] : [])]) await this.#get(key);
+  }
+  #get(key) {
+    if (this.has(key)) return null;
+    if (!this.getting.has(key)) this.getting.set(key, this.#fetch(key).finally(() => { this.getting.delete(key); this.progress = null; }));
+    return this.getting.get(key);
+  }
+  async #fetch(key) {
+    const f = FILES[key], tmp = join(this.dir, `${key}.download`), out = join(this.dir, `${key}.new`);
+    mkdirSync(this.dir, { recursive: true });
+    try {
+      const res = await this.fetch(f.url, { signal: AbortSignal.timeout(30 * 60_000) });
+      if (!res.ok || !res.body) throw new Error(`Couldn't download the speech model (HTTP ${res.status}).`);
+      const hash = createHash("sha256"), size = Number(res.headers.get("content-length") || f.size || 0);
+      let done = 0;
+      const mine = this;
+      await pipeline(Readable.fromWeb(res.body), async function* (chunks) { for await (const c of chunks) { hash.update(c); done += c.length; if (key === "words" && size) mine.progress = done / size; yield c; } }, createWriteStream(tmp));
+      if (hash.digest("hex") !== f.sha) throw new Error("The speech model download was damaged. Try again.");
+      if (!f.dir) { renameSync(tmp, this.#at(key)); return; }
+      rmSync(out, { recursive: true, force: true }); mkdirSync(out);
+      await new Promise((ok, no) => this.spawn(this.python, ["-I", "-c", UNPACK, tmp, out], { stdio: "ignore", windowsHide: true }).on("error", no).on("close", (code) => (code === 0 ? ok() : no(new Error("The speech model couldn't be unpacked.")))));
+      renameSync(join(out, f.dir), join(this.dir, f.dir));
+    } finally { rmSync(tmp, { force: true }); rmSync(out, { recursive: true, force: true }); }
+  }
+
+  #start() {
+    const threads = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+    const child = this.spawn(this.python, ["-I", this.script, JSON.stringify({ threads, turns: this.#at("turns"), voice: this.#at("voice"), speech: this.#at("speech"), words: this.#at("words") })], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    let rest = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      const lines = (rest + d).split("\n"); rest = lines.pop();
+      for (const l of lines) { let r; try { r = JSON.parse(l); } catch { continue; } const w = this.waiting.get(r.id); this.waiting.delete(r.id); r.error ? w?.no(new Error(r.error)) : w?.ok(r); }
+      this.#rest();
+    });
+    const over = () => { if (this.child !== child) return; this.child = null; for (const w of this.waiting.values()) w.no(new Error("The speech helper stopped.")); this.waiting.clear(); };
+    child.on("error", over); child.on("close", over); child.stdin.on("error", () => {});
+    this.child = child;
+  }
+  // It holds a few hundred MB, so it goes when nothing has asked for a while.
+  #rest() { clearTimeout(this.idle); if (!this.waiting.size) this.idle = setTimeout(() => this.stop(), IDLE_MS).unref?.(); }
+  #ask(message) {
+    clearTimeout(this.idle);
+    if (!this.child) this.#start();
+    const id = ++this.next;
+    return new Promise((ok, no) => { this.waiting.set(id, { ok, no }); this.child.stdin.write(`${JSON.stringify({ id, ...message })}\n`); });
+  }
+  stop() { clearTimeout(this.idle); const c = this.child; this.child = null; c?.kill(); for (const w of this.waiting.values()) w.no(new Error("The speech helper stopped.")); this.waiting.clear(); }
+
+  // { speech: seconds of talking, voice: numbers or null } for one piece of sound.
+  who(pcm) { return this.#ask({ do: "who", pcm: pcm.toString("base64") }); }
+  // { turns: [[speaker, from, to]], voices: { speaker: numbers } } for a stretch of a WAV.
+  talkers(file, { start = 0, seconds = null } = {}) { return this.#ask({ do: "talkers", file, start, seconds }); }
+  // The words of one piece of sound, by Parakeet, a sentence at a time: [{ from, to, text }].
+  async words(pcm) {
+    const { tokens, times } = await this.#ask({ do: "words", pcm: pcm.toString("base64") });
+    const out = [], end = pcm.length / 32000;
+    let text = "", from = null;
+    tokens.forEach((t, i) => {
+      from ??= times[i]; text += t.replaceAll("▁", " ");
+      if (/[.?!]$/.test(t) && (i + 1 >= tokens.length || /^[ ▁]/.test(tokens[i + 1]))) { out.push({ from, to: Math.min(end, times[i + 1] ?? end), text: text.trim() }); text = ""; from = null; }
+    });
+    if (text.trim()) out.push({ from, to: end, text: text.trim() });
+    return out;
+  }
+}
+export const alike = (a, b) => { let n = 0; for (let i = 0; i < a.length; i++) n += a[i] * b[i]; return n; };
