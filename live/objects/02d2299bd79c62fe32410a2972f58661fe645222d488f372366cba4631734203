@@ -1,0 +1,47 @@
+// Settings > App > Updates on Windows and Linux for Orbit apps up to 0.11.5, which that page can't ask anything. The app
+// finds, downloads, checks and installs updates by itself, as always; this only looks up where that stands, so the page
+// can say it instead of sending people to the website or the app's menu. Newer apps answer the page themselves.
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+const RELEASES = "https://github.com/ValentinKathiru/orbit-releases/releases";
+const PAGE_SINCE = "0.11.6"; // the first app the page can ask
+
+export function createOlderAppUpdates({
+  env = process.env, platform = process.platform, arch = process.arch, execPath = process.execPath, dataDir, offline = () => false,
+  log = () => {}, releases = RELEASES, home = homedir(), updates = null, fetchImpl = fetch,
+}) {
+  const current = env.ORBIT_SHELL_VERSION ?? null, off = { active: false, state: () => ({ supported: false }) };
+  if (!["win32", "linux"].includes(platform) || env.ORBIT_DESKTOP !== "electron" || !current) return off;
+  try { updates ??= createRequire(import.meta.url)(join(dirname(execPath), "resources", "app.asar", "updates.cjs")); }
+  catch (error) { log(`the app's updates can't be looked up: ${error.message}`); return off; }
+  if (!updates.newer(PAGE_SINCE, current)) return off;
+
+  const cache = platform === "win32" ? env.LOCALAPPDATA || join(home, "AppData", "Local") : env.XDG_CACHE_HOME || join(home, ".cache");
+  const json = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return {}; } };
+  const onQuit = platform === "win32" || Boolean(env.APPIMAGE); // a .deb asks for the administrator's password instead
+  let release = null, error = null, checkedAt = null, working = null;
+
+  // The app notes a finished download in this file, with the SHA-512 the release names.
+  const downloaded = () => Boolean(release.sha512) && json(join(cache, "orbit-desktop-updater", "pending", "update-info.json")).sha512 === release.sha512;
+  const state = () => ({ supported: false, older: { phase: working ? "checking" : !release ? "idle" : downloaded() ? "ready" : "available",
+    version: current, next: release?.version ?? null, auto: json(join(dirname(dataDir), "desktop.json")).checkUpdates !== false, onQuit, problem: error, checkedAt } });
+
+  async function look() {
+    const r = await fetchImpl(`${releases}/latest/download/${updates.channelFile(platform, arch)}`, { signal: AbortSignal.timeout(30_000) });
+    if (!r.ok) throw new Error(`${r.status} for the newest release`);
+    const info = updates.parseChannel(await r.text());
+    if (!info.version) throw new Error("the newest release names no version");
+    release = updates.newer(info.version, current) ? { version: info.version, sha512: info.sha512 ?? info.files[0]?.sha512 } : null;
+    checkedAt = Date.now(); error = null;
+  }
+  function check() {
+    if (offline()) { error = "Offline mode is on. Turn it off in Privacy and data to check for updates."; return Promise.resolve(state()); }
+    working ??= look().catch((e) => { log(`app update check failed: ${e.message}`); error = "Orbit couldn't check for updates. Check your internet connection, then try again."; })
+      .then(() => { working = null; return state(); });
+    return working;
+  }
+  return { active: true, state, check };
+}
