@@ -1,0 +1,225 @@
+// What each message changed in the files, so it can be undone when the person edits the message or asks again.
+// In a git repository that is everything the turn changed, whatever changed it (a tool, a command, a script): the
+// folder is looked at before the first step that can write and again when the turn ends. Elsewhere it is the files Orbit's
+// own tools wrote. The contents are kept in Orbit's data folder; the repository, its index and its history are never
+// touched. A file that was changed again since is never overwritten.
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+const FILE_MAX = 10 * 1024 * 1024, FILES_MAX = 3000, HEAD_FILES_MAX = 500, RUNS_MAX = 100, CHAT_MAX = 300 * 1024 * 1024, KEEP_MS = 30 * 86_400_000;
+const sha = (buf) => createHash("sha1").update(buf).digest("hex");
+const within = (file, dir) => { const r = relative(dir, file); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
+const same = (a, b) => (a?.h ?? null) === (b?.h ?? null) && Boolean(a?.x) === Boolean(b?.x) && Boolean(a?.l) === Boolean(b?.l);
+const inRepo = (dir) => { for (let d = dir; ; d = dirname(d)) { if (existsSync(join(d, ".git"))) return true; if (dirname(d) === d) return false; } };
+const names = (out) => String(out).split("\0").filter(Boolean);
+function git(cwd, args, { input = null, buffer = false } = {}) {
+  return new Promise((done, failed) => {
+    const child = execFile("git", ["--no-optional-locks", "-c", "core.quotepath=off", ...args], { cwd, encoding: buffer ? "buffer" : "utf8", timeout: 20_000, maxBuffer: 1 << 28, windowsHide: true }, (error, out) => (error ? failed(error) : done(out)));
+    if (input !== null) { child.stdin.on("error", () => {}); child.stdin.end(input); }
+  });
+}
+const line = async (cwd, args) => { try { return (await git(cwd, args)).trim() || null; } catch { return null; } };
+
+export class TurnFiles {
+  constructor(root) { this.root = root; this.open = new Map(); this.logs = new Map(); }
+
+  #dir(chat) { return join(this.root, String(chat).replace(/[^\w-]/g, "_")); }
+  #log(chat) {
+    if (!this.logs.has(chat)) { let runs = []; try { runs = JSON.parse(readFileSync(join(this.#dir(chat), "log.json"), "utf8")); } catch { /* none yet */ } this.logs.set(chat, runs); }
+    return this.logs.get(chat);
+  }
+  #save(chat) {
+    const dir = this.#dir(chat), file = join(dir, "log.json");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(`${file}.tmp`, JSON.stringify(this.#log(chat))); renameSync(`${file}.tmp`, file);
+  }
+
+  // ---------- what a file is right now ----------
+  // { h: hash of its contents, x: can be run, l: a link } with the contents kept, null when there is no such file, or
+  // { h, big: true } for one too large to keep.
+  #keep(chat, buf, more = {}) {
+    const h = sha(buf), dir = join(this.#dir(chat), "files"), file = join(dir, h);
+    if (!existsSync(file)) { mkdirSync(dir, { recursive: true }); writeFileSync(`${file}.tmp`, buf); renameSync(`${file}.tmp`, file); }
+    return { h, ...more };
+  }
+  #now(chat, path, { keep = true } = {}) {
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st) return null;
+    const put = (buf, more) => (keep ? this.#keep(chat, buf, more) : { h: sha(buf), ...more });
+    if (st.isSymbolicLink()) return put(Buffer.from(readlinkSync(path)), { l: true });
+    if (!st.isFile()) return undefined; // a folder, a socket: not ours to put back
+    if (st.size > FILE_MAX) return { h: `${st.size}-${Math.round(st.mtimeMs)}`, big: true };
+    return put(readFileSync(path), process.platform !== "win32" && st.mode & 0o100 ? { x: true } : {});
+  }
+
+  // Everything that differs from the last commit. Null when the folder is no repository, or has too much to look through.
+  async #look(chat, cwd) {
+    if (!inRepo(cwd)) return null;
+    const top = await line(cwd, ["rev-parse", "--show-toplevel"]);
+    if (!top) return null;
+    const [head, branch, status] = await Promise.all([line(top, ["rev-parse", "--verify", "-q", "HEAD"]), line(top, ["symbolic-ref", "-q", "HEAD"]), git(top, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=all"])]);
+    const paths = names(status).map((l) => l.slice(3)).filter((p) => !p.endsWith("/"));
+    if (paths.length > FILES_MAX) return null;
+    const dirty = {};
+    for (const p of paths) { const is = this.#now(chat, join(top, p)); if (is !== undefined) dirty[p] = is; }
+    return { top: resolve(top), head, branch, dirty };
+  }
+  // Files as a commit has them, as they would be on disk here (line endings, large files).
+  async #atCommit(chat, top, head, paths) {
+    const out = {};
+    if (!head || !paths.length) return Object.fromEntries(paths.map((p) => [p, null]));
+    const modes = new Map();
+    for (let i = 0; i < paths.length; i += 200) for (const row of names(await git(top, ["--literal-pathspecs", "ls-tree", "-r", "-z", head, "--", ...paths.slice(i, i + 200)]))) { const at = row.indexOf("\t"); modes.set(row.slice(at + 1), row.slice(0, 6)); }
+    for (const p of paths) {
+      const mode = modes.get(p);
+      if (!mode) { out[p] = null; continue; }
+      if (mode === "160000") continue;
+      const buf = await git(top, mode === "120000" ? ["cat-file", "blob", `${head}:${p}`] : ["cat-file", "--filters", `${head}:${p}`], { buffer: true });
+      out[p] = buf.length > FILE_MAX ? { h: `${head}-${p}`, big: true } : this.#keep(chat, buf, mode === "120000" ? { l: true } : mode === "100755" && process.platform !== "win32" ? { x: true } : {});
+    }
+    return out;
+  }
+
+  // ---------- one turn ----------
+
+  current(chat) { return this.open.get(chat)?.uid ?? null; }
+  // Before the first step of a turn that can write. Asked again in the same turn, it does nothing.
+  async begin(chat, uid, cwd) {
+    const on = this.open.get(chat);
+    if (on?.uid === uid) return on.ready;
+    if (on) await this.end(chat);
+    const log = this.#log(chat);
+    let run = log.at(-1);
+    if (run?.open && run.uid !== uid) { this.open.set(chat, { uid: run.uid, run, ready: Promise.resolve() }); await this.end(chat); run = null; }
+    const carried = run?.open; // the same turn, carried on after a restart
+    if (!carried) { run = { uid, at: Date.now(), cwd, open: true, own: {} }; log.push(run); }
+    const entry = { uid, run };
+    this.open.set(chat, entry);
+    entry.ready = (async () => {
+      if (!carried) run.before = await this.#look(chat, cwd).catch(() => null);
+      this.#save(chat);
+      // Two chats at work in one folder: what a command changed can't be told apart, so only the files each wrote itself count.
+      const place = run.before?.top ?? resolve(cwd);
+      for (const [other, o] of this.open) if (other !== chat && (o.run.before?.top ?? resolve(o.run.cwd)) === place) { o.run.shared = true; run.shared = true; }
+    })();
+    return entry.ready;
+  }
+  // A file one of Orbit's tools is about to write.
+  touch(chat, path) {
+    const run = this.open.get(chat)?.run;
+    if (!run || run.own[path] !== undefined) return;
+    const is = this.#now(chat, path);
+    if (is !== undefined) { run.own[path] = is; this.#save(chat); }
+  }
+  // When the turn is over. Returns how many files it changed.
+  async end(chat) {
+    const on = this.open.get(chat);
+    if (!on) return 0;
+    await on.ready;
+    const { run } = on, files = new Map();
+    try {
+      const after = run.before ? await this.#look(chat, run.cwd).catch(() => null) : null;
+      if (after && after.branch === run.before.branch) await this.#compare(chat, run, after, files);
+      let own = Object.keys(run.own);
+      if (after && !run.shared) { // in the repository only what git leaves out: the rest was compared above
+        const inside = own.filter((p) => within(p, after.top)), rel = (p) => relative(after.top, p).split(sep).join("/");
+        const ignored = inside.length ? new Set(names(await git(after.top, ["check-ignore", "-z", "--stdin"], { input: `${inside.map(rel).join("\0")}\0` }).catch(() => ""))) : new Set();
+        own = own.filter((p) => !inside.includes(p) || ignored.has(rel(p)));
+      }
+      for (const p of own) if (!files.has(p)) { const now = this.#now(chat, p); if (now !== undefined && !same(run.own[p], now)) files.set(p, { path: p, before: run.own[p], after: now }); }
+      if (run.shared) for (const p of files.keys()) if (run.own[p] === undefined) files.delete(p);
+    } finally { if (this.open.get(chat) === on) this.open.delete(chat); }
+    const log = this.#log(chat), i = log.indexOf(run);
+    if (i >= 0) { if (files.size) log[i] = { uid: run.uid, at: run.at, cwd: run.cwd, files: [...files.values()] }; else log.splice(i, 1); }
+    this.#trim(chat);
+    this.#save(chat);
+    return files.size;
+  }
+  async #compare(chat, run, after, files) {
+    const { before } = run, top = after.top;
+    const moved = before.head !== after.head && before.head && after.head ? names(await git(top, ["diff", "--name-only", "--no-renames", "--ignore-submodules=all", "-z", before.head, after.head])) : [];
+    if (moved.length > HEAD_FILES_MAX) return;
+    const paths = [...new Set([...Object.keys(before.dirty), ...Object.keys(after.dirty), ...moved])];
+    const was = await this.#atCommit(chat, top, before.head, paths.filter((p) => !(p in before.dirty)));
+    for (const p of paths) {
+      const old = p in before.dirty ? before.dirty[p] : was[p], full = join(top, ...p.split("/"));
+      const now = p in after.dirty ? after.dirty[p] : this.#now(chat, full);
+      if (old !== undefined && now !== undefined && !same(old, now)) files.set(full, { path: full, before: old, after: now });
+    }
+  }
+
+  // ---------- undoing ----------
+
+  // The runs from a message on, however often it was asked: since the first time its turn changed something.
+  #since(chat, uid) { const log = this.#log(chat), i = log.findIndex((r) => r.uid === uid); return i < 0 ? [] : log.slice(i); }
+  // Every file that changed since then: what it goes back to, or why it stays as it is.
+  #plan(chat, runs) {
+    const plan = new Map();
+    for (const run of [...runs].reverse()) for (const f of run.files ?? []) {
+      const p = plan.get(f.path);
+      if (!p) plan.set(f.path, { path: f.path, to: f.before, last: f.after, broken: false });
+      else if (!p.broken) { if (same(f.after, p.to)) p.to = f.before; else p.broken = true; } // changed by someone else in between: back to theirs
+    }
+    return [...plan.values()].map((p) => {
+      let now; try { now = this.#now(chat, p.path, { keep: false }); } catch { now = undefined; }
+      const what = p.to === null ? "remove" : p.last === null ? "bring back" : "restore";
+      if (now !== undefined && same(now, p.to)) return { ...p, what, done: true };
+      const why = now === undefined || !same(now, p.last) ? "changed since" : p.to?.big ? "too large" : p.to && !existsSync(join(this.#dir(chat), "files", p.to.h)) ? "no longer kept" : null;
+      return { ...p, what, why };
+    }).filter((p) => !p.done).sort((a, b) => a.path.localeCompare(b.path));
+  }
+  async #settle(chat) { // a turn that a crash cut off ends here, with the files as they are
+    const last = this.#log(chat).at(-1);
+    if (last?.open && !this.open.has(chat)) { this.open.set(chat, { uid: last.uid, run: last, ready: Promise.resolve() }); await this.end(chat); }
+  }
+  async list(chat, uid) {
+    await this.#settle(chat);
+    return this.#plan(chat, this.#since(chat, uid).filter((r) => !r.open)).map(({ path, what, why }) => ({ path, what, ...(why ? { why } : {}) }));
+  }
+  async undo(chat, uid) {
+    await this.#settle(chat);
+    const runs = this.#since(chat, uid), undone = [], kept = [];
+    for (const p of this.#plan(chat, runs)) {
+      if (p.why) { kept.push({ path: p.path, why: p.why }); continue; }
+      try {
+        if (p.to === null) { rmSync(p.path, { force: true }); this.#dropEmpty(dirname(p.path), runs[0].cwd); }
+        else {
+          const buf = readFileSync(join(this.#dir(chat), "files", p.to.h));
+          mkdirSync(dirname(p.path), { recursive: true });
+          if (p.to.l || lstatSync(p.path, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(p.path, { force: true });
+          if (p.to.l) symlinkSync(buf.toString(), p.path);
+          else { writeFileSync(p.path, buf); if (process.platform !== "win32") { const mode = statSync(p.path).mode & 0o777; chmodSync(p.path, p.to.x ? mode | 0o111 : mode & ~0o111); } }
+        }
+        undone.push(p.path);
+      } catch (error) { kept.push({ path: p.path, why: error.code === "EACCES" || error.code === "EPERM" || error.code === "EBUSY" ? "in use" : "could not be written" }); }
+    }
+    const log = this.#log(chat);
+    this.logs.set(chat, log.filter((r) => !runs.includes(r)));
+    this.#trim(chat); this.#save(chat);
+    return { undone, kept };
+  }
+  // Folders the turn made go with their last file, never the chat's own folder.
+  #dropEmpty(dir, cwd) { for (let d = dir; within(d, cwd) && resolve(d) !== resolve(cwd) && !existsSync(join(d, ".git")); d = dirname(d)) { try { rmdirSync(d); } catch { return; } } }
+
+  // ---------- keeping it small ----------
+  #trim(chat) {
+    const dir = join(this.#dir(chat), "files");
+    let all = []; try { all = readdirSync(dir).map((h) => ({ h, size: statSync(join(dir, h)).size })); } catch { return; }
+    let log = this.#log(chat).slice(-RUNS_MAX);
+    const size = new Map(all.map((f) => [f.h, f.size]));
+    const used = (runs) => new Set(runs.flatMap((r) => [...(r.files ?? []).flatMap((f) => [f.before, f.after]), ...Object.values(r.own ?? {}), ...Object.values(r.before?.dirty ?? {})]).filter(Boolean).map((x) => x.h));
+    const weight = (set) => [...set].reduce((n, h) => n + (size.get(h) ?? 0), 0);
+    let keep = used(log);
+    while (log.length > 1 && !log[0].open && weight(keep) > CHAT_MAX) { log = log.slice(1); keep = used(log); }
+    this.logs.set(chat, log);
+    for (const f of all) if (!keep.has(f.h)) rmSync(join(dir, f.h), { force: true });
+  }
+  forget(chat) { this.open.delete(chat); this.logs.delete(chat); rmSync(this.#dir(chat), { recursive: true, force: true, maxRetries: 3 }); }
+  // Chats nobody worked in for a month.
+  prune(now = Date.now()) {
+    let dirs = []; try { dirs = readdirSync(this.root); } catch { return; }
+    for (const d of dirs) try { if (now - statSync(join(this.root, d, "log.json")).mtimeMs > KEEP_MS) rmSync(join(this.root, d), { recursive: true, force: true }); } catch { /* being written */ }
+  }
+}
