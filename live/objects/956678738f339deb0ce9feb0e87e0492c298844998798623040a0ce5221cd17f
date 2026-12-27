@@ -1,0 +1,33 @@
+// Says so when a chat is done while the person is somewhere else: another window, another app.
+import { S, threadHref, threadStatus } from "./state.js";
+
+const working = new Set(); // chats at work at the last look
+const told = new Map(); // chat -> when it was last told, so the open chat and the list don't both say it
+// A new chat has no file yet where it is open, and has one in the list: its own id is the same in both.
+const keyOf = (t) => (t.file || t.sessionFile || t.liveId || "").replace(/^local:/, "");
+
+function tell(t, ended) {
+  const key = keyOf(t);
+  if (!key || document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") return;
+  // A chat that another one leads speaks through that one, and the lead is done when its chats are.
+  if ((t.leadId && ended !== "error") || S.data.threads.some((x) => x.leadId && x.leadId === (t.liveId ?? t.id) && threadStatus(x) === "working")) return;
+  if (ended === "aborted" || ended === "moved" || Date.now() - (told.get(key) ?? 0) < 8000) return;
+  told.set(key, Date.now());
+  const n = new Notification(ended === "error" ? "Orbit stopped before it was done" : "Orbit is done", { body: t.title || "New chat", tag: `orbit-done-${key}` });
+  n.onclick = () => { window.focus(); location.hash = threadHref({ file: t.file || t.sessionFile, liveId: t.liveId }); n.close(); };
+}
+// Work the person didn't start themself (a job, a helper) speaks through its own chat or page.
+const theirs = (t) => !["job", "helper"].includes(t.origin);
+
+function lookFinished() {
+  for (const t of S.data.threads) {
+    const key = keyOf(t);
+    if (!key || !theirs(t)) continue;
+    if (threadStatus(t) === "working") working.add(key);
+    else if (threadStatus(t) !== "attention" && working.delete(key)) tell(t, t.lastStatus);
+  }
+}
+// The open chat knows the moment it happens. Its last words come first, so the result is known a second later.
+function turnFinished(t) { if (theirs(t)) setTimeout(() => { if (t.status !== "working") tell(t, t.lastTurn); }, 400); }
+
+export { lookFinished, turnFinished };

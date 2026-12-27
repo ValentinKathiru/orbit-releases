@@ -1,0 +1,86 @@
+// Comments on lines of a change: click a line in the Changes tab, say what should be different, and send all comments to the
+// chat as one message. Comments not sent yet are kept in this window. "Review" has the chat look for problems itself.
+import { $, esc, fail, store } from "./util.js";
+import { icon } from "./icons.js";
+import { numberedDiff } from "./markdown.js";
+import { sendToThread } from "./thread.js";
+import { chatIdOf } from "./side-chats.js";
+
+const KEY = "changeComments", KEEP = 20;
+const listOf = (t) => (store.get(KEY, {}) ?? {})[chatIdOf(t)] ?? [];
+function keep(t, list) {
+  const all = { ...(store.get(KEY, {}) ?? {}) }, id = chatIdOf(t);
+  delete all[id];
+  if (list.length) all[id] = list;
+  store.set(KEY, Object.fromEntries(Object.entries(all).slice(-KEEP)));
+}
+
+let writing = null; // { chat, el } of the open box
+const commenting = (t) => Boolean(writing && writing.chat === chatIdOf(t) && writing.el.isConnected);
+const can = (t) => t?.engine === "local" && Boolean(chatIdOf(t));
+const plural = (n) => `${n} comment${n === 1 ? "" : "s"}`;
+
+const noteHtml = (c, i) => `<div class="line-note" data-note="${i}"><span>${esc(c.note)}</span><button class="icon-btn" type="button" data-note-edit="${i}" title="Change this comment" aria-label="Change this comment">${icon("edit", 13)}</button><button class="icon-btn" type="button" data-note-drop="${i}" title="Remove this comment" aria-label="Remove this comment">${icon("x", 13)}</button></div>`;
+function commentDiff(t, text) {
+  const list = can(t) ? listOf(t) : [];
+  return numberedDiff(text, { after: (at) => list.map((c, i) => (c.at === at ? noteHtml(c, i) : "")).join("") });
+}
+
+function commentsHtml(t) {
+  if (!can(t) || !t.git?.status?.length) return "";
+  const n = listOf(t).length;
+  return `<div class="notes-bar">${n ? `<button class="btn sm primary" type="button" data-notes-send>Send ${plural(n)}</button><button class="btn sm ghost" type="button" data-notes-clear>Clear</button>`
+    : `<button class="btn sm" type="button" data-notes-review title="Orbit looks for real problems in these changes and changes nothing">${icon("search", 14)}Review</button><span class="muted">Click a line to comment on it.</span>`}</div>`;
+}
+
+const said = (list) => `Please work these comments into the changes:\n\n${list.map((c, i) => {
+  const [path, line, side] = c.at.split("|");
+  return `${i + 1}. ${path}, ${side === "old" ? "removed line" : "line"} ${line}${c.code ? `: ${c.code}` : ""}\n   ${c.note.replace(/\n/g, "\n   ")}`;
+}).join("\n")}`;
+
+function wireComments(root, t, repaint) {
+  if (!can(t)) return;
+  const send = $("[data-notes-send]", root), clear = $("[data-notes-clear]", root), review = $("[data-notes-review]", root);
+  const post = async (button, text, sent = () => {}) => {
+    button.disabled = true;
+    try { await sendToThread({ text, images: [], behavior: "steer" }); sent(); } catch (error) { fail(error); }
+    repaint();
+  };
+  if (send) send.onclick = () => post(send, said(listOf(t)), () => keep(t, []));
+  if (clear) clear.onclick = () => { keep(t, []); repaint(); };
+  if (review) review.onclick = () => post(review, "/review");
+  const box = $("[data-git-diff]", root);
+  if (!box) return;
+  box.onclick = (e) => {
+    const edit = e.target.closest("[data-note-edit]"), drop = e.target.closest("[data-note-drop]"), line = e.target.closest("[data-at]");
+    if (drop) { keep(t, listOf(t).filter((_, i) => i !== Number(drop.dataset.noteDrop))); repaint(); return; }
+    if (edit) { const i = Number(edit.dataset.noteEdit); write(t, edit.closest(".line-note"), { index: i, ...listOf(t)[i] }, repaint); return; }
+    if (line && !String(getSelection() ?? "").trim()) write(t, line, { at: line.dataset.at, code: line.textContent.slice(line.firstElementChild.textContent.length + 1).trim().slice(0, 160) }, repaint);
+  };
+}
+function write(t, below, comment, repaint) {
+  if (writing?.el.isConnected && $("textarea", writing.el).value.trim()) { $("textarea", writing.el).focus(); return; }
+  writing?.el.remove();
+  const el = document.createElement("form");
+  el.className = "line-write";
+  el.innerHTML = `<textarea rows="2" aria-label="Your comment" placeholder="What should change here?">${esc(comment.note ?? "")}</textarea><div class="row"><span class="spacer"></span><button class="btn sm ghost" type="button" data-x>Cancel</button><button class="btn sm primary" type="submit">${comment.index == null ? "Add comment" : "Save"}</button></div>`;
+  below.after(el);
+  writing = { chat: chatIdOf(t), el };
+  const ta = $("textarea", el), close = () => { el.remove(); writing = null; repaint(); };
+  ta.focus();
+  $("[data-x]", el).onclick = close;
+  ta.onkeydown = (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.requestSubmit(); }
+  };
+  el.onsubmit = (e) => {
+    e.preventDefault();
+    const note = ta.value.trim(), list = [...listOf(t)];
+    if (!note) { ta.focus(); return; }
+    const made = { at: comment.at, code: comment.code ?? "", note };
+    if (comment.index == null) list.push(made); else list[comment.index] = made;
+    keep(t, list); close();
+  };
+}
+
+export { commentDiff, commenting, commentsHtml, wireComments };

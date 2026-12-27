@@ -1,0 +1,217 @@
+// What a person already set up for coding tools like Claude Code and Codex, so it works in Orbit without copying it over:
+// instructions for every project, instructions in the folders above and next to a project, the files those pull in with
+// "@file", saved commands, skills, and tool servers. Everything here is read where it is. Orbit never writes to it.
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { skillsIn } from "../code-prompt.mjs";
+
+export const setupHome = () => process.env.ORBIT_SETUP_HOME || homedir(); // tests use a folder of their own
+const FILE_MAX = 20_000, TOTAL_MAX = 60_000, IMPORT_DEPTH = 5, NAMES_MAX = 60;
+const read = (file) => { try { return statSync(file).isFile() ? readFileSync(file, "utf8") : null; } catch { return null; } };
+const real = (file) => { try { return realpathSync(file); } catch { return null; } };
+const within = (file, dir) => { const r = relative(dir, file); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
+const cut = (text, n) => (text.length > n ? `${text.slice(0, n)}\n… (cut here: read the file for the rest)` : text);
+
+function repoTop(cwd) { for (let d = cwd; ; d = dirname(d)) { if (existsSync(join(d, ".git"))) return d; if (dirname(d) === d) return null; } }
+
+// The folders whose instructions count, outermost first. In the person's home folder that is every folder on the way
+// down; elsewhere (a shared disk) only up to the repository, because anyone may have written above it.
+export function instructionFolders(cwd, home = setupHome()) {
+  const stop = within(cwd, home) ? home : repoTop(cwd) ?? cwd;
+  const dirs = [];
+  for (let d = cwd; ; d = dirname(d)) { dirs.unshift(d); if (d === stop || dirname(d) === d) return dirs; }
+}
+
+// Puts the text of "@path" imports in place, as Claude Code does. Code is left alone. A project's file reaches only into
+// its own folder: a cloned repository must not be able to pull a private file into the chat.
+function withImports(text, file, roots, seen, depth = 0) {
+  if (depth >= IMPORT_DEPTH) return text;
+  return text.split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/).map((part, i) => (i % 2 ? part : part.replace(/(^|\s)@((?:~\/|\.{1,2}\/|\/)?[^\s@`"'<>()]+)/g, (all, space, named) => {
+    for (const path of [named, named.replace(/[.,;:!?]+$/, "")]) {
+      const full = real(path.startsWith("~/") ? join(roots.home, path.slice(2)) : resolve(dirname(file), path));
+      const inside = full && (roots.any || roots.dirs.some((d) => within(full, d)));
+      const body = inside ? read(full) : null;
+      if (body === null || body.includes("\0")) continue;
+      if (seen.has(full)) return `${space}(${path}: already above)`;
+      seen.add(full);
+      return `${space}\n[from ${full}]\n${withImports(body.trim(), full, roots, seen, depth + 1)}\n[end of ${basename(full)}]\n`;
+    }
+    return all;
+  }))).join("");
+}
+
+// [{ file, title, text }] in the order they are read: the person's own first, then from the outside in, so what is
+// closest to the work comes last and wins.
+export function instructions(cwd, { home = setupHome() } = {}) {
+  const out = [], seen = new Set();
+  let room = TOTAL_MAX;
+  const add = (file, title, roots) => {
+    const full = real(file);
+    if (!full || seen.has(full) || room <= 0) return;
+    const body = read(full);
+    if (!body?.trim()) return;
+    seen.add(full);
+    const text = cut(withImports(body.trim(), full, roots, seen).trim(), Math.min(FILE_MAX, room));
+    if (out.some((x) => x.text === text)) return; // the same words under another name
+    room -= text.length;
+    out.push({ file, title, text });
+  };
+  const mine = { any: true, home };
+  add(join(home, ".claude", "CLAUDE.md"), "Your user's instructions for every project", mine);
+  add(join(home, ".codex", "AGENTS.md"), "Your user's instructions for every project", mine);
+  const top = repoTop(cwd) ?? cwd;
+  for (const dir of instructionFolders(cwd, home)) {
+    const inProject = within(dir, top), roots = { home, dirs: [real(inProject ? top : dir) ?? dir] };
+    for (const name of ["AGENTS.md", "CLAUDE.md", join(".claude", "CLAUDE.md"), "CLAUDE.local.md"]) add(join(dir, name), `${basename(name)} (${dir === cwd ? "project" : inProject ? "repository" : "parent folder"} instructions`, roots);
+  }
+  return out.map((x) => ({ ...x, title: x.title.includes("(") ? `${x.title} from ${x.file})` : `${x.title} (from ${x.file})` }));
+}
+
+// ---------- commands and skills a message can start with ("/name") ----------
+
+const globalSkillDirs = (home) => [join(home, ".claude", "skills"), join(home, ".agents", "skills"), join(home, ".codex", "skills")];
+const frontMatter = (text) => /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+
+function commandFiles(root) {
+  const out = [];
+  const walk = (dir, prefix, depth) => {
+    let entries = []; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (out.length >= 300 || e.name.startsWith(".")) continue;
+      if (e.isDirectory() && depth < 3) walk(join(dir, e.name), `${prefix}${e.name}:`, depth + 1);
+      else if (/\.md$/i.test(e.name) && !e.isDirectory()) out.push({ name: `${prefix}${e.name.replace(/\.md$/i, "")}`.replace(/\s+/g, "-"), file: join(dir, e.name) });
+    }
+  };
+  walk(root, "", 0);
+  return out;
+}
+function describe(file) {
+  const text = read(file) ?? "", head = frontMatter(text), said = head && /^description:\s*(.+)$/m.exec(head[1])?.[1];
+  const line = said ?? (head ? text.slice(head[0].length) : text).split("\n").find((l) => l.trim()) ?? "";
+  return line.replace(/^#+\s*|^["']|["']$/g, "").trim().slice(0, 200);
+}
+
+// Everything "/" offers in a folder, the project's own first. `own`: the folder of skills switched on in Orbit.
+// Commands Orbit brings itself. One of the person's own with the same name comes first.
+const BUILT_IN = [{ name: "review", kind: "command", from: "orbit", description: "Looks over the changes for real problems, and changes nothing",
+  text: `[The user ran "/review". Review the changes, and change nothing yourself.]
+Look at what is new in this folder: what isn't committed (git status, git diff HEAD, new files), and the commits on this branch that its main branch doesn't have. If the user names something else below, review that.
+Read the code around each change and where it is used, not only the diff. Look for what would really go wrong: wrong results, broken callers, missed cases, lost data, security holes, tests that no longer test anything. Check each suspicion in the code, or by running something small, before you report it. Leave out style and taste.
+Answer with the problems, the worst first, each with its file and line, what happens and when, and how to fix it. Then one line on what you looked at and what you couldn't check. If you found nothing, say so plainly. Don't change any files.` }];
+
+export function commandsFor(cwd, { home = setupHome(), own = null } = {}) {
+  const out = [], seen = new Set();
+  const add = (c) => { const key = c.name.toLowerCase(); if (!seen.has(key)) { seen.add(key); out.push(c); } };
+  const skills = (dir, from) => { for (const s of skillsIn(dir)) add({ name: s.name.replace(/\s+/g, "-"), description: s.description, kind: "skill", from, file: join(dir, s.folder, "SKILL.md") }); };
+  const commands = (dir, from) => { for (const c of commandFiles(dir)) add({ ...c, description: describe(c.file), kind: "command", from }); };
+  for (const dir of instructionFolders(cwd, home).reverse()) if (dir !== home) commands(join(dir, ".claude", "commands"), "project");
+  for (const d of [".claude/skills", ".agents/skills", ".pi/skills"]) skills(join(cwd, d), "project");
+  commands(join(home, ".claude", "commands"), "you");
+  commands(join(home, ".codex", "prompts"), "you");
+  for (const dir of globalSkillDirs(home)) skills(dir, "you");
+  if (own) skills(own, "orbit");
+  for (const c of BUILT_IN) add(c);
+  return out;
+}
+
+// What the model reads for a message that starts with "/name". Null when it names nothing: the message is sent as typed.
+export function expandCommand(message, cwd, opts = {}) {
+  const typed = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(String(message ?? "").trim());
+  if (!typed) return null;
+  const name = typed[1].toLowerCase(), args = (typed[2] ?? "").trim();
+  const found = commandsFor(cwd, opts).find((c) => c.name.toLowerCase() === name);
+  const text = found && (found.text ?? read(found.file));
+  if (!text) return null;
+  if (found.text) return `${text}${args ? `\n\n${args}` : ""}`;
+  const body = text.slice(frontMatter(text)?.[0].length ?? 0).trim();
+  if (found.kind === "skill") return `[The user asked for the skill "${found.name}". Its folder is ${dirname(found.file)}, and paths in it are relative to that folder. Follow it:]\n${body}${args ? `\n\n[What the user wrote with it:]\n${args}` : ""}`;
+  const words = (args.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^(["'])([\s\S]*)\1$/, "$2"));
+  const takes = /\$ARGUMENTS|\$[1-9]\b/.test(body);
+  // One pass, so what the person wrote is never read as another placeholder.
+  const filled = body.replace(/\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS|\$([1-9])\b/g, (all, at, n) => (at !== undefined ? words[Number(at)] ?? "" : n ? words[Number(n) - 1] ?? "" : args));
+  const runs = /!`[^`]+`/.test(filled) ? "\n[Where it says !`command`, run that command first and use what it prints.]" : "";
+  return `[The user ran their saved command "/${found.name}":]${runs}\n${filled}${args && !takes ? `\n\n${args}` : ""}`;
+}
+
+// One line in the system prompt about the person's own skills: their names only. Listing them in full made every chat
+// carry pages about unrelated work (code-prompt.mjs).
+export function globalSkillsNote({ home = setupHome(), known = [] } = {}) {
+  const has = new Set(known), lines = [];
+  for (const dir of globalSkillDirs(home)) {
+    const names = skillsIn(dir).map((s) => s.folder).filter((n) => !has.has(n) && has.add(n));
+    if (names.length) lines.push(`In ${dir}: ${names.slice(0, NAMES_MAX).join(", ")}${names.length > NAMES_MAX ? `, and ${names.length - NAMES_MAX} more` : ""}`);
+  }
+  return lines.length ? `The user's own skills, by name. When one clearly fits the task, read <folder>/<name>/SKILL.md first.\n${lines.join("\n")}` : "";
+}
+
+// ---------- tool servers ----------
+
+const json = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+// The [mcp_servers.<name>] tables of Codex's config.toml: strings, lists of strings and inline tables of strings.
+export function codexServers(text) {
+  const out = {};
+  let at = null;
+  const value = (raw) => {
+    const v = raw.trim();
+    if (/^'[^']*'$/.test(v)) return v.slice(1, -1);
+    if (v.startsWith("{")) return Object.fromEntries([...v.matchAll(/(?:"([^"]+)"|([\w-]+))\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')/g)].map((m) => [m[1] ?? m[2], value(m[3])]));
+    if (v.startsWith("[")) return [...v.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'/g)].map((m) => value(m[0]));
+    try { return JSON.parse(v); } catch { return undefined; }
+  };
+  const lines = String(text).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      const m = /^\[mcp_servers\.(?:"([^"]+)"|([\w-]+))(?:\.(env|http_headers))?\]/.exec(line);
+      if (!m) { at = null; continue; }
+      const server = (out[m[1] ?? m[2]] ??= {});
+      at = m[3] ? (server[m[3]] ??= {}) : server;
+      continue;
+    }
+    const pair = at && /^(?:"([^"]+)"|([\w-]+))\s*=\s*(.*)$/.exec(line);
+    if (!pair) continue;
+    let raw = pair[3].replace(/^((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^#"'])*)#.*$/, "$1");
+    while (raw.trim().startsWith("[") && !raw.trim().endsWith("]") && i + 1 < lines.length) raw += ` ${lines[(i += 1)].trim()}`;
+    const v = value(raw);
+    if (v !== undefined) at[pair[1] ?? pair[2]] = v;
+  }
+  return out;
+}
+
+const strings = (o) => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v)).map(([k, v]) => [k, String(v)]));
+function cleanServer(e) {
+  if (!e || typeof e !== "object" || e.enabled === false || e.disabled === true) return null;
+  if (typeof e.url === "string" && /^https?:\/\//.test(e.url)) {
+    const headers = { ...strings(e.headers ?? e.http_headers), ...(typeof e.bearer_token_env_var === "string" ? { Authorization: `Bearer \${${e.bearer_token_env_var}}` } : {}) };
+    return { url: e.url, ...(Object.keys(headers).length ? { headers } : {}) };
+  }
+  if (typeof e.command !== "string" || !e.command.trim()) return null;
+  const env = strings(e.env);
+  return { command: e.command, args: Array.isArray(e.args) ? e.args.map(String) : [], ...(Object.keys(env).length ? { env } : {}) };
+}
+
+// The tool servers set up for other coding tools: [{ name, entry, project, from }]. `project` is the folder one belongs
+// to, or null for every folder. Finding one starts nothing: the person picks which to bring.
+export function serversElsewhere(projects = [], { home = setupHome() } = {}) {
+  const out = [];
+  const take = (servers, from, project = null) => { for (const [name, e] of Object.entries(servers ?? {})) { const entry = cleanServer(e); if (entry) out.push({ name, entry, from, project }); } };
+  const claude = json(join(home, ".claude.json"));
+  take(claude?.mcpServers, "Claude Code");
+  take(codexServers(read(join(home, ".codex", "config.toml")) ?? ""), "Codex");
+  for (const project of new Set(projects)) {
+    take(claude?.projects?.[project]?.mcpServers, "Claude Code", project);
+    take(json(join(project, ".mcp.json"))?.mcpServers, "the project's .mcp.json", project);
+    take(codexServers(read(join(project, ".codex", "config.toml")) ?? ""), "the project's Codex settings", project);
+  }
+  return out;
+}
+
+// "${NAME}" and "${NAME:-other}" in a server's settings, filled in when it starts: a key kept in the environment is
+// never copied into Orbit's file.
+export function fillEnv(entry, env = process.env) {
+  const fill = (v) => (typeof v === "string" ? v.replace(/\$\{(\w+)(?::-([^}]*))?\}/g, (all, name, other) => env[name] ?? other ?? all) : Array.isArray(v) ? v.map(fill) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v);
+  return { ...entry, ...(entry.command ? { command: fill(entry.command), args: fill(entry.args ?? []) } : {}), ...(entry.env ? { env: fill(entry.env) } : {}), ...(entry.url ? { url: fill(entry.url) } : {}), ...(entry.headers ? { headers: fill(entry.headers) } : {}) };
+}
+export const covers = (project, cwd) => !project || within(resolve(cwd), resolve(project));
