@@ -1,0 +1,56 @@
+// `orbit cmd find big files here`: says what to do, gets the command. It stands ready to run, can be changed first, and
+// nothing runs before Enter.
+import { spawn } from "node:child_process";
+import { readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename } from "node:path";
+import { clean } from "./chat.mjs";
+import { EXIT } from "./client.mjs";
+import { shellFill } from "./fill.mjs";
+import { folded, working } from "./look.mjs";
+import { Prompt } from "./prompt.mjs";
+
+const shellHere = (env) => (process.platform === "win32" ? "cmd.exe" : env.SHELL || "/bin/sh");
+// What the server needs to know to word it for this computer (../terminal-help.mjs).
+export function commandFor(orbit, text, { cwd, model = null, env = process.env }) {
+  let names = []; try { names = readdirSync(cwd, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).slice(0, 60).map((e) => `${e.name}${e.isDirectory() ? "/" : ""}`); } catch { /* a folder that can't be read */ }
+  return orbit.post("/api/terminal/command", { text, cwd, names, shell: basename(shellHere(env)), os: process.platform, ...(model ? { model: model.provider === "lmstudio" ? model.id : `${model.provider}:${model.id}` } : {}) });
+}
+export const riskLines = (risks, c, wide = 100) => risks.flatMap((r) => [`  ${(r.serious ? c.red : c.yellow)(`! ${clean(r.title)}`)}`, ...(r.note ? folded(clean(r.note), wide - 6).map((l) => c.dim(`    ${l}`)) : [])]);
+
+export async function commandOnce(connect, o, { input = process.stdin, output = process.stdout, env = process.env, c, model = null } = {}) {
+  const find = async () => { const orbit = await connect(); return commandFor(orbit, o.message, { cwd: o.cwd, model: model && await model(orbit), env }); };
+  if (!input.isTTY || !output.isTTY) { // for a script: the command and nothing else
+    const r = await find(); if (!r.command) { process.stderr.write(`${r.note}\n`); return EXIT.failed; }
+    output.write(`${r.command}\n`); for (const x of r.risks) process.stderr.write(`${x.title}\n`); return EXIT.ok;
+  }
+  const wide = output.columns || 100; let ready = 0, end, risks = [], shown = ""; const over = new Promise((r) => { end = r; }), began = Date.now();
+  const box = new Prompt({ input, output, colors: c, env, on: {
+    menu: (before) => (ready ? shellFill(before, o.cwd, env) : null), send: (text) => end(text),
+    key: (k) => { if (k.name === "escape" || k.ctrl && ["c", "d"].includes(k.name)) { end(null); return true; } return !ready || Date.now() - ready < 400; }, // Enter pressed while it was still looking must not run it
+  } });
+  box.start();
+  const moving = setInterval(() => { if (!ready) { box.status = working("Looking for the command", c, Date.now() - began); box.restatus(box.status); } }, 100);
+  box.status = working("Looking for the command", c, 0); box.hint = "Esc closes"; box.draw();
+  let run = null;
+  try {
+    const r = await Promise.race([find(), over]);
+    clearInterval(moving); box.status = "";
+    if (!r) return EXIT.stopped;
+    if (!r.command) { box.print(folded(clean(r.note), wide - 2).join("\n")); return EXIT.failed; }
+    ({ risks } = r); shown = r.command;
+    if (r.note || risks.length) box.print([...folded(clean(r.note), wide - 4).map((l) => `  ${l}`), ...riskLines(risks, c, wide)].filter(Boolean).join("\n"));
+    box.hint = "Enter runs it · change it first if you like · Esc closes"; ready = Date.now(); box.set(r.command);
+    run = await over;
+    if (run && run === shown && risks.some((x) => x.serious)) { const x = await box.pick({ title: `Run ${run.split("\n")[0].slice(0, 80)}?`, items: [{ label: "No" }, { label: "Run it", yes: true }], keys: { n: 0, y: 1 }, hint: "y runs it · n doesn't" }); if (!x?.yes) run = null; }
+  } finally { clearInterval(moving); box.close(); }
+  if (!run) return EXIT.stopped;
+  output.write(`${c.dim("$")} ${run}\n`);
+  if (/^\s*cd(\s[^;&|]*)?$/.test(run)) { output.write(`${c.dim("Only your own shell can change its folder: copy the line above into it.")}\n`); return EXIT.ok; }
+  return new Promise((done) => {
+    const quiet = () => {}; process.on("SIGINT", quiet); // Ctrl+C is for the command
+    const p = spawn(run, { shell: process.platform === "win32" ? true : shellHere(env), cwd: o.cwd, env, stdio: "inherit" });
+    p.on("error", (error) => { process.stderr.write(`${error.message.replace(homedir(), "~")}\n`); done(EXIT.failed); });
+    p.on("close", (code, signal) => { process.off("SIGINT", quiet); done(signal ? EXIT.stopped : code ?? EXIT.failed); });
+  });
+}

@@ -1,0 +1,22 @@
+// The line at the bottom of a terminal chat: what it runs with, how long it has worked, what it cost, how full it is and how
+// much of the usage limit is left. `brief`: the mode in fewer words. What matters least goes first when the window is narrow.
+import { howLong } from "./look.mjs";
+import { fit, width } from "./prompt.mjs";
+
+const until = (at, now) => { const m = Math.max(1, Math.round((at - now) / 60_000)); return m < 60 ? `${m} min` : m < 48 * 60 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`; };
+export const money = (usd) => `$${usd.toFixed(usd < 0.1 && usd > 0 ? 3 : 2)}`;
+// `left`: { pct, resetAt } or { usd, low } (../terminal-help.mjs), or null.
+export function foot({ goal = null, mode = null, brief = mode, model = null, thinking = null, worked = 0, cost = 0, full = null, left = null }, c, room, now = Date.now()) {
+  const low = left && (left.pct === undefined ? left.low : left.pct <= 20), gone = left && (left.pct === undefined ? left.usd <= 0 : left.pct === 0);
+  // [text, how much it matters, its color]
+  const parts = [
+    goal && [goal, 9, c.violet], mode && [mode, 7, c.dim], model && [model, 8, c.bold], thinking && thinking !== "default" && [`thinking ${thinking}`, 1, c.dim],
+    worked >= 1000 && [howLong(worked), 3, c.dim], cost > 0 && [money(cost), 4, c.dim], full !== null && [`${full}% full`, full >= 85 ? 10 : 5, full >= 85 ? c.yellow : c.dim],
+    left && [left.pct === undefined ? `${money(left.usd)} credit left` : `${left.pct}% of limit left${low && left.resetAt ? `, back in ${until(left.resetAt, now)}` : ""}`, low ? 11 : 6, gone ? c.red : low ? c.yellow : c.dim],
+    ["? for help", 0, c.dim],
+  ].filter(Boolean);
+  const long = () => parts.reduce((n, [t]) => n + width(t) + 3, -3) > room, said = mode && parts.find((p) => p[0] === mode);
+  if (said && long()) said[0] = brief;
+  while (parts.length > 1 && long()) parts.splice(parts.indexOf(parts.reduce((a, b) => (b[1] < a[1] ? b : a))), 1);
+  return fit(parts.map(([t, , paint]) => paint(t)).join(c.dim(" · ")), room);
+}

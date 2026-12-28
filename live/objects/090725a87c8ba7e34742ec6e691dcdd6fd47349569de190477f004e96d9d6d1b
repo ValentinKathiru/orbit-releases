@@ -1,0 +1,103 @@
+// `orbit doctor`: goes through what `orbit` needs, says what is wrong in plain words, and fixes what it can. It also works
+// when Orbit doesn't, so each check stands on its own.
+import { accessSync, closeSync, constants, existsSync, openSync, readSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { choose } from "./choices.mjs";
+import { EXIT, Orbit, cliFolder, refOf, whereIsOrbit } from "./client.mjs";
+import { ago } from "./look.mjs";
+import { Prompt } from "./prompt.mjs";
+import { shellOf, tabIsOn, turnTabOn } from "./tab.mjs";
+
+const NEWEST = "https://raw.githubusercontent.com/ValentinKathiru/orbit-releases/live/live/manifest.json"; // what the app reads too
+const short = (p) => p.replace(homedir(), "~");
+const begins = (file) => { let f; try { f = openSync(file, "r"); const b = Buffer.alloc(4000); return b.subarray(0, readSync(f, b)).toString("latin1"); } catch { return ""; } finally { if (f !== undefined) closeSync(f); } };
+const older = (a, b) => { const [x, y] = [a, b].map((v) => String(v).split(".").map(Number)); for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) < (y[i] ?? 0); return false; };
+
+// The programs called `orbit` that a terminal finds, first one first, each once.
+export function commandsOnPath(env = process.env) {
+  const seen = new Set(), names = process.platform === "win32" ? ["orbit.cmd", "orbit.exe"] : ["orbit"];
+  return String(env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean).flatMap((d) => names.map((n) => join(d, n))).filter((f) => { try { accessSync(f, constants.X_OK); const r = realpathSync(f); return !seen.has(r) && seen.add(r); } catch { return false; } })
+    .map((file) => ({ file, ours: /orbitharness/.test(realpathSync(file)) || /Orbit's terminal command|orbitharness/.test(begins(file)) }));
+}
+// The newest Orbit there is, { build, minShell } from the start of its long list of files, or null without a connection.
+async function newest({ fetchImpl = fetch } = {}) {
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 8000);
+  try {
+    const r = await fetchImpl(NEWEST, { signal: stop.signal, cache: "no-store" }); if (!r.ok) return null;
+    let text = ""; for await (const piece of r.body) { text += Buffer.from(piece).toString("utf8"); if (text.length > 600) break; }
+    const build = Number(/"build":\s*(\d+)/.exec(text)?.[1]); return build ? { build: build * 1000, minShell: /"minShell":\s*"([\d.]+)"/.exec(text)?.[1] ?? null } : null;
+  } catch { return null; } finally { clearTimeout(timer); stop.abort(); }
+}
+
+// Yields { name, state: "ok" | "note" | "bad", text, fix? }. `fix`: { ask, does() -> what it did }.
+export async function* checks({ env = process.env, connect = Orbit.connect, look = newest, tab = tabIsOn } = {}) {
+  const found = commandsOnPath(env), first = found[0];
+  if (!first) yield { name: "Command", state: "bad", text: "Terminals don't find `orbit`. Turn it on in Orbit: Settings > Tools > Terminal and editors." };
+  else if (!first.ours) yield { name: "Command", state: "bad", text: `Another program called orbit comes first: ${short(first.file)}. ${found.some((f) => f.ours) ? `Orbit's is ${short(found.find((f) => f.ours).file)}; move its folder to the front of your PATH.` : "`orbitcli` starts Orbit's if you got it from npm, pip or Homebrew."}` };
+  else yield { name: "Command", state: "ok", text: `${short(first.file)}${found.length > 1 ? ` (also ${found.slice(1).map((f) => short(f.file)).join(", ")}; the first one is used)` : ""}` };
+
+  const before = whereIsOrbit(env);
+  let orbit = null;
+  if (before?.app?.path && !existsSync(before.app.path) && !before.running) yield { name: "Orbit", state: "bad", text: `The app isn't at ${short(before.app.path)} any more. Open it once from where it is now, or get it from orbitharness.ai.` };
+  else try {
+    orbit = await connect({ start: false, env }).catch((error) => { if (error.code !== "no-orbit" || !before?.app) throw error; return null; });
+    if (orbit) yield { name: "Orbit", state: "ok", text: "Running" };
+    else { orbit = await connect({ env, wait: 60_000 }); yield { name: "Orbit", state: "ok", text: "It was closed. Started it.", fixed: true }; }
+  } catch (error) { yield { name: "Orbit", state: "bad", text: before ? error.message : "The app hasn't been opened on this computer yet. Open it once, or get it from orbitharness.ai." }; }
+
+  if (orbit) {
+    const link = await orbit.get("/api/link").catch(() => null), offline = Boolean((await orbit.get("/api/privacy").catch(() => null))?.offline);
+    if (link?.configured) yield link.signedIn ? { name: "Account", state: "ok", text: "Signed in" } : { name: "Account", state: link.required ? "bad" : "note", text: `${link.signedOut ? "You were signed out" : "Not signed in"}. Open Orbit and sign in there.` };
+
+    const about = await orbit.get("/api/about").catch(() => ({})), last = offline ? null : await look();
+    const which = [about.version ? `Orbit ${about.version}` : "Orbit", about.builtAt ? `from ${ago(about.builtAt)}` : ""].filter(Boolean).join(", ");
+    if (offline) yield { name: "Updates", state: "note", text: `${which}. Offline mode is on, so there are no updates and only models on this computer answer.` };
+    else if (!last) yield { name: "Updates", state: "note", text: `${which}. Couldn't look for a newer one: no connection to GitHub.` };
+    else if (!about.builtAt) yield { name: "Updates", state: "ok", text: `${which}, run from its source` };
+    else if (last.build <= about.builtAt) yield { name: "Updates", state: "ok", text: `${which}. That is the newest.` };
+    else if (last.minShell && about.version && older(about.version, last.minShell)) yield { name: "Updates", state: "bad", text: `${which}. The newest needs a newer app: Settings > App > Updates, or orbitharness.ai.` };
+    else yield { name: "Updates", state: "note", text: `${which}. There is a newer one from ${ago(last.build)}. The app changes to it when it is idle, or at once when you close and open it.` };
+
+    const list = await orbit.models().catch(() => null), usual = list?.usual, used = usual && refOf({ provider: usual.provider, id: usual.model });
+    if (!list) yield { name: "Models", state: "bad", text: "Orbit didn't say which models there are. Open it again." };
+    else if (!list.models.length) yield { name: "Models", state: "bad", text: "None yet. Connect one in Orbit: Settings > Models." };
+    else yield { name: "Models", state: "ok", text: `${list.models.length} to choose from${used ? `. New chats use ${used}.` : ""}` };
+    const left = used && (await orbit.get(`/api/usage/left?model=${encodeURIComponent(used)}`).catch(() => null))?.left;
+    if (left && (left.pct === 0 || left.usd <= 0)) yield { name: "Usage", state: "bad", text: `${left.pct === 0 ? `The limit for ${used} is used up${left.resetAt ? ` until ${new Date(left.resetAt).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })}` : ""}` : `There is no credit left for ${used}`}. Pick another model with orbit -m, or /model in a chat.` };
+    else if (left) yield { name: "Usage", state: "ok", text: left.pct === undefined ? `$${left.usd.toFixed(2)} of credit left` : `${left.pct}% of the limit left` };
+  }
+
+  const shell = shellOf(env);
+  if (process.platform !== "win32") {
+    const on = shell ? await tab({ env, shell }) : null;
+    if (on) yield { name: "Tab", state: "ok", text: `Fills in commands and names in ${shell}` };
+    else if (on === false) yield { name: "Tab", state: "note", text: `Tab doesn't fill in orbit's commands in ${shell} yet.`, fix: { ask: `Turn on Tab for orbit in ${shell}?`, does: () => { const p = turnTabOn({ env, shell }); choose({ tabAsked: true }, env); return `On in new terminal windows${p ? ` (one line in ${short(p)})` : ""}`; } } };
+    else yield { name: "Tab", state: "note", text: shell ? `${shell} didn't say in time whether Tab is on.` : `Orbit has Tab completion for zsh, bash and fish, not for ${env.SHELL ? short(env.SHELL) : "this shell"}.` };
+  }
+
+  const many = /truecolor|24bit/i.test(env.COLORTERM ?? "") || /iTerm|WezTerm|ghostty|Warp|vscode|rio|kitty|direct/i.test(`${env.TERM_PROGRAM ?? ""} ${env.TERM ?? ""}`) || Boolean(env.WT_SESSION), words = [env.LC_ALL, env.LC_CTYPE, env.LANG].find(Boolean) ?? "";
+  if (env.NO_COLOR) yield { name: "Terminal", state: "note", text: "NO_COLOR is set, so everything is in one color." };
+  else if (!many && !/256color/.test(env.TERM ?? "")) yield { name: "Terminal", state: "note", text: `It says it has few colors (TERM=${env.TERM ?? ""}), so changes show without their backgrounds.` };
+  else if (process.platform !== "win32" && words && !/utf-?8/i.test(words)) yield { name: "Terminal", state: "note", text: `Its language setting is ${words}. Signs like ✓ may look wrong; one that ends in UTF-8 fixes that.` };
+  else yield { name: "Terminal", state: "ok", text: many ? "All colors" : "256 colors" };
+
+  try { accessSync(cliFolder(env), constants.W_OK); } catch { yield { name: "Files", state: "bad", text: `Orbit can't write in ${short(cliFolder(env))}, so it forgets what you sent before and your choices.` }; }
+}
+
+export async function doctor(o, { input = process.stdin, output = process.stdout, env = process.env, c, ...rest } = {}) {
+  const all = [], show = { ok: c.green("✓"), note: c.yellow("!"), bad: c.red("✗") }, asks = input.isTTY && output.isTTY && !o.json;
+  for await (const { fix, ...x } of checks({ env, ...rest })) {
+    all.push(x);
+    if (!o.json) output.write(`${show[x.state]} ${c.bold(x.name.padEnd(9))} ${x.text}\n`);
+    if (!fix || !asks) continue;
+    const box = new Prompt({ input, output, colors: c, env, on: { menu: () => null, key: () => true, send: () => {} } });
+    box.start();
+    const yes = (await box.pick({ title: fix.ask, items: [{ label: "Yes", yes: true }, { label: "No" }], keys: { y: 0, n: 1 } }))?.yes; box.close();
+    if (yes) try { x.text = fix.does(); x.state = "ok"; x.fixed = true; output.write(`${show.ok} ${c.bold(x.name.padEnd(9))} ${x.text}\n`); } catch (error) { x.state = "bad"; output.write(`${show.bad} ${c.bold(x.name.padEnd(9))} ${error.message}\n`); }
+  }
+  const bad = all.filter((x) => x.state === "bad").length;
+  if (o.json) output.write(`${JSON.stringify({ ok: !bad, checks: all })}\n`);
+  else output.write(`\n${bad ? `${bad === 1 ? "One thing needs" : `${bad} things need`} you: see the ${show.bad} above.` : "Orbit is ready to use."}\n`);
+  return bad ? EXIT.failed : EXIT.ok;
+}

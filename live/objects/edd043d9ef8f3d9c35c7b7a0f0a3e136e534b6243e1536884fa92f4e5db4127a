@@ -1,0 +1,281 @@
+// The box at the bottom of a terminal chat: several lines to write in, menus that open while you type, and lists to pick
+// from with the arrow keys. What Orbit says and does is printed above it and stays in the terminal's own scrollback.
+import { emitKeypressEvents } from "node:readline";
+import { stripVTControlCharacters } from "node:util";
+
+const WIDE = /\p{Emoji_Presentation}|[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u;
+const pieces = new Intl.Segmenter();
+const letters = (text) => [...pieces.segment(text)].map((s) => s.segment);
+const cell = (letter) => (WIDE.test(letter) || letter.includes("\ufe0f") ? 2 : /^\p{M}|^[\u200b-\u200f\ufeff]/u.test(letter) ? 0 : 1);
+export const width = (text) => { const plain = stripVTControlCharacters(text); return /^[\x20-\x7e]*$/.test(plain) ? plain.length : letters(plain).reduce((n, l) => n + cell(l), 0); };
+// Shortened to fit, keeping its colors. Only the plain letters count.
+export function fit(text, room) {
+  if (width(text) <= room) return text;
+  let out = "", used = 0;
+  for (const part of text.split(/(\x1b\[[0-9;]*m)/)) { if (part.startsWith("\x1b[")) { out += part; continue; } if (used >= room - 1) continue; for (const l of letters(part)) { if (used + cell(l) > room - 1) { out += "…"; used = room; break; } out += l; used += cell(l); } }
+  return out;
+}
+
+// Text in rows of the screen, and where the cursor stands in them.
+export function layout(text, at, room) {
+  const rows = [""]; let used = 0, spot = null, i = 0;
+  const next = () => { rows.push(""); used = 0; };
+  for (const l of letters(text)) {
+    if (i >= at && !spot) spot = { row: rows.length - 1, col: used };
+    if (l === "\n" || l === "\r\n") next();
+    else { const w = cell(l); if (used + w > room) next(); if (i >= at && spot.row === rows.length - 2 && spot.col >= room) spot = { row: rows.length - 1, col: 0 }; rows[rows.length - 1] += l; used += w; }
+    i += l.length;
+  }
+  if (!spot) { if (used >= room) next(); spot = { row: rows.length - 1, col: used }; }
+  return { rows, ...spot };
+}
+
+// Keys that newer terminals send in a form of their own, once asked: Shift+Enter, and the usual ones with Ctrl or Alt.
+const MODS = (n) => ({ shift: Boolean((n - 1) & 1), meta: Boolean((n - 1) & 2), ctrl: Boolean((n - 1) & 4) });
+const NAMES = { 13: "return", 27: "escape", 9: "tab", 127: "backspace", 32: "space" };
+export function keyOf(text, key = {}) {
+  const m = /^\x1b\[(\d+)(?::\d+)?(?:;(\d+)(?::\d+)?)?u$/.exec(key.sequence ?? "") ?? /^\x1b\[27;()(\d+);(\d+)~$/.exec(key.sequence ?? "");
+  if (!m) return { ...key, text };
+  const [code, mods] = m[3] ? [Number(m[3]), Number(m[2])] : [Number(m[1]), Number(m[2] || 1)], k = MODS(mods), name = NAMES[code] ?? String.fromCodePoint(code).toLowerCase();
+  return { ...k, name, sequence: key.sequence, text: !k.ctrl && !k.meta && code >= 32 && code !== 127 ? String.fromCodePoint(code) : undefined };
+}
+const SPEAKS_NEW_KEYS = (env) => /^(iTerm\.app|WezTerm|ghostty|WarpTerminal|rio)$/i.test(env.TERM_PROGRAM ?? "") || /kitty|ghostty|foot|alacritty/i.test(env.TERM ?? "");
+
+const LONG_PASTE = { lines: 12, letters: 1500 };
+
+// What is written, without a screen: the text, the cursor and what can be done to them.
+export class Draft {
+  constructor(text = "") { this.text = text; this.at = text.length; this.before = []; this.cut = ""; this.pasted = []; }
+  get value() { return this.text.replace(/\[Pasted #(\d+), \d+ lines\]/g, (all, n) => this.pasted[n - 1] ?? all); }
+  #keep() { const last = this.before.at(-1); if (last?.text !== this.text) { this.before.push({ text: this.text, at: this.at }); if (this.before.length > 200) this.before.shift(); } }
+  set(text, at = text.length) { this.#keep(); this.text = text; this.at = at; }
+  insert(more) { this.#keep(); this.text = this.text.slice(0, this.at) + more + this.text.slice(this.at); this.at += more.length; }
+  paste(text) {
+    const lines = text.split("\n").length;
+    if (lines <= LONG_PASTE.lines && text.length <= LONG_PASTE.letters) { this.insert(text); return; }
+    this.pasted.push(text); this.insert(`[Pasted #${this.pasted.length}, ${lines} lines]`);
+  }
+  undo() { const b = this.before.pop(); if (b) { this.text = b.text; this.at = b.at; } }
+  remove(from, to, keep = false) { if (from === to) return; this.#keep(); if (keep) this.cut = this.text.slice(from, to); this.text = this.text.slice(0, from) + this.text.slice(to); this.at = from; }
+  left() { return this.at - (letters(this.text.slice(0, this.at)).at(-1)?.length ?? 0); }
+  right() { return this.at + (letters(this.text.slice(this.at))[0]?.length ?? 0); }
+  wordLeft() { return /(?:^|[\s\S]*?)(?=[\p{L}\p{N}_]*[^\p{L}\p{N}_]*$)/u.exec(this.text.slice(0, this.at))[0].length; }
+  wordRight() { return this.at + /^[^\p{L}\p{N}_]*[\p{L}\p{N}_]*/u.exec(this.text.slice(this.at))[0].length; }
+  lineStart() { return this.text.lastIndexOf("\n", this.at - 1) + 1; }
+  lineEnd() { const n = this.text.indexOf("\n", this.at); return n < 0 ? this.text.length : n; }
+  // One row up or down on the screen. False at the edge, where the arrows go through what was sent before.
+  move(by, room) {
+    const { rows, row, col } = layout(this.text, this.at, room), to = row + by;
+    if (to < 0 || to >= rows.length) return false;
+    let best = 0;
+    for (let i = 0, stop = this.text.length; i <= stop; i += letters(this.text.slice(i, i + 20))[0]?.length ?? 1) { const p = layout(this.text, i, room); if (p.row === to && p.col <= col) best = i; if (p.row > to) break; }
+    this.at = best; return true;
+  }
+  // The keys every terminal program shares. Returns whether it was one of them.
+  key(k) {
+    const { name, ctrl, meta } = k;
+    if (name === "left" && !ctrl && !meta || ctrl && name === "b") this.at = this.left();
+    else if (name === "right" && !ctrl && !meta || ctrl && name === "f") this.at = this.right();
+    else if (name === "left" || meta && name === "b") this.at = this.wordLeft();
+    else if (name === "right" || meta && name === "f") this.at = this.wordRight();
+    else if (name === "home" || ctrl && name === "a") this.at = this.lineStart();
+    else if (name === "end" || ctrl && name === "e") this.at = this.lineEnd();
+    else if (name === "backspace" && (meta || ctrl)) this.remove(this.wordLeft(), this.at, true);
+    else if (name === "backspace" || ctrl && name === "h") this.remove(this.left(), this.at);
+    else if (name === "delete" || ctrl && name === "d") this.remove(this.at, this.right());
+    else if (ctrl && name === "w") this.remove(this.text.slice(0, this.at).replace(/\S*\s*$/, "").length, this.at, true);
+    else if (meta && name === "d") this.remove(this.at, this.wordRight(), true);
+    else if (ctrl && name === "u") this.remove(this.lineStart(), this.at, true);
+    else if (ctrl && name === "k") this.remove(this.at, this.lineEnd() === this.at ? this.right() : this.lineEnd(), true);
+    else if (ctrl && name === "y") this.insert(this.cut);
+    else if (ctrl && (name === "_" || name === "-") || k.sequence === "\x1f") this.undo();
+    else return false;
+    return true;
+  }
+}
+
+export class Prompt {
+  // on: { send(text), key(key) -> handled, menu(text before the cursor) -> { from, items, soft } or null, resize(),
+  //       ghost(text) -> { rest, takes } or null, focus(whether this window is the one in front), background(what the terminal says) }
+  // A `soft` menu only helps: Enter sends what is written, until an arrow key goes into the list. `ghost` is what may come
+  // next, shown dim behind the cursor; Tab or the right arrow takes it when it `takes`.
+  constructor({ input = process.stdin, output = process.stdout, colors, history = [], env = process.env, on }) {
+    Object.assign(this, { input, output, c: colors, history, env, on, draft: new Draft(), status: "", hint: "", foot: "", focused: null, answer: null, chips: [], open: false, drawn: { rows: 0, cursor: 0, lines: [] }, menu: null, list: null, pasting: null, back: null, looks: 0, typedAt: 0 });
+    this.hear = (text, key) => { if (!this.#told(key?.sequence ?? text)) this.#next(keyOf(text, key)); }; this.looking = null; this.keys = null;
+    this.sized = () => { this.#erase(); this.on.resize?.(); this.draw(); };
+  }
+  get room() { return Math.max(10, (this.output.columns || 100) - 3); }
+
+  start() {
+    this.open = true;
+    emitKeypressEvents(this.input, { escapeCodeTimeout: 50 });
+    this.input.on("keypress", this.hear); this.output.on("resize", this.sized);
+    this.wake();
+  }
+  // Takes the keyboard, also after another program had the terminal (an editor, Ctrl+Z).
+  wake() { this.input.setRawMode?.(true); this.input.resume(); this.output.write(`\x1b[?2004h\x1b[?1004h${SPEAKS_NEW_KEYS(this.env) ? "\x1b[>1u" : ""}`); this.asleep = false; this.focused = null; this.draw(); }
+  sleep() { this.#erase(); this.asleep = true; this.output.write(`${SPEAKS_NEW_KEYS(this.env) ? "\x1b[<u" : ""}\x1b[?1004l\x1b[?2004l\x1b[?25h`); this.input.setRawMode?.(false); this.input.pause(); }
+  close() { if (!this.open) return; this.sleep(); this.open = false; this.input.off("keypress", this.hear); this.output.off("resize", this.sized); this.list?.done(null); this.list = null; }
+
+  // Asks the terminal for the color behind its text. The answer comes in like keys do, or never.
+  askBackground() { if (this.input.isTTY && this.env.TERM !== "dumb") { this.answer = { until: Date.now() + 3000, text: null }; this.output.write("\x1b]11;?\x07"); } }
+  // What the terminal says by itself: whether its window is in front, and that color. Returns whether it was such a thing.
+  #told(sequence) {
+    if (sequence === "\x1b[I" || sequence === "\x1b[O") { this.focused = sequence === "\x1b[I"; this.on.focus?.(this.focused); return true; }
+    const a = this.answer;
+    if (!a) return false;
+    if (Date.now() > a.until || a.text?.length > 60) { this.answer = null; return false; }
+    if (a.text === null) { if (sequence !== "\x1b]") return false; a.text = ""; a.until = Date.now() + 500; return true; }
+    if (sequence === "\x07" || sequence === "\x1b\\") { this.answer = null; this.on.background?.(a.text); } else a.text += sequence;
+    return true;
+  }
+
+  // ---------- the screen ----------
+
+  #erase() {
+    const { cursor, lines } = this.drawn, cols = this.output.columns || 100;
+    // A window that got narrower has folded the rows since they were drawn.
+    const folds = (some) => some.reduce((n, l) => n + Math.max(1, Math.ceil(l / cols)) - 1, 0);
+    // VS Code's terminal moves the cursor down for the rows below it that fold, too.
+    const up = cursor + folds(this.env.TERM_PROGRAM === "vscode" ? lines : lines.slice(0, cursor));
+    this.output.write(`${up ? `\x1b[${up}A` : ""}\r\x1b[J`);
+    this.drawn = { rows: 0, cursor: 0, lines: [] };
+  }
+  print(text = "") {
+    if (!this.open || this.asleep) { this.output.write(`${text}\n`); return; }
+    this.output.write("\x1b[?2026h"); this.#erase(); this.output.write(`${text.replaceAll("\n", "\r\n")}\r\n`); this.draw(); this.output.write("\x1b[?2026l");
+  }
+  // Only the line that says what is going on, many times a second, so nothing else flickers.
+  restatus(text) {
+    const { cursor, lines, status } = this.drawn, cols = this.output.columns || 100;
+    this.status = text;
+    if (!this.open || this.asleep || !status || lines.some((l) => l >= cols)) return;
+    const shown = fit(text, cols - 1); lines[0] = width(shown);
+    this.output.write(`\x1b[?2026h\x1b7${cursor ? `\x1b[${cursor}A` : ""}\r${shown}\x1b[K\x1b8\x1b[?2026l`);
+  }
+  draw() {
+    if (!this.open || this.asleep) return;
+    const c = this.c, tall = this.output.rows || 30, lines = []; let cursor = null;
+    if (this.status) lines.push(this.status);
+    if (this.list) {
+      const l = this.list, found = this.#found(), most = Math.min(l.items.length, Math.max(3, Math.min(12, tall - 9 - (l.above?.().length ?? 0)))), from = Math.max(0, Math.min(l.on - Math.floor(most / 2), found.length - most));
+      if (l.title) lines.push(c.bold(l.title));
+      if (l.above) lines.push(...l.above());
+      if (l.search) { cursor = { row: lines.length, col: 2 + width(l.typed) }; lines.push(`${c.violet("›")} ${l.typed}${l.typed ? "" : c.dim("type to search")}`); }
+      const wide = Math.min(40, Math.max(0, ...found.slice(from, from + most).filter((x) => x.note).map((x) => width(x.label))));
+      for (const [i, x] of found.slice(from, from + most).entries()) { const on = from + i === l.on; lines.push(`${on ? c.violet("❯") : " "} ${l.numbers ? c.dim(`${from + i + 1} `) : ""}${on ? c.bold(x.label) : x.label}${x.note ? `${" ".repeat(Math.max(2, wide + 2 - width(x.label)))}${c.dim(x.note)}` : ""}`); }
+      if (!found.length) lines.push(c.dim("  Nothing found"));
+      lines.push(c.dim(`  ${l.hint ?? `${found.length > most ? `${l.on + 1} of ${found.length} · ` : ""}Enter picks · Esc closes`}`));
+    } else {
+      for (const chip of this.chips) lines.push(c.dim(`  + ${chip}`));
+      const edge = tall < 14 ? null : c.dim("─".repeat(Math.max(1, (this.output.columns || 100) - 1))); if (edge) lines.push(edge);
+      const text = this.draft.text, { rows, row, col } = layout(text, this.draft.at, this.room), most = Math.max(3, tall - 10 - this.chips.length), from = Math.max(0, Math.min(row - most + 1, rows.length - most));
+      const ghost = this.#ghost();
+      const mark = text.startsWith("!") ? c.yellow("›") : c.violet("›");
+      cursor = { row: lines.length + row - from, col: 2 + col };
+      for (const [i, r] of rows.slice(from, from + most).entries()) lines.push(`${i + from === 0 ? mark : " "} ${r}${ghost && i + from === rows.length - 1 ? c.dim(ghost.rest.split("\n")[0]) : ""}`);
+      if (edge) lines.push(edge);
+      if (this.menu) {
+        const m = this.menu, room = Math.min(8, Math.max(3, tall - lines.length - 4)), start = Math.max(0, Math.min(m.on - room + 1, m.items.length - room));
+        const wide = Math.min(32, Math.max(...m.items.slice(start, start + room).map((x) => width(x.label))));
+        for (const [i, x] of m.items.slice(start, start + room).entries()) { const on = start + i === m.on; lines.push(`  ${on ? c.violet(x.label) : x.label}${x.note ? `${" ".repeat(Math.max(2, wide + 2 - width(x.label)))}${c.dim(x.note)}` : ""}`); }
+      } else if (this.hint) lines.push(`  ${c.dim(this.hint)}`);
+    }
+    if (this.foot && tall >= 14) lines.push(`  ${this.foot}`);
+    const cols = this.output.columns || 100, shown = lines.map((l) => fit(l, cols - 1));
+    cursor ??= { row: shown.length - 1, col: 0 };
+    this.output.write("\x1b[?2026h\x1b[?25l"); this.#erase();
+    const down = shown.length - 1 - cursor.row;
+    this.output.write(`${shown.join("\r\n")}${down ? `\x1b[${down}A` : ""}\r${cursor.col ? `\x1b[${cursor.col}C` : ""}${this.list && !this.list.search ? "" : "\x1b[?25h"}\x1b[?2026l`);
+    this.drawn = { rows: shown.length, cursor: cursor.row, lines: shown.map(width), status: Boolean(this.status) };
+  }
+
+  // ---------- lists ----------
+
+  #ghost() { return this.draft.text && this.draft.at === this.draft.text.length && !this.list ? this.on.ghost?.(this.draft.text) ?? null : null; }
+  #takeGhost() { const g = this.#ghost(); if (!g?.takes || !g.rest) return false; this.draft.insert(g.rest); this.menu = null; this.#look(); this.draw(); return true; }
+  #found() { const l = this.list, words = l.typed.toLowerCase().split(/\s+/).filter(Boolean); return words.length ? l.items.filter((x) => words.every((w) => `${x.label} ${x.note ?? ""} ${x.also ?? ""}`.toLowerCase().includes(w))) : l.items; }
+  // Shows a list in the box's place; gives the item picked, or null. What was being written waits meanwhile. `keys` are letters
+  // that pick an item at once. `sudden`: it comes up by itself, maybe while someone types. `above`: gives lines to show over the
+  // list. `moved` is told which item the arrow is at. `yields`: someone who types meant the box, not the question, which goes away.
+  pick({ title = "", items, search = false, numbers = false, on = 0, hint = null, keys = {}, sudden = false, above = null, moved = null, yields = null }) {
+    this.list?.done(null);
+    return new Promise((r) => {
+      // Someone in the middle of a word didn't mean to answer a question that has just come up.
+      const list = { title, items, search, numbers, on, hint, keys, above, moved, yields, typed: "", from: sudden && Date.now() - this.typedAt < 700 ? Date.now() + 700 : 0, done: (x) => { if (this.list === list) this.list = null; r(x); this.draw(); } };
+      this.list = list; this.menu = null; this.draw();
+    });
+  }
+  closeList() { this.list?.done(null); }
+  #listKey(k) {
+    const l = this.list, found = this.#found();
+    if (l.yields && k.text && !k.ctrl && !k.meta && k.text >= " ") { l.yields(); l.done(null); return this.#key(k); }
+    if (Date.now() < l.from) { l.from = Date.now() + 400; return; }
+    if (k.name === "escape" || k.ctrl && k.name === "c") return l.done(null);
+    if (k.name === "return" || k.name === "enter") return found[l.on] ? l.done(found[l.on]) : undefined;
+    if (k.name === "up" || k.ctrl && k.name === "p" || k.name === "tab" && k.shift) l.on = (l.on + found.length - 1) % (found.length || 1);
+    else if (k.name === "down" || k.ctrl && (k.name === "n" || k.name === "r") || k.name === "tab") l.on = (l.on + 1) % (found.length || 1);
+    else if (k.name === "pageup") l.on = Math.max(0, l.on - 10); else if (k.name === "pagedown") l.on = Math.max(0, Math.min(found.length - 1, l.on + 10));
+    else if (l.search) { if (k.name === "backspace") l.typed = letters(l.typed).slice(0, -1).join(""); else if (k.ctrl && k.name === "u") l.typed = ""; else if (k.text && !k.ctrl && !k.meta && k.text >= " ") l.typed += k.text; else return; l.on = 0; }
+    else if (l.numbers && l.items[Number(k.text) - 1]) return l.done(l.items[Number(k.text) - 1]);
+    else if (k.text && Object.hasOwn(l.keys, k.text.toLowerCase())) return l.done(l.items[l.keys[k.text.toLowerCase()]]);
+    l.moved?.(this.#found()[l.on]);
+    this.draw();
+  }
+
+  // ---------- writing ----------
+
+  // Enter and Tab mean the list for what is written now, not the one from a letter ago: they wait for it, and the keys after
+  // them wait too. A list that takes too long is left out.
+  #next(k) {
+    if (this.keys) { this.keys.push(k); return; }
+    if (!this.looking || this.pasting !== null || this.list || !["return", "tab"].includes(k.name)) { this.#key(k); return; }
+    this.keys = [k];
+    const n = this.looks, late = new Promise((r) => setTimeout(r, 400, true));
+    Promise.race([this.looking, late]).then((slow) => { if (slow === true && n === this.looks) { this.looks++; this.looking = null; this.menu = null; } const keys = this.keys; this.keys = null; for (const key of keys) this.#next(key); });
+  }
+  #look() { const looking = this.#find().finally(() => { if (this.looking === looking) this.looking = null; }); return (this.looking = looking); }
+  async #find() {
+    const n = ++this.looks, found = await Promise.resolve().then(() => this.on.menu(this.draft.text.slice(0, this.draft.at), this.draft)).catch(() => null);
+    if (n !== this.looks || this.list) return;
+    this.menu = found?.items.length ? { ...found, on: found.soft ? -1 : 0 } : null; this.draw();
+  }
+  #take(tab = false) { const m = this.menu, x = m.items[Math.max(0, m.on)]; this.draft.remove(m.from, this.draft.at); this.draft.insert(tab ? x.tab ?? x.text : x.text); x.taken?.(); this.menu = null; this.looks++; this.draw(); return x; }
+  set(text) { this.draft = new Draft(text); this.menu = null; this.back = null; this.looks++; this.draw(); }
+  #older(by) {
+    this.back ??= { at: this.history.length, draft: this.draft.text };
+    const at = this.back.at + by; if (at < 0 || at > this.history.length) return;
+    const b = this.back; b.at = at; const text = at === this.history.length ? b.draft : this.history[at];
+    this.draft = new Draft(text); this.back = b; this.menu = null; this.looks++; this.draw();
+  }
+  #send() {
+    const text = this.draft.value.trim(); if (!text && !this.chips.length) return;
+    if (text && this.history.at(-1) !== text) this.history.push(text);
+    this.set(""); this.on.send(text);
+  }
+  #key(k) {
+    if (!this.open || this.asleep) return;
+    if (k.name === "paste-start") { this.pasting = ""; return; }
+    if (k.name === "paste-end") { const text = this.pasting; this.pasting = null; if (this.list?.yields) { this.list.yields(); this.list.done(null); } if (this.list) { if (this.list.search) { this.list.typed += text.replace(/\s+/g, " "); this.draw(); } return; } if (!this.on.paste?.(text)) { this.draft.paste(text); this.#look(); this.draw(); } return; }
+    if (this.pasting !== null) { this.pasting += k.name === "return" || k.name === "enter" ? "\n" : k.name === "tab" ? "\t" : k.text ?? (k.sequence?.length === 1 && k.sequence >= " " ? k.sequence : ""); return; }
+    if (this.list) return this.#listKey(k);
+    this.typedAt = Date.now();
+    const m = this.menu, into = m && m.on >= 0; // in the list
+    if (k.name === "right" && !k.ctrl && !k.meta || k.name === "end" || k.ctrl && (k.name === "e" || k.name === "f") || k.name === "tab" && !k.shift && !m) { if (this.#takeGhost()) return; }
+    if (m) {
+      if (into && (k.name === "up" || k.ctrl && k.name === "p")) { m.on = m.soft ? m.on - 1 : (m.on + m.items.length - 1) % m.items.length; return this.draw(); }
+      if (k.name === "down" || k.ctrl && k.name === "n") { m.on = (m.on + 1) % m.items.length; return this.draw(); }
+      if (k.name === "tab" && !k.shift) { this.#take(true); return this.#look(); }
+      if (into && k.name === "return" && !k.shift && !k.meta) { const whole = this.draft.text.slice(m.from).trim() === m.items[m.on].text.trim(), x = whole ? m.items[m.on] : this.#take(); this.menu = null; if (x.run) return this.#send(); return whole ? this.#send() : undefined; }
+      if (k.name === "escape") { this.menu = null; this.looks++; return this.draw(); }
+    }
+    // A new line: Shift+Enter, Option+Enter, Ctrl+J, or a \ before Enter.
+    if (k.name === "enter" || k.name === "return" && (k.shift || k.meta)) { this.draft.insert("\n"); return this.draw(); }
+    if (k.name === "return") { if (this.draft.text[this.draft.at - 1] === "\\") { this.draft.remove(this.draft.at - 1, this.draft.at); this.draft.insert("\n"); return this.draw(); } return this.#send(); }
+    if (this.on.key(k)) return;
+    if (k.name === "up" || k.ctrl && k.name === "p") { if (this.back || !this.draft.move(-1, this.room)) this.#older(-1); return this.draw(); }
+    if (k.name === "down" || k.ctrl && k.name === "n") { if (this.back || !this.draft.move(1, this.room)) { if (this.back) this.#older(1); } return this.draw(); }
+    if (this.draft.key(k)) { this.back = null; this.#look(); return this.draw(); }
+    if (k.text && !k.ctrl && !k.meta && k.text >= " ") { this.back = null; this.draft.insert(k.text); this.#look(); this.draw(); }
+  }
+}

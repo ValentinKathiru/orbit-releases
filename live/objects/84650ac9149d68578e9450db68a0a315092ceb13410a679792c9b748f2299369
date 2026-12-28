@@ -1,0 +1,45 @@
+// What `orbit` in a terminal asks the server for besides chats (docs/terminal-and-editors.md): how much of a model's usage limit
+// is left, and the command for something said in plain words. Pure functions; server.mjs does the asking.
+import { commandNotes } from "./command-notes.mjs";
+import { creditRunway, usageAccounts } from "./public/js/usage-groups.js";
+
+// { pct, resetAt } for an account with a limit, { usd } for one with credit, or null when nobody says. `provider` is a row of
+// providers.list(); its `proxy` is true for the endpoint whose accounts `usage.proxy` lists.
+export function leftOf({ provider, model, usage, now = Date.now() }) {
+  const limit = (a) => (a && a.pct != null ? { pct: Math.max(0, Math.round(100 - a.pct)), resetAt: a.resetAt ?? null } : null), all = usageAccounts(usage, now).filter((a) => !a.off);
+  if (provider.proxy) {
+    const [, prefix] = /^([^/]+)\/./.exec(model) ?? [], pool = provider.pools?.[prefix]?.id, mine = all.filter((a) => a.kind === "proxy");
+    if (pool) return limit(mine.find((a) => a.account.id === pool));
+    // The endpoint picks among the accounts that have this model, so what counts is the one with the most left.
+    const maker = /claude/i.test(model) ? "claude" : /gpt|codex|^o\d/i.test(model) ? "codex" : /gemini/i.test(model) ? "gemini" : /grok/i.test(model) ? "grok" : null;
+    return limit(mine.filter((a) => a.provider === maker && a.pct != null).sort((a, b) => a.pct - b.pct)[0]);
+  }
+  if (provider.kind === "chatgpt") return limit(all.find((a) => a.kind === "chatgpt"));
+  if (provider.kind === "openrouter" && usage?.openrouter && !usage.openrouter.error && usage.openrouter.balance != null) return { usd: usage.openrouter.balance, low: Boolean(creditRunway(usage.openrouter, now).tone) };
+  const b = (usage?.keys ?? []).find((k) => k.slug === provider.slug)?.balance;
+  return b?.currency === "USD" ? { usd: b.left, low: b.left < 2 } : null;
+}
+
+const SYSTEMS = { darwin: "macOS (BSD tools, not GNU, unless a name below says otherwise)", win32: "Windows", linux: "Linux" };
+// The question to the model. What the person and the folder say is material: only the first line says what to do.
+export function commandAsked({ text, shell, os, cwd, names }) {
+  const list = (Array.isArray(names) ? names : []).filter((n) => typeof n === "string").slice(0, 60).map((n) => n.slice(0, 80));
+  return [
+    { role: "system", content: `You turn what someone wants to do into one command for their terminal. Reply with JSON and nothing else: {"command": "...", "note": "..."}.
+command: one line that runs as it is in their shell and does exactly that, no more. Prefer tools that come with the system. Quote names with spaces. No placeholders like <file>: use the names given, or a pattern. If it would delete or overwrite something they didn't say to, choose the form that only shows or asks first.
+note: what it does, in one plain sentence under 20 words, in the language they wrote in.
+If no command can do it, or something has to be known first, leave command empty and say in note what is missing.` },
+    { role: "user", content: `System: ${SYSTEMS[os] ?? "Linux"}\nShell: ${String(shell ?? "sh").slice(0, 40)}\nFolder: ${String(cwd ?? "").slice(0, 500)}${list.length ? `\nIn it: ${JSON.stringify(list)}` : ""}\n\nWhat they want: ${text}` },
+  ];
+}
+// { command, note, risks: [{ title, note, serious }] } from what the model said. A model that gives only the command is fine too.
+export function commandFrom(said, platform = process.platform) {
+  const plain = String(said ?? "").trim(); let v = null;
+  const from = plain.indexOf("{"), to = plain.lastIndexOf("}");
+  if (from >= 0 && to > from) try { v = JSON.parse(plain.slice(from, to + 1)); } catch { /* not JSON */ }
+  const block = v?.command === undefined ? /```[\w-]*\n([\s\S]*?)```/.exec(plain)?.[1] ?? (plain.split("\n").length === 1 && !v ? plain.replace(/^`|`$/g, "") : "") : v.command;
+  // Nothing in it may steer the terminal it is shown in.
+  const line = (t) => String(t ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim(), command = line(block).replace(/^\$ /, "");
+  if (!command) return { command: "", note: line(v?.note).replace(/\s+/g, " ") || "The model gave no command for that. Say it in other words.", risks: [] };
+  return { command, note: line(v?.note).replace(/\s+/g, " "), risks: commandNotes(command, { platform }).map(({ title, note, serious }) => ({ title, note, serious })) };
+}

@@ -1,0 +1,19 @@
+// Calling someone who is in another window: a sound, and a notification from the terminal itself where it can show one (iTerm,
+// Ghostty, kitty, WezTerm, Warp). The terminal's own bell makes it stand out in the Dock or the task bar.
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+
+export const ALERTS = { sound: ["A sound and a notification", "When you're in another window"], quiet: ["Without a sound", "A notification, where your terminal has them"], off: ["Never", "Orbit doesn't call you"] };
+const SOUNDS = { done: "/System/Library/Sounds/Glass.aiff", asks: "/System/Library/Sounds/Funk.aiff" };
+
+// What to do about it: { write: what goes to the terminal, sound: a file to play or null }. `focused`: whether the terminal is in
+// front, null when it never said; then only the bell rings, as other programs do.
+export function alert(kind, text, { how = "sound", focused = null, env = process.env, platform = process.platform, exists = existsSync } = {}) {
+  if (how === "off" || focused === true) return { write: "", sound: null };
+  const name = `${env.TERM_PROGRAM ?? ""} ${env.TERM ?? ""}`, shows = /iTerm|WezTerm|ghostty|kitty|Warp/i.test(name), plain = text.replace(/[\x00-\x1f\x7f-\x9f\s]+/g, " ").slice(0, 200);
+  const note = !shows ? "" : env.TMUX ? `\x1bPtmux;\x1b\x1b]9;${plain}\x07\x1b\\` : `\x1b]9;${plain}\x07`;
+  // Apple's Terminal rings and jumps in the Dock by itself; elsewhere on a Mac the sound is played, as most have the bell off.
+  const plays = how === "sound" && focused === false && platform === "darwin" && !env.SSH_CONNECTION && env.TERM_PROGRAM !== "Apple_Terminal" && exists(SOUNDS[kind]);
+  return { write: `${how === "sound" && !plays ? "\x07" : ""}${note}`, sound: plays ? SOUNDS[kind] : null };
+}
+export function play(file) { spawn("/usr/bin/afplay", [file], { detached: true, stdio: "ignore" }).on("error", () => {}).unref(); }
