@@ -1,0 +1,74 @@
+// "Keep going until it's done" (engine/goals.mjs, docs/goals.md): the dialog with its check and its time, and the line above
+// the message box that says how the goal stands and lets the person pause, resume, change or end it.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { modal } from "./overlays.js";
+import { showMenu } from "./menus.js";
+import { chatIdOf } from "./side-chats.js";
+import { ensureLive } from "./thread.js";
+import { waitingPlan } from "./plan-review.js";
+
+const HOURS = [[1, "1 hour of work"], [4, "4 hours of work"], [12, "12 hours of work"], [0, "No limit"]];
+const newGoal = () => ({ check: "", hours: 4 });
+const WHY = { person: "Paused", time: "Paused: its time is used up", needs: "Paused: it needs your answer", stuck: "Paused: it isn't getting any further", unsure: "Paused: you decide whether it is done",
+  error: "Paused after a problem", refused: "Paused: the model declined to go on", full: "Paused: this chat is full" };
+const minutes = (ms) => { const m = Math.floor(ms / 60_000); return m < 1 ? "" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
+const busy = (t) => ["working", "starting", "running"].includes(t.status);
+
+// goal: { check, hours }. code: whether this chat works in a folder, where a command can check the result.
+function goalDialog({ goal, code, permission = null, title = "Keep going until it's done", confirm = "Done", onSave }) {
+  const hours = HOURS.some(([h]) => h === goal.hours) ? HOURS : [...HOURS, [goal.hours, `${goal.hours} hours of work`]];
+  modal({ title, confirm,
+    body: `<p class="muted" style="margin-top:0">Your message is the goal. Orbit works until it is met, then looks over the work once more before it says so. It stops when it needs you, or when you press Stop.</p>
+      ${code ? `<label class="field" for="goal-check">A command that has to pass (optional)</label><input id="goal-check" class="mono" style="width:100%" maxlength="2000" spellcheck="false" autocomplete="off" placeholder="npm test" value="${esc(goal.check ?? "")}">
+      <p class="muted goal-hint">Orbit runs it in the project's folder. While it fails, the goal isn't met.</p>` : ""}
+      <label class="field" for="goal-hours">Pause after</label><select id="goal-hours" style="width:100%">${hours.map(([h, label]) => `<option value="${h}" ${h === goal.hours ? "selected" : ""}>${label}</option>`).join("")}</select>
+      <p class="muted goal-hint">Time spent waiting for you, or for a usage limit, doesn't count.</p>
+      ${permission === "manual" ? '<p class="muted goal-hint">This chat is set to ask before each step that changes something, so Orbit will wait for your OK each time. The shield under the message box changes that.</p>' : ""}`,
+    onConfirm: () => onSave({ check: $("#goal-check")?.value.trim() ?? goal.check ?? "", hours: Number($("#goal-hours").value) }) });
+}
+
+async function act(action, more = {}) {
+  const t = S.thread;
+  if (action === "resume") await ensureLive(); // so that the work shows as it goes on
+  const { goal } = await api("/api/live/goal", { id: chatIdOf(t), action, attended: true, ...more });
+  setGoal(t, goal);
+}
+function openMenu(button, t) {
+  const r = button.getBoundingClientRect(), goal = t.goal;
+  showMenu(r.left, r.bottom + 4, [
+    { icon: "clock", label: "Change check and time…", run: () => goalDialog({ goal, code: t.kind === "code", permission: (t.state?.permission ?? t.permission)?.mode, title: "Change the goal's check and time", confirm: "Save",
+      onSave: async (next) => { await act("change", next); toast("Changed"); } }) },
+    { icon: "x", label: "End this goal", run: () => act("end").then(() => toast(busy(t) ? "Goal ended. Orbit finishes what it is doing." : "Goal ended")).catch(fail) }]);
+}
+
+function goalLine(t) {
+  const goal = t.goal, plan = Boolean(waitingPlan(t));
+  if (goal.state === "paused") return { text: WHY[goal.why] ?? "Paused", tone: goal.why === "person" ? "" : "warn", mark: icon("pause", 16), button: plan ? null : "resume" };
+  if (t.approvals?.size) return { text: "Waiting for your answer", tone: "warn", mark: icon("alert", 16), button: "pause" };
+  if (busy(t)) return { text: "Working until it's done", tone: "", mark: '<span class="spin"></span>', button: "pause" };
+  if (plan) return { text: "Starts when you approve the plan", tone: "", mark: icon("list", 16), button: null };
+  return { text: "Goes on by itself", tone: "", mark: icon("clock", 16), button: "pause" }; // a limit, another try, or chats it leads
+}
+function paintGoalBar() {
+  const box = $("#goal-bar"), t = S.thread;
+  if (!box || !t) return;
+  let html = "";
+  if (t.goal) {
+    const line = goalLine(t), time = minutes(t.goal.workedMs + (busy(t) && t.goal.state === "active" && !t.approvals?.size ? Date.now() - (t.goalAt ?? Date.now()) : 0));
+    html = `<div class="sync-bar goal-bar" role="group" aria-label="Goal">${line.mark}<span><span class="goal-text" title="${esc(t.goal.text)}">${esc(t.goal.text)}</span><span class="goal-state ${line.tone}">${line.text}${time ? ` · ${time} of work` : ""}</span></span>
+      ${line.button ? `<button class="btn sm" type="button" data-goal-act="${line.button}">${line.button === "pause" ? "Pause" : "Resume"}</button>` : ""}
+      <button class="icon-btn" type="button" data-goal-menu title="More" aria-label="Goal options">${icon("more", 16)}</button></div>`;
+  }
+  if (box._html === html) return;
+  box.innerHTML = box._html = html;
+  const go = $("[data-goal-act]", box), more = $("[data-goal-menu]", box);
+  if (go) go.onclick = async () => { go.disabled = true; try { await act(go.dataset.goalAct); } catch (error) { fail(error); } go.disabled = false; };
+  if (more) more.onclick = () => openMenu(more, t);
+}
+// What the server says about the goal of the open chat.
+function setGoal(t, goal) { t.goal = goal ?? null; t.goalAt = Date.now(); if (t === S.thread) paintGoalBar(); }
+setInterval(() => { if (S.thread?.goal && !document.hidden) paintGoalBar(); }, 20_000);
+
+export { goalDialog, newGoal, paintGoalBar, setGoal };

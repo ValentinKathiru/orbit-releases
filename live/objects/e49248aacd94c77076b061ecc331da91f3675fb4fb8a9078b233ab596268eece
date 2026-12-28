@@ -1,0 +1,91 @@
+// Sharing a chat by link (share-links.mjs, docs/sharing.md): the dialog behind the Share button and the chat's menu, and the
+// list of links in Settings > Privacy. None of it shows until the account service can do it.
+import { $, $$, THIS_COMPUTER, agoText, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S, refresh } from "./state.js";
+import { modal } from "./overlays.js";
+import { paintThreadChrome } from "./timeline.js";
+
+const chatId = (t) => (t?.temporary ? null : t?.file?.startsWith("local:") ? t.file.slice(6) : t?.engine === "local" ? t.liveId : null);
+const shared = (t) => Boolean(S.data.sharing?.chats.includes(chatId(t)));
+const many = (n, one, more = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : more}`;
+const LASTS = { 7: "1 week", 30: "1 month", 0: "Until I stop it" };
+const DETAILS = { EMAIL: ["email address", "email addresses"], BANK: ["bank account"], CARD: ["card number"], ID: ["ID number"], PHONE: ["phone number"], IP: ["IP address", "IP addresses"], PRIVATE: ["of your own private words", "of your own private words"] };
+const and = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list.at(-1)}` : list[0] ?? "");
+const until = (at) => (at ? `Works until ${new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "long" })}.` : "Works until you stop it.");
+
+const offered = (t) => Boolean(S.data.sharing?.on && chatId(t) && !(S.thread === t && (t.state?.noOutside ?? t.noOutside)));
+const shareItems = (t) => (offered(t) ? [{ icon: "share", label: shared(t) ? "Shared link…" : "Share by link…", run: () => shareDialog(t) }] : []);
+const shareButton = (t) => (offered(t) && t.messages?.length ? `<button class="btn sm ghost" id="t-share" title="${shared(t) ? "Anyone with the link can read a copy of this chat" : "Share a copy of this chat by link"}">${icon("share", 14)}<span class="btn-label">${shared(t) ? "Shared" : "Share"}</span></button>` : "");
+
+// The Share button says whether there is a link.
+const again = async () => { await refresh(); if (S.route?.name === "thread") paintThreadChrome(); };
+const copyLink = (url) => navigator.clipboard.writeText(url).then(() => toast("Link copied"));
+
+// What goes in the copy, how long the link works, and what is hidden in it.
+function choices(p) {
+  const found = Object.entries(DETAILS).filter(([k]) => p.found[k]).map(([k, [one, more]]) => many(p.found[k], one, more)), chosen = p.link?.days ?? 30;
+  return `<p class="share-what">Anyone with the link can read a copy of this chat as it is now: ${many(p.messages, "message")}${p.pictures ? ` and ${many(p.pictures, "picture")}` : ""}. Later messages, files and Orbit’s steps aren’t in it.</p>
+    <label class="share-row"><span>Link works for</span><select id="share-days">${p.days.map((d) => `<option value="${d}" ${d === chosen ? "selected" : ""}>${LASTS[d]}</option>`).join("")}</select></label>
+    ${found.length ? `<label class="share-row"><span>Hide ${esc(and(found))}</span><input type="checkbox" class="switch" id="share-hide" ${p.link?.hide === false ? "" : "checked"}></label>` : ""}
+    <p class="share-note">${p.found.KEY ? `${many(p.found.KEY, "key")} found in it will be taken out. ` : ""}Read it through first: Orbit can’t spot names${p.pictures ? ", what pictures show" : ""} or other personal things.</p>`;
+}
+const picked = (id, root) => ({ chat: id, days: Number($("#share-days", root).value), hide: $("#share-hide", root)?.checked ?? true });
+async function send(choice) {
+  const r = await api("/api/share", choice);
+  if (r.left) toast(`${many(r.left, "large picture")} didn’t fit and ${r.left === 1 ? "was" : "were"} left out.`);
+  await again();
+}
+
+async function shareDialog(t) {
+  const id = chatId(t), p = await api(`/api/share?chat=${encodeURIComponent(id)}`);
+  if (p.link) return linkDialog(t, p);
+  const m = modal({ title: "Share this chat by link", confirm: "Create link",
+    body: `${choices(p)}<p class="share-note">The copy is locked before it leaves ${THIS_COMPUTER}. The key is in the link, not on Orbit’s server.</p>`,
+    onConfirm: async () => { await send(picked(id, m.el)); setTimeout(() => shareDialog(t).catch(fail)); } });
+}
+
+function linkDialog(t, p) {
+  const id = chatId(t);
+  const m = modal({ title: "Shared link", body: `
+    <div class="share-link"><input id="share-url" readonly aria-label="Link" value="${esc(p.link.url)}"><button class="btn primary" type="button" data-do="copy">${icon("copy", 14)}Copy</button></div>
+    <p class="share-note">Anyone with this link can read the copy you made ${esc(agoText(p.link.updated))}. ${esc(until(p.link.expires))}</p>
+    <div class="share-acts"><button class="btn sm" type="button" data-do="open">${icon("external", 14)}Open</button><button class="btn sm" type="button" data-do="update">${icon("refresh", 14)}${p.link.newer ? "Add newer messages…" : "Update…"}</button>
+      <span class="spacer"></span><button class="btn sm danger" type="button" data-do="stop">Stop sharing</button></div>` });
+  const act = {
+    copy: () => copyLink(p.link.url),
+    open: () => window.open(p.link.url, "_blank", "noopener"),
+    update: () => {
+      m.close();
+      const u = modal({ title: "Update the shared copy", confirm: "Update link", body: `${choices(p)}<p class="share-note">The link stays the same.</p>`,
+        onConfirm: async () => { await send(picked(id, u.el)); toast("The link now shows the chat as it is"); } });
+    },
+    stop: async () => { await stop(p.link.id); m.close(); },
+  };
+  $$("[data-do]", m.el).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await act[b.dataset.do](); } catch (error) { fail(error); } b.disabled = false; }));
+  const url = $("#share-url", m.el); url.onfocus = () => url.select();
+  $('[data-do="copy"]', m.el).focus();
+}
+
+async function stop(id) {
+  const r = await api("/api/share/stop", { id });
+  toast(r.waiting ? "Orbit can’t reach its server right now, so the link still works. It stops as soon as Orbit is back online." : "Stopped sharing. The link no longer opens the chat.");
+  await again();
+}
+
+// ---------- Settings > Privacy ----------
+const sharesCardHtml = (card) => (S.data.sharing?.on ? card("Shared links", "Copies of chats that anyone with the link can read. Stopping one deletes its copy from Orbit’s server; what someone already read or saved stays with them.", '<div id="shares-box"><p class="muted">Checking…</p></div>') : "");
+async function paintShares(root) {
+  const box = $("#shares-box", root); if (!box) return;
+  let links;
+  try { ({ links } = await api("/api/shares")); } catch (error) { box.innerHTML = `<p class="muted">Couldn’t load your links. ${esc(error.message)}</p>`; return; }
+  if (!box.isConnected) return;
+  const line = (l) => `<div class="share-item"><span class="grow"><b class="ellipsis">${l.chat ? `<a href="#/t/${encodeURIComponent(`local:${l.chat}`)}">${esc(l.title)}</a>` : `Shared from ${esc(l.computer ?? "another computer")}`}</b>
+      <span class="muted">${l.ending ? "Stops when Orbit is back online" : `${esc(until(l.expires))} Copied ${esc(agoText(l.updated))}.`}</span></span>
+      ${l.url ? `<button class="btn sm" type="button" data-copy-link="${esc(l.url)}">Copy link</button>` : ""}${l.ending ? "" : `<button class="btn sm" type="button" data-stop="${esc(l.id)}">Stop</button>`}</div>`;
+  box.innerHTML = links.length ? links.map(line).join("") : '<p class="muted">You aren’t sharing any chats.</p>';
+  $$("[data-copy-link]", box).forEach((b) => (b.onclick = () => copyLink(b.dataset.copyLink).catch(fail)));
+  $$("[data-stop]", box).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await stop(b.dataset.stop); } catch (error) { fail(error); } paintShares(root); }));
+}
+
+export { paintShares, shareButton, shareDialog, shareItems, sharesCardHtml };

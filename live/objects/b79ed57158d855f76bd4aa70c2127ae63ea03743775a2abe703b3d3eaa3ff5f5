@@ -1,0 +1,42 @@
+// How what a person attaches is written inside a message, and read back out of it (pure: used by the window and by
+// share-links.mjs).
+const ATTACH_LINE = /^\[Attached file: (.+)\]\s*$/;
+const ATTACH_DEFAULT = "Please look at the attached file(s).";
+// How the model is told a message arrived mid-answer (local-sessions.mjs #drainSteering); the person never sees it.
+const SENT_WHILE = /^\[Sent while you were working\]\n/;
+const attachLine = (path) => `[Attached file: ${path}]`;
+const nameOf = (path) => String(path).split(/[\\/]/).pop();
+
+// Long text a person pastes rides inside the message, between these two lines, so every engine reads it as is.
+// The transcript and the composer show it as a "Pasted text" card instead of a wall of words.
+const PASTE_OPEN = "<pasted_text>";
+const PASTE_CLOSE = "</pasted_text>";
+const PASTE_DEFAULT = "Please look at the pasted text.";
+// A paste this long becomes a card; shorter pastes go into the text box as usual.
+const PASTE_CARD_CHARS = 1200;
+const PASTE_CARD_LINES = 20;
+const isLongPaste = (text) => text.length >= PASTE_CARD_CHARS || text.split("\n").length >= PASTE_CARD_LINES;
+const pastedEntry = (text) => ({ name: "Pasted text", pasted: true, text, path: null, size: null });
+
+// { text, files: [{ path, name } | { name, pasted, text }] }: the words the person typed, and what they attached.
+function splitAttachments(text) {
+  const files = []; const kept = []; let paste = null;
+  for (const line of String(text ?? "").replace(SENT_WHILE, "").split("\n")) {
+    if (paste) { if (line === PASTE_CLOSE) { files.push(pastedEntry(paste.join("\n"))); paste = null; } else paste.push(line); continue; }
+    if (line === PASTE_OPEN) { paste = []; continue; }
+    const hit = line.match(ATTACH_LINE);
+    if (hit) files.push({ path: hit[1].trim(), name: nameOf(hit[1].trim()) }); else kept.push(line);
+  }
+  if (paste) kept.push(PASTE_OPEN, ...paste); // never closed: it was not ours, so show it as written
+  let rest = kept.join("\n").trim();
+  if (files.length && (rest === ATTACH_DEFAULT || rest === PASTE_DEFAULT)) rest = "";
+  return { text: rest, files };
+}
+function joinAttachments(text, files) {
+  if (!files.length) return text;
+  const pasted = files.filter((f) => f.pasted), docs = files.filter((f) => !f.pasted);
+  const typed = text.trim() || (docs.length ? ATTACH_DEFAULT : PASTE_DEFAULT);
+  return [typed, ...pasted.map((f) => `${PASTE_OPEN}\n${f.text}\n${PASTE_CLOSE}`), ...(docs.length ? [docs.map((f) => attachLine(f.path)).join("\n")] : [])].join("\n\n");
+}
+
+export { ATTACH_DEFAULT, PASTE_CLOSE, PASTE_OPEN, attachLine, isLongPaste, joinAttachments, nameOf, pastedEntry, splitAttachments };

@@ -1,0 +1,188 @@
+// Chats shared by link (docs/sharing.md): makes a copy of a chat, locks it with a key of its own and hands the locked bytes to
+// the account service (cloud/shares.mjs). The link is https://<service>/s/<id>#<key>: the key is made here, kept here
+// (<data>/link/shares.json) and never sent to the service.
+//
+// The copy holds what was said: the person's messages, Orbit's answers and pictures in them. Steps, tool results, thinking
+// and the files themselves stay here. Temporary chats and chats of a project that stays on this computer, encrypted ones among
+// them, can't be shared, and a link ends when its chat is deleted or its project starts to stay here.
+import { createCipheriv, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { splitAttachments } from "./public/js/attachment-text.js";
+import { Hidden } from "./private-details.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+
+export const DAYS = [7, 30, 0]; // how long a link can work; 0: until it is stopped
+const MAX_LOCKED = 6 * 1024 * 1024; // the service takes no more (cloud/shares.mjs)
+const PICTURE = /^image\/(png|jpeg|webp|gif)$/;
+const CHECK_EVERY = 30 * 60_000;
+const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
+const words = (m) => (m.parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+
+// What is said in a chat, one entry for each message of the person and each answer (an answer given in several goes is one).
+export function saidIn(display = []) {
+  const out = [];
+  for (const m of display) {
+    if ((m?.role !== "user" && m?.role !== "assistant") || m.byOrbit) continue;
+    const images = (m.parts ?? []).filter((p) => p.kind === "image" && PICTURE.test(p.mimeType) && p.data).map((p) => ({ type: p.mimeType, data: p.data }));
+    if (m.role === "user") {
+      const { text, files } = splitAttachments(words(m));
+      if (!text && !files.length && !images.length) continue;
+      out.push({ who: "person", text, files: files.filter((f) => !f.pasted).map((f) => f.name), pasted: files.filter((f) => f.pasted).map((f) => f.text), images });
+      continue;
+    }
+    const text = words(m);
+    if (!text && !images.length) continue;
+    const last = out.at(-1);
+    if (last?.who === "orbit") { last.text = [last.text, text].filter(Boolean).join("\n\n"); last.images.push(...images); } else out.push({ who: "orbit", text, images });
+  }
+  return out;
+}
+
+// Runs over every text of a copy. Folders of this computer lose the part that names its owner.
+function rewrite(chat, change) {
+  const homes = [...new Set([homedir(), homedir().replaceAll("\\", "/")])].filter((h) => h.length > 3);
+  const one = (text) => change(homes.reduce((t, h) => t.replaceAll(h, "~"), String(text)));
+  return { ...chat, title: one(chat.title), messages: chat.messages.map((m) => ({ ...m, text: one(m.text), ...(m.files ? { files: m.files.map(one), pasted: m.pasted.map(one) } : {}) })) };
+}
+const NAMES = { KEY: "key", EMAIL: "email address", BANK: "bank account", CARD: "card number", ID: "ID number", PHONE: "phone number", IP: "IP address", PRIVATE: "hidden words" };
+const TOKEN = new RegExp(`\\[(${Object.keys(NAMES).join("|")})_(\\d+)\\]`, "g");
+
+// The copy as it is shared, and which private details were found in it. Keys are always taken out; the rest when `hide`.
+export function copyOf({ title, messages, at }, { hide = true, hideWords = [] } = {}) {
+  const found = {}, seen = new Hidden({}, hideWords);
+  const chat = rewrite({ v: 1, title, at, messages }, (text) => seen.hide(text).replace(TOKEN, (token, kind, n) => (seen.values[token] === undefined ? token : hide || kind === "KEY" ? `[${NAMES[kind]} ${n}]` : seen.values[token])));
+  for (const token of Object.keys(seen.values)) { const kind = /^\[(\w+?)_/.exec(token)[1]; found[kind] = (found[kind] ?? 0) + 1; }
+  return { chat, found };
+}
+
+const seal = (id, key, packed) => { const iv = randomBytes(12), c = createCipheriv("aes-256-gcm", key, iv); c.setAAD(Buffer.from(`orbit-share v1\0${id}`)); return Buffer.concat([iv, c.update(packed), c.final(), c.getAuthTag()]); };
+// Locks a copy. One that is too big loses its largest pictures first; `left` says how many.
+export function lock(id, key, chat, max = MAX_LOCKED) {
+  const messages = chat.messages.map((m) => ({ ...m, images: [...m.images] })), room = max - 200;
+  const pictures = messages.flatMap((m) => m.images.map((image) => ({ m, image }))).sort((a, b) => a.image.data.length - b.image.data.length);
+  let left = 0;
+  for (;;) {
+    const packed = gzipSync(JSON.stringify({ ...chat, messages }));
+    if (packed.length <= room) return { body: seal(id, key, packed), left };
+    if (!pictures.length) throw fail(413, "This chat is too long to share by link.", "share_too_big");
+    for (let over = packed.length - room; over > 0 && pictures.length;) { const { m, image } = pictures.pop(); m.images.splice(m.images.indexOf(image), 1); m.left = (m.left ?? 0) + 1; left += 1; over -= image.data.length * 0.74; }
+  }
+}
+
+// link: the LinkClient; local: the LocalSessionManager; titleOf(id, chat) -> the name the person sees; settings() -> privacy's.
+export class ShareLinks {
+  constructor({ link, local, dir, titleOf = (id, chat) => chat.name ?? chat.title, hideWords = () => [], log = () => {}, now = () => Date.now() }) {
+    Object.assign(this, { link, local, titleOf, hideWords, log, now, file: join(dir, "shares.json") });
+    const saved = readJsonFile(this.file);
+    this.on = Boolean(saved.on);                                    // the account service can do this
+    this.records = Array.isArray(saved.links) ? saved.links : [];   // { id, key, chat, title, count, hide, days, expires, updated, account, ending }
+  }
+  #save() { writeFileSafe(this.file, JSON.stringify({ on: this.on, links: this.records }), { mode: 0o600 }); }
+  #account() { return this.link.state?.account ?? null; }
+  #mine(chat) { return this.records.find((r) => r.chat === chat && r.account === this.#account() && !r.ending && !(r.expires && r.expires <= this.now())) ?? null; }
+  #url(r) { return `${this.link.url}/s/${r.id}#${r.key}`; }
+  #ready() { const s = this.link.status(); return s.signedIn && s.device.status === "trusted"; }
+
+  // For the window: whether to offer it at all, and the chats that have a link.
+  summary() { return { on: this.on && this.#ready(), chats: [...new Set(this.records.filter((r) => this.#mine(r.chat) === r).map((r) => r.chat))] }; }
+
+  #chat(id) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(id ?? ""))) throw fail(400, "Unknown chat.");
+    const chat = this.local.get(id) ?? this.local.readSaved(id);
+    if (!chat) throw fail(404, "That chat is no longer there.");
+    if (chat.temporary) throw fail(409, "A temporary chat can’t be shared, because a copy of it would be kept.");
+    if (this.local.notShared(chat)) throw fail(409, "This chat’s project stays on this computer, so its chats can’t be shared.");
+    return chat;
+  }
+  #copy(id, hide) {
+    const chat = this.#chat(id), messages = saidIn(chat.display);
+    if (!messages.length) throw fail(409, "There’s nothing to share in this chat yet.");
+    return { ...copyOf({ title: this.titleOf(id, chat) || "Shared chat", messages, at: this.now() }, { hide, hideWords: this.hideWords() }), messages };
+  }
+
+  // What the dialog shows before anything is sent.
+  preview(id) {
+    const { found, messages } = this.#copy(id, true), r = this.#mine(id);
+    return { messages: messages.length, pictures: messages.reduce((n, m) => n + m.images.length, 0), found, days: DAYS,
+      link: r && { id: r.id, url: this.#url(r), expires: r.expires, updated: r.updated, hide: r.hide, days: r.days, newer: r.count !== messages.length } };
+  }
+
+  // Makes the chat's link, or puts the chat as it is now behind the one it has.
+  async share(id, { hide = true, days = 30 } = {}) {
+    if (!DAYS.includes(days)) throw fail(400, "Choose how long the link works.");
+    const { chat, messages } = this.#copy(id, hide), was = this.#mine(id), account = this.#account();
+    const r = was ?? { id: randomBytes(16).toString("base64url"), key: randomBytes(32).toString("base64url"), chat: id, account };
+    const { body, left } = lock(r.id, Buffer.from(r.key, "base64url"), chat);
+    const expires = days ? this.now() + days * 864e5 : null;
+    // Written down first: a link that was made just before a crash can still be found and stopped.
+    const next = { ...r, title: chat.title, count: messages.length, hide, days, expires, updated: this.now() };
+    if (!was) { this.records.push(next); this.#save(); }
+    try { await this.link.shares("POST", "", { id: r.id, expires, body: body.toString("base64url") }); }
+    catch (error) {
+      // Refused: there is no link. No answer: there may be one, so it is stopped as soon as the service can be reached.
+      if (!was) { if (error.status >= 400 && error.status < 500) this.records = this.records.filter((x) => x !== next); else next.ending = true; this.#save(); }
+      throw error;
+    }
+    if (was) Object.assign(was, next);
+    // The chat was deleted, or its project made private, while the copy was on its way.
+    const live = this.records.find((x) => x.id === r.id);
+    if (!live || live.ending) { if (live) await this.#end(live); throw fail(409, "This chat was deleted, so it isn’t shared."); }
+    this.on = true; this.#save();
+    this.tidy().catch(() => {});
+    return { url: this.#url(next), id: r.id, expires, left };
+  }
+
+  async #end(r) {
+    r.ending = true; this.#save();
+    if (r.account !== this.#account() || !this.#ready()) return false; // that account's link: when it is signed in here again
+    try { await this.link.shares("POST", "/remove", { id: r.id }); } catch (error) { this.log(`sharing: a link couldn't be stopped yet: ${error.message}`); return false; }
+    this.records = this.records.filter((x) => x !== r); this.#save();
+    return true;
+  }
+  // Stops a link, also one made on another of the person's computers. waiting: this computer couldn't reach the service, so the
+  // link still opens; it is stopped as soon as it can.
+  async stop(id) {
+    const r = this.records.find((x) => x.id === id);
+    if (r) return { stopped: await this.#end(r).then((ok) => ok), waiting: Boolean(r.ending && this.records.includes(r)) };
+    await this.link.shares("POST", "/remove", { id: String(id ?? "") });
+    return { stopped: true, waiting: false };
+  }
+  // A deleted chat takes its link with it.
+  forget(chat) { for (const r of this.records.filter((x) => x.chat === chat)) this.#end(r).catch(() => {}); }
+
+  // Ends what should have ended: links that waited for a connection, and those of chats that now stay on this computer.
+  async tidy() {
+    for (const r of [...this.records]) {
+      if (r.expires && r.expires <= this.now()) { this.records = this.records.filter((x) => x !== r); this.#save(); continue; }
+      if (r.ending || this.local.notShared(r.chat)) await this.#end(r);
+    }
+  }
+  // Asks the service what is shared, and learns whether it can do this at all.
+  async refresh() {
+    if (!this.#ready()) return null;
+    let shares;
+    try { ({ shares } = await this.link.shares("GET", "")); }
+    catch (error) { if (error.status === 404 && this.on) { this.on = false; this.#save(); } throw error; }
+    const started = this.on; this.on = true;
+    const there = new Set(shares.map((s) => s.id)), account = this.#account(), before = this.records.length;
+    // Stopped from another computer. One made in the last minutes may have been on its way while the service answered.
+    this.records = this.records.filter((r) => r.account !== account || there.has(r.id) || this.now() - r.updated < 5 * 60_000);
+    if (!started || before !== this.records.length) this.#save();
+    await this.tidy();
+    return shares;
+  }
+  // Every link of the account, for Settings.
+  async list() {
+    const shares = await this.refresh() ?? [], names = new Map(this.link.status().devices.map((d) => [d.id, d.name]));
+    return { links: shares.map((s) => {
+      const r = this.records.find((x) => x.id === s.id);
+      return { id: s.id, updated: s.updated, expires: s.expires, title: r?.title ?? null, chat: r?.chat ?? null, url: r && !r.ending ? this.#url(r) : null, ending: Boolean(r?.ending), computer: r ? null : names.get(s.device) ?? null };
+    }).filter((s) => s.ending ? this.records.some((r) => r.id === s.id) : true) };
+  }
+  start() {
+    const tick = () => this.refresh().catch((error) => { if (error.status !== 404) this.log(`sharing: ${error.message}`); });
+    setTimeout(tick, 5000).unref?.(); setInterval(tick, CHECK_EVERY).unref?.();
+  }
+}

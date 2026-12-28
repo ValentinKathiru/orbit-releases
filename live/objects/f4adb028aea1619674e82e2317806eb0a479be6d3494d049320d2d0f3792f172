@@ -1,0 +1,128 @@
+// Keep going until it's done (docs/goals.md): the person gives a goal, and the turn doesn't end when the model stops
+// talking, only when the goal is met, needs the person, or a limit is reached. This file holds the rules and the words;
+// local-sessions.mjs runs the loop, public/js/goal.js draws the controls.
+//
+// - All of it is one turn (see #keepGoalInMind in local-sessions.mjs), so everything that protects a turn protects a
+//   goal too: usage limits, crashes, moving to another computer, Stop.
+// - The model says that the goal is met with one tool. Orbit doesn't take its word for it: it runs the person's own check
+//   command, when there is one, and then the same model reads the work once more from outside the conversation. No other
+//   model is brought in.
+// - Only a chat with a goal has the tool, so no other chat pays for its definition.
+import { randomUUID } from "node:crypto";
+
+const MIN = 60_000, HOUR = 60 * MIN;
+export const GOAL_HOURS = 4;            // when the person chose nothing; time spent working, not waiting
+export const MAX_GOAL_STEPS = 4000;     // a runaway guard for one turn; the time is the real limit
+export const IDLE_ENDS = 2;             // answers in a row that did nothing: it is stuck
+export const REFUSALS = 4;              // times in a row "met" was turned down by the second look alone: the person decides
+export const CHECK_SECONDS = 1200;      // how long the check command may take
+const LONGEST = 20_000;
+const RETRY_MIN = [1, 5, 15, 30, 60];   // waits after failures that may pass by themselves
+
+const clip = (text, n) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
+const tail = (text, n) => (text.length > n ? `…${text.slice(-n)}` : text);
+
+// hours: null for the usual, 0 for no limit.
+export function newGoal({ text, check = "", hours = null } = {}) {
+  const said = String(text ?? "").trim();
+  if (!said) throw Object.assign(new Error("Say what the goal is."), { status: 400 });
+  return { id: randomUUID().slice(0, 8), text: clip(said, LONGEST), check: checkOf(check), limitMs: limitOf(hours), state: "active", why: null, note: null, startedAt: Date.now(), workedMs: 0, spanMs: 0, refused: 0 };
+}
+export const checkOf = (check) => String(check ?? "").trim().slice(0, 2000) || null;
+export function limitOf(hours) {
+  const h = hours === null || hours === undefined || hours === "" ? GOAL_HOURS : Number(hours);
+  return Number.isFinite(h) && h > 0 ? Math.min(h, 24 * 14) * HOUR : h === 0 ? null : GOAL_HOURS * HOUR;
+}
+// "/goal make all tests pass" as a message: what comes after it, "" with nothing there, null when it is no goal.
+export function goalSaid(text) { const m = /^\/goal(?:\s+([\s\S]*))?$/i.exec(String(text ?? "").trim()); return m ? (m[1] ?? "").trim() : null; }
+
+export const goalOn = (goal) => goal?.state === "active";
+// Paused because it needed something from the person: their next message is the answer, and the goal goes on with it.
+export const waitsForAnswer = (goal) => goal?.state === "paused" && ["needs", "stuck", "unsure"].includes(goal.why);
+export const overTime = (goal) => goalOn(goal) && goal.limitMs !== null && goal.spanMs >= goal.limitMs;
+export function worked(goal, ms) { if (ms > 0) { goal.workedMs += ms; goal.spanMs += ms; } }
+export function pause(goal, why, note = null) { goal.state = "paused"; goal.why = why; goal.note = note ? clip(String(note).trim(), 1000) : null; }
+export function resume(goal) { Object.assign(goal, { state: "active", why: null, note: null, spanMs: 0, refused: 0, runs: null }); }
+
+// What the window and the lists get.
+export const goalView = (goal) => (goal && ["active", "paused"].includes(goal.state)
+  ? { id: goal.id, text: clip(goal.text, 600), check: goal.check, hours: goal.limitMs === null ? 0 : goal.limitMs / HOUR, state: goal.state, why: goal.why, note: goal.note, workedMs: goal.workedMs } : null);
+
+export const span = (ms) => {
+  const m = Math.round(ms / MIN);
+  return m < 1 ? "less than a minute" : m < 60 ? `${m} minute${m === 1 ? "" : "s"}` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+};
+
+// ---------- what the model reads ----------
+
+export const GOAL_TOOL = { type: "function", function: { name: "goal",
+  description: "Report on the goal of this chat. met: everything the goal asks for is done and you have checked it; Orbit then checks it too, and tells you what is still missing. needs_person: you can't get any further without something only the person can give (a decision, access, a secret, a purchase). Not for work that is merely hard or long.",
+  parameters: { type: "object", properties: {
+    status: { type: "string", enum: ["met", "needs_person"] },
+    report: { type: "string", description: "met: how you know, point by point (what you ran and what it showed). needs_person: what you tried, and exactly what you need." } },
+  required: ["status", "report"] } } };
+
+export const goalNote = (goal) => `[Orbit] The person set a goal and may be away. Keep working until it is met; nobody has to tell you to go on.
+<goal>
+${goal.text}
+</goal>
+- Work in steps, check each one, and go on to the next. When one way fails, find out why and try another.
+- Don't make the goal easier: no weakened or skipped tests, no faked results, nothing left out in silence.
+- Decide small things yourself and mention them at the end.
+- When you believe it is met, check every part of it against how things really are now (run it, read it), then call the goal tool with status met.${goal.check ? `\n- Orbit will then run this check of the person's, and it has to pass: ${goal.check}` : ""}
+- Stopping without that call doesn't end the work: you will be told to go on.`;
+
+export const goOnNote = (goal, idle) => (idle
+  ? `[Orbit] The goal is still open, and your last answer did no work. If everything it asks for is done and checked, call the goal tool with status met. If only the person can get you further, call it with status needs_person. Otherwise take the next step now.\n<goal>\n${clip(goal.text, 3000)}\n</goal>`
+  : "[Orbit] The goal is still open. Go on with the next step. If all of it is done and checked, call the goal tool with status met.");
+
+// The goal stays in what the model reads after it was paused or ended, so it hears that, and when it is open again.
+export const hushNote = (goal) => (goal.state === "ended" ? "[Orbit] The person ended the goal set earlier. Do what this message asks, and no more work toward that goal." : "[Orbit] The person paused the goal set earlier. Do what this message asks and answer; don't go on with the goal until told.");
+export const OPEN_AGAIN = "[Orbit] The goal is open again: go on with it until it is met.";
+
+export const STRETCH_TEXT = "Keep going until it’s done.";
+export const RESUME_TEXT = "Go on with the goal.";
+export const GOAL_TIME_PROMPT = "[Orbit] The time the person gave this goal is used up, so no more tools are available for now. Tell the person where things stand: what is done and checked, what is left, and what you would do next. They can let you go on.";
+
+export const MET_TEXT = (checks) => `The goal is met.${checks ? ` ${checks}` : ""} Now give the person your final answer: what is done, how it was checked, and anything they should know. Don't start new work.`;
+export const NEEDS_TEXT = "Noted. The work pauses here until the person answers. Tell them now, in plain words, what is done, what stands in the way, and exactly what you need from them.";
+export const checkFailedText = (goal, output) => `Not met yet: the person's check failed.\n$ ${goal.check}\n${output}\n\nFind the cause, fix it (not the check), and call the goal tool again.`;
+export const missingText = (missing) => `Not met yet. A second look at the work found this:\n${missing}\n\nPut it right, or, where it is already right, prove it with something you run. Then call the goal tool again.`;
+
+// ---------- the second look ----------
+
+const LOOK_SYSTEM = `You check whether a goal has been reached. You see the goal, what an assistant did, and its report. Judge only by evidence: what its commands and files show, not what it claims.
+Answer met: true when every part of the goal is done and the evidence shows it. Answer met: false when a part is missing, was only claimed, was never run although it could have been, or was reached by a trick (tests weakened or skipped, results made up, the goal read more narrowly than written). Long records are shortened: that something was cut is no reason to say false. Don't ask for anything the goal doesn't ask for.
+Answer with JSON only: {"met": true} or {"met": false, "missing": "what is missing, in at most 100 words"}`;
+
+export const lookMessages = ({ goal, record, report, checked }) => [
+  { role: "system", content: LOOK_SYSTEM },
+  { role: "user", content: `THE GOAL:\n${goal.text}\n\n${checked ? `THE PERSON'S OWN CHECK, RUN BY ORBIT JUST NOW, PASSED:\n$ ${goal.check}\n${tail(checked, 1500)}\n\n` : ""}WHAT WAS DONE:\n${record}\n\nTHE ASSISTANT'S REPORT:\n${clip(report, 4000)}` }];
+
+// { met, missing }, or null when the answer can't be read.
+export function readLook(text) {
+  const found = /\{[\s\S]*\}/.exec(String(text ?? ""));
+  let v; try { v = JSON.parse(found?.[0] ?? ""); } catch { return null; }
+  if (v?.met === true) return { met: true, missing: "" };
+  if (v?.met === false) return { met: false, missing: clip(String(v.missing ?? "").trim(), 1500) || "Part of the goal isn't shown to be done." };
+  return null;
+}
+
+// ---------- failures ----------
+
+// How long to wait before trying again after a failure that may pass by itself (a dropped connection, a busy or broken
+// server), or null when only the person can fix it or it keeps failing. tries: 1 for the first in a row.
+export const retryIn = (tries) => (tries <= RETRY_MIN.length ? RETRY_MIN[tries - 1] * MIN : null);
+
+// ---------- what the person reads ----------
+
+export function pausedText(goal) {
+  return { time: `The time for this goal is used up (${span(goal.workedMs)} of work so far), so Orbit paused it.`,
+    needs: "Orbit needs something from you before it can go on with the goal. Answer here and it carries on.",
+    stuck: "Orbit isn’t getting any further with this goal, so it paused. Tell it what to do differently, and it carries on.",
+    unsure: "Orbit says the goal is met, but its second look doesn’t agree, so it’s yours to decide. Answer here to have it go on, or end the goal.",
+    error: "The goal is paused, because Orbit ran into a problem it can’t solve by itself.",
+    refused: "The goal is paused, because the model declined to go on.",
+    full: "The goal is paused, because this chat no longer fits in the model’s memory. Choose a model with more room, or give it a smaller goal." }[goal.why] ?? "The goal is paused.";
+}
+export const metText = (goal, { checked, looked }) => `Goal met after ${span(goal.workedMs)} of work. ${checked ? "Your check passed" : ""}${checked && looked ? ", and a" : looked ? "A" : ""}${looked ? " second look at the work found nothing missing" : ""}${checked && !looked ? ", but the second look didn’t go through" : !checked && !looked ? "Orbit couldn’t double-check it, so look it over yourself" : ""}.`;
