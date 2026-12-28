@@ -1,0 +1,55 @@
+// The page while nobody is signed in: the steps of ../sign-in.js, drawn in the place of the chat.
+import { el, say } from "./page.js";
+
+const go = (what, more = {}) => say("account", { do: what, ...more });
+const TERMS = "https://orbitharness.ai/terms", PRIVACY = "https://orbitharness.ai/privacy";
+const link = (text, url) => el("button", { type: "button", class: "link", onclick: () => say("link", { url }) }, text);
+const plain = (text, onclick) => el("button", { type: "button", class: "link", onclick }, text);
+const NAMES = { google: "Google", github: "GitHub", passkey: "a passkey" };
+const node = el("section", { id: "account", hidden: true, "aria-live": "polite" });
+let now = "", way = "code";
+
+const wide = (text, onclick, primary = false) => el("button", { type: "button", class: `btn wide${primary ? " primary" : ""}`, onclick }, text);
+const field = (label, props) => el("label", {}, el("span", {}, label), el("input", { spellcheck: false, ...props }));
+// A form that says it is busy until the next step or a refusal is drawn.
+function form(button, fields, send) {
+  const b = el("button", { type: "submit", class: "btn primary wide" }, button);
+  return el("form", { novalidate: "", onsubmit: (e) => { e.preventDefault(); b.disabled = true; send(...fields.map((f) => f.querySelector("input").value)); } }, ...fields, b);
+}
+const said = (v) => (v.error ? el("p", { class: "bad", role: "alert" }, v.error) : null);
+const digits = (label) => field(label, { type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "11", class: "digits" });
+
+const STEPS = {
+  start(v) {
+    const m = v.methods ?? {}, ways = ["google", "github", "passkey"].filter((k) => m[k]), pw = way === "password" && m.password, company = way === "company" && m.company;
+    const mail = field(company ? "Work email" : "Email", { type: "email", autocomplete: "email", placeholder: company ? "you@company.com" : "you@example.com", value: v.email ?? "" });
+    const turn = (to) => { way = to; now = ""; const email = mail.querySelector("input").value; draw({ ...v, email, error: null }); node.querySelector("input").focus(); };
+    return [el("h1", {}, "Sign in to Orbit"), el("p", {}, v.why ?? "Your chats, projects and models, the same here as in the app. New here? This also creates your account."),
+      v.offline ? el("p", { class: "bad" }, "Orbit can't reach its account server. Check your internet connection. It keeps trying.") : null,
+      ...(company ? [] : ways.map((k) => wide(`Continue with ${NAMES[k]}`, () => go("browser", { kind: k })))), ways.length && !company ? el("div", { class: "or" }, "or") : null,
+      form(pw ? "Sign in" : company ? "Continue" : "Continue with email", pw ? [mail, field("Password", { type: "password", autocomplete: "current-password" })] : [mail], (email, password) => go(pw ? "password" : company ? "company" : "email", { email, password })), said(v),
+      el("div", { class: "ways" }, m.password ? (way === "password" ? plain("Email me a code instead", () => turn("code")) : plain("Use a password", () => turn("password"))) : null, m.company ? (company ? plain("Other ways to sign in", () => turn("code")) : plain("Company sign-in", () => turn("company"))) : null),
+      el("p", { class: "fine" }, "By continuing you agree to Orbit's ", link("Terms", TERMS), " and ", link("Privacy Policy", PRIVACY), ".")];
+  },
+  code: (v) => [el("h1", {}, "Check your email"), el("p", {}, "We sent a 6-digit code to ", el("b", {}, v.email), "."), form("Sign in", [digits("Code")], (code) => go("code", { code })), said(v) ?? (v.sent ? el("p", { role: "status" }, "A new code is on its way.") : null), el("div", { class: "ways" }, plain("Send a new code", () => go("again")), plain("Use another email", () => go("back")))],
+  mfa: (v) => [el("h1", {}, "Two-step verification"), el("p", {}, "Enter the code from your authenticator app, or one of your backup codes."), form("Verify", [digits("Code")], (code) => go("mfa", { code })), said(v), el("div", { class: "ways" }, plain("Start again", () => go("back")))],
+  browser: (v) => [el("h1", {}, "Finish in your browser"), el("p", {}, v.kind === "company" ? "Sign in where you always do for work." : `Sign in with ${NAMES[v.kind]} in the tab that opened.`, " This goes on by itself."), wide("Open it again", () => go("reopen")), said(v), el("div", { class: "ways" }, plain("Cancel", () => go("back")))],
+  recovery(v) {
+    const next = wide("Continue", () => { next.disabled = true; go("saved"); }, true); next.disabled = true;
+    return [el("h1", {}, "Save your recovery code"), el("p", {}, "If you lose every computer you use Orbit on, this code is the only way back into your synced settings. Orbit can't see it or reset it."), el("code", { class: "big", tabindex: "0" }, v.code),
+      wide("Copy", (e) => { go("copy"); e.currentTarget.textContent = "Copied"; }), el("label", { class: "tickbox" }, el("input", { type: "checkbox", onchange: (e) => { next.disabled = !e.currentTarget.checked; } }), "I saved it somewhere safe"), next, said(v)];
+  },
+  approve: (v) => [el("h1", {}, "Approve this computer"), el("p", {}, "To sync your chats and settings here, open Orbit on a computer you already use. Go to Settings > You > Devices and approve the one with this code:"), el("code", { class: "big" }, v.code), el("p", {}, "Waiting for your yes…"),
+    el("details", {}, el("summary", {}, "No other computer at hand?"), form("Use my recovery code", [field("Recovery code", { type: "text", autocomplete: "off", placeholder: "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" })], (code) => go("recover", { code }))), said(v), el("div", { class: "ways" }, plain("Go on without syncing", () => go("later")))],
+};
+function draw(v) {
+  const key = JSON.stringify(v); if (key === now) return;
+  const typed = node.dataset.step === v.step ? [...node.querySelectorAll("form input")].map((i) => i.value) : [], at = [...node.querySelectorAll("input")].indexOf(document.activeElement), again = Boolean(now) && node.dataset.step === v.step, open = node.querySelector("details")?.open;
+  now = key; node.dataset.step = v.step; node.replaceChildren(el("div", {}, ...STEPS[v.step](v).filter(Boolean)));
+  const inputs = [...node.querySelectorAll("form input")]; if (again) typed.forEach((t, i) => { if (inputs[i] && t) inputs[i].value = t; });
+  if (open) node.querySelector("details").open = true;
+  if (again) { if (at >= 0) node.querySelectorAll("input")[at]?.focus(); } else if (document.hasFocus()) node.querySelector("form input")?.focus();
+}
+// view: the step to show, or null when the chat can be used.
+export function account(view) { node.hidden = !view; document.body.classList.toggle("signed-out", Boolean(view)); if (view) draw(view); else { now = ""; way = "code"; node.replaceChildren(); } }
+export { node as accountPage };

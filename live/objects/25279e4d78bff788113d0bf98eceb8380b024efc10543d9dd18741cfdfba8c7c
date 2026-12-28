@@ -1,0 +1,479 @@
+// Orbit in VS Code and the editors built on it: chats in the side bar and in tabs (docs/terminal-and-editors.md). It talks
+// to the Orbit on this computer through lib/, which are the terminal command's own files, put here when Orbit packs this
+// folder (terminal-setup.mjs). The key to Orbit stays in here: the page of a chat (media/chat.js) only gets what it shows.
+const vscode = require("vscode");
+const { randomBytes } = require("node:crypto");
+const { existsSync, readFileSync, realpathSync, statSync } = require("node:fs");
+const { homedir } = require("node:os");
+const path = require("node:path");
+const { SignIn } = require("./sign-in.js");
+
+const VIEW = "orbit.chat", TAB = "orbit.tab", CHANGE = "orbit-change";
+// The same words as in Orbit's own window (public/js/pickers.js).
+const ASKS = [["each", "Ask each time", "Asks before every step that runs or changes something"], ["auto", "Auto", "Works freely in your project and asks before risky steps"], ["never", "Never ask", "Does all of it without asking, risky steps too"]];
+const THINKING = [["off", "Off", "Answers right away"], ["low", "Light", "A little thinking"], ["medium", "Balanced", "A good middle"], ["high", "Deep", "More, for hard problems"], ["xhigh", "Max", "Thinks the longest"]], THINKING_HERE = [["off", "Off", "Answers right away"], ["", "On", "Thinks first"]];
+const HERE = process.platform === "darwin" ? "this Mac" : "this computer", tilde = (p) => (inside(homedir(), p) ? `~/${path.relative(homedir(), p).replaceAll("\\", "/")}` : p);
+const PICTURES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }, MOST_PICTURE = 20_000_000;
+// Files that hold passwords and keys. Orbit is told they are open, never what is selected in them.
+const SECRET = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|\.npmrc|\.netrc|\.pgpass|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?\.(json|ya?ml|toml)|[^/]+\.(pem|key|p12|pfx|keystore|jks|kdbx))$/i;
+const inside = (dir, file) => { const r = path.relative(dir, file); return r !== "" && !r.startsWith("..") && !path.isAbsolute(r); };
+const setting = (name) => vscode.workspace.getConfiguration("orbit").get(name) !== false;
+const fenced = (text) => { const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((t) => t.length + 1))); return `${fence}\n${text}\n${fence}`; };
+// A message as it was typed, and what went along with it from the editor, by name.
+const ALONG = /\n\n\[(In my editor: ([^\n]*)|From my terminal)\](?=\n|$)/;
+function typed(text) { const at = ALONG.exec(text); return at ? { text: text.slice(0, at.index), along: [...text.slice(at.index).matchAll(new RegExp(ALONG, "g"))].map((m) => m[2] ?? "Text from the terminal") } : { text, along: [] }; }
+
+// One chat: the one in the side bar, or one in a tab of its own.
+class OrbitChat {
+  constructor(hub) {
+    this.hub = hub; this.view = null; this.tab = null; this.orbit = null; this.chat = null;
+    this.events = []; // what the page shows, to draw it again when it was closed
+    this.opening = null; this.began = 0;
+    this.choice = { model: null, ask: null, thinking: null }; // for the chat that starts with the next message
+    this.leaveOut = false; // the open file isn't sent along
+    this.along = []; // text from the terminal, for the next message: { name, text }
+    this.changing = null; // the earlier message that the next one takes the place of
+    this.wanted = []; // for the message box, once there is one
+    this.place = null; // the project of the open folder in Orbit, and its chats
+    this.proposals = new Map(); // edits that wait for a yes: request -> { name, before, after }
+  }
+  get lib() { return this.hub.lib; }
+
+  // ---------- the page ----------
+
+  resolveWebviewView(view) { this.mount(view); }
+  mount(view, tab = false) {
+    this.view = view; this.tab = tab ? view : null; this.ready = false;
+    const media = vscode.Uri.joinPath(this.hub.context.extensionUri, "media"), at = (name) => view.webview.asWebviewUri(vscode.Uri.joinPath(media, name)), nonce = randomBytes(16).toString("hex");
+    view.webview.options = { enableScripts: true, localResourceRoots: [media] };
+    view.webview.onDidReceiveMessage((m) => this.hear(m).catch((error) => this.trouble(error)));
+    view.onDidChangeVisibility?.(() => { if (view.visible) this.hub.look(); });
+    view.onDidDispose(() => { if (this.view !== view) return; this.view = null; this.ready = false; if (this.tab) this.hub.gone(this); });
+    if (tab) view.onDidChangeViewState?.(() => { if (view.active) this.hub.last = this; });
+    view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}'">
+<meta name="viewport" content="width=device-width"><link rel="stylesheet" href="${at("chat.css")}"><title>Orbit</title></head><body${tab ? ' class="tab"' : ""}><script nonce="${nonce}" src="${at("highlight.js")}"></script><script type="module" nonce="${nonce}" src="${at("chat.js")}"></script></body></html>`;
+  }
+  tell(message) { this.view?.webview.postMessage(message); }
+  // Something the chat shows. Pieces of an answer are kept as one, and give way to the whole of it.
+  add(event) {
+    const last = this.events.at(-1);
+    if (event.type === "text" && last?.type === "text") last.text += event.text;
+    else { if (event.type === "answer" && last?.type === "text") this.events.pop(); this.events.push({ ...event }); }
+    this.tell({ type: "event", event });
+  }
+  trouble(error) {
+    if (error.code === "sign-in") { this.hub.look(); return; } // the page asks for it
+    this.add({ type: "problem", text: error.message, open: error.code === "no-orbit" });
+  }
+  head() {
+    const c = this.chat, working = Boolean(c?.working), ask = c ? this.lib.askName(c.permission) : this.choice.ask, title = c?.title && c.title !== "New chat" ? c.title : null, u = c?.stats?.contextUsage;
+    if (this.tab) this.tab.title = title ?? "Orbit"; else if (this.view) this.view.description = title ?? undefined;
+    const g = c?.goal; this.tell({ type: "goal", goal: g ? { text: typed(g.text).text, words: this.lib.goalWords(g, working), act: g.state === "paused" ? "resume" : "pause" } : null });
+    this.tell({ type: "head", working, file: c?.file ?? null, model: this.modelName(c?.model?.ref ?? (this.choice.model ? this.lib.refOf(this.choice.model) : this.hub.usual)), ask: ask ? ASKS.find(([n]) => n === ask)?.[1] ?? null : null, full: u?.contextWindow ? Math.round((u.tokens / u.contextWindow) * 100) : null });
+    this.hub.state();
+  }
+  modelName(ref) { return ref ? this.lib?.modelShort(ref) ?? ref : null; }
+  // Where chats about the open folder go, and what the page shows of the account.
+  async showPlace() {
+    const dir = this.openFolder();
+    this.place = dir && this.hub.orbit ? await this.lib.placeFor(this.hub.orbit, dir).catch(() => this.place) : null;
+    if (this.place?.model) this.hub.startsWith(this.place.model);
+    const p = this.place; this.tell({ type: "place", place: p && { name: p.name, title: p.project === p.folder ? p.folder : `This folder's chats go to ${p.name} in Orbit`, chats: p.chats.slice(0, 5) } });
+  }
+  showAccount() { this.tell({ type: "account", view: this.hub.account.view, closed: this.hub.closed }); }
+  open_() { // the open file and what is selected in it
+    if (!setting("sendOpenFile")) return null;
+    const now = this.hub.editor(); if (!now) return null;
+    const file = now.document.uri.fsPath, name = this.nameOf(file), s = now.selection, to = s.end.character === 0 && s.end.line > s.start.line ? s.end.line : s.end.line + 1;
+    return { file, name, from: s.isEmpty ? null : s.start.line + 1, to: s.isEmpty ? null : to, text: s.isEmpty || SECRET.test(file.replaceAll("\\", "/")) ? "" : now.document.getText(s) };
+  }
+  showContext() { const c = this.open_(); this.tell({ type: "context", context: c && { name: c.name, from: c.from, to: c.to }, off: this.leaveOut, along: this.along.map((x) => x.name), changing: this.changing?.text ?? null }); }
+  nameOf(file) { const dir = this.folder(); return dir && inside(dir, file) ? path.relative(dir, file).replaceAll("\\", "/") : file; }
+
+  // ---------- Orbit ----------
+
+  // The folder to work in: the chat's, else the one of the open file, else the first.
+  folder() {
+    return this.chat && !this.chat.plain ? this.chat.cwd : this.openFolder();
+  }
+  openFolder() {
+    const e = this.hub.editor(), of = e && vscode.workspace.getWorkspaceFolder(e.document.uri), f = of ?? vscode.workspace.workspaceFolders?.[0];
+    return f?.uri.scheme === "file" ? f.uri.fsPath : null;
+  }
+  async connect({ start = true } = {}) { return (this.orbit = await this.hub.connect({ start, say: () => this.tell({ type: "busy", text: "Starting Orbit" }) })); }
+  // One at a time: two quick messages must not start two chats.
+  open(how) { const next = (this.opening ?? Promise.resolve()).catch(() => {}).then(() => this.openNow(how)); this.opening = next; return next; }
+  async openNow(how) {
+    if (how.missing && this.chat && !this.chat.gone) return this.chat;
+    const orbit = await this.connect({ start: how.start !== false }), old = this.chat;
+    const chat = new this.lib.Chat(orbit, (e) => { if (this.chat === chat || this.coming === chat) this.event(chat, e, how.silent); });
+    if (!how.silent) { this.events = []; this.changing = null; this.tell({ type: "clear" }); }
+    this.coming = chat;
+    try {
+      const folder = this.folder();
+      await chat.open(how.resume ? { resume: how.resume } : { ...(folder ? { cwd: folder } : { plain: true }), ...this.choice }); this.choice.model = null; // the next one starts with the model picked last, wherever that was
+    } finally { this.coming = null; }
+    this.chat = chat; old?.leave();
+    if (!this.tab) this.hub.context.workspaceState.update("chat", chat.file);
+    this.head(); this.showContext(); this.showPlace();
+    return chat;
+  }
+  event(chat, e, silent) {
+    switch (e.type) {
+      case "opened": if (!silent) { this.events = e.messages.map((m) => (m.role === "user" ? this.said(m) : { type: "answer", text: m.text })); this.tell({ type: "all", events: this.events }); } break;
+      case "user": if (e.uid) this.cut((x) => x.uid === e.uid); this.add(this.said(e)); break; // the same message again, changed or retried
+      case "rewound": { // everything from the first message that isn't there any more
+        const kept = new Set(e.messages.map((m) => m.uid)); this.cut((x) => x.uid && !kept.has(x.uid)); break;
+      }
+      case "busy": this.began = Date.now(); this.add(e); this.head(); break;
+      case "tool": { const { change, input, ...step } = e, c = change && e.state === "ok" ? this.lines(change) : null; this.add({ ...step, change: c }); break; }
+      case "waits": this.tell({ type: "waits", messages: e.messages.map((m) => typed(m).text) }); break;
+      case "done":
+        this.add({ type: "done", how: e.how, ms: Date.now() - this.began });
+        for (const id of this.proposals.keys()) this.settle(id);
+        if (e.how === "closed") chat.gone = true;
+        else this.changed(chat).catch(() => {});
+        this.head(); this.showPlace();
+        if (!this.view?.visible && Date.now() - this.began > 20_000) this.call(e.how === "done" ? "Orbit is done." : "Orbit stopped before it was done.");
+        break;
+      case "thought": break;
+      case "stats": this.head(); break;
+      case "files": break; // asked for once the work is over
+      case "lost": chat.gone = true; this.hub.orbit = null; for (const id of this.proposals.keys()) this.settle(id); this.add(e); this.head(); break;
+      case "state": case "title": this.head(); break;
+      case "ask": {
+        const { change, ...ask } = e; if (change) this.proposals.set(e.id, change);
+        this.add({ ...ask, change: change ? this.lines(change) : null }); this.hub.state();
+        if (!this.view?.visible) this.call(`Orbit wants your answer: ${e.title}`); break;
+      }
+      case "asked": this.settle(e.id); this.add(e); this.hub.state(); break;
+      default: this.add(e);
+    }
+  }
+  // Takes away the first message of the person's that is meant, and all after it.
+  cut(meant) { const at = this.events.findIndex((x) => x.type === "user" && meant(x)); if (at >= 0) { this.events.length = at; this.tell({ type: "all", events: this.events }); } }
+  said(m) { return { type: "user", uid: m.uid, pictures: m.pictures, ...typed(m.text) }; }
+  lines(change) { const { lines, added, removed } = this.lib.changedLines(change); return { name: change.name, added, removed, lines: lines.slice(0, 300), more: Math.max(0, lines.length - 300) }; }
+  async changed(chat) {
+    const files = (await chat.changedFiles()).map((f) => ({ name: f.name, path: f.path }));
+    if (files.length && this.chat === chat) this.add({ type: "changed", files, uid: chat.lastUid });
+  }
+  async call(text) { if (await vscode.window.showInformationMessage(text, "Show")) this.show(); }
+  async show() { if (this.tab) this.tab.reveal(); else await vscode.commands.executeCommand(`${VIEW}.focus`); }
+
+  // The message, with what is open in the editor said after it.
+  async send(text, { mode = null, pictures = [] } = {}) {
+    await vscode.workspace.saveAll(false); // Orbit reads the files as they are on the disk
+    let c = this.leaveOut ? null : this.open_(), message = text; const along = this.along, changing = this.changing;
+    if (changing && pictures.length) throw new Error("A changed message keeps the pictures it had. Send new ones in a message of their own.");
+    if (mode === "go" || /^\/\S/.test(text)) c = null; // a saved command takes what follows it as its own words
+    if (c) {
+      const lines = c.from ? (c.from === c.to ? `line ${c.from} selected` : `lines ${c.from} to ${c.to} selected`) : "";
+      message += `\n\n[In my editor: ${c.name}${lines ? `, ${lines}` : ""}]`;
+      if (c.text.trim() && c.text.length < 8000) message += `\n${fenced(c.text)}`;
+    }
+    for (const x of along) message += `\n\n[From my terminal]\n${fenced(x.text)}`;
+    const again = () => this.open({ resume: this.chat.file, silent: true });
+    let chat = this.chat?.gone ? await again() : this.chat ?? await this.open({ missing: true });
+    const go = () => (changing ? chat.sendAgain(changing.uid, message, { files: changing.files }) : chat.send(message, { mode, images: pictures }));
+    this.along = []; this.changing = null; this.showContext();
+    try {
+      const r = await go().catch(async (error) => { if (error.status !== 404 && error.code !== "unreachable") throw error; chat = await again(); return go(); });
+      if (r.queued === "remote") this.add({ type: "notice", level: "info", text: `This chat runs on ${r.on ?? "another of your computers"}. The answer comes there and in Orbit's window.` });
+    } catch (error) { this.along = along; this.changing = changing; this.showContext(); throw error; }
+  }
+
+  // ---------- what the page asks for ----------
+
+  async hear(m) {
+    const chat = this.chat;
+    switch (m.type) {
+      case "ready": {
+        this.ready = true; this.tell({ type: "all", events: this.events }); this.showContext(); this.showAccount();
+        for (const w of this.wanted.splice(0)) this.tell(w);
+        const last = this.resume ?? (this.tab ? null : this.hub.context.workspaceState.get("chat")); this.resume = null;
+        if (last && !this.chat) this.back = last; // the chat to go on with, also when signing in comes first
+        await this.hub.look();
+        await this.connect({ start: false }).then(() => (last && !this.chat && !this.events.length ? this.open({ resume: last, start: false, missing: true }) : null)).catch(() => {}); // Orbit isn't open, or the chat is gone: the first message says so
+        if (this.chat) this.back = null;
+        if (this.lib) this.head();
+        await this.showPlace();
+        break;
+      }
+      case "focus": this.hub.last = this; break;
+      case "send": {
+        const pictures = (Array.isArray(m.pictures) ? m.pictures : []).map((p) => ({ mimeType: String(p.mimeType), data: String(p.data) }));
+        try { await this.send(String(m.text), { mode: m.mode, pictures }); } catch (error) { this.tell({ type: "unsent", text: m.text, pictures: m.pictures ?? [] }); throw error; }
+        break;
+      }
+      case "stop": await chat?.stop(); break;
+      case "allow": if (m.always) { await chat.setAsk("never"); this.head(); } await chat.allow(m.id, m.yes); break;
+      case "reply": await chat.reply(m.id, m.answers); break;
+      case "context": this.leaveOut = !this.leaveOut; this.showContext(); break;
+      case "drop": this.along.splice(m.at, 1); this.showContext(); break;
+      case "menu": await this.menu(m.what); break;
+      case "pick": await this.pick(m.what, String(m.value)); break;
+      case "star": await (await this.connect()).post("/api/prefs", { star: { provider: String(m.key), on: m.on === true } }); break;
+      case "open": if (m.tab) this.hub.newTab(String(m.file)); else await this.open({ resume: String(m.file) }); break;
+      case "account": await this.hub.account.hear(m); break;
+      case "start": await this.hub.reach({ say: () => this.tell({ type: "busy", text: "Starting Orbit" }) }); await this.hub.look(); break;
+      case "full": await this.full(); break;
+      case "app": await this.app(); break;
+      case "add": await this.pickFiles(); break;
+      case "dropped": this.mention(m.uris.map((u) => vscode.Uri.parse(u, true)).filter((u) => u.scheme === "file")); break;
+      case "side": await this.sideBySide(String(m.id)); break;
+      case "change": await this.changeMessage(String(m.uid)); break;
+      case "goal": if (chat?.goal && !chat.gone) { await chat.goalDo(m.act); this.head(); } break;
+      case "keep": this.changing = null; this.showContext(); break;
+      case "retry": if (chat && !chat.gone && !chat.working && chat.lastUid) await chat.retry(chat.lastUid); break;
+      case "find": {
+        const dir = this.folder(), orbit = await this.connect({ start: false }).catch(() => null);
+        const names = !orbit ? [] : m.what === "/" ? (await orbit.get(`/api/commands?cwd=${encodeURIComponent(dir ?? "")}`)).commands.concat({ name: "goal", description: "Keep going until it's done" }).map((c) => ({ name: c.name, about: c.description ?? "" })).filter((c) => c.name.toLowerCase().includes(m.q.toLowerCase()))
+          : dir ? (await orbit.get(`/api/files/find?cwd=${encodeURIComponent(dir)}&q=${encodeURIComponent(m.q)}`)).files.map((name) => ({ name })) : [];
+        this.tell({ type: "found", what: m.what, q: m.q, names: names.slice(0, 8) }); break;
+      }
+      case "undo": {
+        const { undone, kept } = await this.orbit.post("/api/live/undo-files", { id: chat.id, uid: String(m.uid) });
+        this.add({ type: "undone", uid: m.uid });
+        this.add({ type: "notice", level: kept.length ? "warn" : "info", text: `${undone.length ? `Put back: ${undone.join(", ")}.` : "Nothing was put back."}${kept.length ? ` Left alone, because something else changed them since: ${kept.map((k) => k.name).join(", ")}.` : ""}` }); break;
+      }
+      case "file": await this.openFile(String(m.name), { change: m.change === true, line: Number(m.line) || null }); break;
+      case "link": if (/^https?:\/\//i.test(m.url)) await vscode.env.openExternal(vscode.Uri.parse(m.url, true)); break;
+      case "copy": await vscode.env.clipboard.writeText(String(m.text)); break;
+      default: break;
+    }
+  }
+  // The edit that waits for a yes, as the editor itself shows changes.
+  async sideBySide(id) {
+    const c = this.proposals.get(id); if (!c) return;
+    const at = (side) => vscode.Uri.from({ scheme: CHANGE, path: `/${this.chat.id}/${id}/${side}/${path.basename(c.file)}` });
+    await vscode.commands.executeCommand("vscode.diff", at("before"), at("after"), `${path.basename(c.file)}: what Orbit wants to change`, { preview: true });
+  }
+  settle(id) { // answered: what was shown for it closes
+    if (!this.proposals.delete(id)) return;
+    const mine = (vscode.window.tabGroups?.all ?? []).flatMap((g) => g.tabs).filter((t) => t.input?.modified?.scheme === CHANGE && t.input.modified.path.includes(`/${id}/`));
+    if (mine.length) Promise.resolve(vscode.window.tabGroups.close(mine)).catch(() => {});
+  }
+  // An earlier message goes back into the box. Sent, it takes the place of the old one and all that came after it.
+  async changeMessage(uid) {
+    const chat = this.chat, m = this.events.find((e) => e.type === "user" && e.uid === uid); if (!m || !chat) return;
+    if (chat.working) { vscode.window.showInformationMessage("Stop the work first, or wait until it is done."); return; }
+    const files = await chat.filesSince(uid).catch(() => []); let back = false;
+    if (files.length) {
+      const said = await vscode.window.showQuickPick([{ label: "Leave the files as they are", back: false }, { label: "Put the files back as they were then", detail: files.slice(0, 6).map((f) => f.name).join(", ") + (files.length > 6 ? "…" : ""), back: true }], { placeHolder: `${files.length} file${files.length === 1 ? "" : "s"} changed since that message` });
+      if (!said) return; back = said.back;
+    }
+    this.changing = { uid, files: back, text: m.text.replace(/\s+/g, " ").slice(0, 80) }; this.showContext(); this.typeIn(m.text);
+  }
+  // A file an answer names. Only ones in the folder of the chat: what a model writes must not open anything else.
+  async openFile(name, { change, line }) {
+    const dir = this.folder(); if (!dir) return;
+    const file = path.resolve(dir, name);
+    if (!existsSync(file) || !inside(realpathSync(dir), realpathSync(file))) { vscode.window.showInformationMessage(`${name} isn't there.`); return; }
+    const uri = vscode.Uri.file(file);
+    if (change) {
+      const git = vscode.extensions.getExtension("vscode.git"), api = git && (git.isActive ? git.exports : await git.activate())?.getAPI?.(1), repo = api?.getRepository(uri);
+      if (repo) { await repo.status(); if (repo.state.workingTreeChanges.some((c) => path.relative(c.uri.fsPath, file) === "")) { await vscode.commands.executeCommand("git.openChange", uri); return; } }
+    }
+    const at = line ? new vscode.Range(line - 1, 0, line - 1, 0) : undefined;
+    await vscode.window.showTextDocument(uri, { preview: true, selection: at, ...(this.tab ? { viewColumn: vscode.ViewColumn.Beside } : {}) });
+  }
+  // ---------- the lists of the page (media/menus.js) ----------
+
+  async menu(what) {
+    const orbit = await this.connect(), data = await { model: () => this.models(orbit), ask: () => this.asks(), project: () => this.projects(), chats: () => this.chats() }[what]?.();
+    if (data) this.put({ type: "menu", what, ...data });
+  }
+  // The models as Orbit's own window lists them: the same names, headings, stars and order.
+  async models(orbit) {
+    const [{ models, usual, chats }, { providers = [] }, prefs] = await Promise.all([orbit.models(), orbit.get("/api/providers").catch(() => ({})), orbit.get("/api/prefs").catch(() => ({}))]), starred = prefs.starredProviders ?? [];
+    this.hub.startsWith(usual, chats);
+    const now = this.chat?.model?.ref ?? (this.choice.model ? this.lib.refOf(this.choice.model) : this.hub.usual), groups = new Map(), all = this.lib.catalogFor({ models, scope: "code", providers, here: HERE, starred });
+    this.offered = new Map(models.map((m) => [`${m.provider}/${m.id}`, m]));
+    for (const m of all) {
+      if (!groups.has(m.group)) groups.set(m.group, { key: m.group, label: m.group === "local" ? `On ${HERE}` : m.groupLabel ?? this.lib.providerName(providers, m.group), star: starred.includes(m.group), rows: [] });
+      groups.get(m.group).rows.push({ value: m.value, name: m.name, note: [m.loaded ? "Ready" : null, m.ctx ? this.lib.fmtCtx(m.ctx) : null].filter(Boolean).join(" · "), title: m.raw, older: Boolean(m.older), on: m.value === now || m.value === `lmstudio/${now}` });
+    }
+    const here = all.some((m) => m.group === "local" && (m.value === now || m.value === `lmstudio/${now}`)), level = this.chat?.thinking ?? this.choice.thinking ?? "medium";
+    return { groups: [...groups.values()], thinking: here ? { now: level === "off" ? "off" : "", choices: THINKING_HERE } : { now: { minimal: "low", max: "xhigh", default: "medium" }[level] ?? level, choices: THINKING } };
+  }
+  asks() { return { now: this.chat ? this.lib.askName(this.chat.permission) : this.choice.ask ?? "auto", choices: ASKS.map(([value, label, about]) => ({ value, label, about })) }; }
+  async projects() {
+    await this.showPlace(); const p = this.place, link = this.hub.account.link; if (!p) return null;
+    return { folder: p.folder, folderName: path.basename(p.folder), folderAt: tilde(p.folder), project: p.project, projects: p.projects.map((x) => ({ ...x, at: tilde(x.path) })), account: link?.signedIn ? { email: link.email, trusted: link.device?.status === "trusted", says: link.plan === "plus" ? "Syncing" : "Signed in" } : null };
+  }
+  async chats() {
+    if (this.openFolder()) { await this.showPlace(); return this.place && { name: this.place.name, chats: this.place.chats, now: this.chat?.file ?? null }; }
+    const chats = await this.orbit.chats(null); return { name: "All chats", now: this.chat?.file ?? null, chats: chats.slice(0, 200).map((t) => ({ file: t.file, title: t.title, mtime: t.mtime, working: ["working", "running"].includes(t.status), asks: Boolean(t.pendingApprovals) })) };
+  }
+  async pick(what, value) {
+    const orbit = await this.connect(), here = this.chat && !this.chat.gone;
+    if (what === "model") { const m = this.offered?.get(value); if (!m) return; if (here) await this.chat.setModel(m); else this.choice.model = m; const folder = this.openFolder(); orbit.useModel(m, !folder).catch(() => {}); this.hub.startsWith({ provider: m.provider, model: m.id }); }
+    else if (what === "thinking" && [...THINKING, ...THINKING_HERE].some(([v]) => v === value)) { const level = value || "medium"; if (here) await this.chat.setThinking(level); else this.choice.thinking = level; }
+    else if (what === "ask" && ASKS.some(([v]) => v === value)) { if (here) await this.chat.setAsk(value); else this.choice.ask = value; }
+    else if (what === "project" && this.place) { await orbit.post("/api/editor/folder", { path: this.place.folder, project: value, ...(here ? { chat: this.chat.file } : {}) }); for (const c of this.hub.all) c.showPlace(); }
+    this.head();
+  }
+  async full() {
+    const u = this.chat?.stats?.contextUsage; if (!u) return;
+    const n = (x) => Math.round(x).toLocaleString("en-US");
+    if (await vscode.window.showInformationMessage(`This chat is ${Math.round((u.tokens / u.contextWindow) * 100)}% full: ${n(u.tokens)} of ${n(u.contextWindow)} tokens.`, "Shorten what Orbit remembers") && !this.chat.working) { await this.chat.compact(); this.head(); }
+  }
+
+  // ---------- commands ----------
+
+  async fresh() {
+    await this.show();
+    if (this.chat?.working && !(await vscode.window.showInformationMessage("Orbit is still working in this chat. It goes on in Orbit while you start a new one.", "New chat"))) return;
+    this.chat?.leave(); this.chat = null; this.events = []; this.along = []; this.changing = null; for (const id of this.proposals.keys()) this.settle(id);
+    if (!this.tab) this.hub.context.workspaceState.update("chat", undefined);
+    this.back = null; this.tell({ type: "clear" }); this.head(); this.showContext(); this.showPlace(); this.typeIn("");
+  }
+  async pickChat() { await this.show(); await this.menu("chats"); }
+  async app() {
+    let orbit; try { orbit = await this.connect(); } catch (error) { if (error.code !== "sign-in") throw error; }
+    const dir = this.folder(), at = this.lib.whereIsOrbit();
+    if (orbit) await orbit.post("/api/window/show", this.chat ? { chat: this.chat.file } : dir ? { folder: dir } : {});
+    if (!this.lib.openApp(at?.app, { front: true }) && at?.url) await vscode.env.openExternal(vscode.Uri.parse(at.url));
+  }
+  // Goes on with this chat in the editor's own terminal, with the `orbit` command.
+  terminal() {
+    let command; try { command = JSON.parse(readFileSync(path.join(process.env.ORBIT_HOME || path.join(homedir(), ".orbit"), "cli", "setup.json"), "utf8")).command?.file; } catch { /* not there */ }
+    if (!command || !existsSync(command)) { vscode.window.showInformationMessage("Add the orbit command first. In Orbit: Settings > Tools > Terminal and editors."); return; }
+    const args = this.chat ? ["-r", this.chat.file.replace(/^local:/, "")] : [];
+    vscode.window.createTerminal({ name: "Orbit", cwd: this.folder() ?? undefined, ...(process.platform === "win32" ? { shellPath: "cmd.exe", shellArgs: ["/c", command, ...args] } : { shellPath: command, shellArgs: args }) }).show();
+  }
+  put(message) { if (this.ready) this.tell(message); else this.wanted.push(message); }
+  typeIn(text) { this.put({ type: "type", text }); }
+  mention(uris, lines = "") {
+    const names = uris.map((u) => { let dir = false; try { dir = statSync(u.fsPath).isDirectory(); } catch { /* as a file */ } return `@${this.nameOf(u.fsPath)}${dir ? "/" : ""}${lines}`; });
+    if (names.length) this.put({ type: "insert", text: `${names.join(" ")} ` });
+  }
+  async pickFiles() {
+    const dir = this.folder(), uris = await vscode.window.showOpenDialog({ canSelectMany: true, openLabel: "Add to the message", ...(dir ? { defaultUri: vscode.Uri.file(dir) } : {}) });
+    const kind = (u) => PICTURES[path.extname(u.fsPath).slice(1).toLowerCase()];
+    for (const u of (uris ?? []).filter(kind)) { if (statSync(u.fsPath).size > MOST_PICTURE) throw new Error(`${path.basename(u.fsPath)} is larger than 20 MB.`); this.put({ type: "picture", name: path.basename(u.fsPath), mimeType: kind(u), data: readFileSync(u.fsPath).toString("base64") }); }
+    this.mention((uris ?? []).filter((u) => !kind(u)));
+  }
+  async ask() { this.hub.editor(); this.leaveOut = false; await this.show(); this.showContext(); this.put({ type: "focus" }); }
+  // Names what the person is on in the message, where they are writing it: @file:3-9.
+  async reference() {
+    const e = this.hub.editor(); if (!e) return;
+    const s = e.selection, from = s.start.line + 1, to = s.end.character === 0 && s.end.line > s.start.line ? s.end.line : s.end.line + 1;
+    await this.show(); this.mention([e.document.uri], s.isEmpty ? "" : from === to ? `:${from}` : `:${from}-${to}`);
+  }
+  async addFiles(uri, uris) { const all = uris?.length ? uris : uri ? [uri] : []; await this.show(); this.mention(all.filter((u) => u.scheme === "file")); }
+  // Editors don't say what is selected in a terminal, but they can copy it. What was copied before is put back.
+  async addTerminal() {
+    const clip = vscode.env.clipboard, before = await clip.readText(); await clip.writeText("");
+    await vscode.commands.executeCommand("workbench.action.terminal.copySelection"); const text = (await clip.readText()).trimEnd(); await clip.writeText(before);
+    if (!text.trim()) { vscode.window.showInformationMessage("Select something in the terminal first."); return; }
+    const kept = text.length > 20_000 ? `…\n${text.slice(-20_000)}` : text, lines = kept.split("\n").length;
+    this.along.push({ name: `Terminal, ${lines} line${lines === 1 ? "" : "s"}`, text: kept }); await this.show(); this.showContext(); this.put({ type: "focus" });
+  }
+  async fix(uri, line, problems) {
+    await this.show();
+    await this.send(`Fix ${problems.length === 1 ? "this problem" : "these problems"} in ${this.nameOf(uri.fsPath)}:\n${problems.map((p) => `- line ${p.line}: ${p.text}`).join("\n")}`);
+  }
+}
+
+// What the chats share: the way to Orbit, the file that is open, and the state in the status bar.
+class Hub {
+  constructor(context) {
+    this.context = context; this.orbit = null; this.lib = null; this.usual = null; this.lastEditor = null;
+    this.closed = false; // Orbit isn't open
+    this.side = new OrbitChat(this); this.tabs = new Set(); this.last = this.side;
+    this.bar = vscode.window.createStatusBarItem("orbit.status", vscode.StatusBarAlignment.Right, 90); Object.assign(this.bar, { name: "Orbit", command: "orbit.show" }); this.state(); this.bar.show();
+    this.account = new SignIn({ reach: () => this.reach(), open: (url) => vscode.env.openExternal(vscode.Uri.parse(url, true)), changed: () => this.showAccount(), done: () => this.signedIn() });
+    this.account.copyCode = (text) => vscode.env.clipboard.writeText(text);
+    this.timer = setInterval(() => { if (this.all.some((c) => c.view?.visible)) this.look(); }, 20_000); this.timer.unref?.();
+  }
+  showAccount() { for (const c of this.all) c.showAccount(); }
+  // Whether Orbit is open and someone is signed in. Asked when a chat is shown and every 20 seconds while one is.
+  async look() {
+    const was = this.closed;
+    try { const orbit = await this.reach({ start: false }); this.closed = false; this.account.take(await orbit.get("/api/link/watch", { timeout: 15_000 })); if (!this.account.out) await Promise.all(this.all.filter((c) => c.view?.visible && !c.chat).map((c) => c.showPlace())); }
+    catch (error) { this.closed = ["no-orbit", "unreachable"].includes(error.code); }
+    if (was !== this.closed) this.showAccount();
+  }
+  // Someone signed in, here or in Orbit's window: every chat that is open goes on.
+  async signedIn() {
+    this.showAccount();
+    for (const c of this.all) { if (!c.ready) continue; const back = c.back; c.back = null; if (back && !c.chat && !c.events.length) await c.open({ resume: back, start: false, missing: true }).catch(() => {}); await c.connect({ start: false }).then(() => { c.head(); return c.showPlace(); }).catch(() => {}); }
+  }
+  get all() { return [this.side, ...this.tabs]; }
+  // The chat a command is for: the one last used, when it can be seen.
+  get current() { return this.last.view?.visible ? this.last : [...this.tabs].find((t) => t.view?.visible) ?? this.side; }
+  // The Orbit on this computer, whoever is signed in.
+  async reach({ start = true, say } = {}) {
+    this.lib ??= { ...(await import("./lib/client.mjs")), ...(await import("./lib/chat.mjs")), ...(await import("./lib/changes.mjs")), ...(await import("./lib/model-names.mjs")) };
+    if (this.orbit) { try { await this.orbit.get("/api/about", { timeout: 5000 }); return this.orbit; } catch { this.orbit = null; } }
+    if (vscode.workspace.workspaceFolders?.some((f) => f.uri.scheme !== "file")) throw new Error("This folder is on another computer. Orbit works on folders on this one.");
+    this.orbit = await this.lib.Orbit.connect({ start, say }); this.usual = null; this.closed = false; this.showAccount();
+    return this.orbit;
+  }
+  // The same, to chat with: someone has to be signed in.
+  async connect(how) {
+    const orbit = await this.reach(how); await orbit.ready();
+    if (!this.usual) { const { usual, chats } = await orbit.models().catch(() => ({})); this.startsWith(usual, chats); }
+    return orbit;
+  }
+  // The model a new chat starts with: the one picked last, here, in the app or in a terminal.
+  // Without a folder it is the one for ordinary chats (`chats`: "<provider>:<model>", or a local model's id).
+  startsWith(usual, chats = null) {
+    const [, by, id] = /^([\w-]+):(.+)$/.exec(chats ?? "") ?? [null, "lmstudio", chats], was = this.usual;
+    this.usual = chats && !this.side.openFolder() ? `${by}/${id}` : usual ? `${usual.provider}/${usual.model}` : null;
+    if (was !== this.usual) for (const c of this.all) c.head();
+  }
+  editor() {
+    const e = vscode.window.activeTextEditor;
+    if (e?.document.uri.scheme === "file") this.lastEditor = e; else if (!vscode.window.visibleTextEditors.includes(this.lastEditor)) this.lastEditor = null;
+    return this.lastEditor;
+  }
+  newTab(resume = null, panel = null) {
+    const chat = new OrbitChat(this); chat.resume = resume; this.tabs.add(chat); this.last = chat;
+    panel ??= vscode.window.createWebviewPanel(TAB, "Orbit", vscode.window.activeTextEditor ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
+    const media = vscode.Uri.joinPath(this.context.extensionUri, "media"); panel.iconPath = { light: vscode.Uri.joinPath(media, "mark.svg"), dark: vscode.Uri.joinPath(media, "mark-dark.svg") };
+    chat.mount(panel, true); return chat;
+  }
+  gone(chat) { chat.chat?.leave(); this.tabs.delete(chat); if (this.last === chat) this.last = this.side; this.state(); }
+  state() {
+    if (!this.bar) return;
+    const asks = this.all?.some((c) => c.chat?.waiting?.size), working = this.all?.some((c) => c.chat?.working);
+    Object.assign(this.bar, asks ? { text: "$(bell-dot) Orbit", tooltip: "Orbit wants your answer", backgroundColor: new vscode.ThemeColor("statusBarItem.warningBackground") } : { text: working ? "$(loading~spin) Orbit" : "$(comment-discussion) Orbit", tooltip: working ? "Orbit is working" : "Chat with Orbit", backgroundColor: undefined });
+    vscode.commands.executeCommand("setContext", "orbit.working", Boolean(working));
+  }
+  // The status bar leads to the chat that waits for an answer, then to one that works.
+  show() { return (this.all.find((c) => c.chat?.waiting?.size) ?? this.all.find((c) => c.chat?.working) ?? this.current).show(); }
+  proposal(uri) { const [, id, ask, side] = uri.path.split("/"), c = this.all.find((x) => x.chat?.id === id)?.proposals.get(ask); return c ? c[side === "before" ? "before" : "after"] : ""; }
+}
+
+function activate(context) {
+  const hub = new Hub(context), run = (work) => (...args) => Promise.resolve().then(() => work(...args)).catch((error) => { if (hub.current.view) hub.current.trouble(error); else vscode.window.showErrorMessage(error.message); });
+  const command = (name, work) => vscode.commands.registerCommand(`orbit.${name}`, run(work));
+  let soon = null;
+  const later = () => { clearTimeout(soon); soon = setTimeout(() => { for (const c of hub.all) c.showContext(); }, 100); };
+  const tab = () => hub.tabs.has(hub.last) ? hub.last : hub.current;
+  context.subscriptions.push(hub.bar,
+    vscode.window.registerWebviewViewProvider(VIEW, hub.side, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.window.registerWebviewPanelSerializer(TAB, { deserializeWebviewPanel: async (panel, state) => { hub.newTab(typeof state?.chat === "string" ? state.chat : null, panel); } }),
+    vscode.workspace.registerTextDocumentContentProvider(CHANGE, { provideTextDocumentContent: (uri) => hub.proposal(uri) }),
+    command("show", () => hub.show()), command("new", () => hub.side.fresh()), command("chats", () => hub.side.pickChat()), command("app", () => hub.side.app()), // the side bar's own buttons
+    command("newTab", () => { hub.newTab(); }), command("tabChats", () => tab().pickChat()), command("tabApp", () => tab().app()), command("terminal", () => hub.current.terminal()),
+    command("ask", () => hub.current.ask()), command("reference", () => hub.current.reference()), command("addFiles", (uri, uris) => hub.current.addFiles(uri, uris)), command("addTerminal", () => hub.current.addTerminal()),
+    command("stop", () => (hub.current.chat?.working ? hub.current : hub.all.find((c) => c.chat?.working))?.chat.stop()), command("fix", (uri, line, problems) => hub.current.fix(uri, line, problems)),
+    vscode.window.onDidChangeActiveTextEditor(later), vscode.window.onDidChangeTextEditorSelection(later), vscode.workspace.onDidChangeWorkspaceFolders?.(() => { for (const c of hub.all) c.showPlace(); }) ?? { dispose() {} }, vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("orbit")) later(); }),
+    vscode.languages.registerCodeActionsProvider({ scheme: "file" }, {
+      provideCodeActions(document, range, { diagnostics }) {
+        if (!diagnostics.length) return [];
+        const action = new vscode.CodeAction("Fix with Orbit", vscode.CodeActionKind.QuickFix);
+        action.command = { command: "orbit.fix", title: "Fix with Orbit", arguments: [document.uri, range.start.line + 1, diagnostics.slice(0, 20).map((d) => ({ line: d.range.start.line + 1, text: `${d.message}${d.source ? ` (${d.source})` : ""}` }))] };
+        action.diagnostics = [...diagnostics];
+        return [action];
+      },
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+    { dispose: () => { clearTimeout(soon); clearInterval(hub.timer); hub.account.dispose(); for (const c of hub.all) c.chat?.close(); } },
+  );
+  return { chat: hub.side, hub }; // for tests
+}
+module.exports = { activate, deactivate() {} };

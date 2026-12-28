@@ -1,0 +1,97 @@
+// Signing in to Orbit from an editor. The same ways in as Orbit's own window (public/js/auth.js), through the Orbit on this
+// computer: what is typed goes there and nowhere else, and one sign-in counts for the app, the editor and the terminal.
+const MAX_WAIT = 15 * 60_000;
+const SIGNED_OUT = {
+  device_removed: "This computer was removed from your account on another device. Your chats and files are still here.",
+  password_changed: "Your password was changed on another device, which signed this computer out. Your chats and files are still here.",
+  signed_out: "You were signed out. Your chats and files are still here.",
+};
+const mailOk = (text) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
+
+class SignIn {
+  // reach(): the Orbit on this computer, signed in or not. changed(): every page is told. done(): someone is signed in now.
+  constructor({ reach, open, changed, done }) { Object.assign(this, { reach, open, changed, done, link: null, step: null, timer: null, ticket: null, turn: 0, busy: false, methods: null, copyCode: null }); }
+  get out() { return Boolean(this.link?.configured && this.link.required && !this.link.signedIn); }
+  // What the page shows instead of the chat, or null.
+  get view() { return this.step ?? (this.out ? { step: "start" } : null); }
+  dispose() { clearTimeout(this.timer); this.turn += 1; }
+
+  // What Orbit says about the account now.
+  take(link) {
+    const was = this.out, before = this.said(link); this.link = link; if (this.busy) return; // a step is being answered: it says itself what comes next
+    if (this.out && !this.step) this.start(); else if (!this.out && this.step && !["recovery", "approve"].includes(this.step.step)) { this.#to(null); this.done(); return; }
+    if (was !== this.out || before !== this.last) { this.last = before; this.changed(); }
+  }
+  said(link) { return JSON.stringify([link?.signedIn, link?.email, link?.device?.status, link?.configured]); }
+  #to(step) { clearTimeout(this.timer); this.turn += 1; this.step = step; this.changed(); }
+  start(error = null) {
+    this.#to({ step: "start", email: this.email ?? this.link?.signedOut?.email ?? "", why: SIGNED_OUT[this.link?.signedOut?.reason] ?? null, methods: this.methods, error });
+    this.#askMethods(this.turn);
+  }
+  async #askMethods(turn) {
+    try { this.methods = await (await this.reach()).get("/api/link/methods"); if (turn === this.turn) { this.step = { ...this.step, methods: this.methods, offline: false }; this.changed(); } }
+    catch { if (turn !== this.turn) return; if (!this.step.offline) { this.step = { ...this.step, offline: true }; this.changed(); } this.timer = setTimeout(() => this.#askMethods(turn), 10_000); }
+  }
+  approve() { if (this.link?.device?.status === "pending") this.#waitForYes(this.link); }
+
+  // What the page asks for. A refusal is said where the person is, and what they typed stays there.
+  async hear(m) {
+    const turn = this.turn;
+    this.busy = true;
+    try { await this.#do(m); } catch (error) { if (turn === this.turn && this.step) { this.step = { ...this.step, error: error.message, tries: (this.step.tries ?? 0) + 1 }; this.changed(); } } finally { this.busy = false; }
+  }
+  async #do(m) {
+    const orbit = await this.reach(), turn = this.turn, post = async (path, body) => { const r = await orbit.post(`/api/link/${path}`, body); if (turn !== this.turn) throw new Error("left"); return r; };
+    if (["email", "password", "company"].includes(m.do)) { this.email = String(m.email ?? "").trim(); if (!mailOk(this.email)) throw new Error("Enter your full email address, like name@example.com."); }
+    switch (m.do) {
+      case "back": this.start(); break;
+      case "email": await post("signin", { email: this.email, purpose: "signin" }); this.#to({ step: "code", email: this.email }); break;
+      case "again": await post("signin", { email: this.email, purpose: "signin" }); this.step = { ...this.step, error: null, sent: (this.step.sent ?? 0) + 1 }; this.changed(); break;
+      case "code": await this.#after(await post("verify", { email: this.email, code: String(m.code) })); break;
+      case "password": if (!m.password) throw new Error("Enter your password."); await this.#after(await post("password", { email: this.email, password: String(m.password) })); break;
+      case "mfa": await this.#after(await post("mfa", { ticket: this.ticket, code: String(m.code) })); break;
+      case "browser": case "company": {
+        const kind = m.do === "company" ? "company" : String(m.kind), r = await post("browser", { kind, ...(kind === "company" ? { email: this.email } : {}) });
+        this.url = r.url; this.#to({ step: "browser", kind }); await this.open(r.url); this.#poll(r.id, this.turn, Date.now() + MAX_WAIT); break;
+      }
+      case "reopen": if (this.url) await this.open(this.url); break;
+      case "copy": if (this.step?.code) await this.copyCode?.(this.step.code); break;
+      case "saved": await post("recovery-code/seen", {}); await this.#in(this.link); break;
+      case "recover": await this.#in(await post("recover", { code: String(m.code) }), true); break;
+      case "later": this.#end(); break;
+      case "approve": this.approve(); break;
+      default: break;
+    }
+  }
+  #poll(id, turn, until) {
+    this.timer = setTimeout(async () => {
+      if (turn !== this.turn) return;
+      this.busy = true;
+      try {
+        const s = await (await this.reach()).post("/api/link/browser/poll", { id });
+        if (turn !== this.turn) return;
+        if (!s.pending) { await this.#after(s); return; }
+      } catch (error) {
+        if (turn !== this.turn) return;
+        // A connection that drops for a moment must not lose a sign-in that was just finished in the browser.
+        if (error.status >= 400 && error.status < 500 && error.status !== 429) { this.start(error.message); return; }
+      } finally { this.busy = false; }
+      if (Date.now() > until) this.start("This took too long. Try again."); else this.#poll(id, turn, until);
+    }, 1500);
+  }
+  async #after(s) {
+    if (s?.mfa) { this.ticket = s.ticket; this.#to({ step: "mfa" }); return; }
+    const orbit = await this.reach(); this.link = s?.device ? s : await orbit.get("/api/link");
+    const { code } = await orbit.get("/api/link/recovery-code").catch(() => ({}));
+    if (code) this.#to({ step: "recovery", code }); else await this.#in(this.link);
+  }
+  async #in(link, trusted = false) { this.link = link?.device ? link : await (await this.reach()).get("/api/link"); if (!trusted && this.link.device?.status === "pending") this.#waitForYes(this.link); else this.#end(); }
+  // A later computer: one that is signed in already lets it in.
+  #waitForYes(link) {
+    this.#to({ step: "approve", code: link.device.code, email: link.email }); const turn = this.turn;
+    const look = () => { this.timer = setTimeout(async () => { if (turn !== this.turn) return; const s = await this.reach().then((o) => o.post("/api/link/refresh")).catch(() => null); if (turn !== this.turn) return; if (s?.device?.status === "trusted") { this.link = s; this.#end(); } else look(); }, 4000); };
+    look();
+  }
+  #end() { this.#to(null); this.done(); }
+}
+module.exports = { SignIn };

@@ -1,0 +1,57 @@
+// Which Orbit project a folder opened in an editor or a terminal belongs to, so its chats are filed where the person looks
+// for them (docs/terminal-and-editors.md). Only reads the disk: Git isn't started, because an editor asks each time it opens.
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { repoKey } from "./link/workspaces.mjs";
+
+const real = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const key = (p) => (process.platform === "linux" ? real(p) : real(p).toLowerCase());
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+const above = (from, to = null) => { const out = []; for (let d = from; ; d = dirname(d)) { out.push(d); if (d === to || dirname(d) === d) return out; } };
+
+// { top, main, address }: the repository a folder is in. main: the repository this is a worktree of, else top. address: where
+// it was cloned from, in the form two clones have in common, or null.
+export function repoOf(folder) {
+  for (const top of above(real(folder))) {
+    const git = join(top, ".git");
+    let st; try { st = statSync(git); } catch { continue; }
+    let main = top;
+    if (!st.isDirectory()) {
+      const said = /^gitdir:\s*(.+?)\s*$/m.exec(read(git) ?? "")?.[1], at = said && (isAbsolute(said) ? said : resolve(top, said)), of = at && /^(.*)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.exec(at)?.[1];
+      if (of) main = real(of);
+    }
+    const origin = /^\s*\[remote "origin"\]([^[]*)/m.exec(read(join(main, ".git", "config")) ?? "")?.[1];
+    return { top, main, address: repoKey(/^\s*url\s*=\s*(.+?)\s*$/m.exec(origin ?? "")?.[1]) };
+  }
+  return null;
+}
+
+// Folders that hold everything a person has: being inside one says nothing.
+const BROAD = new Set(["documents", "desktop", "downloads"]);
+
+// { project, why } for a folder. projects: [{ path, added, exists }], the ones Orbit shows. chosen: what the person picked for
+// this folder, if anything. project is the folder itself when nothing else fits.
+//   chosen    the person said so             same      the folder is a project
+//   inside    in a project's folder          worktree  another working copy of a project's repository
+//   clone     the same repository as the one project that has it, cloned to another place
+//   new       no project yet
+export function placeOf(folder, { projects, chosen = null, home }) {
+  const own = resolve(folder), known = new Map(projects.map((p) => [key(p.path), p])), hit = (path, why) => { const p = known.get(key(path)); return p ? { project: p.path, why } : null; };
+  if (chosen) { const p = known.get(key(chosen)); if (p) return { project: p.path, why: "chosen" }; if (key(chosen) === key(own)) return { project: own, why: "chosen" }; }
+  const itself = hit(own, "same"); if (itself) return itself;
+  const repo = repoOf(own), here = real(own);
+  if (!repo) {
+    for (const dir of above(dirname(here))) {
+      if (key(dir) === key(home)) break;
+      const p = known.get(key(dir)); if (p?.added && !(key(dirname(dir)) === key(home) && BROAD.has(basename(dir).toLowerCase()))) return { project: p.path, why: "inside" };
+    }
+    return { project: own, why: "new" };
+  }
+  for (const dir of above(here, repo.top)) { const p = hit(dir, "inside"); if (p) return p; }
+  if (repo.main !== repo.top) for (const dir of above(join(repo.main, relative(repo.top, here)), repo.main)) { const p = hit(dir, "worktree"); if (p) return p; }
+  if (repo.address) {
+    const same = projects.filter((p) => { if (p.exists === false) return false; const r = repoOf(p.path); return r?.address === repo.address && r.main === r.top && key(r.top) === key(p.path); }); // a worktree is no project of its own
+    if (same.length === 1) return { project: same[0].path, why: "clone" };
+  }
+  return { project: own, why: "new" };
+}
