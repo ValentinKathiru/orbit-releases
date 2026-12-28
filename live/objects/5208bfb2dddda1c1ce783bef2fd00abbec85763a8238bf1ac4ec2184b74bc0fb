@@ -1,0 +1,67 @@
+// orbit -p: one message, one answer, then the end. The answer goes to standard output and everything else to standard
+// error, so `orbit -p ... > file` holds just the answer.
+import { Chat, askName, goalSaid, goalWords } from "./chat.mjs";
+import { EXIT } from "./client.mjs";
+import { pictureFile } from "./pictures.mjs";
+import { again, answered, asked } from "./schema.mjs";
+import { howLong, painter, stepLine } from "./look.mjs";
+
+export async function printOnce(orbit, o, how, { out = process.stdout, err = process.stderr } = {}) {
+  const c = painter(err), began = Date.now(), refused = [], errors = [], events = o.output === "events";
+  const note = (text) => { if (!o.quiet && !events) err.write(`${text}\n`); };
+  const tell = (event) => { if (events) out.write(`${JSON.stringify(event)}\n`); };
+  const images = (o.images ?? []).map((p) => pictureFile(p, o.cwd)), changed = new Set();
+  let answer = "", finish, sent = false, stopping = false, over, data;
+  const wait = () => { over = new Promise((r) => { finish = r; }); }; wait();
+  const chat = new Chat(orbit, (e) => {
+    if (e.type === "opened") { if (e.working) finish("busy"); return; }
+    if (!sent) return;
+    if (e.type === "ask") {
+      if (e.questions) { chat.reply(e.id, null).catch(() => {}); return; } // it goes on with its own suggestions
+      refused.push({ what: e.title, detail: e.message, why: e.reason });
+      chat.allow(e.id, false).catch(() => {});
+      note(c.yellow(`  Not done, because nobody is here to allow it: ${e.title}`));
+      tell({ type: "refused", ...refused.at(-1) });
+    } else if (e.type === "tool") {
+      if (e.state !== "running") { note(stepLine(e, c, err.columns || 100)); tell({ type: "step", id: e.id, tool: e.name, what: `${e.verb} ${e.target}`.trim(), input: e.input, result: e.state }); }
+    } else if (e.type === "text") tell({ type: "text", text: e.text });
+    else if (e.type === "answer") { answer = e.text; tell({ type: "message", text: e.text }); }
+    else if (e.type === "notice") { if (e.level === "error") errors.push(e.text); note(e.level === "info" ? c.dim(`  ${e.text}`) : c.yellow(`  ${e.text}`)); tell({ type: "notice", level: e.level, text: e.text }); }
+    else if (e.type === "done") finish(e.how);
+    else if (e.type === "lost") { errors.push("Orbit was closed before it was done."); finish("error"); }
+  });
+  // Ctrl+C stops the work in Orbit too; a second one leaves at once.
+  const stop = () => { if (stopping) process.exit(EXIT.stopped); stopping = true; note("Stopping…"); chat.stop().catch(() => finish("aborted")); };
+  process.on("SIGINT", stop); process.on("SIGTERM", stop); process.on("SIGHUP", stop);
+  try {
+    await chat.open(how);
+    tell({ type: "chat", id: chat.id, folder: chat.cwd, model: chat.model?.ref ?? null, ask: askName(chat.permission) });
+    if (chat.working) { err.write("orbit: that chat is still working. Wait for it, or start a new one.\n"); return EXIT.failed; }
+    sent = true;
+    const until = o.timeLimit ? Date.now() + o.timeLimit * 1000 : null, send = (text, more) => chat.send(text, { person: false, timeLimit: until && Math.max(30, Math.round((until - Date.now()) / 1000)), ...more });
+    const goal = goalSaid(o.message), message = goal ?? o.message;
+    const r = await send(o.schema ? `${message}\n\n${asked(o.schema)}` : message, { images, timeLimit: o.timeLimit, goal: goal || o.goal ? { check: o.check ?? "" } : null });
+    if (r.queued) { err.write(`orbit: ${r.on ? `this chat runs on ${r.on}` : "this chat runs on another of your computers"}, so its answer comes there and in Orbit's window.\n`); return EXIT.failed; }
+    let state = await over;
+    const look = async () => { for (const f of await chat.changedFiles().catch(() => [])) changed.add(f.name); }; // of the message just answered
+    if (state === "done") await look();
+    if (chat.goal?.state === "paused" && !stopping) errors.push(`The goal isn't met. ${goalWords(chat.goal)}${chat.goal.note ? `. ${chat.goal.note}` : ""}.`);
+    for (let tries = 0; o.schema && state === "done" && !errors.length && !stopping; tries++) {
+      const { value, wrong } = answered(answer, o.schema);
+      if (!wrong) { data = value; break; }
+      if (tries === 2) { errors.push(`The answer doesn't fit the schema: ${wrong.slice(0, 3).join("; ")}.`); break; }
+      note(c.dim("  The answer doesn't fit the schema yet, so Orbit answers again.")); wait(); await send(again(wrong)); state = await over; if (state === "done") await look();
+    }
+    const files = [...changed];
+    const finished = state === "done" && !errors.length, code = stopping || state === "aborted" ? EXIT.stopped : !finished ? EXIT.failed : refused.length ? EXIT.refused : EXIT.ok, ok = code === EXIT.ok;
+    const t = chat.stats?.tokens;
+    const result = { type: "result", ok, state: code === EXIT.refused ? "refused" : state, answer, ...(o.schema ? { data: data ?? null } : {}), chat: chat.id, folder: chat.cwd, model: chat.model?.ref ?? null, files, refused, errors, ms: Date.now() - began, tokens: t ? { input: t.input ?? 0, output: t.output ?? 0, cached: t.cacheRead ?? 0 } : null };
+    if (events) tell(result);
+    else if (o.output === "json") { delete result.type; out.write(`${JSON.stringify(result)}\n`); }
+    else if (o.schema) { if (data !== undefined) out.write(`${JSON.stringify(data)}\n`); }
+    else if (answer) out.write(`${answer}\n`);
+    if (errors.length && (o.quiet || events || o.schema && data === undefined)) err.write(`orbit: ${errors.at(-1)}\n`);
+    note(c.dim(`  ${finished ? "Done" : stopping || state === "aborted" ? "Stopped" : "Not finished"} in ${howLong(Date.now() - began)}${files.length ? `, ${files.length} file${files.length === 1 ? "" : "s"} changed` : ""}. Go on with: orbit -r ${chat.id}`));
+    return code;
+  } finally { chat.close(); process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("SIGHUP", stop); }
+}

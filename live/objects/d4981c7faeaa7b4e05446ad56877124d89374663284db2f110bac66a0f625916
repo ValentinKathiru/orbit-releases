@@ -1,0 +1,98 @@
+// Sub-agents a person or a project wrote for Claude Code (.claude/agents/*.md) or Codex (.codex/agents/*.toml): a role
+// with its own instructions, and sometimes its own tools or model. In Orbit they are helpers with a name: the chat hands
+// one a task with `delegate`, by itself or because a message says @agent-<name>.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { claudeNames, namesTool } from "./my-rules.mjs";
+
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+const unquote = (v) => { const t = v.trim(); if (/^"[\s\S]*"$/.test(t)) try { return JSON.parse(t); } catch { return t.slice(1, -1); } return /^'[\s\S]*'$/.test(t) ? t.slice(1, -1).replace(/''/g, "'") : t.replace(/\s+#.*$/, ""); };
+
+// The head of a Markdown file: words, lists, and text over several lines (">" and "|"). Deeper parts are left out.
+export function frontMatter(text) {
+  const m = /^\ufeff?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text), head = {};
+  if (!m) return { head, body: text };
+  const lines = m[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const pair = /^([\w-]+):(?:\s+(.*)|\s*)$/.exec(lines[i]);
+    if (!pair) continue;
+    const under = []; while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || /^-\s/.test(lines[i + 1]) || !lines[i + 1].trim())) under.push(lines[i += 1]);
+    const v = (pair[2] ?? "").trim();
+    if (/^[>|][+-]?$/.test(v)) head[pair[1]] = under.map((l) => l.trim()).join(v[0] === "|" ? "\n" : " ").trim();
+    else if (!v) { const items = under.map((l) => /^\s*-\s+(.*)$/.exec(l)?.[1]).filter(Boolean); if (items.length) head[pair[1]] = items.map(unquote); }
+    else if (/^\[.*\]$/.test(v)) head[pair[1]] = v.slice(1, -1).split(",").map(unquote).filter(Boolean);
+    else head[pair[1]] = [unquote(v), ...under.map((l) => l.trim()).filter(Boolean)].join(" ");
+  }
+  return { head, body: text.slice(m[0].length) };
+}
+// The strings at the top of a TOML file.
+export function tomlStrings(text) {
+  const out = {}, top = String(text).split(/^\s*\[/m)[0];
+  for (const m of top.matchAll(/^\s*([\w-]+)\s*=\s*(?:"""\r?\n?([\s\S]*?)"""|'''\r?\n?([\s\S]*?)'''|("(?:[^"\\\n]|\\.)*")|'([^'\n]*)')/gm)) {
+    let v = m[2] ?? m[3] ?? m[5];
+    if (m[2] !== undefined) try { v = JSON.parse(`"${m[2].replace(/\\\r?\n\s*/g, "").replace(/(\\.)|"/g, (_a, kept) => kept ?? '\\"').replace(/\r?\n/g, "\\n").replace(/\t/g, "\\t")}"`); } catch { /* as written */ }
+    if (m[4] !== undefined) try { v = JSON.parse(m[4]); } catch { v = m[4].slice(1, -1); }
+    out[m[1]] ??= v;
+  }
+  return out;
+}
+const list = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(/,(?![^(]*\))/) : null)?.map((x) => x.trim()).filter(Boolean) ?? null;
+const toolNames = (v) => list(v)?.map((t) => t.replace(/\(.*\)$/s, "")) ?? null; // "Bash(git *)": the tool
+
+function filesIn(dir, ending, depth = 0) {
+  let entries = []; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  return entries.sort((a, b) => a.name.localeCompare(b.name)).flatMap((e) => (e.name.startsWith(".") ? [] : e.isDirectory() ? (depth < 3 ? filesIn(join(dir, e.name), ending, depth + 1) : []) : e.name.endsWith(ending) ? [join(dir, e.name)] : [])).slice(0, 200);
+}
+const EFFORT = { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
+
+// The agents of one place, by name.
+export function agentsIn({ claude = null, codex = null }, from) {
+  const out = [], fine = (n) => typeof n === "string" && /^[^\s:@"()][^\n:@"()]{0,99}$/.test(n);
+  for (const file of claude ? filesIn(claude, ".md") : []) {
+    const { head, body } = frontMatter(read(file) ?? "");
+    if (!fine(head.name) || typeof head.description !== "string") continue;
+    out.push({ name: head.name, description: head.description, body: body.trim(), tools: toolNames(head.tools), without: toolNames(head.disallowedTools) ?? [], model: typeof head.model === "string" && head.model !== "inherit" ? head.model : null,
+      thinking: EFFORT[head.effort] ?? null, steps: Number(head.maxTurns) > 0 ? Math.round(Number(head.maxTurns)) : null, looksOnly: head.permissionMode === "plan", skills: list(head.skills) ?? [], file, from, tool: "Claude Code" });
+  }
+  for (const file of codex ? filesIn(codex, ".toml") : []) {
+    const t = tomlStrings(read(file) ?? "");
+    if (!fine(t.name) || !t.description || !t.developer_instructions) continue;
+    out.push({ name: t.name, description: t.description, body: t.developer_instructions.trim(), tools: null, without: [], model: t.model ?? null, thinking: EFFORT[t.model_reasoning_effort] ?? null, steps: null, looksOnly: t.sandbox_mode === "read-only", skills: [], file, from, tool: "Codex" });
+  }
+  return out;
+}
+
+// Whether an agent may use a tool. What only serves the others (reading a command's output, loading tools) goes with them.
+export function agentMay(agent, { name, server = null }) {
+  if (!agent || name === "load_tools") return true;
+  const names = claudeNames({ name, server });
+  return !agent.without.some((t) => namesTool(t, names)) && (!agent.tools || agent.tools.some((t) => namesTool(t, names)));
+}
+
+// The model of the chat's own provider that an agent's file asks for ("haiku", "gpt-5.2", a full name), or null: then it
+// works on the chat's model. The newest one wins when several fit.
+export function agentModel(wanted, ids) {
+  if (!wanted) return null;
+  const last = (id) => id.split("/").at(-1), exact = ids.find((id) => id === wanted || last(id) === wanted);
+  if (exact || !/^(opus|sonnet|haiku|fable)$/i.test(wanted)) return exact ?? null;
+  const nums = (id) => (last(id).match(/\d+/g) ?? []).filter((n) => n.length < 5).map(Number);
+  return ids.filter((id) => last(id).toLowerCase().includes("claude") && last(id).toLowerCase().includes(wanted.toLowerCase()))
+    .sort((a, b) => { const x = nums(a), y = nums(b); for (let i = 0; i < Math.max(x.length, y.length); i += 1) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (y[i] ?? 0) - (x[i] ?? 0); return a.length - b.length; })[0] ?? null;
+}
+
+const ABOUT_MAX = 160, LISTED_MAX = 24;
+const about = (a) => { const d = a.description.split(/<example>|\\n/)[0].replace(/\s+/g, " ").trim(); return d.length > ABOUT_MAX ? `${d.slice(0, ABOUT_MAX)}…` : d; };
+export const listed = (agents) => agents.slice(0, LISTED_MAX);
+export const agentParam = (agents) => ({ type: "string", enum: listed(agents).map((a) => a.name), description: `One of the user's own sub-agents, when its purpose fits or the user names it. It has its own instructions, and may have its own tools and model. Leave it out for a general helper.\n${listed(agents).map((a) => `- ${a.name}: ${about(a)}`).join("\n")}` });
+
+// What the helper reads: its role, then the task. `skills`: [{ name, text }] its file asks for.
+export function agentTask(agent, task, skills = []) {
+  return `[You work as the user's sub-agent "${agent.name}". Its instructions:]\n${agent.body}\n${skills.map((k) => `\n[Skill "${k.name}":]\n${k.text}\n`).join("")}\n[Your task, from the chat that called you. It reads only your last message, so end with a full report.]\n${task}`;
+}
+
+// The agents a message names: "@agent-reviewer", or "@reviewer (agent)" with or without quotes.
+export function askedAgents(text, agents) {
+  const t = String(text ?? "");
+  return agents.filter((a) => { const n = a.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); return new RegExp(`(^|[\\s(])@(?:agent-${n}(?![\\w-])|"?${n} \\(agent\\)"?)`, "i").test(t); });
+}
+export const askedNote = (agents) => (agents.length ? `[The user names ${agents.length === 1 ? "their sub-agent" : "their sub-agents"} ${agents.map((a) => `"${a.name}"`).join(", ")}: hand the work to ${agents.length === 1 ? "it" : "them"} with delegate, naming the agent.]` : null);

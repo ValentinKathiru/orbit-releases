@@ -1,0 +1,42 @@
+// Tab completion for the person's shell: `orbit completion zsh`, bash or fish prints it.
+import { problem } from "./client.mjs";
+import { ASK_MODES } from "./chat.mjs";
+
+export const SHELLS = ["zsh", "bash", "fish"];
+const MODELS = "orbit status >/dev/null 2>&1 && orbit models 2>/dev/null | awk '{print $1}'"; // only when it runs: Tab must not open Orbit
+
+export function completion(shell, { commands, options, thinking }) {
+  const ask = Object.keys(ASK_MODES), known = { ask, thinking, output: ["text", "json", "events"] }, flags = Object.entries(options).filter(([, x]) => !x.hidden), files = new Set(["image", "schema"]), folders = new Set(["cwd"]);
+  if (shell === "bash") return `_orbit() {
+  local cur="\${COMP_WORDS[COMP_CWORD]}" prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  COMPREPLY=()
+  case "$prev" in
+    -m|--model) COMPREPLY=($(compgen -W "$(${MODELS})" -- "$cur")); return ;;
+${Object.entries(known).map(([k, v]) => `    --${k}) COMPREPLY=($(compgen -W "${v.join(" ")}" -- "$cur")); return ;;`).join("\n")}
+    -C|--cwd|open) COMPREPLY=($(compgen -d -- "$cur")); return ;;
+    -i|--image|--schema) COMPREPLY=($(compgen -f -- "$cur")); return ;;
+    completion) COMPREPLY=($(compgen -W "${SHELLS.join(" ")}" -- "$cur")); return ;;
+  esac
+  if [[ "$cur" == -* ]]; then COMPREPLY=($(compgen -W "${flags.map(([k]) => `--${k}`).join(" ")}" -- "$cur"))
+  elif [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=($(compgen -W "${commands.map(([k]) => k).join(" ")}" -- "$cur")); fi
+}
+complete -o default -o filenames -F _orbit orbit
+`;
+  if (shell === "zsh") return `#compdef orbit
+_orbit_models() { local -a m; m=(\${(f)"$(${MODELS})"}); compadd -a m }
+_orbit() {
+  local -a commands; commands=(${commands.map(([k, note]) => `'${k}:${note}'`).join(" ")})
+  _arguments -s \\
+${flags.map(([k, x]) => { const takes = x.type === "string" ? `:${k}:${k === "model" ? "_orbit_models" : known[k] ? `(${known[k].join(" ")})` : folders.has(k) ? "_files -/" : files.has(k) ? "_files" : ""}` : ""; return x.short ? `    '(-${x.short} --${k})'{-${x.short},--${k}}'[${x.note}]${takes}' \\` : `    '--${k}[${x.note}]${takes}' \\`; }).join("\n")}
+    '1:command:{_describe command commands}' \\
+    '*::rest:{ case $words[1] in completion) compadd ${SHELLS.join(" ")};; open) _files -/;; *) _files;; esac }'
+}
+if [ "$funcstack[1]" = "_orbit" ]; then _orbit "$@"; elif (( $+functions[compdef] )); then compdef _orbit orbit; fi
+`;
+  if (shell === "fish") return `complete -c orbit -e
+${commands.map(([k, note]) => `complete -c orbit -n __fish_use_subcommand -a ${k} -d '${note}'`).join("\n")}
+complete -c orbit -n '__fish_seen_subcommand_from completion' -f -a '${SHELLS.join(" ")}'
+${flags.map(([k, x]) => `complete -c orbit${x.short ? ` -s ${x.short}` : ""} -l ${k} -d '${x.note}'${x.type === "string" ? ` -r${k === "model" ? ` -f -a "(${MODELS.replace("&&", "; and").replace("$1", "\\$1")})"` : known[k] ? ` -f -a '${known[k].join(" ")}'` : ""}` : ""}`).join("\n")}
+`;
+  throw problem(`Say which shell: orbit completion ${SHELLS.join(", ")}.`, "usage");
+}

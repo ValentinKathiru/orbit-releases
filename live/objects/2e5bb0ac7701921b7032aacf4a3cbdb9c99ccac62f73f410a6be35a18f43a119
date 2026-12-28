@@ -1,0 +1,65 @@
+// An answer in a shape the script sets (orbit -p --schema): what to add to the message, and whether the answer fits. It knows
+// the part of JSON Schema that models are asked with; a word it doesn't know is an error at once, never passed over.
+import { readFileSync } from "node:fs";
+import { problem } from "./client.mjs";
+
+const KNOWN = new Set(["type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf", "oneOf", "allOf", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "pattern", "minItems", "maxItems", "uniqueItems", "$ref", "$defs", "definitions"]);
+const SAID = new Set(["$schema", "$id", "$comment", "title", "description", "default", "examples", "format", "deprecated", "readOnly", "writeOnly"]); // tell the model something, check nothing
+const TYPES = { string: (v) => typeof v === "string", number: (v) => typeof v === "number", integer: Number.isInteger, boolean: (v) => typeof v === "boolean", null: (v) => v === null, array: Array.isArray, object: (v) => v !== null && typeof v === "object" && !Array.isArray(v) };
+const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+const follow = (ref, root) => { let at = root; if (!/^#(\/|$)/.test(ref)) throw problem(`--schema: ${ref} is outside the file.`, "usage"); for (const p of ref.split("/").slice(1)) at = at?.[decodeURIComponent(p).replaceAll("~1", "/").replaceAll("~0", "~")]; if (at === undefined) throw problem(`--schema: there is no ${ref}.`, "usage"); return at; };
+
+// Goes through the whole schema first, so a mistake in it is told before anything is asked.
+function check(s, root, where = "the schema") {
+  if (typeof s === "boolean") return;
+  if (!TYPES.object(s)) throw problem(`--schema: ${where} isn't a schema.`, "usage");
+  for (const k of Object.keys(s)) if (!KNOWN.has(k) && !SAID.has(k)) throw problem(`--schema: Orbit can't check "${k}" (in ${where}).`, "usage");
+  for (const t of [s.type ?? []].flat()) if (!Object.hasOwn(TYPES, t)) throw problem(`--schema: "${t}" isn't a type (in ${where}).`, "usage");
+  if (s.pattern !== undefined) try { new RegExp(s.pattern, "u"); } catch { throw problem(`--schema: the pattern in ${where} can't be read.`, "usage"); }
+  if (s.$ref) follow(s.$ref, root);
+  for (const k of ["properties", "$defs", "definitions"]) for (const [name, x] of Object.entries(s[k] ?? {})) check(x, root, name);
+  for (const k of ["anyOf", "oneOf", "allOf"]) (s[k] ?? []).forEach((x) => check(x, root, where));
+  for (const k of ["items", "additionalProperties"]) if (s[k] !== undefined) check(s[k], root, where);
+}
+export function schemaFile(path) {
+  let text, schema; try { text = readFileSync(path, "utf8"); } catch { throw problem(`There is no file ${path}.`, "usage"); }
+  try { schema = JSON.parse(text); } catch { throw problem(`${path} isn't JSON.`, "usage"); }
+  check(schema, schema); return schema;
+}
+
+// What doesn't fit, in words a model can act on. Empty when all of it does.
+export function misfits(value, schema, root = schema, at = "the answer", depth = 0) {
+  if (schema === true) return []; if (schema === false) return [`${at} should not be there`];
+  if (depth > 60) return [`${at} is nested too deep`];
+  const s = schema, out = [], go = (v, x, where) => misfits(v, x, root, where, depth + 1);
+  if (s.$ref) out.push(...go(value, follow(s.$ref, root), at));
+  const types = s.type === undefined ? null : [s.type].flat();
+  if (types && !types.some((t) => TYPES[t](value))) return [...out, `${at} should be ${types.join(" or ")}`];
+  if (s.enum && !s.enum.some((x) => same(x, value))) out.push(`${at} should be one of ${s.enum.map((x) => JSON.stringify(x)).join(", ")}`);
+  if (Object.hasOwn(s, "const") && !same(s.const, value)) out.push(`${at} should be ${JSON.stringify(s.const)}`);
+  for (const x of s.allOf ?? []) out.push(...go(value, x, at));
+  if (s.anyOf && !s.anyOf.some((x) => !go(value, x, at).length)) out.push(`${at} fits none of the shapes it may have`);
+  if (s.oneOf) { const fits = s.oneOf.filter((x) => !go(value, x, at).length).length; if (fits !== 1) out.push(`${at} should fit exactly one of the shapes it may have, not ${fits}`); }
+  if (typeof value === "number") { if (value < s.minimum) out.push(`${at} should be at least ${s.minimum}`); if (value > s.maximum) out.push(`${at} should be at most ${s.maximum}`); if (value <= s.exclusiveMinimum) out.push(`${at} should be more than ${s.exclusiveMinimum}`); if (value >= s.exclusiveMaximum) out.push(`${at} should be less than ${s.exclusiveMaximum}`); }
+  if (typeof value === "string") { const long = [...value].length; if (long < s.minLength) out.push(`${at} should have at least ${s.minLength} letters`); if (long > s.maxLength) out.push(`${at} should have at most ${s.maxLength} letters`); if (s.pattern !== undefined && !new RegExp(s.pattern, "u").test(value)) out.push(`${at} should match ${s.pattern}`); }
+  if (Array.isArray(value)) {
+    if (value.length < s.minItems) out.push(`${at} should have at least ${s.minItems} item${s.minItems === 1 ? "" : "s"}`); if (value.length > s.maxItems) out.push(`${at} should have at most ${s.maxItems} item${s.maxItems === 1 ? "" : "s"}`);
+    if (s.uniqueItems && value.some((x, i) => value.slice(0, i).some((y) => same(x, y)))) out.push(`${at} has the same item twice`);
+    if (s.items !== undefined) value.forEach((x, i) => out.push(...go(x, s.items, `${at}[${i}]`)));
+  } else if (TYPES.object(value)) {
+    const name = (k) => (at === "the answer" ? k : `${at}.${k}`), missing = (s.required ?? []).filter((k) => !Object.hasOwn(value, k));
+    if (missing.length) out.push(`${at} is missing ${missing.join(", ")}`);
+    for (const [k, v] of Object.entries(value)) if (Object.hasOwn(s.properties ?? {}, k)) out.push(...go(v, s.properties[k], name(k))); else if (s.additionalProperties === false) out.push(`${at} should not have ${k}`); else if (s.additionalProperties !== undefined) out.push(...go(v, s.additionalProperties, name(k)));
+  }
+  return out;
+}
+
+export const asked = (schema) => `When you are done, answer with JSON only, no other words and no code fence. It has to fit this JSON Schema:\n${JSON.stringify(schema)}`;
+// The JSON in an answer: all of it, or its last code block, for the model that says something first anyway.
+export function answered(text, schema) {
+  const tries = [text.trim(), ...[...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/g)].map((m) => m[1]).reverse()];
+  for (const t of tries) { let value; try { value = JSON.parse(t); } catch { continue; } const wrong = misfits(value, schema); return wrong.length ? { wrong } : { value }; }
+  return { wrong: ["the answer isn't JSON"] };
+}
+export const again = (wrong) => `That answer doesn't fit: ${wrong.slice(0, 8).join("; ")}. Answer again with the whole JSON, corrected, and nothing else.`;

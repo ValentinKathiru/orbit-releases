@@ -1,0 +1,38 @@
+// Settings > Tools > Terminal and editors (#/settings/editors): the `orbit` command, and Orbit's extension in the editors
+// on this computer. One button each; the server does the rest (terminal-setup.mjs).
+import { $, $$, api, esc, fail, toast } from "./util.js";
+
+const TERMINAL_NOTES = ["Chat with Orbit from any terminal, or use it in scripts: <code>orbit -p \"what changed today?\"</code> prints the answer. Its chats are in this window too.",
+  "Type <code>orbit --help</code> for everything it can do."];
+const EDITOR_NOTES = "A chat beside your code. It knows the file you have open and what you selected, and shows each change side by side. Orbit keeps it up to date.";
+
+const OTHER_NOTES = ["These editors have a chat of their own that can use Orbit. They need the <code>orbit</code> command.",
+  "Zed: open its settings file and paste this in.", "JetBrains: in AI Chat, choose Add Custom Agent from the menu at the top right, and paste this in the file that opens. If other agents are in there, add only the part about Orbit."];
+
+const editorsPaneHtml = (card, head) => head("Terminal and editors") + card("", "", '<div id="set-command"></div>') + card("Editors", EDITOR_NOTES, '<div id="set-editors"></div>') + card("Zed and JetBrains", OTHER_NOTES, '<div id="set-others"></div>');
+// What goes into the editor's own settings. The whole path, because an app doesn't look where a terminal does.
+const setupFor = (id, command) => JSON.stringify({ agent_servers: { Orbit: { ...(id === "zed" ? { type: "custom" } : {}), command, args: ["acp"] } } }, null, 2);
+
+function wireEditorsPane(root, row) {
+  let busy = null;
+  const button = (key, on) => `<button class="btn sm${on ? "" : " primary"}" data-setup="${esc(key)}" data-on="${on ? "" : "1"}" ${busy ? "disabled" : ""}>${busy === key ? (on ? "Removing…" : "Adding…") : on ? "Remove" : "Add"}</button>`;
+  const paint = (s) => {
+    if (!root.isConnected) return;
+    const command = !s.command ? "" : s.command.hiddenBy ? `Another program called orbit comes first: ${esc(s.command.hiddenBy)}` : "On. Open a new terminal and type orbit.";
+    $("#set-command", root).innerHTML = row("The <code>orbit</code> command", TERMINAL_NOTES, button("command", Boolean(s.command)), { ico: "terminal", now: command });
+    $("#set-editors", root).innerHTML = s.editors.map((e) => row(esc(e.name), "", button(e.id, e.on), { ico: "code", now: e.on ? "On. Look for the Orbit mark in its side bar." : "" })).join("")
+      || '<div class="set-row"><div class="set-text"><span class="set-now">No editor found. It works in VS Code, Cursor, Windsurf and others like them.</span></div></div>';
+    $("#set-others", root).innerHTML = [["zed", "Zed"], ["jetbrains", "JetBrains"]].map(([id, name]) => row(name, "", `<button class="btn sm" data-copy-setup="${id}" ${s.command ? "" : "disabled"}>Copy setup</button>`, { ico: "code", now: s.command ? "" : "Add the orbit command first." })).join("");
+    for (const b of $$("[data-copy-setup]", root)) b.onclick = () => navigator.clipboard.writeText(setupFor(b.dataset.copySetup, s.command.file)).then(() => toast("Setup copied"), fail);
+    for (const b of $$("[data-setup]", root)) b.onclick = () => change(s, b.dataset.setup, Boolean(b.dataset.on));
+  };
+  async function change(s, key, on) {
+    busy = key; paint(s);
+    try { s = await api("/api/terminal-setup", key === "command" ? { command: true, on } : { editor: key, on }); toast(on ? "Added" : "Removed"); }
+    catch (error) { fail(error); }
+    busy = null; paint(s);
+  }
+  api("/api/terminal-setup").then(paint).catch(fail);
+}
+
+export { editorsPaneHtml, wireEditorsPane };

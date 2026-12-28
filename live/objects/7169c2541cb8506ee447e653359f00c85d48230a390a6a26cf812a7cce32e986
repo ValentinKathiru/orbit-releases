@@ -1,0 +1,65 @@
+// Settings > You > Devices: a computer that stays on, so work goes on while the others are off, and which of this
+// computer's AI accounts and code hosts it may use (link/always-on.mjs, docs/link.md "An always-on computer").
+import { $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+
+const COMMAND = "curl -fsSL https://orbitharness.ai/always-on/install.sh | sudo sh";
+const TITLE = "Keep working when your computers are off";
+
+const line = (ico, title, sub, actions = "") => `<div class="acct-dev"><span class="acct-dev-ico">${icon(ico, 16)}</span><div class="grow"><b>${title}</b><span>${sub}</span></div>${actions}</div>`;
+
+function stateOf(c, a) {
+  if (a.refused) return `<span class="cap-err">${esc(c.name)} couldn't take it: ${esc(a.refused)}</span>`;
+  if (a.own) return "Connected on that computer itself.";
+  if (a.waiting) return c.online ? "On its way." : "It gets this when it's on.";
+  if (a.on) return a.kind === "ai" ? "It can use this account." : "It can get your private code and push to it.";
+  return a.why ? esc(a.why) : "Not shared.";
+}
+function account(c, a) {
+  const input = `<input type="checkbox" class="switch" aria-label="Let ${esc(c.name)} use ${esc(a.label)}" ${a.on ? "checked" : ""} ${a.own || (!a.on && !a.ok) ? "disabled" : ""}>`;
+  return `<div class="acct-dev" data-account="${esc(a.key)}"><span class="acct-dev-ico">${icon(a.kind === "ai" ? "cpu" : "code", 16)}</span><div class="grow"><b>${esc(a.label)}</b><span>${stateOf(c, a)}</span></div>${input}</div>`;
+}
+
+function howTo(email) {
+  const mm = modal({ title: "Set up an always-on computer", confirm: "Done", onConfirm: () => {}, body: `<ol>
+    <li>Get a Linux machine with 2 GB of memory or more: a small rented server, or an old PC or Raspberry Pi at home. Ubuntu or Debian is easiest.</li>
+    <li>Open a terminal on it and paste this:<div class="always-cmd"><code>${esc(COMMAND)}</code><button class="btn sm" id="always-copy">${icon("copy", 14)}Copy</button></div></li>
+    <li>Sign in there with ${esc(email)} when it asks.</li>
+    <li>Approve it here, after checking that both show the same code.</li>
+    <li>Choose the AI accounts it may use, on this page.</li></ol>
+    <p class="muted">Have a Mac or a Windows PC you can leave on? Then you don't need this: install Orbit on it, sign in, and connect your AI accounts there.</p>` });
+  $("#always-copy", mm.el).onclick = () => navigator.clipboard.writeText(COMMAND).then(() => toast("Copied"), () => fail(new Error("Couldn't copy it. Select the text instead.")));
+}
+
+function computerCard(card, c, barred) {
+  const ai = c.accounts.some((a) => a.kind === "ai" && a.on);
+  const about = ai ? "It takes over your chats and jobs while your other computers are off." : "<b>It can't work yet: choose an AI account below.</b>";
+  const hint = barred ? `${esc(barred)} keeps keys from going to other computers.` : "What you switch on is sent encrypted, for that computer only, and saved there. Switching it off removes it. If you ever lose that computer, replace those keys.";
+  return `<div data-computer="${esc(c.id)}">${card(TITLE, "", `<div class="acct-devs">${line("cloud", esc(c.name), `${c.online ? "On" : "Off right now"}. ${about}`)}${c.accounts.map((a) => account(c, a)).join("")}</div>`, `<span class="s-hint grow">${hint}</span>`)}</div>`;
+}
+
+const alwaysOnCard = () => '<div id="acct-always"></div>';
+async function paintAlwaysOn(box, card, email) {
+  if (!box) return;
+  let s = null;
+  try { s = await api("/api/link/always-on"); } catch { /* the rest of the page still works */ }
+  if (!box.isConnected) return;
+  if (!s || s.here) { box.innerHTML = ""; return; }
+  box.innerHTML = s.computers.length ? s.computers.map((c) => computerCard(card, c, s.barred)).join("")
+    : card(TITLE, "", line("cloud", "Add a computer that stays on", "A small rented server or an old PC takes over your chats and runs your jobs while your other computers are off. Your phone reaches it too.", '<button class="btn sm" data-set-up>Set up</button>'));
+  const button = $("[data-set-up]", box);
+  if (button) button.onclick = () => howTo(email);
+  const again = () => paintAlwaysOn(box, card, email);
+  $$("[data-computer]", box).forEach((el) => $$("[data-account] .switch", el).forEach((input) => {
+    input.onchange = async () => {
+      const { account: key } = input.closest("[data-account]").dataset, on = input.checked;
+      input.disabled = true;
+      try { await api("/api/link/always-on", { device: el.dataset.computer, account: key, on }); } catch (error) { fail(error); }
+      await again();
+      if (on) setTimeout(() => box.isConnected && again(), 2500); // by then it has said whether it took it
+    };
+  }));
+}
+
+export { alwaysOnCard, paintAlwaysOn };

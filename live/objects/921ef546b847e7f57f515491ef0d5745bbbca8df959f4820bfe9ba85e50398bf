@@ -1,0 +1,228 @@
+// Chats a person had in Claude Code (~/.claude/projects) and Codex (~/.codex/sessions), to read and carry on in Orbit.
+// They are copied: the other tool's files stay as they are, and nothing is copied before the person picks it.
+//
+// What the next model reads starts at that tool's last summary, like it did there, and keeps to HISTORY_MAX: the steps
+// under Orbit's names for them, long outputs cut. The person sees the whole chat.
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { open, readFile, readdir, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative } from "node:path";
+import { createInterface } from "node:readline";
+import { setupHome } from "./my-setup.mjs";
+
+const HEAD = 256 * 1024, TAIL = 128 * 1024, LISTED = 1500, HISTORY_MAX = 160_000, RESULT_MAX = 1500, SHOWN_MAX = 2000, INPUT_MAX = 4000, FILE_MAX = 400 * 1024 * 1024;
+const cut = (t, n) => { const s = String(t ?? ""); return s.length > n ? `${s.slice(0, n)}\n… (cut here when the chat was brought over)` : s; };
+const parse = (line) => { try { const v = JSON.parse(line); return v && typeof v === "object" ? v : null; } catch { return null; } };
+export const oldChatId = (file) => `old-${createHash("sha256").update(basename(file)).digest("hex").slice(0, 12)}`;
+
+// ---------- the text of messages ----------
+
+const blocks = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content.filter((b) => b && typeof b === "object") : []);
+const textOf = (content) => blocks(content).map((b) => (typeof b.text === "string" ? b.text : /image/.test(b.type ?? "") ? "[a picture, not brought over]" : "")).filter(Boolean).join("\n");
+// What the person typed, without what Claude Code puts around it. "" when it wrote the message itself.
+export function typedInClaude(text) {
+  const name = /<command-name>\s*(.*?)\s*<\/command-name>/s.exec(text)?.[1];
+  if (name) return `${name.startsWith("/") ? name : `/${name}`} ${/<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1] ?? ""}`.trim();
+  const said = text.replace(/<(system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|command-message|task-notification|ide_\w+)>[\s\S]*?<\/\1>/g, "").trim();
+  const ran = /^<bash-input>([\s\S]*?)<\/bash-input>$/.exec(said)?.[1];
+  return ran ? `! ${ran.trim()}` : /^<bash-(stdout|stderr)>/.test(said) || /^\[Request interrupted by user/.test(said) ? "" : said;
+}
+const madeByCodex = (t) => /^\s*<(environment_context|user_instructions|permissions|turn_aborted|skill|subagent_notification|collaboration_mode|recommended_plugins|INSTRUCTIONS)\b/i.test(t) || /^# AGENTS\.md instructions/.test(t);
+
+// ---------- the list ----------
+
+async function ends(file, size) {
+  const f = await open(file, "r");
+  try {
+    const head = Buffer.alloc(Math.min(HEAD, size)); await f.read(head, 0, head.length, 0);
+    const from = Math.max(head.length, size - TAIL), tail = Buffer.alloc(size - from); if (tail.length) await f.read(tail, 0, tail.length, from);
+    return { first: head.toString("utf8").split("\n").map(parse).filter(Boolean), last: tail.toString("utf8").split("\n").map(parse).filter(Boolean) };
+  } finally { await f.close(); }
+}
+// A chat that worked in a worktree of Claude Code belongs to the repository it was made from.
+export function folderOf(cwd) {
+  if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+  const main = cwd.replace(/[\\/]\.claude[\\/]worktrees[\\/].*$/, "");
+  return existsSync(cwd) ? cwd : main;
+}
+async function files(dir, wanted, depth) {
+  let entries = []; try { entries = await readdir(dir, { withFileTypes: true }); } catch { return []; }
+  const out = [];
+  for (const e of entries) { if (e.isFile() && wanted(e.name)) out.push(join(dir, e.name)); else if (e.isDirectory() && depth) out.push(...await files(join(dir, e.name), wanted, depth - 1)); }
+  return out;
+}
+const claudeFiles = async (home) => (await files(join(home, ".claude", "projects"), (n) => n.endsWith(".jsonl") && !n.startsWith("agent-"), 1));
+const codexFiles = async (home) => [...await files(join(home, ".codex", "sessions"), (n) => /^rollout-.*\.jsonl$/.test(n), 3), ...await files(join(home, ".codex", "archived_sessions"), (n) => /^rollout-.*\.jsonl$/.test(n), 0)];
+
+async function about(file, from, st, names) {
+  const { first, last } = await ends(file, st.size), all = [...first, ...last];
+  let cwd = null, title = null;
+  if (from === "Claude Code") {
+    if (all.some((l) => l.isSidechain === true) && !all.some((l) => l.isSidechain === false)) return null;
+    cwd = first.find((l) => typeof l.cwd === "string")?.cwd;
+    title = all.findLast((l) => l.type === "custom-title" && l.customTitle)?.customTitle ?? all.findLast((l) => l.type === "ai-title" && l.aiTitle)?.aiTitle ?? all.findLast((l) => l.type === "summary" && l.summary)?.summary;
+    title ||= first.filter((l) => l.type === "user" && !l.isMeta && !l.isCompactSummary && !l.toolUseResult).map((l) => typedInClaude(textOf(l.message?.content))).find(Boolean);
+  } else {
+    const meta = first.find((l) => l.type === "session_meta")?.payload;
+    if (!meta || (meta.source && typeof meta.source === "object" && meta.source.subagent)) return null;
+    cwd = meta.cwd;
+    title = names.get(meta.id) ?? first.filter((l) => l.payload?.type === "user_message").map((l) => String(l.payload.message ?? "").trim()).find(Boolean)
+      ?? first.filter((l) => l.type === "response_item" && l.payload?.type === "message" && l.payload.role === "user").map((l) => textOf(l.payload.content).trim()).find((t) => t && !madeByCodex(t));
+  }
+  if (!title) return null; // nothing was asked in it
+  const folder = folderOf(cwd);
+  return { id: oldChatId(file), from, title: String(title).split("\n").find((l) => l.trim()).trim().slice(0, 120), folder, there: Boolean(folder) && existsSync(folder), at: st.mtimeMs, size: st.size };
+}
+
+// [{ id, from, title, folder, there, at, size }], the newest first.
+export async function oldChats({ home = setupHome() } = {}) {
+  const found = [], names = new Map();
+  for (const line of (await readFile(join(home, ".codex", "session_index.jsonl"), "utf8").catch(() => "")).split("\n")) { const l = parse(line); if (l?.id && l.thread_name) names.set(l.id, l.thread_name); }
+  for (const [from, list] of [["Claude Code", await claudeFiles(home)], ["Codex", await codexFiles(home)]]) for (const file of list) { try { const st = await stat(file); if (st.size) found.push({ file, from, st }); } catch { /* gone meanwhile */ } }
+  const out = [], newest = found.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs).slice(0, LISTED);
+  for (let i = 0; i < newest.length; i += 16) out.push(...await Promise.all(newest.slice(i, i + 16).map(({ file, from, st }) => about(file, from, st, names).catch(() => null))));
+  return { chats: out.filter(Boolean), more: found.length - newest.length };
+}
+export async function findOldChat(id, { home = setupHome() } = {}) {
+  for (const [from, list] of [["Claude Code", await claudeFiles(home)], ["Codex", await codexFiles(home)]]) for (const file of list) if (oldChatId(file) === id) return { file, from };
+  return null;
+}
+
+// ---------- reading one ----------
+
+async function linesOf(file) {
+  if ((await stat(file)).size > FILE_MAX) throw Object.assign(new Error("That chat is too large to bring over."), { status: 413 });
+  const out = [];
+  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) { const l = line && parse(line); if (l) out.push(l); }
+  return out;
+}
+
+// Orbit's name for a step, so that the next model reads its own tools. Null: it has none, and the step is only shown.
+function asOrbit(name, input = {}, cwd) {
+  const at = (p) => { const r = typeof p === "string" && isAbsolute(p) && cwd ? relative(cwd, p) : p; return r && !String(r).startsWith("..") ? r : p; };
+  if (name === "Bash" && input.command) return { name: "bash", input: { command: input.command } };
+  if (name === "Read" && input.file_path) return { name: "read", input: { path: at(input.file_path), ...(input.offset ? { offset: input.offset } : {}), ...(input.limit ? { limit: input.limit } : {}) } };
+  if (name === "Write" && input.file_path) return { name: "write", input: { path: at(input.file_path), content: input.content ?? "" } };
+  if (name === "Edit" && input.file_path) return { name: "edit", input: { path: at(input.file_path), edits: [{ oldText: input.old_string ?? "", newText: input.new_string ?? "" }] } };
+  if (name === "MultiEdit" && input.file_path) return { name: "edit", input: { path: at(input.file_path), edits: (input.edits ?? []).map((e) => ({ oldText: e.old_string ?? "", newText: e.new_string ?? "" })) } };
+  if (name === "Grep" && input.pattern) return { name: "grep", input: { pattern: input.pattern, ...(input.path ? { path: at(input.path) } : {}), ...(input.glob ? { glob: input.glob } : {}) } };
+  if (name === "Glob" && input.pattern) return { name: "find", input: { pattern: input.pattern, ...(input.path ? { path: at(input.path) } : {}) } };
+  if (name === "WebSearch" && input.query) return { name: "search", input: { query: input.query } };
+  if (["shell", "shell_command", "exec_command", "local_shell"].includes(name)) {
+    const c = input.command ?? input.cmd, command = Array.isArray(c) ? (/(^|\/)(ba|z)?sh$/.test(c[0]) && /^-\w*c$/.test(c[1]) ? c[2] : c.join(" ")) : c;
+    return command ? { name: "bash", input: { command: String(command) } } : null;
+  }
+  return null;
+}
+
+// The main line of a Claude Code chat: what a rewind left behind is not part of it. Steps that ran side by side hang on
+// different entries, so everything of a message on the line counts, and every result of its steps.
+function mainLine(lines) {
+  const said = lines.filter((l) => (l.type === "user" || l.type === "assistant" || (l.type === "system" && l.subtype === "compact_boundary") || l.type === "attachment" || l.type === "system" || l.type === "progress") && l.uuid && !l.isSidechain);
+  const by = new Map(said.map((l) => [l.uuid, l])), on = new Set();
+  for (let l = said.findLast((x) => x.type === "user" || x.type === "assistant"); l && !on.has(l.uuid); l = by.get(l.parentUuid ?? l.logicalParentUuid)) on.add(l.uuid);
+  const main = said.filter((l) => on.has(l.uuid)), messages = new Set(main.map((l) => l.type === "assistant" && l.message?.id).filter(Boolean));
+  const uses = new Set(said.filter((l) => messages.has(l.message?.id)).flatMap((l) => blocks(l.message.content).filter((b) => b.type === "tool_use").map((b) => b.id)));
+  return said.filter((l) => on.has(l.uuid) || messages.has(l.message?.id) || (l.type === "user" && blocks(l.message?.content).some((b) => b.type === "tool_result" && uses.has(b.tool_use_id))));
+}
+
+export function claudeEvents(lines) {
+  const out = [];
+  for (const l of mainLine(lines)) {
+    const at = Date.parse(l.timestamp) || null;
+    if (l.type === "assistant") {
+      if (l.isApiErrorMessage) continue;
+      for (const b of blocks(l.message?.content)) {
+        if (b.type === "text" && b.text?.trim()) out.push({ who: "assistant", text: b.text, at });
+        if (b.type === "tool_use") out.push({ who: "step", id: b.id, name: b.name, input: b.input ?? {}, at });
+      }
+    } else if (l.type === "user") {
+      if (l.isCompactSummary) { out.push({ who: "summary", text: textOf(l.message?.content), at }); continue; }
+      const parts = blocks(l.message?.content);
+      for (const b of parts) if (b.type === "tool_result") out.push({ who: "result", id: b.tool_use_id, text: textOf(b.content), isError: Boolean(b.is_error), at });
+      if (l.isMeta || parts.some((b) => b.type === "tool_result")) continue;
+      const text = typedInClaude(textOf(parts));
+      if (text) out.push({ who: "user", text, at });
+    }
+  }
+  return out;
+}
+
+export function codexEvents(lines) {
+  const out = [], typed = lines.some((l) => l.type === "event_msg" && l.payload?.type === "user_message");
+  const output = (o) => { const v = typeof o === "string" ? parse(o) ?? o : o; return typeof v === "string" ? v : Array.isArray(v) ? textOf(v) : typeof v?.output === "string" ? v.output : typeof v?.content === "string" ? v.content : textOf(v?.content) || JSON.stringify(v ?? ""); };
+  for (const { type, payload: p, timestamp } of lines) {
+    const at = Date.parse(timestamp) || null;
+    if (type === "compacted") { if (p?.message?.trim()) out.push({ who: "summary", text: p.message, at }); else out.push({ who: "fold", at }); continue; }
+    if (type === "event_msg") {
+      if (p?.type === "user_message" && String(p.message ?? "").trim()) out.push({ who: "user", text: String(p.message).trim(), at });
+      if (p?.type === "thread_rolled_back") for (let n = Number(p.num_turns) || 0; n > 0; n -= 1) { const i = out.findLastIndex((e) => e.who === "user"); if (i < 0) break; out.splice(i); }
+      continue;
+    }
+    if (type !== "response_item" || !p) continue;
+    if (p.type === "message" && p.role === "assistant") { const text = textOf(p.content); if (text.trim()) out.push({ who: "assistant", text, at }); }
+    if (p.type === "message" && p.role === "user" && !typed) { const text = textOf(p.content).trim(); if (text && !madeByCodex(text)) out.push({ who: "user", text, at }); }
+    if (p.type === "function_call") out.push({ who: "step", id: p.call_id, name: p.name, input: parse(p.arguments) ?? {}, at });
+    if (p.type === "local_shell_call") out.push({ who: "step", id: p.call_id, name: "local_shell", input: p.action ?? {}, at });
+    if (p.type === "custom_tool_call") out.push({ who: "step", id: p.call_id, name: p.name, input: { input: p.input }, at });
+    if (p.type === "function_call_output" || p.type === "custom_tool_call_output") out.push({ who: "result", id: p.call_id, text: output(p.output), isError: /^(Exit code: |Process exited with code )[1-9]/m.test(output(p.output).slice(0, 200)), at });
+  }
+  return out;
+}
+
+const short = (v) => (typeof v === "string" ? cut(v, INPUT_MAX) : Array.isArray(v) ? v.slice(0, 50).map(short) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, short(x)])) : v);
+
+// A chat's two lists, as Orbit keeps them (local-sessions.mjs): `display` for the person, `history` for the model.
+export function asChat(events, { from, cwd }) {
+  const display = [], turns = []; // turns: [{ user, uid, rest: [messages] }]
+  let n = 0, open = null, turn = null;
+  const ids = new Map(), idOf = (id) => ids.get(id) ?? (ids.set(id, `old_${ids.size + 1}`), ids.get(id));
+  const settle = () => { // the reply under way, with its results behind it
+    if (!open) return;
+    const { text, steps, results, at } = open; open = null;
+    const parts = [...(text ? [{ kind: "text", text }] : []), ...steps.map((s) => ({ kind: "tool", id: s.id, name: s.as?.name ?? s.name, input: short(s.as?.input ?? s.input) }))];
+    if (!parts.length) return;
+    display.push({ role: "assistant", timestamp: at ?? undefined, parts, stopReason: steps.length ? "toolUse" : "stop" });
+    for (const s of steps) { const r = results.get(s.id); display.push({ role: "toolResult", timestamp: r?.at ?? at ?? undefined, toolCallId: s.id, toolName: s.as?.name ?? s.name, isError: Boolean(r?.isError), text: r ? cut(r.text, SHOWN_MAX) : "", images: [] }); }
+    if (!turn) return;
+    const known = steps.filter((s) => s.as);
+    if (text || known.length) turn.rest.push({ role: "assistant", content: text || null, ...(known.length ? { tool_calls: known.map((s) => ({ id: s.id, type: "function", function: { name: s.as.name, arguments: JSON.stringify(short(s.as.input)) } })) } : {}) });
+    for (const s of known) { const r = results.get(s.id); turn.rest.push({ role: "tool", tool_call_id: s.id, content: r ? cut(r.text, RESULT_MAX) || "(no output)" : "(no result was saved)", ...(r?.isError ? { _isError: true } : {}) }); }
+  };
+  for (const e of events) {
+    if (e.who === "result") { const id = idOf(e.id); if (open?.steps.some((s) => s.id === id)) open.results.set(id, e); continue; }
+    if (e.who === "assistant" || e.who === "step") {
+      if (open?.results.size || (open && e.who === "assistant" && open.steps.length)) settle();
+      open ??= { text: "", steps: [], results: new Map(), at: e.at };
+      if (e.who === "assistant") open.text += `${open.text ? "\n\n" : ""}${e.text}`; else open.steps.push({ id: idOf(e.id), name: e.name, input: e.input, as: asOrbit(e.name, e.input, cwd) });
+      continue;
+    }
+    settle();
+    if (e.who === "user") {
+      const uid = `old${n += 1}`;
+      display.push({ role: "user", uid, timestamp: e.at ?? undefined, parts: [{ kind: "text", text: e.text }] });
+      turns.push(turn = { role: "user", content: e.text, uid, rest: [] });
+    } else if (e.who === "summary") {
+      display.push({ role: "compactionSummary", text: cut(e.text, 4000), tokensBefore: null });
+      turns.length = 0; turns.push(turn = { role: "user", content: `[Summary of the chat so far]\n${cut(e.text, 40_000)}`, uid: null, rest: [] });
+    }
+  }
+  settle();
+  const size = (t) => JSON.stringify([t.content, t.rest]).length;
+  let from_ = turns.length, room = HISTORY_MAX;
+  while (from_ > 0 && (room -= size(turns[from_ - 1])) > 0) from_ -= 1;
+  if (from_ === turns.length && turns.length) { // one very long turn: its request and its end
+    from_ -= 1; const t = turns[from_]; let i = t.rest.length, left = HISTORY_MAX / 2;
+    while (i > 0 && (left -= JSON.stringify(t.rest[i - 1]).length) > 0) i -= 1;
+    while (i < t.rest.length && t.rest[i].role === "tool") i += 1;
+    t.rest = t.rest.slice(i); t.content = cut(t.content, HISTORY_MAX / 4);
+  }
+  const note = `[Orbit: this chat began in ${from} and carries on here. Its steps are shown under your tools' names and long outputs were cut${from_ ? "; its earlier part is left out" : ""}. Files may have changed since.]`;
+  const history = turns.slice(from_).flatMap((t, i) => [{ role: "user", content: i ? t.content : `${note}\n\n${t.content}`, ...(t.uid ? { _uid: t.uid } : { _orbit: true }) }, ...t.rest]);
+  return { display, history };
+}
+
+export async function readOldChat({ file, from }, { cwd } = {}) {
+  const lines = await linesOf(file), events = (from === "Codex" ? codexEvents : claudeEvents)(lines), times = events.map((e) => e.at).filter(Boolean);
+  return { ...asChat(events, { from, cwd }), startedAt: times[0] ?? null, endedAt: times.at(-1) ?? null };
+}

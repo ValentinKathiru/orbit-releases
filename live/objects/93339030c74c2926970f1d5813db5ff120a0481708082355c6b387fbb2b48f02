@@ -1,0 +1,130 @@
+// What a person set up for Claude Code and Codex that can act (rules, hooks, sub-agents), found where it is, and what they
+// said yes to in Orbit. Nothing here is written back to those tools' files.
+//
+//   rules that forbid or ask   hold at once: they only make Orbit more careful
+//   rules that allow           wait for a yes, one by one: they save questions
+//   hooks                      wait for a yes: they are programs. A project's script that changed waits again
+//   sub-agents                 are there at once: they are instructions, like CLAUDE.md
+//
+// A project comes from somewhere else, so its files never get a yes from its own.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { agentsIn } from "./my-agents.mjs";
+import { hooksIn } from "./my-hooks.mjs";
+import { codexRules, parseRule } from "./my-rules.mjs";
+import { setupHome } from "./my-setup.mjs";
+
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+const json = (file) => { try { const v = JSON.parse(read(file)); return v && typeof v === "object" ? v : null; } catch { return null; } };
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+const top = (cwd) => { for (let d = cwd; ; d = dirname(d)) { if (existsSync(join(d, ".git"))) return d; if (dirname(d) === d) return cwd; } };
+
+// The [[hooks.X]] tables of a Codex config.toml, as hooks.json writes them.
+export function tomlHooks(text) {
+  const out = {}; let group = null, hook = null;
+  const value = (raw) => { const v = raw.trim(); if (/^'[^']*'/.test(v)) return /^'([^']*)'/.exec(v)[1]; const s = /^"(?:[^"\\]|\\.)*"/.exec(v)?.[0]; try { return JSON.parse(s ?? v.replace(/\s*#.*$/, "")); } catch { return undefined; } };
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const head = /^\s*\[(\[?)([^\]]+)\]\]?\s*(#.*)?$/.exec(line);
+    if (head) {
+      const [, inner, event, sub] = /^\s*hooks\.(\w+)(\.hooks)?\s*$/.exec(head[2]) ? [null, head[1], ...(/^\s*hooks\.(\w+)(\.hooks)?\s*$/.exec(head[2]).slice(1))] : [];
+      hook = null;
+      if (!inner || !event) { group = null; continue; }
+      if (!sub) (out[event] ??= []).push(group = { hooks: [] });
+      else if (out[event]?.length) { group = out[event].at(-1); group.hooks.push(hook = {}); }
+      continue;
+    }
+    const pair = group && /^\s*([\w-]+)\s*=\s*(.+)$/.exec(line), v = pair ? value(pair[2]) : undefined;
+    if (v !== undefined) (hook ?? group)[pair[1]] = v;
+  }
+  return out;
+}
+
+export class SetupChoices {
+  constructor({ file, home = setupHome() }) { this.file = file; this.home = home; this.kept = new Map(); }
+
+  // ---------- finding it ----------
+
+  #places(cwd) {
+    const out = [{ dir: this.home, from: "you", project: null }], seen = new Set([real(this.home)]);
+    if (cwd) { const project = top(cwd); for (const dir of [project, cwd]) if (!seen.has(real(dir)) && seen.add(real(dir))) out.push({ dir, from: "project", project }); }
+    return out;
+  }
+  #files(place) {
+    const rules = join(place.dir, ".codex", "rules"); let more = [];
+    try { more = readdirSync(rules).filter((f) => f.endsWith(".rules")).sort().map((f) => join(rules, f)); } catch { /* none */ }
+    return { claude: ["settings.json", ...(place.from === "project" ? ["settings.local.json"] : [])].map((f) => join(place.dir, ".claude", f)), hooks: join(place.dir, ".codex", "hooks.json"), config: join(place.dir, ".codex", "config.toml"), rules: more };
+  }
+  // Everything for a folder: { deny, ask, allow, hooks }. Read again only when one of the files changed.
+  found(cwd = null) {
+    const places = this.#places(cwd).map((p) => ({ ...p, files: this.#files(p) }));
+    const stamp = places.flatMap(({ files: f }) => [...f.claude, f.hooks, f.config, ...f.rules]).map((f) => { try { const s = statSync(f); return `${f} ${s.mtimeMs} ${s.size}`; } catch { return ""; } }).join("|");
+    const known = this.kept.get(cwd ?? "");
+    if (known?.stamp === stamp) return known.value;
+    const value = { deny: [], ask: [], allow: [], hooksOf: [] };
+    let off = false; // disableAllHooks: the setting closest to the work wins, as there
+    for (const { dir, from, project, files } of places) {
+      const base = from === "you" ? join(this.home, ".claude") : project, key = (text) => createHash("sha256").update(JSON.stringify([from === "you" ? "you" : project, text])).digest("hex").slice(0, 24);
+      const put = (does, rule) => value[does].push({ ...rule, base, from, project, key: key(`${does} ${rule.text}`) });
+      for (const file of files.claude) {
+        const set = json(file); if (!set) continue;
+        for (const does of ["deny", "ask", "allow"]) for (const text of Array.isArray(set.permissions?.[does]) ? set.permissions[does] : []) { const r = parseRule(text); if (r) put(does, { ...r, file, by: "Claude Code" }); }
+        if (typeof set.disableAllHooks === "boolean") off = set.disableAllHooks;
+        value.hooksOf.push([set.hooks, { from, tool: "Claude Code", file, project: project ?? dir }]);
+      }
+      for (const file of files.rules) for (const r of codexRules(read(file) ?? "")) put(r.kind, { ...r, file, by: "Codex" });
+      const config = read(files.config);
+      if (!/^\s*(codex_)?hooks\s*=\s*false/m.test(config ?? "")) for (const [found, file] of [[json(files.hooks)?.hooks, files.hooks], [tomlHooks(config), files.config]]) value.hooksOf.push([found, { from, tool: "Codex", file, project: project ?? dir }]);
+    }
+    if (off) value.hooksOf = value.hooksOf.filter(([, w]) => w.tool !== "Claude Code");
+    this.kept.set(cwd ?? "", { stamp, value });
+    return value;
+  }
+  #hooks(cwd) { const seen = new Set(); return this.found(cwd).hooksOf.flatMap(([found, where]) => hooksIn(found, where)).filter((h) => !seen.has(h.key) && seen.add(h.key)); } // the scripts they name are looked at each time
+
+  // ---------- what a chat goes by ----------
+
+  #choices() { const s = readJsonFile(this.file); return { on: new Set(Array.isArray(s.on) ? s.on : []), told: s.told ?? {} }; }
+  rules(cwd) { const { deny, ask, allow } = this.found(cwd); if (!allow.length) return { deny, ask, allow }; const { on } = this.#choices(); return { deny, ask, allow: allow.filter((r) => on.has(r.key)) }; }
+  hooks(cwd, event) {
+    if (!this.found(cwd).hooksOf.some(([found]) => Array.isArray(found?.[event]))) return [];
+    const { on } = this.#choices();
+    return on.size ? this.#hooks(cwd).filter((h) => h.event === event && !h.why && on.has(h.key)) : [];
+  }
+  agents(cwd = null) {
+    const out = [], seen = new Set();
+    for (const { dir, from } of this.#places(cwd).reverse()) for (const a of agentsIn({ claude: join(dir, ".claude", "agents"), codex: join(dir, ".codex", "agents") }, from)) if (!seen.has(a.name.toLowerCase()) && seen.add(a.name.toLowerCase())) out.push(a);
+    return out;
+  }
+
+  // ---------- Settings ----------
+
+  overview(projects = []) {
+    const { on } = this.#choices(), rules = new Map(), hooks = new Map(), agents = new Map();
+    for (const cwd of [null, ...projects]) {
+      const found = this.found(cwd);
+      for (const does of ["deny", "ask", "allow"]) for (const r of found[does]) rules.set(r.key, { key: r.key, does, text: r.text, by: r.by, from: r.from, project: r.from === "you" ? null : r.project, on: does !== "allow" || on.has(r.key) });
+      for (const h of this.#hooks(cwd)) hooks.set(h.key, { key: h.key, event: h.event, matcher: h.matcher, command: [h.command, ...(h.args ?? [])].join(" "), by: h.tool, from: h.from, project: h.from === "you" ? null : h.project, why: h.why, on: !h.why && on.has(h.key) });
+      for (const a of this.agents(cwd)) agents.set(a.file, { name: a.name, description: a.description.replace(/\s+/g, " ").slice(0, 240), by: a.tool, project: a.from === "you" ? null : top(cwd) });
+    }
+    return { rules: [...rules.values()], hooks: [...hooks.values()], agents: [...agents.values()] };
+  }
+  // Only what is really there now can be switched on.
+  set(keys, on, projects = []) {
+    const known = this.overview(projects), can = new Set([...known.rules.filter((r) => r.does === "allow"), ...known.hooks.filter((h) => !h.why)].map((x) => x.key));
+    const now = this.#choices();
+    for (const key of keys.map(String)) if (!on) now.on.delete(key); else if (can.has(key)) now.on.add(key);
+    writeFileSafe(this.file, `${JSON.stringify({ on: [...now.on], told: now.told }, null, 2)}\n`);
+    return this.overview(projects);
+  }
+  // Said once per project: it brings hooks or rules that wait for a yes.
+  newIn(cwd) {
+    const now = this.#choices(), project = top(cwd);
+    if (now.told[project]) return null;
+    const hooks = this.#hooks(cwd).filter((h) => h.from === "project" && !h.why && !now.on.has(h.key)).length, rules = this.found(cwd).allow.filter((r) => r.from === "project" && !now.on.has(r.key)).length;
+    if (!hooks && !rules) return null;
+    writeFileSafe(this.file, `${JSON.stringify({ on: [...now.on], told: { ...now.told, [project]: true } }, null, 2)}\n`);
+    return { name: basename(project), hooks, rules };
+  }
+}

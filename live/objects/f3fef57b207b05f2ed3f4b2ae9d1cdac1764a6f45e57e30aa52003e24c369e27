@@ -1,0 +1,180 @@
+// Helping with the computer itself: installing programs, finding out what is wrong, changing settings
+// (docs/this-computer.md). Commands get three things here that Orbit's own process doesn't have:
+//
+//   the person's PATH   an app opened from the Dock doesn't know nvm, ~/.local/bin or a program installed a minute ago
+//   sudo                there is no terminal to type a password in, so a window of the system's own asks for it. sudo
+//                       reads the answer; Orbit never has it
+//   administrator       Windows: the system's own administrator prompt, with the command's output still coming back here
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
+import { shellFor, terminalEnv } from "../link/terminals.mjs";
+import { chainsForPowerShell, killTree } from "./spawn.mjs";
+
+const PATH_KEPT_MS = 10 * 60_000, SHELL_WAIT_MS = 8000;
+
+// ---------- the person's PATH ----------
+
+const pathOf = (env) => String(env.PATH ?? env.Path ?? "");
+const joined = (...lists) => [...new Set(lists.flatMap((l) => String(l ?? "").split(delimiter)).filter(Boolean))].join(delimiter);
+
+// What their login shell says, or null. Started the way their terminal starts it, so their own settings are read.
+export function shellPath({ env = process.env, platform = process.platform, wait = SHELL_WAIT_MS } = {}) {
+  const { file, args } = shellFor("echo __ORBIT_PATH__; /usr/bin/env", { platform, env });
+  // On a Mac the shell puts the list together itself; what Orbit was started with would only change its order.
+  const start = { ...terminalEnv(env, { platform }), ...(platform === "darwin" ? { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" } : {}), DISABLE_AUTO_UPDATE: "true", ZSH_TMUX_AUTOSTART: "false" };
+  return new Promise((resolve) => {
+    let out = "", child;
+    try { child = spawn(file, args, { env: start, stdio: ["ignore", "pipe", "ignore"], detached: true }); } catch { resolve(null); return; }
+    const end = () => { clearTimeout(timer); resolve(/__ORBIT_PATH__[\s\S]*?^PATH=(.+)$/m.exec(out)?.[1] ?? null); };
+    const timer = setTimeout(() => { killTree(child); child.stdout.destroy(); end(); }, wait);
+    child.stdout.setEncoding("utf8").on("data", (d) => { out += d; });
+    child.on("error", end); child.on("close", end);
+  });
+}
+
+// ---------- sudo ----------
+
+const shQuoted = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
+const NOBODY = "No password was given, so nothing was run as administrator.";
+const ASK = {
+  darwin: `answer=$(/usr/bin/osascript -e 'on run argv' -e 'activate' -e 'set r to display dialog (item 1 of argv) with title "Orbit" default answer "" with hidden answer buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" with icon caution giving up after 300' -e 'if gave up of r then error number -128' -e 'return text returned of r' -e 'end run' -- "$text" 2>/dev/null)`,
+  linux: `if [ -z "$DISPLAY$WAYLAND_DISPLAY" ]; then echo "There is no screen to ask for the password on. The person can run this command in the Terminal page." >&2; exit 1
+elif command -v zenity >/dev/null; then answer=$(zenity --entry --hide-text --title=Orbit --timeout=300 --text="$(printf %s "$text" | sed 's/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g')" 2>/dev/null)
+elif command -v kdialog >/dev/null; then answer=$(kdialog --title Orbit --password "$text" 2>/dev/null)
+elif command -v ssh-askpass >/dev/null; then answer=$(ssh-askpass "$text" 2>/dev/null)
+else echo "Nothing on this computer can show a password window (zenity, kdialog or ssh-askpass). The person can run this command in the Terminal page." >&2; exit 1; fi`,
+};
+const askScript = (platform) => `#!/bin/sh
+# Orbit: sudo starts this to ask for the password in a window, and reads the answer itself.
+text="Orbit is about to run this as administrator:
+
+$ORBIT_ADMIN_COMMAND
+
+Type the password you use to log in to this computer."
+${ASK[platform] ?? ASK.linux}
+[ $? -eq 0 ] || { echo "${NOBODY}" >&2; exit 1; }
+printf '%s\\n' "$answer"
+`;
+// sudo only uses the window when told to. A command that already says how it wants to ask is left alone.
+const sudoScript = (real) => `#!/bin/sh
+skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    --askpass|--stdin|--non-interactive|--version|--help|--remove-timestamp) exec ${shQuoted(real)} "$@" ;;
+    --*) ;;
+    -[ugpChTUrtDR]) skip=1 ;;
+    -*[ASnKV]*) exec ${shQuoted(real)} "$@" ;;
+    -*) ;;
+    *) break ;;
+  esac
+done
+exec ${shQuoted(real)} -A "$@"
+`;
+const keep = (file, text) => { let same = false; try { same = readFileSync(file, "utf8") === text; } catch { /* not there yet */ } if (!same) writeFileSync(file, text, { mode: 0o755 }); return file; };
+
+// ---------- administrator on Windows ----------
+
+const POWERSHELL_START = "$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ";
+// Windows takes 32,767 characters for all of a program's arguments.
+const LONGEST_ADMIN = 6000;
+const psQuoted = (s) => `'${String(s).replaceAll("'", "''")}'`;
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+const fromB64 = (s) => `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(s)}'))`;
+
+// A PowerShell command that runs `command` as administrator and prints what it prints. The part that runs as
+// administrator goes over in its arguments, not in a file that something else could change first; it ends with the
+// command that started it, so Stop works. `verb: ""`: without the prompt (tests).
+export function windowsAdmin(command, cwd, { verb = "-Verb RunAs " } = {}) {
+  const run = `${POWERSHELL_START}Set-Location -LiteralPath ${psQuoted(cwd)}; $global:LASTEXITCODE = 0; ${chainsForPowerShell(command)}\nexit $global:LASTEXITCODE`;
+  const above = `$dir = '@DIR@'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(${fromB64(run)}))
+$p = Start-Process powershell.exe -NoNewWindow -PassThru -RedirectStandardOutput "$dir\\out" -RedirectStandardError "$dir\\err" -ArgumentList '-NoProfile','-NonInteractive','-OutputFormat','Text','-ExecutionPolicy','Bypass','-EncodedCommand',$enc
+$null = $p.Handle
+while (-not $p.WaitForExit(250)) { if (-not (Get-Process -Id @OWNER@ -ErrorAction SilentlyContinue)) { taskkill.exe /pid $p.Id /t /f | Out-Null } }
+Set-Content -LiteralPath "$dir\\code" -Value $p.ExitCode`;
+  return `$orbitDir = Join-Path $env:TEMP ('orbit-admin-' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $orbitDir
+$orbitRun = ${fromB64(above)}.Replace('@DIR@', $orbitDir.Replace("'", "''")).Replace('@OWNER@', [string]$PID)
+$orbitEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($orbitRun))
+try { $orbitAdmin = Start-Process powershell.exe ${verb}-WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$orbitEnc } catch { Write-Output "Not run: Windows' administrator prompt was declined or not answered. ($($_.Exception.Message))"; Remove-Item -LiteralPath $orbitDir -Recurse -Force; exit 1223 }
+$orbitAt = @{ out = 0L; err = 0L }
+function Show-OrbitOutput { foreach ($n in 'out', 'err') { $f = Join-Path $orbitDir $n; if (Test-Path -LiteralPath $f) { try { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); try { $null = $s.Seek($orbitAt[$n], 'Begin'); $r = New-Object IO.StreamReader($s, [Text.Encoding]::UTF8); $t = $r.ReadToEnd(); $orbitAt[$n] = $s.Position; if ($t) { [Console]::Out.Write($t); [Console]::Out.Flush() } } finally { $s.Dispose() } } catch {} } } }
+while (-not (Test-Path -LiteralPath "$orbitDir\\code")) { Show-OrbitOutput; $gone = $false; try { $gone = $orbitAdmin.HasExited } catch {}; if ($gone) { Start-Sleep -Milliseconds 300; break }; Start-Sleep -Milliseconds 300 }
+Show-OrbitOutput
+$orbitCode = 1; try { $orbitCode = [int](Get-Content -LiteralPath "$orbitDir\\code" -ErrorAction Stop) } catch { Write-Output 'The administrator command ended without saying how it went.' }
+Remove-Item -LiteralPath $orbitDir -Recurse -Force -ErrorAction SilentlyContinue
+exit $orbitCode`;
+}
+
+// ---------- what a command gets ----------
+
+export class ThisComputer {
+  // dir: where the two sudo scripts go. desktop: Orbit was opened as an app, so it doesn't have the person's PATH.
+  constructor({ dir, env = process.env, platform = process.platform, desktop = Boolean(env.ORBIT_DESKTOP), readPath = shellPath }) {
+    Object.assign(this, { dir, env, platform, desktop, readPath });
+    this.found = null; // { path, at }
+  }
+
+  async #path() {
+    if (!this.desktop) return pathOf(this.env);
+    const own = pathOf(terminalEnv(this.env, { platform: this.platform, desktop: true })); // Orbit's own node and npm last
+    if (this.platform === "win32") return own; // PowerShell reads the newest one itself (spawn.mjs)
+    if (!this.found || Date.now() - this.found.at > PATH_KEPT_MS) {
+      this.reading ??= Promise.resolve(this.readPath({ env: this.env, platform: this.platform })).catch(() => null)
+        .then((path) => { this.found = { path: path ?? this.found?.path ?? null, at: Date.now() }; }).finally(() => { this.reading = null; });
+      await this.reading;
+    }
+    return joined(this.found.path, own);
+  }
+  // A command that ran outside the project may have installed something: the next one looks again.
+  changed() { if (this.found) this.found.at = 0; }
+
+  #sudo(path) {
+    if (this.platform === "win32") return null;
+    const real = path.split(delimiter).filter((d) => isAbsolute(d) && d !== this.dir).map((d) => join(d, "sudo")).find((p) => existsSync(p));
+    if (!real) return null;
+    mkdirSync(this.dir, { recursive: true });
+    keep(join(this.dir, "sudo"), sudoScript(real));
+    return keep(join(this.dir, "ask-password"), askScript(this.platform));
+  }
+
+  // The environment for one command. `person`: somebody is there to type a password.
+  async envFor(command, { person = false } = {}) {
+    const env = { ...this.env, ORBIT_IN_CHAT: "1" }, key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    env[key] = await this.#path(); // ORBIT_IN_CHAT: the `orbit` command starts no chat from inside one (cli/orbit.mjs)
+    // Orbit's server runs in the app's own program with this set. Another app started with it would not open.
+    if (this.desktop) delete env.ELECTRON_RUN_AS_NODE;
+    if (!person || !/\S/.test(String(command ?? ""))) return env;
+    let ask = null;
+    try { ask = this.#sudo(env[key]); } catch { /* the disk is full: sudo says itself that it can't ask */ }
+    if (!ask) return env;
+    const said = String(command).trim();
+    return { ...env, [key]: `${this.dir}${delimiter}${env[key]}`, SUDO_ASKPASS: ask, ORBIT_ADMIN_COMMAND: said.length > 400 ? `${said.slice(0, 400)}…` : said };
+  }
+
+  // What to run for a call of the bash tool, or why not.
+  command(input, cwd) {
+    const command = String(input?.command ?? "");
+    if (input?.admin !== true || this.platform !== "win32" || !command.trim()) return { command };
+    if (command.length > LONGEST_ADMIN) return { error: `An administrator command can have at most ${LONGEST_ADMIN} characters. Save it as a script in the folder and run that.` };
+    return { command: windowsAdmin(command, cwd) };
+  }
+}
+
+// ---------- what the model is told ----------
+
+export const ADMIN = { type: "boolean", description: "Only for a step that needs administrator rights: Windows shows its own administrator prompt and the person has to say yes there" };
+
+export function computerNote({ platform = process.platform } = {}) {
+  const installer = { darwin: "Homebrew when it is there", win32: "winget" }[platform] ?? "the system's package manager";
+  const admin = platform === "win32" ? "For a step that needs administrator rights set admin: true; Windows then asks the person."
+    : "sudo works: a password window opens on the person's screen. Use it only where it is needed.";
+  return `## This computer
+The person may want help with the computer itself: something installed, set up, repaired, freed up, or an error explained. Then do it with bash rather than telling them how.
+- First find the cause with commands that only look. Make the smallest change that fixes it, then check that it worked.
+- Install with ${installer}, or from the maker's own site. Commands can't answer questions: use the switches that skip them (-y, --silent). ${admin} Never ask for a password or key in the chat.
+- Something that only works in a real terminal (a sign-in, a wizard): give the command and point to Orbit's Terminal page.
+- Before deleting the person's files or replacing a settings file, say what goes and keep a copy of the settings.
+- When the person says no to a step, don't get there another way.
+- End with what was wrong, what you changed and how to undo it.`;
+}

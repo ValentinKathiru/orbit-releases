@@ -1,0 +1,53 @@
+// What a step changes in a file, as lines taken out and put in. Worked out from what the step says it will do, so it can be
+// shown before it is allowed.
+import { readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+
+const MOST = 2_000_000;
+const textOf = (file) => { try { if (statSync(file).size > MOST) return null; const b = readFileSync(file); return b.subarray(0, 8000).includes(0) ? null : b.toString("utf8"); } catch (error) { return error.code === "ENOENT" ? "" : null; } };
+
+// The file as it is and as it would be, or null when this isn't an edit of a text file.
+export function editOf(tool, input, cwd) {
+  if (!["write", "edit"].includes(String(tool ?? "").split("__").pop()) || typeof input?.path !== "string") return null;
+  const file = resolve(cwd ?? ".", input.path), before = textOf(file);
+  if (before === null) return null;
+  if (typeof input.content === "string") return { file, name: input.path, before, after: input.content };
+  const edits = Array.isArray(input.edits) ? input.edits : input.oldText !== undefined ? [input] : [];
+  if (!edits.length) return null;
+  const crlf = before.includes("\r\n"); let after = crlf ? before.replaceAll("\r\n", "\n") : before;
+  for (const { oldText, newText } of edits) { const from = String(oldText ?? "").replaceAll("\r\n", "\n"), at = from ? after.indexOf(from) : -1; if (at < 0) return null; after = after.slice(0, at) + String(newText ?? "").replaceAll("\r\n", "\n") + after.slice(at + from.length); }
+  return { file, name: input.path, before, after: crlf ? after.replaceAll("\n", "\r\n") : after };
+}
+
+// The shortest way from one list of lines to the other (Myers). Very different files are shown as all out, all in.
+function steps(a, b) {
+  const n = a.length, m = b.length, most = Math.min(n + m, 1200), v = new Map([[1, 0]]), trace = [];
+  for (let d = 0; d <= most; d++) {
+    trace.push(new Map(v));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && (v.get(k - 1) ?? -1) < (v.get(k + 1) ?? -1)) ? v.get(k + 1) ?? 0 : (v.get(k - 1) ?? 0) + 1, y = x - k;
+      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+      v.set(k, x);
+      if (x < n || y < m) continue;
+      const out = [];
+      for (let e = d, px = n, py = m; e >= 0; e--) {
+        const t = trace[e], q = px - py, back = q === -e || (q !== e && (t.get(q - 1) ?? -1) < (t.get(q + 1) ?? -1)) ? q + 1 : q - 1, bx = e ? t.get(back) ?? 0 : 0, by = e ? bx - back : 0;
+        while (px > bx && py > by) { out.push([" ", a[--px], px, --py]); }
+        if (e) { if (back === q + 1) out.push(["+", b[by], null, by]); else out.push(["-", a[bx], bx, null]); px = bx; py = by; }
+      }
+      return out.reverse();
+    }
+  }
+  return [...a.map((l, i) => ["-", l, i, null]), ...b.map((l, i) => ["+", l, null, i])];
+}
+// [mark, line, its number], the changes with a few lines around them; ["…"] where some are left out.
+export function changedLines({ before, after }, around = 2) {
+  const split = (t) => { const l = t.replaceAll("\r\n", "\n").split("\n"); if (l.at(-1) === "") l.pop(); return l; }, a = split(before), b = split(after);
+  let head = 0; while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0; while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const from = Math.max(0, head - around), all = steps(a.slice(from, a.length - Math.max(0, tail - around)), b.slice(from, b.length - Math.max(0, tail - around)));
+  const near = all.map(() => false); all.forEach(([mark], i) => { if (mark !== " ") for (let j = Math.max(0, i - around); j <= Math.min(all.length - 1, i + around); j++) near[j] = true; });
+  const out = []; all.forEach(([mark, line, x, y], i) => { if (near[i]) out.push([mark, line, from + (mark === "-" ? x : y) + 1]); else if (out.length && out.at(-1)[0] !== "…") out.push(["…"]); });
+  if (out.at(-1)?.[0] === "…") out.pop();
+  return { lines: out, added: all.filter(([m]) => m === "+").length, removed: all.filter(([m]) => m === "-").length };
+}

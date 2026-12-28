@@ -1,0 +1,52 @@
+// Scheduled jobs that work in a folder, on an always-on computer (link/always-on.mjs): a job made on a laptop names a
+// folder that only the laptop has, so the job also says what that folder is (`place`), and the always-on computer works
+// in its own copy of it.
+//
+//   - A repository: each run gets a fresh copy of the newest pushed code, on a branch of its own (engine/chat-copies.mjs),
+//     cloned first if needed. Changes that were never pushed aren't there, which is why the person is told so.
+//   - A plain folder: the one folder sync keeps the same on both (link/folders.mjs).
+//
+// The computer that has the folder still runs its own jobs right in it.
+import { mkdirSync } from "node:fs";
+import { relative } from "node:path";
+import { placeRefused } from "./folders.mjs";
+
+const NO = {
+  url: "This folder is a repository without a remote address, so another computer can't get its code. Push it to a code host like GitHub first.",
+  outside: "This folder doesn't sync to your other computers. Choose a repository, or a folder inside your home folder.",
+  stays: "This project is set to stay on its own computer (Settings, Safety, Privacy).",
+};
+
+export class JobPlaces {
+  // start(options): a new chat; startCopy(options): one on its own copy of a repository (local-sessions.mjs).
+  constructor({ workspaces, folders, stays = () => false, start, startCopy, log = () => {} }) { Object.assign(this, { workspaces, folders, stays, begin: start, startCopy, log }); }
+
+  // What a job's folder is on any computer: { place } or { why } it can only be worked in here.
+  async of(cwd) {
+    if (this.stays(cwd)) return { why: NO.stays };
+    const p = await this.workspaces.describe(cwd);
+    if (p?.kind === "repo") {
+      if (!p.url) return { why: NO.url };
+      return { place: { kind: "repo", key: p.key, url: p.url, rel: p.rel, branch: await this.workspaces.branchOf(p.top) } };
+    }
+    if (placeRefused(p) || p?.unborn) return { why: NO.outside };
+    return { place: { kind: "dir", root: p.root, rel: p.rel } };
+  }
+  // The person's files go out now: this computer may be off when the job runs.
+  async offer(cwd) { await this.folders?.changed(cwd).catch((error) => this.log(`job folder: ${error.message}`)); }
+
+  // A run on another computer than the one the folder is on. Returns the chat.
+  async start(job, options) {
+    const { place } = job;
+    if (place.kind === "repo") {
+      const { clone, commit } = await this.workspaces.newest(place, place.branch).catch((error) => { throw new Error(`Orbit couldn't get this job's code from its repository: ${error.message}. If the repository is private, let this computer use its code host under Settings, You, Devices.`); });
+      const rel = relative(clone, this.workspaces.within(clone, place.rel));
+      return (await this.startCopy({ ...options, cwd: clone, at: commit, rel, about: job.name, project: clone })).s;
+    }
+    const cwd = this.workspaces.mapDir(place);
+    if (!cwd) throw new Error("This job's folder has no place on this computer.");
+    mkdirSync(cwd, { recursive: true });
+    await this.folders?.bring(cwd).catch((error) => this.log(`job folder: ${error.message}`));
+    return this.begin({ ...options, cwd });
+  }
+}

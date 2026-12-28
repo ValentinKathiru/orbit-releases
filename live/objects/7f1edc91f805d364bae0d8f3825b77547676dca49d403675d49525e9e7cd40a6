@@ -1,0 +1,81 @@
+// The list over a message box while the person types "/" (a saved command or a skill) or "@" (a file of the folder, or a
+// sub-agent).
+import { $, $$, api, esc } from "./util.js";
+
+const WHERE = { project: "Project", you: "Yours", orbit: "Orbit" };
+
+// folder(): the folder the message is about, or null where there is none. extra(): commands an agent brings itself.
+function quickMenu({ box, ta, folder, extra = () => [], changed }) {
+  let el = null, list = [], at = 0, asked = 0, timer = null, commands = { cwd: null, list: null }, agents = { cwd: null, list: [] };
+  const close = () => { asked += 1; clearTimeout(timer); el?.remove(); el = null; list = []; ta.removeAttribute("aria-activedescendant"); };
+
+  // What is being typed at the cursor: { sign, q, from, to } or null.
+  const typing = () => {
+    if (ta.selectionStart !== ta.selectionEnd) return null;
+    const before = ta.value.slice(0, ta.selectionStart);
+    const slash = /^\/(\S*)$/.exec(before);
+    if (slash) return { sign: "/", q: slash[1], from: 0, to: before.length };
+    const file = /(^|[\s(])@([^\s@]{0,200})$/.exec(before);
+    return file && { sign: "@", q: file[2], from: before.length - file[2].length - 1, to: before.length };
+  };
+  const paint = () => {
+    if (!list.length) return close();
+    if (!el) { el = document.createElement("div"); el.className = "slash-menu"; el.setAttribute("role", "listbox"); box.append(el); }
+    at = Math.min(at, list.length - 1);
+    el.innerHTML = list.map((o, i) => `<div class="opt ${i === at ? "on" : ""}" id="quick-${i}" role="option" aria-selected="${i === at}" data-i="${i}"><span class="n">${esc(o.label)}</span><span class="d">${esc(o.note ?? "")}</span>${o.where ? `<span class="w">${esc(o.where)}</span>` : ""}</div>`).join("");
+    $$(".opt", el).forEach((o) => (o.onmousedown = (e) => { e.preventDefault(); choose(Number(o.dataset.i)); }));
+    ta.setAttribute("aria-activedescendant", `quick-${at}`);
+    $(".opt.on", el)?.scrollIntoView({ block: "nearest" });
+  };
+  const find = async ({ sign, q }) => {
+    const cwd = folder();
+    if (sign === "@") {
+      if (!cwd) return [];
+      if (agents.cwd !== cwd) agents = { cwd, list: (await api(`/api/agents-here?cwd=${encodeURIComponent(cwd)}`).catch(() => ({ agents: [] }))).agents };
+      const want = q.toLowerCase().replace(/^agent-/, ""), mine = agents.list.filter((a) => a.name.toLowerCase().includes(want)).slice(0, 8).map((a) => ({ label: a.name, note: a.description, where: "Sub-agent", text: `@agent-${a.name} ` }));
+      const { files } = await api(`/api/files/find?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}`);
+      return [...mine, ...files.map((path) => ({ label: path.split("/").pop(), note: path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "", text: `@${path} ` }))];
+    }
+    if (cwd && commands.cwd !== cwd) commands = { cwd, list: (await api(`/api/commands?cwd=${encodeURIComponent(cwd)}`)).commands };
+    const seen = new Set(), want = q.toLowerCase(), all = [...extra(), ...(cwd ? commands.list : [])].filter((c) => !seen.has(c.name) && seen.add(c.name));
+    const rank = (c) => { const n = c.name.toLowerCase(); return n.startsWith(want) ? 0 : n.includes(want) ? 1 : 9; };
+    return all.filter((c) => rank(c) < 9).sort((a, b) => rank(a) - rank(b)).slice(0, 60).map((c) => ({ label: `/${c.name}`, note: c.description, where: WHERE[c.from], text: `/${c.name} ` }));
+  };
+  const look = () => {
+    const now = typing();
+    if (!now) return close();
+    const mine = (asked += 1);
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      let found = []; try { found = await find(now); } catch { /* no list this time: typing goes on as usual */ }
+      if (mine !== asked || !box.isConnected) return;
+      list = found; at = 0; paint();
+    }, now.sign === "@" ? 80 : 0);
+  };
+  const choose = (i) => {
+    const now = typing(), o = list[i];
+    if (!now || !o) return close();
+    ta.focus(); ta.setRangeText(o.text, now.from, now.to, "end");
+    close(); changed();
+  };
+  ta.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== ta) close(); }, 100));
+  return {
+    look, close,
+    forget: () => { commands = { cwd: null, list: null }; agents = { cwd: null, list: [] }; }, // a command may have been added since
+    // Returns true when the key was for the list.
+    key(e) {
+      if (!el || e.isComposing) return false;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { at = (at + (e.key === "ArrowDown" ? 1 : -1) + list.length) % list.length; paint(); }
+      else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+        // A command typed in full is sent with Enter, not completed once more.
+        if (e.key === "Enter" && list[at].text.trim() === ta.value.trim()) { close(); return false; }
+        choose(at);
+      } else if (e.key === "Escape") close();
+      else return false;
+      e.preventDefault(); e.stopPropagation();
+      return true;
+    },
+  };
+}
+
+export { quickMenu };

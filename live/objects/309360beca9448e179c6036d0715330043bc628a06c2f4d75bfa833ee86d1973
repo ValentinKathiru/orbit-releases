@@ -1,0 +1,209 @@
+// An always-on computer: a machine of the person's own (a small rented server, an old PC) that runs Orbit without a
+// window, so chats and jobs go on while every other computer is off (docs/link.md, "An always-on computer").
+//
+// To Orbit Link it is one more linked computer: it takes chats over, runs jobs and answers the phone like any other. What
+// it lacks is somebody sitting at it to connect AI accounts. This file hands it the ones the person ticks in Settings >
+// You > Devices, and nothing else.
+//
+// Rules:
+//   - Nothing is ticked to begin with. A key goes only to the computer it was ticked for.
+//   - Every Link message can be read by all of the account's devices (they share the sync key). A key is sealed once more,
+//     to that computer's own key, and signed by the computer that sends it, so no other device can read or make one.
+//   - The always-on computer checks each account like anything from outside (Providers.put, Repos.put): a "key" that would
+//     be run as a command never gets in. It never replaces an account that was connected on the machine itself.
+//   - Sign-ins that are renewed (ChatGPT, GitLab's) can't be used in two places at once, so they aren't offered.
+//   - Unticking takes the account away there. A machine removed from the Orbit account forgets all it was given; one that
+//     is lost or stolen still had the keys, so those have to be replaced at the provider.
+//
+// Messages:
+//   always.who   {}                                  "are you one?" (live), on connecting
+//   always.hello { v, build, have, own, refused }    an always-on computer says what it has: names only (live)
+//   always.keys  { box, sig }                        accounts for one computer (stored); in the box: { to, at, put, drop, git }
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { canonical, unb64 } from "./crypto.mjs";
+
+const TICK_MS = 60_000;
+const KEY = /^(ai|code):[^\0\r\n]{1,400}$/;
+const LIMIT = 100;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const stampOf = (x) => createHash("sha256").update(canonical(x)).digest("base64url").slice(0, 22);
+const text = (v, n) => (typeof v === "string" ? v.slice(0, n) : "");
+
+// The name and address Git puts on commits, for everything this user does. One set on the machine itself stays.
+const gitConfig = (...args) => { try { return execFileSync("git", ["config", "--global", ...args], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim(); } catch { return ""; } };
+export const gitName = {
+  get: () => { const name = gitConfig("user.name"), email = gitConfig("user.email"); return name && email ? { name, email } : null; },
+  set: ({ name, email }) => {
+    const ok = (v) => v && !/[\r\n\0]/.test(v) && !v.startsWith("-");
+    if (!ok(name) || !ok(email) || gitConfig("user.email")) return;
+    gitConfig("user.name", name); gitConfig("user.email", email);
+  },
+};
+
+export class AlwaysOn {
+  // box: this computer is an always-on one. link: LinkClient (sealTo, openSealed, signAs, signedBy, status). git: { get(),
+  // set({ name, email }) } the name and address commits are made with. barred(): the team that keeps secrets off sync.
+  constructor({ relay, link, providers, repos, git = null, dir, box = false, build = null, barred = () => null, log = () => {}, now = () => Date.now(), tickMs = TICK_MS }) {
+    Object.assign(this, { relay, link, providers, repos, git, box, build, barred, log, now });
+    this.file = join(dir, "always-on.json");
+    // computers[id] = { at, build, have: { key: label }, own: { key: label }, refused: { key: why }, chosen: { key: stamp of what was sent }, seen: { key: true } }
+    // given[key] = { from } (on the always-on computer); last[device] = time of the newest message acted on
+    this.state = { computers: {}, given: {}, last: {}, ...readJsonFile(this.file) };
+    this.refused = {};
+    this.working = Promise.resolve();
+    relay.on("status", (st) => { if (st?.connected) { this.met = this.#online(); this.#meet(); } });
+    relay.on("presence", () => {
+      const on = this.#online(), fresh = on.some((id) => !this.met?.includes(id));
+      this.met = on;
+      if (fresh) this.#meet();
+    });
+    relay.on("message", (m) => { if (m.kind?.startsWith("always.")) return this.#receive(m); });
+    if (tickMs) { this.timer = setInterval(() => this.check(), tickMs); this.timer.unref?.(); }
+  }
+
+  #save() { writeFileSafe(this.file, JSON.stringify(this.state), { mode: 0o600 }); }
+  #online() { try { return this.relay.presence().filter((p) => p.online).map((p) => p.id); } catch { return []; } }
+  #send(kind, data, opts) { try { return this.relay.send(kind, data, opts).catch(() => ({ sent: false })); } catch { return Promise.resolve({ sent: false }); } }
+  #meet() { if (this.box) this.#hello(); else this.#send("always.who", {}, { live: true }); this.check(); }
+  // Whether a job in a folder may be given to that computer (link/job-places.mjs).
+  is(id) { return Boolean(this.state.computers[id]) && this.#mine().some((p) => p.id === id); }
+  // The person's other computers. The relay may still list one that was just taken off the account; it has no name then.
+  #mine() { try { return this.relay.presence().filter((p) => p.name); } catch { return []; } }
+
+  // ---------- on the always-on computer ----------
+  #all() { return { ai: this.providers.portable().map((p) => ({ key: `ai:${p.slug}`, label: p.label })), code: this.repos.portable().map((r) => ({ key: `code:${r.key}`, label: r.label })) }; }
+  #hello(to = "all") {
+    const { ai, code } = this.#all(), here = [...ai, ...code], pick = (list) => Object.fromEntries(list.map(({ key, label }) => [key, label]));
+    this.#send("always.hello", { v: 1, build: this.build, have: pick(here.filter((x) => this.state.given[x.key])), own: pick(here.filter((x) => !this.state.given[x.key])), refused: this.refused }, { to, live: true });
+  }
+  #drop(key) {
+    if (!this.state.given[key]) return;
+    delete this.state.given[key];
+    if (key.startsWith("ai:")) { if (this.providers.list().some((p) => `ai:${p.slug}` === key)) this.providers.remove(key.slice(3)); }
+    else for (const r of this.repos.portable()) if (`code:${r.key}` === key) this.repos.remove(r.id);
+  }
+  #take(m) {
+    const { box, sig } = m.data ?? {};
+    if (typeof box !== "string" || !this.link.signedBy(m.from, Buffer.from(`orbit always-on\0${this.link.id}\0${box}`), unb64(sig))) return this.log("always-on: accounts without a good signature, not taken");
+    let d;
+    try { d = JSON.parse(this.link.openSealed(box, "always-on").toString("utf8")); } catch { return; } // for another computer
+    if (d.to !== this.link.id || !Number.isFinite(d.at) || d.at <= (this.state.last[m.from] ?? 0)) return; // sent again by somebody
+    this.state.last[m.from] = d.at;
+    for (const key of (Array.isArray(d.drop) ? d.drop : []).slice(0, LIMIT)) { delete this.refused[key]; this.#drop(String(key)); }
+    const { ai, code } = this.#all(), own = new Set([...ai, ...code].map((x) => x.key).filter((key) => !this.state.given[key]));
+    for (const { key, account } of (Array.isArray(d.put) ? d.put : []).slice(0, LIMIT)) {
+      if (!KEY.test(String(key))) continue;
+      delete this.refused[key];
+      if (own.has(key)) continue; // connected on this machine itself
+      try {
+        if (key.startsWith("ai:")) { if (account?.slug !== key.slice(3)) throw fail(400, "That isn't the account it says."); this.providers.put(account); }
+        else if (`code:${this.repos.put(account)}` !== key) throw fail(400, "That isn't the link it says.");
+        this.state.given[key] = { from: m.from };
+      } catch (error) { this.refused[key] = text(error.message, 200); this.log(`always-on: an account wasn't taken: ${error.message}`); }
+    }
+    if (d.git && this.git) try { this.git.set({ name: text(d.git.name, 200), email: text(d.git.email, 200) }); } catch (error) { this.log(`always-on: git name: ${error.message}`); }
+    this.#save();
+    this.#hello();
+  }
+
+  // ---------- on the person's other computers ----------
+  #heard(m) {
+    const d = m.data ?? {}, names = (x) => Object.fromEntries(Object.entries(x && typeof x === "object" ? x : {}).filter(([k, v]) => KEY.test(k) && typeof v === "string").slice(0, LIMIT).map(([k, v]) => [k, v.slice(0, 200)]));
+    if (!this.#mine().some((p) => p.id === m.from)) return; // a phone, or nobody we know
+    const c = (this.state.computers[m.from] ??= { chosen: {}, seen: {} });
+    Object.assign(c, { at: this.now(), build: text(d.build, 60) || null, have: names(d.have), own: names(d.own), refused: names(d.refused) });
+    for (const key of Object.keys(c.chosen)) {
+      if (c.have[key]) c.seen[key] = true;
+      else if (c.seen[key]) { delete c.chosen[key]; delete c.seen[key]; } // taken away from another of the person's computers
+    }
+    this.#save();
+  }
+  #receive(m) {
+    if (m.kind === "always.who") { if (this.box) this.#hello([m.from]); }
+    else if (m.kind === "always.hello") { if (!this.box) this.#heard(m); }
+    else if (m.kind === "always.keys" && this.box) this.#take(m);
+  }
+
+  #offer() {
+    return [...this.providers.portable().map((p) => ({ key: `ai:${p.slug}`, kind: "ai", label: p.label, ok: p.ok, why: p.why, take: () => this.providers.take(p.slug) })),
+      ...this.repos.portable().map((r) => ({ key: `code:${r.key}`, kind: "code", label: r.label, ok: r.ok, why: r.why, take: () => this.repos.take(r.id) }))];
+  }
+  status() {
+    const offer = this.#offer();
+    return { here: this.box, barred: this.barred(), computers: this.#mine().filter((p) => this.state.computers[p.id]).map((p) => {
+      const c = this.state.computers[p.id], known = new Set(offer.map((o) => o.key));
+      const item = ({ key, kind, label, ok, why }) => {
+        const on = Boolean(c.have?.[key] || c.chosen[key] !== undefined), own = Boolean(c.own?.[key]);
+        return { key, kind, label, ok: ok || on, why: on || own ? null : why, on: on || own, own, refused: c.refused?.[key] ?? null, waiting: c.chosen[key] !== undefined && !c.have?.[key] && !own && !c.refused?.[key] };
+      };
+      const others = Object.entries({ ...c.have, ...c.own }).filter(([key]) => !known.has(key)).map(([key, label]) => ({ key, kind: key.split(":")[0], label, ok: true, why: null })); // from elsewhere
+      return { id: p.id, name: p.name ?? "Always-on computer", online: Boolean(p.online), build: c.build, accounts: [...offer, ...others].map(item) };
+    }) };
+  }
+
+  // The person ticks or unticks one account for one computer.
+  async set(id, key, on) {
+    const c = this.is(id) && this.state.computers[id];
+    if (!c) throw fail(404, "That isn't an always-on computer of yours.");
+    if (on) {
+      if (this.barred()) throw fail(403, `${this.barred()} keeps keys from going to other computers.`);
+      const o = this.#offer().find((x) => x.key === key);
+      if (!o) throw fail(404, "That account isn't connected on this computer.");
+      if (!o.ok) throw fail(400, o.why);
+      if (c.chosen[key] === undefined) c.chosen[key] = null;
+      delete c.refused?.[key];
+      this.#save();
+      await this.#give(id);
+      if (c.chosen[key] === null) throw fail(503, "Couldn't send it just now. Orbit tries again by itself.");
+    } else {
+      delete c.chosen[key]; delete c.seen[key]; delete c.have?.[key]; delete c.refused?.[key];
+      c.drop = [...new Set([...(c.drop ?? []), key])];
+      this.#save();
+      await this.#give(id);
+    }
+    return this.status();
+  }
+
+  // Sends what changed since the last time: newly ticked accounts, keys that were replaced, ones taken away.
+  #give(id) { return (this.working = this.working.then(() => this.#giveNow(id)).catch((error) => this.log(`always-on: ${error.message}`))); }
+  async #giveNow(id) {
+    const c = this.state.computers[id], offer = this.#offer(), put = [], sent = {}, drop = new Set(c.drop ?? []), gone = [];
+    for (const [key, stamp] of Object.entries(c.chosen)) {
+      const o = offer.find((x) => x.key === key);
+      if (!o) { drop.add(key); gone.push(key); continue; } // disconnected here
+      const account = !this.barred() && o.ok ? o.take() : null;
+      if (!account || stampOf(account) === stamp) continue;
+      put.push({ key, account }); sent[key] = stampOf(account); drop.delete(key);
+    }
+    if (!put.length && !drop.size) return;
+    const at = (c.last = Math.max(this.now(), (c.last ?? 0) + 1));
+    const git = put.some((p) => p.key.startsWith("code:")) ? this.git?.get() ?? null : null;
+    const seal = () => this.link.sealTo(id, JSON.stringify({ to: id, at, put, drop: [...drop], ...(git ? { git } : {}) }), "always-on");
+    let box;
+    try { box = seal(); } catch { await this.link.refresh(); box = seal(); } // approved a moment ago: this computer may not have heard
+    const sig = this.link.signAs(Buffer.from(`orbit always-on\0${id}\0${box}`)).toString("base64url");
+    const r = await this.#send("always.keys", { box, sig }, { to: [id] });
+    if (r?.sent === false && !r.queued) return; // the next look tries again
+    for (const [key, stamp] of Object.entries(sent)) if (c.chosen[key] !== undefined) c.chosen[key] = stamp;
+    for (const key of gone) { delete c.chosen[key]; delete c.seen[key]; }
+    c.drop = (c.drop ?? []).filter((key) => !drop.has(key));
+    this.#save();
+  }
+
+  check() {
+    if (!this.box) {
+      for (const id of Object.keys(this.state.computers)) if (this.is(id) && (Object.keys(this.state.computers[id].chosen).length || this.state.computers[id].drop?.length)) this.#give(id);
+      return this.working;
+    }
+    // Removed from the account, or signed out: nothing it was given stays.
+    if (!this.link.status().signedIn && Object.keys(this.state.given).length) {
+      for (const key of Object.keys(this.state.given)) try { this.#drop(key); } catch (error) { this.log(`always-on: ${error.message}`); }
+      this.state.last = {};
+      this.#save();
+    }
+    return this.working;
+  }
+}

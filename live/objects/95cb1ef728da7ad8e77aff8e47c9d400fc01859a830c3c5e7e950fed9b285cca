@@ -1,0 +1,291 @@
+// The chat's page in an editor's side bar. It draws what extension.js tells it and sends back what the person does. What a
+// model writes is put in as text, piece by piece, and never as HTML.
+const host = acquireVsCodeApi(), say = (type, more = {}) => host.postMessage({ type, ...more });
+export function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else if (k === "class") e.className = v; else if (k in e && typeof v !== "string") e[k] = v; else e.setAttribute(k, v);
+  e.append(...kids.filter((k) => k !== null && k !== undefined));
+  return e;
+}
+
+// ---------- an answer's Markdown ----------
+
+const FILE = /^(?:\.\/)?[\w@.()[\]-]+(?:\/[\w@.()[\] -]+)*\.\w{1,8}(?::(\d+))?(?::\d+)?$/;
+const fileName = (text) => { const m = FILE.exec(text); return m && (text.includes("/") || /\.[a-z]\w*(?::\d+)*$/i.test(text)) ? { name: text.replace(/(?::\d+)+$/, ""), line: Number(m[1]) || null } : null; };
+const opens = ({ name, line }, ...inner) => el("button", { type: "button", class: "name", title: "Open", onclick: () => say("file", { name, line }) }, ...inner);
+function inline(text) {
+  const out = []; let at = 0;
+  const parts = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([^\n]+?)\*\*|(?<![\w*])\*([^*\s](?:[^*\n]*[^*\s])?)\*(?![\w*])|\[([^\]\n]+)\]\(<?([^)\s>]+)>?\)|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/g;
+  for (const m of text.matchAll(parts)) {
+    if (m.index > at) out.push(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (m[2] !== undefined) { const code = m[2].trim(), file = fileName(code); out.push(file ? opens(file, el("code", {}, code)) : el("code", {}, code)); }
+    else if (m[3] !== undefined) out.push(el("strong", {}, ...inline(m[3])));
+    else if (m[4] !== undefined) out.push(el("em", {}, ...inline(m[4])));
+    else {
+      const url = m[6] ?? m[0], label = m[5] ? inline(m[5]) : [m[0]], line = /#L(\d+)/.exec(url)?.[1];
+      if (/^https?:\/\//i.test(url)) out.push(el("a", { href: "#", title: url, onclick: (e) => { e.preventDefault(); say("link", { url }); } }, ...label));
+      else if (/^[a-z][a-z\d+.-]*:/i.test(url)) out.push(...label);
+      else { let name = url.replace(/#.*$/, ""); try { name = decodeURIComponent(name); } catch { /* as it is */ } out.push(opens({ name, line: Number(line) || null }, ...label)); }
+    }
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+// Code in colors. What the highlighter gives back is read for its words and their kinds, and built again from those.
+function colored(code, language) {
+  const hl = globalThis.hljs; if (!hl || !hl.getLanguage(language) || code.length > 60_000) return [code];
+  let html; try { html = hl.highlight(code, { language, ignoreIllegals: true }).value; } catch { return [code]; }
+  const copy = (node) => [...node.childNodes].map((n) => (n.nodeType === 3 ? n.data : el("span", { class: String(n.className).replace(/[^\w -]/g, "") }, ...copy(n))));
+  return copy(new DOMParser().parseFromString(html, "text/html").body);
+}
+const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+export function markdown(text) {
+  const lines = String(text).split("\n"), out = [];
+  const special = (l) => /^\s*(`{3,}|~{3,})|^#{1,6}\s|^\s*>|^\s*([-*_])(\s*\2){2,}\s*$/.test(l) || ITEM.test(l);
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const fence = /^(\s*)(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const code = []; i++;
+      while (i < lines.length && !(lines[i].trim().startsWith(fence[2]) && !lines[i].trim().replaceAll(fence[2][0], ""))) code.push(lines[i++].replace(new RegExp(`^\\s{0,${fence[1].length}}`), ""));
+      i++;
+      const body = code.join("\n"), said = /^\s*[`~]{3,}\s*([\w+#.-]*)/.exec(line)[1].toLowerCase();
+      out.push(el("div", { class: "code" }, el("pre", { tabindex: "0" }, el("code", {}, ...colored(body, said))), el("button", { type: "button", onclick: (e) => { say("copy", { text: body }); const b = e.currentTarget; b.textContent = "Copied"; setTimeout(() => { b.textContent = "Copy"; }, 1500); } }, "Copy")));
+      continue;
+    }
+    const head = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
+    if (head) { out.push(el(`h${Math.min(4, head[1].length)}`, {}, ...inline(head[2]))); i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push(el("hr")); i++; continue; }
+    if (/^\s*>/.test(line)) { const said = []; while (i < lines.length && /^\s*>/.test(lines[i])) said.push(lines[i++].replace(/^\s*>\s?/, "")); out.push(el("blockquote", {}, ...markdown(said.join("\n")))); continue; }
+    const item = ITEM.exec(line);
+    if (item) {
+      // A list: each item with everything set further in than its mark, which may be a list itself.
+      const deep = item[1].length, ordered = /\d/.test(item[2]), list = el(ordered ? "ol" : "ul", ordered ? { start: parseInt(item[2], 10) } : {});
+      while (i < lines.length) {
+        const m = ITEM.exec(lines[i]);
+        if (!m || m[1].length > deep + 1 || m[1].length < deep || /\d/.test(m[2]) !== ordered) break;
+        const inner = [m[3]], room = m[1].length + m[2].length + 1; i++;
+        while (i < lines.length) {
+          const l = lines[i], far = /^\s*/.exec(l)[0].length;
+          if (!l.trim()) { const next = lines[i + 1]; if (next?.trim() && /^\s*/.exec(next)[0].length > deep + 1) { inner.push(""); i++; continue; } break; }
+          if (far > deep + 1) { inner.push(l.slice(Math.min(far, room))); i++; } else if (special(l)) break; else { inner.push(l.trim()); i++; }
+        }
+        const kids = markdown(inner.join("\n")); // a single line stands without a paragraph around it
+        list.append(el("li", {}, ...(kids[0]?.tagName === "P" ? [...kids[0].childNodes, ...kids.slice(1)] : kids)));
+        while (i < lines.length && !lines[i].trim() && ITEM.exec(lines[i + 1] ?? "")?.[1].length === deep) i++;
+      }
+      out.push(list); continue;
+    }
+    if (line.includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "") && lines[i + 1].includes("-")) {
+      const cells = (l) => l.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replaceAll("\\|", "|")), table = el("table", {}, el("thead", {}, el("tr", {}, ...cells(line).map((c) => el("th", {}, ...inline(c))))));
+      const body = el("tbody"); i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) body.append(el("tr", {}, ...cells(lines[i++]).map((c) => el("td", {}, ...inline(c)))));
+      table.append(body); out.push(el("div", { class: "wide" }, table)); continue;
+    }
+    const said = [line.trim()]; i++;
+    while (i < lines.length && lines[i].trim() && !special(lines[i])) said.push(lines[i++].trim());
+    out.push(el("p", {}, ...said.flatMap((l, n) => (n ? [el("br"), ...inline(l)] : inline(l)))));
+  }
+  return out;
+}
+
+// ---------- the page ----------
+
+const log = el("main", { id: "log", "aria-label": "Chat" }), work = el("div", { id: "work", hidden: true }, el("span"), el("button", { type: "button", class: "pick", title: "Stop (Esc)", onclick: () => say("stop") }, "Stop"));
+const live = el("div", { class: "sr", role: "status" }); // says aloud what happened, not every word of an answer
+const context = el("button", { type: "button", id: "context", hidden: true, onclick: () => say("context") });
+const chips = el("div", { id: "chips" });
+const box = el("textarea", { rows: "2", placeholder: "Ask Orbit, @ for a file", "aria-label": "Message", "aria-controls": "menu", "aria-autocomplete": "list" });
+const model = el("button", { type: "button", class: "pick", title: "Model", onclick: () => say("model") }, "Model"), ask = el("button", { type: "button", class: "pick", title: "When Orbit asks you first", onclick: () => say("ask") }, "Permissions");
+const plan = el("button", { type: "button", class: "pick", title: "Show a plan before anything changes", "aria-pressed": "false", onclick: () => press(plan.getAttribute("aria-pressed") !== "true") }, "Plan");
+const full = el("button", { type: "button", class: "pick", id: "full", hidden: true, title: "How full this chat is", onclick: () => say("full") }), plus = el("button", { type: "button", class: "pick", id: "plus", title: "Add files or pictures", "aria-label": "Add files or pictures", onclick: () => say("add") }, "+");
+const send = el("button", { type: "submit", id: "send", class: "btn primary", title: "Send (Enter)", "aria-label": "Send" }, "↑"), menu = el("div", { id: "menu", role: "listbox", hidden: true });
+const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, menu, chips, box, el("div", { class: "row" }, plus, model, ask, plan, full, send));
+const goal = el("div", { id: "goal", role: "group", "aria-label": "Goal", hidden: true });
+document.body.append(log, live, goal, work, form);
+const press = (on) => plan.setAttribute("aria-pressed", String(on));
+
+// The newest line stays in view, unless the person scrolled up to read.
+let stick = true;
+log.addEventListener("scroll", () => { stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40; });
+const keep = () => { if (stick) log.scrollTop = log.scrollHeight; };
+new ResizeObserver(keep).observe(log);
+
+let lastAnswer = null, answer = null, words = "", drawing = false, working = false, began = 0, planned = false;
+const steps = new Map(), asks = new Map(), changes = new Map();
+const hello = () => log.replaceChildren(el("div", { class: "hello" }, el("b", {}, "What should we work on?"), el("span", {}, "Orbit sees the file you have open.")));
+const put = (node) => { log.querySelector(".hello")?.remove(); log.append(node); keep(); return node; };
+// Drawn again at most once a frame, however fast the words come.
+function redraw() {
+  if (drawing) return; drawing = true;
+  requestAnimationFrame(() => { drawing = false; if (answer) { answer.replaceChildren(...markdown(words)); keep(); } });
+}
+const endAnswer = (text = words) => { if (!answer) return; answer.replaceChildren(...markdown(text)); answer = null; words = ""; keep(); };
+const MARK = { running: "●", ok: "✓", failed: "✗" }, END = { failed: "failed", declined: "not allowed", stopped: "stopped", held: "waits for the plan" };
+const button = (text, onclick, primary = false) => el("button", { type: "button", class: `btn${primary ? " primary" : ""}`, onclick }, text);
+const howLong = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
+
+function show(e) {
+  switch (e.type) {
+    case "user": {
+      endAnswer(); lastAnswer = null;
+      const along = [...(e.along ?? []), ...(e.pictures ? [`${e.pictures} picture${e.pictures === 1 ? "" : "s"}`] : [])];
+      put(el("div", { class: "user" }, e.text, along.length ? el("span", { class: "with" }, along.join(" · ")) : null, e.uid ? el("div", { class: "tools" }, tool("Edit", "Change this message and go on from there", () => say("change", { uid: e.uid }))) : null)); stick = true; keep(); break;
+    }
+    case "text": if (!answer) { answer = put(el("div", { class: "answer" })); words = ""; } words += e.text; redraw(); break;
+    case "answer": if (!answer) answer = put(el("div", { class: "answer" })); lastAnswer = { node: answer, text: e.text }; endAnswer(e.text); break;
+    case "tool": {
+      endAnswer();
+      const kids = [el("i", { "aria-hidden": "true" }, MARK[e.state] ?? "–"), el("div", { class: "what", title: e.target }, `${e.verb} `, el("span", {}, e.target), END[e.state] ? ` (${END[e.state]})` : ""), e.change ? counts(e.change) : null].filter(Boolean);
+      if (e.change?.lines.length) { const more = el("details", { class: `step ${e.state}` }, el("summary", {}, ...kids), diff(e.change)), was = steps.get(e.id); if (was) was.replaceWith(more); else put(more); steps.set(e.id, more); keep(); break; }
+      let row = steps.get(e.id); if (!row) { row = put(el("div")); steps.set(e.id, row); }
+      row.className = `step ${e.state}`; row.replaceChildren(...kids); break;
+    }
+    case "ask": endAnswer(); asks.set(e.id, put(e.questions ? questions(e) : approval(e))); live.textContent = `Orbit asks: ${e.title}`; break;
+    case "asked": asks.get(e.id)?.remove(); asks.delete(e.id); break;
+    case "notice": put(el("p", { class: `note ${e.level}` }, e.text)); break;
+    case "busy": began = Date.now(); planned = false; break;
+    case "done":
+      endAnswer(); for (const a of asks.values()) a.remove(); asks.clear();
+      for (const row of steps.values()) if (row.classList.contains("running")) row.remove();
+      if (e.how !== "done" || e.ms > 5000) put(el("p", { class: "note" }, `${{ done: "Done", aborted: "Stopped", error: "Not finished", closed: "Closed in Orbit" }[e.how] ?? "Done"} after ${howLong(e.ms)}`));
+      if (planned && e.how === "done") { const b = put(el("div", { class: "acts" }, button("Start this plan", () => { b.remove(); planned = false; say("send", { text: "Go ahead with the plan.", mode: "go" }); }, true))); }
+      offer();
+      live.textContent = e.how === "done" ? "Orbit is done." : "Orbit stopped."; break;
+    case "changed": {
+      const undo = button("Undo", () => { undo.disabled = true; say("undo", { uid: e.uid }); });
+      const b = put(el("div", { class: "box files" }, el("b", {}, `${e.files.length} file${e.files.length === 1 ? "" : "s"} changed`), ...e.files.slice(0, 30).map((f) => el("button", { type: "button", class: "name", title: "See the change", onclick: () => say("file", { name: f.path ?? f.name, change: true }) }, f.name)), el("div", { class: "acts" }, undo)));
+      for (const old of changes.values()) old.querySelector(".acts")?.remove(); // only the newest can be put back from here
+      changes.set(e.uid, b); break;
+    }
+    case "undone": changes.get(e.uid)?.remove(); changes.delete(e.uid); break;
+    case "lost": endAnswer(); asks.clear(); put(el("p", { class: "note warn" }, `Orbit was closed or restarted${e.working ? " before it was done" : ""}. Your next message goes on from here.`)); break;
+    case "problem": put(el("div", { class: "box" }, el("p", {}, e.text), e.open ? el("div", { class: "acts" }, button("Open Orbit", () => say("app"), true)) : null)); break;
+    default: break;
+  }
+}
+const tool = (text, title, onclick, kind = "") => el("button", { type: "button", title, class: kind, onclick: (ev) => onclick(ev.currentTarget) }, text);
+const counts = (c) => el("span", { class: "counts" }, c.added ? el("ins", {}, `+${c.added}`) : null, c.removed ? el("del", {}, `-${c.removed}`) : null);
+// The lines a step changes: what goes out, what comes in, and a little around them.
+function diff(c) {
+  const rows = c.lines.map(([mark, line, n]) => (mark === "…" ? el("div", { class: "gap" }, "⋯") : el("div", { class: mark === "+" ? "in" : mark === "-" ? "out" : "" }, el("i", {}, String(n)), el("b", { "aria-label": mark === "+" ? "added" : mark === "-" ? "removed" : "" }, mark), el("span", {}, line))));
+  return el("div", { class: "diff", tabindex: "0" }, el("div", {}, ...rows, c.more ? el("div", { class: "gap" }, `${c.more} more lines`) : null));
+}
+// What can be done with the newest answer.
+function offer() {
+  if (!lastAnswer) return;
+  const { node, text } = lastAnswer; log.querySelector(".tools.last")?.remove();
+  node.after(el("div", { class: "tools last" }, tool("Copy", "Copy this answer", (b) => { say("copy", { text }); b.textContent = "Copied"; setTimeout(() => { b.textContent = "Copy"; }, 1500); }), tool("Retry", "Ask again and replace this answer", () => say("retry"), "retry")));
+  keep();
+}
+function approval(e) {
+  const reply = (yes, always = false) => { for (const b of box.querySelectorAll("button")) b.disabled = true; say("allow", { id: e.id, yes, always }); };
+  const box = el("div", { class: "box ask", role: "group", "aria-label": e.title }, el("div", { class: "title" }, el("b", {}, e.title), e.change ? counts(e.change) : null), e.change ? diff(e.change) : e.message ? el("pre", { tabindex: "0" }, e.message) : null, e.reason ? el("p", { class: "why" }, e.reason) : null, ...e.notes.map((n) => el("p", { class: "why" }, n)),
+    el("div", { class: "acts" }, button("Don't allow", () => reply(false), true), button("Allow once", () => reply(true)), e.change ? button("Side by side", () => say("side", { id: e.id })) : null, el("button", { type: "button", class: "always", onclick: () => reply(true, true) }, "Allow, and stop asking in this chat")));
+  return box;
+}
+function questions(e) {
+  const fields = e.questions.map((q, n) => {
+    const own = el("input", { type: "text", placeholder: "Something else", "aria-label": `Your own answer to: ${q.question}` });
+    const radios = q.options.map((o) => el("input", { type: "radio", name: `q-${e.id}-${n}`, value: o, checked: o === q.suggested, onchange: () => { own.value = ""; } }));
+    own.addEventListener("input", () => { for (const r of radios) r.checked = false; });
+    return { value: () => own.value.trim() || radios.find((r) => r.checked)?.value || q.suggested, node: el("div", { class: "q" }, el("p", {}, q.question), ...q.options.map((o, i) => el("label", {}, radios[i], o)), own) };
+  });
+  return el("div", { class: "box ask", role: "group", "aria-label": e.title }, el("b", {}, e.title), ...fields.map((f) => f.node), el("div", { class: "acts" }, button("Answer", (ev) => { ev.currentTarget.disabled = true; say("reply", { id: e.id, answers: fields.map((f) => f.value()) }); }, true)));
+}
+let waits = [];
+const tick = () => { work.hidden = !working; if (working) work.firstChild.textContent = `Working ${howLong(Date.now() - began)}${waits.length ? ` · next: ${waits[0].split("\n")[0]}${waits.length > 1 ? ` and ${waits.length - 1} more` : ""}` : ""}`; };
+setInterval(tick, 1000);
+
+// ---------- the message box ----------
+
+// What goes along: the open file, pictures, text from the terminal, and the earlier message this one replaces.
+let pictures = [], sent = { along: [], changing: null };
+const chip = (text, title, onclick, ...more) => el("span", { class: "chip" }, ...more, el("span", { title: text }, text), el("button", { type: "button", title, "aria-label": `${title}: ${text}`, onclick }, "×"));
+function drawChips() {
+  chips.replaceChildren(...[sent.changing ? chip(`Replaces "${sent.changing}" and what came after`, "Don't replace it", () => { box.value = ""; grow(); say("keep"); }) : null, context.hidden ? null : context,
+    ...sent.along.map((name, at) => chip(name, "Leave it out", () => say("drop", { at }))), ...pictures.map((p) => chip(p.name, "Leave it out", () => { pictures = pictures.filter((x) => x !== p); drawChips(); }, el("img", { src: `data:${p.mimeType};base64,${p.data}`, alt: "" })))].filter(Boolean));
+}
+const addPicture = (p) => { if (pictures.length < 20) { pictures.push(p); drawChips(); box.focus(); } };
+function readPicture(file) {
+  if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) return;
+  if (file.size > 20_000_000) { put(el("p", { class: "note warn" }, `${file.name} is larger than 20 MB.`)); return; }
+  const r = new FileReader(); r.onload = () => addPicture({ name: file.name || "Picture", mimeType: file.type, data: r.result.slice(r.result.indexOf(",") + 1) }); r.readAsDataURL(file);
+}
+const insert = (text) => { const at = box.selectionStart, gap = at && !/\s/.test(box.value[at - 1]) ? " " : ""; box.focus(); box.setRangeText(gap + text, at, box.selectionEnd, "end"); grow(); };
+box.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/")); if (files.length && !e.clipboardData.getData("text/plain")) { e.preventDefault(); files.forEach(readPicture); } });
+// Pictures from anywhere, and files from the editor's own list (it asks for Shift to be held).
+document.addEventListener("dragover", (e) => { e.preventDefault(); form.classList.add("over"); });
+document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) form.classList.remove("over"); });
+document.addEventListener("drop", (e) => {
+  e.preventDefault(); form.classList.remove("over");
+  const uris = (e.dataTransfer.getData("application/vnd.code.uri-list") || e.dataTransfer.getData("text/uri-list")).split(/\r?\n/).filter((u) => u.startsWith("file:"));
+  if (uris.length) say("dropped", { uris }); else [...e.dataTransfer.files].forEach(readPicture);
+});
+
+const grow = () => { box.style.height = "auto"; box.style.height = `${box.scrollHeight}px`; };
+function submit() {
+  const text = box.value.trim(); if (!text && !pictures.length) return;
+  const mode = plan.getAttribute("aria-pressed") === "true" ? "plan" : null;
+  box.value = ""; grow(); close();
+  say("send", { text, mode, pictures: pictures.map(({ mimeType, data }) => ({ mimeType, data })) }); pictures = []; drawChips();
+  if (mode) { press(false); planSoon = true; }
+}
+let planSoon = false, found = [], on = 0, want = null, typed = 0;
+const close = () => { menu.hidden = true; found = []; want = null; box.removeAttribute("aria-activedescendant"); };
+// What is being typed at the cursor: @ and part of a file's name, or / and part of a command at the very start.
+function asking() { const before = box.value.slice(0, box.selectionStart), m = /(?:^|\s)@([^\s@]*)$/.exec(before); return m ? { what: "@", q: m[1] } : /^\/[^\s]*$/.test(before) ? { what: "/", q: before.slice(1) } : null; }
+function look() { const a = asking(); if (!a) { close(); return; } want = a; clearTimeout(typed); typed = setTimeout(() => say("find", a), 60); }
+function choose(i) {
+  const a = asking(), name = found[i]?.name; if (!a || !name) return;
+  const at = box.selectionStart, from = at - a.q.length, after = box.value.slice(at);
+  box.value = `${box.value.slice(0, from)}${name}${after.startsWith(" ") ? "" : " "}${after}`; box.selectionStart = box.selectionEnd = from + name.length + 1;
+  close(); grow(); box.focus();
+}
+function drawMenu() {
+  menu.hidden = !found.length;
+  menu.replaceChildren(...found.map((f, i) => el("div", { role: "option", id: `found-${i}`, class: i === on ? "on" : "", "aria-selected": String(i === on), title: f.name, onmousedown: (e) => { e.preventDefault(); choose(i); } }, `${want.what}${f.name}`, f.about ? el("span", {}, f.about) : null)));
+  if (found.length) box.setAttribute("aria-activedescendant", `found-${on}`);
+}
+box.addEventListener("input", () => { grow(); look(); });
+box.addEventListener("blur", close);
+box.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if (!menu.hidden) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); on = (on + (e.key === "ArrowDown" ? 1 : found.length - 1)) % found.length; drawMenu(); return; }
+    if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); choose(on); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
+  }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && working) say("stop"); });
+
+const clear = () => { answer = null; words = ""; lastAnswer = null; steps.clear(); asks.clear(); changes.clear(); hello(); };
+addEventListener("message", ({ data: m }) => {
+  switch (m.type) {
+    case "all": clear(); for (const e of m.events) show(e); offer(); stick = true; keep(); break;
+    case "clear": clear(); break;
+    case "event": show(m.event); if (m.event.type === "busy" && planSoon) { planned = true; planSoon = false; } break;
+    case "head": if (m.working && !working) began = Date.now(); working = m.working; tick(); model.textContent = m.model ?? "Model"; ask.textContent = m.ask ?? "Permissions"; full.hidden = !(m.full >= 50); full.textContent = `${m.full}% full`; document.body.classList.toggle("working", working); host.setState({ chat: m.file }); break;
+    case "goal": {
+      goal.hidden = !m.goal; if (!m.goal) break; const { text, words, act } = m.goal, button = (does, label) => el("button", { type: "button", class: "pick", onclick: () => say("goal", { act: does }) }, label);
+      if (goal.dataset.now === JSON.stringify(m.goal)) break; goal.dataset.now = JSON.stringify(m.goal);
+      goal.replaceChildren(el("span", { title: text }, el("b", {}, words), ` ${text}`), button(act, act === "pause" ? "Pause" : "Go on"), button("end", "End")); break;
+    }
+    case "waits": waits = m.messages; tick(); break;
+    case "busy": put(el("p", { class: "note" }, m.text)); break;
+    case "context": context.hidden = !m.context; context.className = m.off ? "off" : ""; context.setAttribute("aria-pressed", String(!m.off)); context.title = m.off ? "Not sent along. Click to send it." : "Sent along. Click to leave it out."; if (m.context) context.textContent = `${m.context.name}${m.context.from ? `:${m.context.from}${m.context.to > m.context.from ? `-${m.context.to}` : ""}` : ""}`; sent = { along: m.along, changing: m.changing }; drawChips(); break;
+    case "found": if (want?.what === m.what && want.q === m.q) { found = m.names; on = 0; drawMenu(); } break;
+    case "type": if (m.text) { box.value = m.text; grow(); } box.focus(); break;
+    case "insert": insert(m.text); break;
+    case "picture": addPicture(m); break;
+    case "focus": box.focus(); break;
+    case "unsent": if (!box.value) { box.value = m.text; grow(); } if (!pictures.length) { pictures = m.pictures.map((p) => ({ name: "Picture", ...p })); drawChips(); } break;
+    default: break;
+  }
+});
+addEventListener("focus", () => say("focus"));
+hello();
+say("ready");

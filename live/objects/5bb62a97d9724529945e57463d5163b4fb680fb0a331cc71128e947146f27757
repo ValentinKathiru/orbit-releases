@@ -1,0 +1,176 @@
+// Hooks a person or a project set up for Claude Code or Codex: programs that run at set moments of a chat (before a tool
+// runs, after a file changed, when the answer is done) and can say no or add something. Orbit runs those the person
+// switched on (my-setup-choices.mjs), hands them what they expect to read, and understands what they answer.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { withFence } from "../fence.mjs";
+import { forRun } from "../net-guard.mjs";
+import { judge, namesTool, parseRule, wordsOf } from "./my-rules.mjs";
+import { keepTrack, killTree } from "./spawn.mjs";
+
+export const EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "Notification", "SubagentStart", "SubagentStop", "Stop", "PreCompact"];
+const TEXT_MAX = 10_000, OUTPUT_MAX = 1024 * 1024;
+export const STOP_TRIES = 8; // how often in a row a Stop hook may send the chat back to work
+
+const inside = (root, path) => { const r = relative(root, path); return !r.startsWith("..") && !isAbsolute(r); };
+const fill = (text, project) => String(text).replace(/\$\{CLAUDE_PROJECT_DIR\}|\$CLAUDE_PROJECT_DIR\b|\$env:CLAUDE_PROJECT_DIR\b/g, () => project);
+
+// The hooks in one settings file: `found` is its "hooks" object. `where`: { from: "you" | "project", tool, file, project }.
+export function hooksIn(found, where) {
+  const out = [];
+  for (const [event, groups] of Object.entries(found && typeof found === "object" ? found : {})) {
+    for (const group of Array.isArray(groups) ? groups : []) for (const h of Array.isArray(group?.hooks) ? group.hooks : []) {
+      if (!h || typeof h !== "object") continue;
+      const command = (process.platform === "win32" && (h.commandWindows ?? h.command_windows)) || h.command;
+      const why = !EVENTS.includes(event) ? "Orbit has no such moment" : (h.type ?? "command") !== "command" ? `Orbit runs only commands, not “${h.type}”` : typeof command !== "string" || !command.trim() ? "It names no command" : null;
+      const one = { event, matcher: typeof group.matcher === "string" ? group.matcher : "", command: typeof command === "string" ? command : String(h.url ?? h.prompt ?? h.tool ?? ""), args: Array.isArray(h.args) ? h.args.map(String) : null,
+        only: typeof h.if === "string" ? h.if : null, shell: h.shell === "powershell" ? "powershell" : null, seconds: Number(h.timeout) > 0 ? Math.min(3600, Number(h.timeout)) : null, background: h.async === true, blocksOnFailure: h.onFailure === "block", why, ...where };
+      out.push({ ...one, key: keyOf(one) });
+    }
+  }
+  return out;
+}
+
+// What the person said yes to: the command, and for a project's hook also the scripts of the project it names. A changed
+// script is a new program, whoever changed it (a pull, or a chat), so it waits for a new yes.
+function keyOf(h) {
+  const hash = createHash("sha256").update(JSON.stringify([h.from === "you" ? "you" : h.project, h.tool, h.event, h.matcher, h.command, h.args, h.only, h.shell]));
+  if (h.from === "project") for (const word of [...wordsOf(h.command), ...(h.args ?? [])]) {
+    const path = resolve(h.project, fill(word, h.project));
+    try { if (inside(h.project, path) && statSync(path).isFile() && statSync(path).size < 5e6) hash.update(readFileSync(path)); } catch { /* no file of the project */ }
+  }
+  return hash.digest("hex").slice(0, 24);
+}
+
+// Whether a hook is meant for this moment. `names`: what the tool is called there, or the other words its matcher picks by.
+export function meant(hook, names) {
+  const m = hook.matcher;
+  if (!m || m === "*" || !names) return true;
+  if (/^[\w\-, |]+$/.test(m) && hook.tool !== "Codex") return m.split(/[|,]/).map((x) => x.trim()).filter(Boolean).some((x) => namesTool(x, names));
+  try { const re = new RegExp(m); return names.some((n) => re.test(n)); } catch { return false; }
+}
+
+// ---------- what a hook reads ----------
+
+const full = (path, cwd) => (path ? resolve(cwd, String(path)) : cwd);
+export function toolInput({ name, input = {} }, cwd) {
+  if (name === "bash") return { command: String(input.command ?? ""), ...(input.timeout ? { timeout: Number(input.timeout) * 1000 } : {}), ...(input.background ? { run_in_background: true } : {}) };
+  if (name === "read") return { file_path: full(input.path, cwd), ...(input.offset ? { offset: input.offset } : {}), ...(input.limit ? { limit: input.limit } : {}) };
+  if (name === "write" || name === "write_file") return { file_path: full(input.path, cwd), content: String(input.content ?? "") };
+  if (name === "edit") {
+    const edits = (Array.isArray(input.edits) ? input.edits : []).map((e) => ({ old_string: String(e?.oldText ?? ""), new_string: String(e?.newText ?? "") }));
+    return { file_path: full(input.path, cwd), ...(edits[0] ?? {}), replace_all: false, ...(edits.length > 1 ? { edits } : {}) };
+  }
+  if (name === "grep") return { pattern: input.pattern, path: full(input.path, cwd), ...(input.glob ? { glob: input.glob } : {}), output_mode: "content" };
+  if (name === "find") return { pattern: input.pattern, path: full(input.path, cwd) };
+  if (name === "delegate") return { description: String(input.task ?? "").split("\n")[0].slice(0, 80), prompt: String(input.task ?? ""), subagent_type: input.agent ?? "general-purpose" };
+  return { ...input };
+}
+// Codex tells its hooks about a changed file as a patch.
+function patchOf({ name, input = {} }, cwd) {
+  const path = relative(cwd, full(input.path, cwd)) || input.path, lines = (t, sign) => String(t ?? "").split("\n").map((l) => sign + l).join("\n");
+  const body = name === "edit" ? `*** Update File: ${path}\n${(input.edits ?? []).map((e) => `@@\n${lines(e?.oldText, "-")}\n${lines(e?.newText, "+")}`).join("\n")}` : `*** Add File: ${path}\n${lines(input.content, "+")}`;
+  return { command: `*** Begin Patch\n${body}\n*** End Patch` };
+}
+// The call as one of the two tools would describe it.
+export function described(hook, call, names, cwd) {
+  if (hook.tool === "Codex" && ["write", "edit"].includes(call.name)) return { tool_name: "apply_patch", tool_input: patchOf(call, cwd) };
+  return { tool_name: names[0], tool_input: toolInput(call, cwd) };
+}
+// A hook may change what a tool gets. Only what Orbit's tool knows by another name is translated.
+export function takeInput(call, changed) {
+  if (!changed || typeof changed !== "object") return call.input;
+  const { command, file_path: path, content, timeout, old_string: oldText, new_string: newText, edits } = changed;
+  if (call.name === "bash") return { ...call.input, ...(typeof command === "string" ? { command } : {}), ...(timeout ? { timeout: Math.ceil(timeout / 1000) } : {}) };
+  if (call.name === "read") return { ...call.input, ...(path ? { path } : {}) };
+  if (call.name === "write") return { ...call.input, ...(path ? { path } : {}), ...(typeof content === "string" ? { content } : {}) };
+  if (call.name === "edit") return { ...call.input, ...(path ? { path } : {}), ...(Array.isArray(edits) ? { edits: edits.map((e) => ({ oldText: e.old_string, newText: e.new_string })) } : typeof oldText === "string" && (call.input.edits ?? []).length < 2 ? { edits: [{ oldText, newText: String(newText ?? "") }] } : {}) };
+  if (["grep", "find", "delegate"].includes(call.name)) return call.input;
+  return changed;
+}
+
+// ---------- running them ----------
+
+const GIT_BASH = ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"];
+function startOf(hook, project) {
+  if (hook.args) return [fill(hook.command, project), hook.args.map((a) => fill(a, project))];
+  if (process.platform !== "win32") return hook.shell === "powershell" ? ["pwsh", ["-NoProfile", "-Command", hook.command]] : ["/bin/bash", ["-c", hook.command]];
+  const bash = !hook.shell && hook.tool !== "Codex" && GIT_BASH.find(existsSync);
+  return bash ? [bash, ["-c", hook.command]] : ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", hook.command]];
+}
+
+function run(hook, input, { cwd, project, env, signal }) {
+  return new Promise((done) => {
+    let out = "", err = "", over = false, why = null, timer = null;
+    const end = (code) => { if (over) return; over = true; clearTimeout(timer); signal?.removeEventListener("abort", stop); done({ hook, code, out, err, why }); };
+    const [command, args] = startOf(hook, project), prepared = forRun(command, args, { ...env, CLAUDE_PROJECT_DIR: project, ORBIT_HOOK: hook.event });
+    let child;
+    const stop = () => { why ??= "stopped"; if (child) killTree(child); end(null); };
+    if (signal?.aborted) return stop();
+    try { child = spawn(prepared.command, prepared.args, { cwd, env: prepared.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" }); }
+    catch (error) { why = error.message; return end(null); }
+    child.on("error", (error) => { why = error.message; end(null); });
+    child.stdin.on("error", () => { /* it read nothing */ });
+    child.stdout.on("data", (d) => { if (out.length < OUTPUT_MAX) out += d; });
+    child.stderr.on("data", (d) => { if (err.length < OUTPUT_MAX) err += d; });
+    keepTrack(child);
+    signal?.addEventListener("abort", stop, { once: true });
+    const seconds = hook.seconds ?? (hook.event === "UserPromptSubmit" ? 30 : 600);
+    timer = setTimeout(() => { why = `it took longer than ${seconds} s`; stop(); }, seconds * 1000);
+    // Something it left running can hold its output open: what it said until then counts.
+    child.on("exit", (code) => setTimeout(() => end(code), 300));
+    child.on("close", (code) => end(code));
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+const cut = (text) => { const t = String(text ?? "").trim(); return t.length > TEXT_MAX ? `${t.slice(0, TEXT_MAX)}\n… (cut)` : t; };
+const PLAIN_COUNTS = new Set(["SessionStart", "UserPromptSubmit", "SubagentStart"]);
+
+// Runs the hooks of one moment together. Returns what they decided: { deny, ask, allow, input, stop, notes, says, failed }.
+//   names    what the matcher picks by; `call` the tool call, when the moment is about one
+//   about    what else the hook is told
+//   holdFor  (hook) -> the fence it runs in, or null
+export async function runHooks(hooks, { event, names = null, call = null, about = {}, base = {}, cwd, project = cwd, home, env, signal, holdFor = async () => null }) {
+  const result = { deny: null, ask: null, allow: false, input: null, stop: null, notes: [], says: [], failed: [] };
+  const mine = hooks.filter((h) => h.event === event && !h.why && meant(h, call ? [...names, ...(h.tool === "Codex" && ["write", "edit"].includes(call.name) ? ["apply_patch"] : [])] : names)
+    && (!h.only || !call || onlyFor(h.only, call, { cwd, home })));
+  // The same command from two files runs once.
+  const seen = new Set(), once = mine.filter((h) => { const k = JSON.stringify([h.command, h.args, h.shell]); return !seen.has(k) && seen.add(k); });
+  if (!once.length) return result;
+  const answers = await Promise.all(once.map(async (hook) => {
+    const input = { transcript_path: "", permission_mode: "default", ...base, cwd, hook_event_name: event, ...about, ...(call ? { ...described(hook, call, names, cwd), tool_use_id: call.id } : {}) };
+    const going = withFence(await holdFor(hook), () => run(hook, input, { cwd, project, env, signal: hook.background ? undefined : signal }));
+    if (hook.background) { going.catch(() => {}); return null; }
+    return going;
+  }));
+  for (const a of answers) if (a) read(a, event, result);
+  return result;
+}
+const onlyFor = (text, call, at) => { const rule = parseRule(text); return !rule || judge({ deny: [], ask: [{ ...rule, base: at.cwd, file: "" }], allow: [] }, { ...call, cwd: at.cwd }, at) !== null; };
+
+function read({ hook, code, out, err, why }, event, result) {
+  const deny = (reason) => { result.deny ??= cut(reason) || "A hook said no, without a reason."; };
+  if (why === "stopped") return;
+  if (code === 2) return deny(err);
+  if (why || code !== 0) {
+    result.failed.push({ hook, why: why ?? `it ended with ${code}${err.trim() ? `: ${err.trim().split("\n").at(-1).slice(0, 300)}` : ""}` });
+    if (hook.blocksOnFailure) deny(`The hook “${hook.command.slice(0, 120)}” failed, and it is set to block then.`);
+    return;
+  }
+  const text = out.trim();
+  let said = null; if (text.startsWith("{")) try { said = JSON.parse(text); } catch { /* plain words */ }
+  if (!said) { if (text && PLAIN_COUNTS.has(event)) result.notes.push(cut(text)); return; }
+  const more = said.hookSpecificOutput ?? {};
+  if (typeof said.systemMessage === "string" && said.systemMessage.trim()) result.says.push(cut(said.systemMessage).slice(0, 1000));
+  if (typeof more.additionalContext === "string" && more.additionalContext.trim()) result.notes.push(cut(more.additionalContext));
+  if (said.continue === false) result.stop ??= cut(said.stopReason) || "A hook stopped the chat here.";
+  const decision = more.permissionDecision ?? (event === "PermissionRequest" ? more.decision?.behavior : null) ?? { block: "deny", approve: "allow" }[said.decision];
+  const reason = more.permissionDecisionReason ?? more.decision?.message ?? said.reason;
+  if (decision === "deny") deny(reason);
+  else if (decision === "ask") result.ask ??= cut(reason) || "A hook wants you to decide.";
+  else if (decision === "allow") result.allow = true;
+  result.input ??= more.updatedInput ?? more.decision?.updatedInput ?? null;
+}

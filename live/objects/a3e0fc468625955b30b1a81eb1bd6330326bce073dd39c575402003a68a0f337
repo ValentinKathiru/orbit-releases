@@ -1,0 +1,83 @@
+// Settings > Tools > From Claude Code and Codex: what Orbit uses of what is set up there, and bringing old chats over.
+// The server side is engine/my-setup-choices.mjs and engine/old-chats.mjs.
+import { $, $$, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { refresh } from "./state.js";
+
+const folderName = (path) => (path ? path.split(/[\\/]/).filter(Boolean).pop() : "");
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const WHEN = { SessionStart: "When a chat starts", UserPromptSubmit: "When you send a message", PreToolUse: "Before a step", PermissionRequest: "Before Orbit asks you", PostToolUse: "After a step", PostToolUseFailure: "After a step failed", Notification: "When Orbit needs you", SubagentStart: "When a helper starts", SubagentStop: "When a helper is done", Stop: "When the answer is done", PreCompact: "Before a long chat is summarized" };
+const where = (x) => (x.project ? `Only in ${folderName(x.project)}` : "In every project");
+
+const setupPaneHtml = (card, head, row, goRow) => `${head("From Claude Code and Codex", "Your instructions, commands and skills from there already work in Code. Here you choose the rest.")}
+  ${card("", "", row("Old chats", "Copies chats here, so you can read and continue them.", '<button class="btn sm" id="su-chats">Choose chats</button>', { ico: "message" }) + goRow("Tool servers", "#/settings/mytools", { ico: "tool" }))}
+  <div id="su-rest"><div class="empty"><span class="spin"></span>Looking for your setup…</div></div>`;
+
+function paint(root, data, card) {
+  const box = $("#su-rest", root), hooks = data.hooks, allow = data.rules.filter((r) => r.does === "allow"), strict = data.rules.filter((r) => r.does !== "allow");
+  const line = (x, title, under, can = true) => `<label class="cap-row"><div class="cap-text"><b class="mono su-text">${esc(title)}</b><span>${under}</span></div>${can ? `<input type="checkbox" class="switch" data-key="${esc(x.key)}" ${x.on ? "checked" : ""} aria-label="${esc(title)}">` : ""}</label>`;
+  const all = (list) => (list.length > 1 ? `<button class="btn sm ghost" data-all="${list.every((x) => x.on) ? "off" : "on"}" data-keys="${esc(list.map((x) => x.key).join(" "))}">${list.every((x) => x.on) ? "Turn all off" : "Turn all on"}</button>` : "");
+  const can = hooks.filter((h) => !h.why);
+  box.innerHTML = [
+    hooks.length && card("Hooks", "Programs that run by themselves at set moments. Turn on the ones you know. One that belongs to a project turns itself off when its script changes.",
+      `<div class="cap-list">${hooks.map((h) => line(h, h.command, h.why ? `Not used: ${esc(h.why)}` : `${WHEN[h.event]}${h.matcher && h.matcher !== "*" ? ` (${esc(h.matcher)})` : ""} · ${esc(where(h))}`, !h.why)).join("")}</div>`, all(can)),
+    allow.length && card("Rules that allow", "Orbit doesn't ask for what these name. Working outside the project folder or as administrator still asks.",
+      `<div class="cap-list">${allow.map((r) => line(r, r.text, `${esc(r.by)} · ${esc(where(r))}`)).join("")}</div>`, all(allow)),
+    strict.length && card("Rules that forbid or ask", "Always on in Code, also when Orbit is set to never ask.",
+      `<div class="cap-list">${strict.map((r) => line(r, r.text, `${r.does === "deny" ? "Forbidden" : "Asks you first"} · ${esc(where(r))}`, false)).join("")}</div>`),
+    data.agents.length && card("Sub-agents", "Orbit hands them work when it fits. To pick one yourself, type @ and its name in a Code chat.",
+      `<div class="cap-list">${data.agents.map((a) => line(a, a.name, `${esc(a.description)} · ${esc(where(a))}`, false)).join("")}</div>`),
+  ].filter(Boolean).join("") || card("", "", '<p class="muted su-none">Orbit found no hooks, permission rules or sub-agents on this computer.</p>');
+  const save = async (keys, on) => { try { paint(root, await api("/api/setup", { keys, on }), card); } catch (error) { fail(error); paint(root, data, card); } };
+  $$("[data-key]", box).forEach((c) => (c.onchange = () => save([c.dataset.key], c.checked)));
+  $$("[data-all]", box).forEach((b) => (b.onclick = () => save(b.dataset.keys.split(" "), b.dataset.all === "on")));
+}
+
+async function wireSetupPane(root, card) {
+  $("#su-chats", root).onclick = () => chatsDialog().catch(fail);
+  try { const data = await api("/api/setup"); if (root.isConnected) paint(root, data, card); }
+  catch (error) { $("#su-rest", root).innerHTML = `<div class="cap-empty">${esc(error.message)}</div>`; }
+}
+
+const SHOWN = 100, AT_ONCE = 200;
+async function chatsDialog() {
+  const m = modal({ title: "Bring over old chats", wide: true, confirm: "Bring over", body: '<div id="su-list"><div class="empty"><span class="spin"></span>Looking for your chats…</div></div>',
+    onConfirm: async () => {
+      if (!picked.size) throw new Error("Choose at least one chat, or press Cancel.");
+      if (picked.size > AT_ONCE) throw new Error(`Choose at most ${AT_ONCE} chats at a time.`);
+      const { brought, failed } = await api("/api/setup/chats", { ids: [...picked] });
+      await refresh();
+      if (brought.length) toast(`Brought over ${plural(brought.length, "chat")}.${failed.length ? ` ${plural(failed.length, "chat")} couldn't be read.` : ""}`);
+      else throw new Error(failed[0]?.why ?? "Nothing was brought over.");
+      if (brought.length === 1) location.hash = `#/t/${encodeURIComponent(brought[0].file)}`;
+    } });
+  const picked = new Set(), { chats, more } = await api("/api/setup/chats"), box = $("#su-list", m.el);
+  if (!box) return;
+  if (!chats.length) { box.innerHTML = '<p class="muted">Orbit found no Claude Code or Codex chats on this computer.</p>'; return; }
+  const folders = [...new Set(chats.map((c) => c.folder).filter(Boolean))].sort((a, b) => folderName(a).localeCompare(folderName(b)));
+  let query = "", folder = "", shown = SHOWN;
+  box.innerHTML = `<div class="su-find"><input id="su-q" type="search" placeholder="Search chats" autocomplete="off" aria-label="Search chats"><select id="su-folder" aria-label="Project"><option value="">All projects</option>${folders.map((f) => `<option value="${esc(f)}">${esc(folderName(f))}</option>`).join("")}</select></div>
+    <div class="su-count"><span id="su-n" class="muted" role="status"></span><button class="btn sm ghost" id="su-all"></button></div><div class="cap-list bring-list" id="su-rows"></div>`;
+  const matches = () => chats.filter((c) => (!folder || c.folder === folder) && (!query || `${c.title} ${folderName(c.folder)}`.toLowerCase().includes(query)));
+  const free = (c) => c.there && !c.here;
+  const count = () => {
+    const open = matches().filter(free), every = open.length > 0 && open.every((c) => picked.has(c.id));
+    $("#su-n", box).textContent = picked.size ? `${picked.size} chosen` : `${plural(matches().length, "chat")}${more ? `, the newest of ${chats.length + more}` : ""}`;
+    const b = $("#su-all", box); b.textContent = every ? "Choose none" : "Choose all"; b.disabled = !open.length;
+    b.onclick = () => { for (const c of open) every ? picked.delete(c.id) : picked.add(c.id); rows(); };
+  };
+  const rows = () => {
+    const list = matches();
+    $("#su-rows", box).innerHTML = list.slice(0, shown).map((c) => `<label class="cap-row ${free(c) ? "" : "su-off"}"><input type="checkbox" data-id="${esc(c.id)}" ${picked.has(c.id) || c.here ? "checked" : ""} ${free(c) ? "" : "disabled"}><div class="cap-text"><b>${esc(c.title)}</b><span>${esc([c.here ? "Already here" : c.there ? "" : "Its folder is gone", folderName(c.folder), c.from, new Date(c.at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })].filter(Boolean).join(" · "))}</span></div></label>`).join("")
+      + (list.length > shown ? `<button class="btn sm ghost" id="su-more">${icon("chevron", 14)}Show more</button>` : "") || '<p class="muted su-none">No chat matches.</p>';
+    $$("[data-id]", box).forEach((x) => (x.onchange = () => { x.checked ? picked.add(x.dataset.id) : picked.delete(x.dataset.id); count(); }));
+    const next = $("#su-more", box); if (next) next.onclick = () => { shown += SHOWN; rows(); };
+    count();
+  };
+  $("#su-q", box).oninput = (e) => { query = e.target.value.trim().toLowerCase(); shown = SHOWN; rows(); };
+  $("#su-folder", box).onchange = (e) => { folder = e.target.value; shown = SHOWN; rows(); };
+  rows();
+}
+
+export { setupPaneHtml, wireSetupPane };

@@ -1,0 +1,18 @@
+// Writes a zip file: [[name, Buffer], ...]. Always the same bytes for the same content, so a change can be told by its hash.
+import { crc32, deflateRawSync } from "node:zlib";
+
+export function zip(files) {
+  const parts = [], list = []; let at = 0;
+  for (const [name, data] of files) {
+    const path = Buffer.from(name, "utf8"), packed = deflateRawSync(data, { level: 9 }), h = Buffer.alloc(30);
+    // version 2.0, UTF-8 names, deflate, 1 January 1980
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x800, 6); h.writeUInt16LE(8, 8); h.writeUInt16LE(0, 10); h.writeUInt16LE(0x21, 12);
+    h.writeUInt32LE(crc32(data), 14); h.writeUInt32LE(packed.length, 18); h.writeUInt32LE(data.length, 22); h.writeUInt16LE(path.length, 26);
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); h.copy(c, 6, 4, 30); c.writeUInt32LE(at, 42);
+    parts.push(h, path, packed); list.push(c, path); at += 30 + path.length + packed.length;
+  }
+  const index = Buffer.concat(list), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(index.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...parts, index, end]);
+}

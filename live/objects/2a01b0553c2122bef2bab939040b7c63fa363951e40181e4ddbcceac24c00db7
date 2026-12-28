@@ -1,0 +1,220 @@
+// `orbit acp`: Orbit for editors that speak the Agent Client Protocol (agentclientprotocol.com, version 1), such as Zed, the
+// JetBrains ones and Neovim. The editor starts this and shows the chat; both send JSON-RPC, one message on each line.
+import { isAbsolute, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Chat, asShown, askName } from "./chat.mjs";
+import { Orbit, findModel, refOf } from "./client.mjs";
+import { THINKING, isProject } from "./orbit.mjs";
+
+const MODES = [["each", "Ask before each step", "Orbit asks before every change and command"], ["auto", "Ask before risky steps", "Everyday work goes on without asking"], ["plan", "Plan first", "Orbit shows a plan before it changes anything"], ["never", "Never ask", "Orbit does everything without asking"]];
+const KINDS = { read: "read", ls: "read", read_skill: "read", write: "edit", edit: "edit", bash: "execute", python: "execute", grep: "search", find: "search", code_search: "search", code_map: "search", search_project_files: "search", web_search: "search", web_fetch: "fetch", fetch: "fetch" };
+const PAGE = 50;
+const text = (t) => ({ type: "text", text: t });
+const wrong = (message, code = -32602) => Object.assign(new Error(message), { rpc: code });
+
+class Session {
+  constructor(agent, chat) { Object.assign(this, { agent, chat, plans: false, started: false, streamed: false, waiting: [], mine: [], asked: new Map(), errors: [] }); }
+  get id() { return this.chat.file.replace(/^local:/, ""); }
+  update(kind, more) { this.agent.notify("session/update", { sessionId: this.id, update: { sessionUpdate: kind, ...more } }); }
+
+  // ---------- what the editor shows beside the message box ----------
+
+  get mode() { return this.plans ? "plan" : askName(this.chat.permission) ?? "auto"; }
+  modes() { return { currentModeId: this.mode, availableModes: MODES.map(([id, name, description]) => ({ id, name, description })) }; }
+  options() {
+    const pick = (id, name, category, currentValue, options) => ({ type: "select", id, name, category, currentValue, options }), models = this.agent.models.map((m) => ({ value: refOf(m), name: m.name ?? m.id, description: refOf(m) }));
+    const now = this.chat.model?.ref, level = this.chat.thinking;
+    if (now && !models.some((m) => m.value === now)) models.unshift({ value: now, name: this.chat.model.id });
+    return [pick("mode", "Asks you first", "mode", this.mode, MODES.map(([value, name, description]) => ({ value, name, description }))), ...(now ? [pick("model", "Model", "model", now, models)] : []),
+      ...(level ? [pick("thinking", "Thinking", "thought_level", level, [...new Set([...THINKING, level])].map((value) => ({ value, name: value })))] : [])];
+  }
+  async setMode(id) {
+    if (!MODES.some(([m]) => m === id)) throw wrong(`There is no mode ${id}.`);
+    this.plans = id === "plan"; if (!this.plans) await this.chat.setAsk(id);
+    this.update("current_mode_update", { currentModeId: this.mode });
+  }
+  async set(id, value) {
+    if (id === "mode") await this.setMode(value);
+    else if (id === "model") { const m = findModel(this.agent.models, String(value)); if (!m) throw wrong(`There is no model ${value}.`); await this.chat.setModel(m); this.chat.model = { id: m.name ?? m.id, ref: refOf(m), provider: m.provider }; }
+    else if (id === "thinking" && THINKING.includes(value)) { await this.chat.setThinking(value); this.chat.thinking = value; }
+    else throw wrong(`There is no choice ${id}: ${value}.`);
+  }
+  greet() {
+    this.started = true;
+    this.agent.orbit.get(`/api/commands?cwd=${encodeURIComponent(this.chat.cwd)}`).then(({ commands }) => this.update("available_commands_update", { availableCommands: [...commands.map((c) => ({ name: c.name, description: c.description || c.name, input: { hint: "What it is about" } })), { name: "goal", description: "Keep going until it's done", input: { hint: "What should be true when Orbit is done?" } }] })).catch(() => {});
+    this.usage();
+  }
+  usage() { const s = this.chat.stats, u = s?.contextUsage; if (!u?.contextWindow || this.told === `${u.tokens} ${s.cost}`) return; this.told = `${u.tokens} ${s.cost}`; this.update("usage_update", { used: Math.round(u.tokens ?? 0), size: u.contextWindow, ...(s.cost ? { cost: { amount: s.cost, currency: "USD" } } : {}) }); }
+
+  // ---------- what happens in the chat ----------
+
+  hear(e) {
+    switch (e.type) {
+      case "opened": if (this.replay) for (const m of e.messages) this.update(m.role === "user" ? "user_message_chunk" : "agent_message_chunk", { content: text(m.text) }); break;
+      case "user": { const at = this.mine.indexOf(e.text); if (at >= 0) this.mine.splice(at, 1); else this.update("user_message_chunk", { content: text(e.text) }); break; } // written in Orbit's window
+      case "text": this.streamed = true; this.update("agent_message_chunk", { content: text(e.text) }); break;
+      case "thought": this.update("agent_thought_chunk", { content: text(e.text) }); break;
+      case "answer": if (!this.streamed) this.update("agent_message_chunk", { content: text(e.text) }); this.streamed = false; break;
+      case "tool": this.streamed = false; this.tool(e); break;
+      case "notice": if (e.level === "error") this.errors.push(e.text); else this.update("agent_message_chunk", { content: text(`\n\n_${e.text}_\n\n`) }); break;
+      case "ask": this.ask(e).catch((error) => this.agent.note(error.message)); break;
+      case "asked": { const id = this.asked.get(e.id); this.asked.delete(e.id); if (id !== undefined) this.agent.takeBack(id); break; }
+      case "title": this.update("session_info_update", { title: e.title }); break;
+      case "state": if (this.started) this.update("config_option_update", { configOptions: this.options() }); break;
+      case "stats": this.usage(); break;
+      case "busy": this.errors = []; break;
+      case "done": this.streamed = false; this.usage(); if (e.how === "closed") this.lost = true; this.over(e.how); break;
+      case "lost": this.lost = true; this.agent.orbit = null; this.over("lost"); break;
+      default: break;
+    }
+  }
+  over(how) { for (const id of this.asked.values()) this.agent.takeBack(id); this.asked.clear(); for (const done of this.waiting.splice(0)) done(how); }
+  tool(e) {
+    const name = String(e.name ?? "").split("__").pop(), path = typeof e.input?.path === "string" ? resolve(this.chat.cwd, e.input.path) : null;
+    const change = e.change ? [{ type: "diff", path: e.change.file, oldText: e.change.before === "" ? null : e.change.before, newText: e.change.after }] : null;
+    const about = { toolCallId: e.id, title: `${e.verb} ${e.target}`.trim() };
+    if (e.state === "running") this.update("tool_call", { ...about, kind: KINDS[name] ?? "other", status: "in_progress", rawInput: e.input, ...(path ? { locations: [{ path }] } : {}), ...(change ? { content: change } : {}) });
+    else this.update("tool_call_update", { ...about, status: e.state === "ok" ? "completed" : "failed", ...(change && e.state === "ok" ? {} : { content: e.text ? [{ type: "content", content: text(e.text.slice(0, 50_000)) }] : [] }) });
+  }
+  // Asks with the editor's own question about a step. Its answer is an option's id, or null when the person stopped the work.
+  async permission(key, toolCall, options) {
+    const { id, answer } = this.agent.request("session/request_permission", { sessionId: this.id, toolCall, options }); this.asked.set(key, id);
+    const r = await answer; this.asked.delete(key);
+    return r?.outcome?.outcome === "selected" ? r.outcome.optionId : null;
+  }
+  async ask(e) {
+    if (e.questions) {
+      const answers = [];
+      for (const q of e.questions) {
+        const picked = await this.permission(e.id, { toolCallId: `${e.id}-${answers.length}`, title: q.question, kind: "other", status: "pending" }, q.options.map((o, i) => ({ optionId: String(i), name: o === q.suggested ? `${o} (suggested)` : o, kind: "allow_once" })));
+        if (!this.chat.waiting.has(e.id)) return; // answered in Orbit's window meanwhile
+        if (picked === null) { await this.chat.reply(e.id, null); return; }
+        answers.push(q.options[picked] ?? q.suggested);
+      }
+      await this.chat.reply(e.id, answers); return;
+    }
+    const why = [e.message, e.reason, ...e.notes].filter(Boolean).join("\n\n");
+    const picked = await this.permission(e.id, { toolCallId: e.step ?? e.id, title: e.title, status: "pending", ...(e.change ? {} : why ? { content: [{ type: "content", content: text(why) }] } : {}) },
+      [{ optionId: "yes", name: "Allow once", kind: "allow_once" }, { optionId: "always", name: "Allow, and stop asking in this chat", kind: "allow_always" }, { optionId: "no", name: "Don't allow", kind: "reject_once" }]);
+    if (!this.chat.waiting.has(e.id)) return;
+    if (picked === "always") { this.plans = false; await this.setMode("never"); }
+    await this.chat.allow(e.id, picked === "yes" || picked === "always");
+  }
+
+  // ---------- a message ----------
+
+  async send(message, options) {
+    const reopen = async () => { await this.agent.connect(); await this.agent.open(this, { resume: this.chat.file }); };
+    if (this.lost) await reopen();
+    const go = () => { this.mine.push(asShown(message)); return this.chat.send(message, options).catch((error) => { this.mine.splice(this.mine.indexOf(asShown(message)), 1); throw error; }); };
+    const wait = () => new Promise((r) => { this.waiting.push(r); });
+    let over = wait(), r;
+    try { r = await go().catch(async (error) => { if (error.status !== 404 && error.code !== "unreachable") throw error; await reopen(); this.waiting = []; over = wait(); return go(); }); } catch (error) { this.waiting = []; throw error; }
+    if (r.queued === "remote") { this.waiting = []; this.update("agent_message_chunk", { content: text(`This chat runs on ${r.on ?? "another of your computers"}. The answer comes there and in Orbit's window.`) }); return "done"; }
+    return over;
+  }
+  async prompt(blocks) {
+    const { message, images } = this.read(blocks), plan = this.plans;
+    if (!message.trim() && !images.length) throw wrong("The message is empty.");
+    let how = await this.send(message, { images, mode: plan ? "plan" : null });
+    if (plan && how === "done" && this.plans) {
+      const go = await this.permission("plan", { toolCallId: `plan-${Date.now()}`, title: "Start this plan?", kind: "switch_mode", status: "pending" }, [{ optionId: "go", name: "Start it", kind: "allow_once" }, { optionId: "no", name: "Keep planning", kind: "reject_once" }]);
+      if (go === "go") { this.plans = false; this.update("current_mode_update", { currentModeId: this.mode }); how = await this.send("Go ahead with the plan.", { mode: "go" }); }
+    }
+    if (how === "aborted") return { stopReason: "cancelled" };
+    if (how === "done") return { stopReason: "end_turn" };
+    throw wrong(how === "lost" ? "Orbit was closed before it was done. Your next message goes on from here." : how === "closed" ? "This chat was closed in Orbit. Your next message opens it again." : this.errors.at(-1) ?? "Orbit stopped before it was done.", -32603);
+  }
+  // The editor's pieces of a message: words, files it names, text out of files, pictures.
+  read(blocks) {
+    const nameOf = (uri) => { let file = uri; try { file = fileURLToPath(uri.replace(/#.*$/, "")); } catch { return uri; } const inside = relative(this.chat.cwd, file); return inside && !inside.startsWith("..") && !isAbsolute(inside) ? inside.replaceAll("\\", "/") : file; };
+    const lines = (uri) => { const m = /#L(\d+)(?::L?(\d+)|-L?(\d+))?/.exec(uri); return m ? `:${m[1]}${m[2] ?? m[3] ? `-${m[2] ?? m[3]}` : ""}` : ""; };
+    let message = "", after = ""; const images = [], say = (t) => { message += `${/\S$/.test(message) ? " " : ""}${t}`; };
+    for (const b of blocks ?? []) {
+      if (b.type === "text") message += b.text;
+      else if (b.type === "resource_link") say(/^https?:/.test(b.uri) ? b.uri : `@${nameOf(b.uri)}${lines(b.uri)}`);
+      else if (b.type === "resource") { const { uri, text: t } = b.resource, name = `${nameOf(uri)}${lines(uri)}`; if (/^file:/.test(uri)) say(`@${name}`); if (typeof t === "string") { const fence = "`".repeat(Math.max(3, ...(t.match(/`+/g) ?? []).map((x) => x.length + 1))); after += `\n\n[In my editor: ${name}]\n${fence}\n${t}\n${fence}`; } }
+      else if (b.type === "image" && b.data) images.push({ mimeType: b.mimeType, data: b.data });
+      else throw wrong(`Orbit doesn't take ${b.type} in a message.`);
+    }
+    return { message: message + after, images };
+  }
+}
+
+export class Agent {
+  constructor({ write, note = () => {}, connect = (say) => Orbit.connect({ say }) }) { Object.assign(this, { write, note, reach: connect, orbit: null, models: [], sessions: new Map(), next: 0, sent: new Map(), taken: new Map() }); }
+
+  // ---------- the protocol ----------
+
+  notify(method, params) { this.write({ jsonrpc: "2.0", method, params }); }
+  request(method, params) { const id = `orbit-${++this.next}`; return { id, answer: new Promise((r) => { this.sent.set(id, r); this.write({ jsonrpc: "2.0", id, method, params }); }) }; }
+  // The question was answered somewhere else, or the work it was about is over.
+  takeBack(id) { const r = this.sent.get(id); if (!r) return; this.sent.delete(id); this.notify("$/cancel_request", { requestId: id }); r(null); }
+  async hear(line) {
+    let m; try { m = JSON.parse(line); } catch { this.write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "That isn't JSON." } }); return; }
+    if (m.method === undefined) { const r = this.sent.get(m.id); this.sent.delete(m.id); r?.(m.error ? null : m.result); return; }
+    const answers = m.id !== undefined && m.id !== null;
+    try {
+      const work = Object.hasOwn(METHODS, m.method) ? METHODS[m.method] : null;
+      if (!work) { if (answers) throw wrong(`Orbit doesn't know ${m.method}.`, -32601); return; }
+      const result = await work.call(this, m.params ?? {}, m.id);
+      if (answers) this.write({ jsonrpc: "2.0", id: m.id, result: result ?? {} });
+    } catch (error) { if (answers) this.write({ jsonrpc: "2.0", id: m.id, error: { code: error.rpc ?? -32603, message: error.message } }); else this.note(error.message); }
+  }
+
+  // ---------- Orbit ----------
+
+  async connect() {
+    if (this.orbit) return this.orbit;
+    const orbit = await this.reach((t) => this.note(t)); await orbit.ready();
+    this.models = (await orbit.models()).models; return (this.orbit = orbit);
+  }
+  async open(session, how) {
+    const made = new Chat(this.orbit, (e) => { if (session.chat === made) session.hear(e); });
+    session.chat = made; session.lost = false;
+    await made.open(how); return session;
+  }
+  session(id) { const s = this.sessions.get(String(id)); if (!s) throw wrong(`There is no open chat ${id}.`, -32002); return s; }
+  async begin(params, how, replay = false) {
+    if (typeof params.cwd !== "string" || !isAbsolute(params.cwd)) throw wrong("cwd has to be a whole path.");
+    if (params.mcpServers?.length) this.note(`Orbit uses the tools set up in Orbit, not the editor's (${params.mcpServers.map((s) => s.name).join(", ")}).`);
+    await this.connect();
+    const s = new Session(this, null); s.replay = replay;
+    await this.open(s, how ?? (isProject(params.cwd) ? { cwd: params.cwd } : { plain: true }));
+    const old = this.sessions.get(s.id); if (old && old !== s) old.chat.close();
+    this.sessions.set(s.id, s); setImmediate(() => s.greet());
+    return { s, shown: { modes: s.modes(), configOptions: s.options() } };
+  }
+  async known(id) { await this.connect(); const row = (await this.orbit.chats(null)).find((t) => t.file.replace(/^local:/, "") === String(id)); if (!row) throw wrong(`There is no chat ${id}.`, -32002); return { resume: row.file }; }
+  async close() { await Promise.all([...this.sessions.values()].map((s) => s.chat.leave().catch(() => {}))); }
+}
+
+const METHODS = {
+  async initialize() {
+    return { protocolVersion: 1, agentInfo: { name: "orbit", title: "Orbit", version: "1.0.0" }, authMethods: [], agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false, embeddedContext: true }, mcpCapabilities: { http: false, sse: false }, sessionCapabilities: { list: {}, resume: {}, close: {} } } };
+  },
+  async authenticate() { throw wrong("Sign in to Orbit in the Orbit app."); },
+  async "session/new"(p) { const { s, shown } = await this.begin(p); return { sessionId: s.id, ...shown }; },
+  async "session/load"(p) { return (await this.begin(p, await this.known(p.sessionId), true)).shown; },
+  async "session/resume"(p) { return (await this.begin(p, await this.known(p.sessionId))).shown; },
+  async "session/list"({ cwd, cursor }) {
+    await this.connect();
+    const all = await this.orbit.chats(cwd ?? null), from = Number(cursor) || 0;
+    return { sessions: all.slice(from, from + PAGE).map((t) => ({ sessionId: t.file.replace(/^local:/, ""), cwd: t.project ?? t.cwd, title: t.title, updatedAt: new Date(t.mtime).toISOString() })), ...(all.length > from + PAGE ? { nextCursor: String(from + PAGE) } : {}) };
+  },
+  async "session/close"({ sessionId }) { const s = this.session(sessionId); if (s.chat.working) await s.chat.stop().catch(() => {}); this.sessions.delete(s.id); await s.chat.leave(); },
+  async "session/set_mode"({ sessionId, modeId }) { await this.session(sessionId).setMode(modeId); },
+  async "session/set_config_option"({ sessionId, configId, value }) { const s = this.session(sessionId); await s.set(configId, value); return { configOptions: s.options() }; },
+  async "session/prompt"({ sessionId, prompt }) { return this.session(sessionId).prompt(prompt); },
+  async "session/cancel"({ sessionId }) { const s = this.session(sessionId); await s.chat.stop(); },
+};
+
+export async function serve({ input = process.stdin, output = process.stdout, err = process.stderr } = {}) {
+  const agent = new Agent({ write: (m) => output.write(`${JSON.stringify(m)}\n`), note: (t) => err.write(`orbit: ${t}\n`) });
+  let kept = ""; input.setEncoding("utf8");
+  await new Promise((over) => {
+    input.on("data", (d) => { kept += d; const lines = kept.split("\n"); kept = lines.pop(); for (const l of lines) if (l.trim()) agent.hear(l); });
+    input.on("end", over); input.on("error", over); for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(s, over);
+  });
+  await agent.close(); // what it was doing goes on in Orbit
+}

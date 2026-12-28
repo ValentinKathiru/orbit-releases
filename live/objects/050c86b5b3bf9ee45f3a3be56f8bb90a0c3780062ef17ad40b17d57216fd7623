@@ -1,0 +1,74 @@
+// How things look in a terminal: colors (none with NO_COLOR or when it isn't a screen), and an answer's Markdown, line by line.
+import { changedLines } from "./changes.mjs";
+import { clean } from "./chat.mjs";
+import { fit, width } from "./prompt.mjs";
+
+export function painter(stream = process.stdout, env = process.env) {
+  const on = env.FORCE_COLOR ? env.FORCE_COLOR !== "0" : Boolean(stream.isTTY) && !env.NO_COLOR && env.TERM !== "dumb";
+  const paint = (open, close) => (text) => (on ? `\x1b[${open}m${text}\x1b[${close}m` : String(text));
+  return { on, bold: paint(1, 22), dim: paint(2, 22), italic: paint(3, 23), underline: paint(4, 24), red: paint(31, 39), green: paint(32, 39), yellow: paint(33, 39), blue: paint(34, 39), violet: paint(35, 39), cyan: paint(36, 39) };
+}
+
+const inline = (text, c) => text.split(/(`[^`\n]+`)/).map((part) => (/^`[^`]+`$/.test(part) ? c.cyan(c.on ? part.slice(1, -1) : part)
+  : c.on ? part.replace(/\*\*([^*\n]+)\*\*/g, (_, t) => c.bold(t)).replace(/(^|[\s(])\*([^*\s][^*\n]*)\*(?=[\s).,;:!?]|$)/g, (_, b, t) => `${b}${c.italic(t)}`).replace(/\[([^\]\n]+)\]\((https?:[^)\s]+)\)/g, (_, t, url) => (t === url ? c.underline(url) : `${t} (${c.underline(url)})`)) : part)).join("");
+
+const WORDS = /^(?:abstract|and|as|async|await|begin|break|case|catch|class|const|continue|def|default|defer|del|do|elif|else|end|enum|except|export|extends|False|false|final|finally|fn|for|from|func|function|go|if|impl|implements|import|in|interface|is|let|match|module|mut|new|nil|None|not|null|or|package|private|protected|pub|public|raise|return|select|self|SELECT|FROM|WHERE|INSERT|UPDATE|static|struct|super|switch|this|throw|trait|True|true|try|type|typeof|undefined|use|var|void|while|with|yield)$/;
+// Code in a few colors: text, comments, numbers and the words most languages share.
+export function code(line, c) {
+  if (!c.on) return line;
+  return line.replace(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|((?:^|\s)(?:\/\/|#(?!\w*\{)|--\s).*$|\/\*.*?\*\/)|\b(\d[\w.]*)\b|\b([A-Za-z]+)\b/g, (all, text, note, number, word) => (text ? c.green(text) : note ? c.dim(note) : number ? c.yellow(number) : WORDS.test(word) ? c.violet(word) : all));
+}
+// A changed file: what goes out in red, what comes in in green.
+export function changeLines(change, c, { most = 40, wide = 100 } = {}) {
+  const { lines, added, removed } = changedLines(change), digits = String(Math.max(1, ...lines.map((l) => l[2] ?? 0))).length, room = Math.max(20, wide - digits - 8);
+  const cut = (l) => { const t = clean(l.replaceAll("\t", "  ")); return width(t) > room ? fit(t, room) : t; };
+  const shown = lines.slice(0, most).map(([mark, line, n]) => (mark === "…" ? c.dim(`    ${" ".repeat(digits)} ⋮`) : `    ${c.dim(String(n).padStart(digits))} ${mark === "+" ? c.green(`+ ${cut(line)}`) : mark === "-" ? c.red(`- ${cut(line)}`) : c.dim(`  ${cut(line)}`)}`));
+  if (lines.length > most) shown.push(c.dim(`    … ${lines.length - most} more lines`));
+  return { text: shown.join("\n"), count: `${added ? c.green(`+${added}`) : ""}${added && removed ? " " : ""}${removed ? c.red(`-${removed}`) : ""}` };
+}
+
+// Writes an answer as it comes, a whole line at a time: only then is it known what a line is.
+export class Answer {
+  constructor(write, colors) { this.write = write; this.c = colors; this.kept = ""; this.fence = null; this.table = []; }
+  add(text) {
+    this.kept += text;
+    const end = this.kept.lastIndexOf("\n");
+    if (end < 0) return;
+    const whole = this.kept.slice(0, end); this.kept = this.kept.slice(end + 1);
+    const out = whole.split("\n").flatMap((l) => this.#rows(l));
+    if (out.length) this.write(out.join("\n"));
+  }
+  end() { const out = [...(this.kept ? this.#rows(this.kept) : []), ...this.#table()]; if (out.length) this.write(out.join("\n")); this.kept = ""; this.fence = null; }
+  // A table is written once all of it is here: only then is it known how wide its columns are.
+  #rows(line) { if (this.c.on && !this.fence && /^\s*\|.*\|\s*$/.test(line)) { this.table.push(line); return []; } return [...this.#table(), this.#line(line)]; }
+  #table() {
+    const lines = this.table; this.table = [];
+    if (!lines.length) return [];
+    const c = this.c, rows = lines.map((l) => l.trim().slice(1, -1).split(/(?<!\\)\|/).map((x) => inline(x.trim().replaceAll("\\|", "|"), c))), rule = (r) => r.every((x) => /^:?-+:?$/.test(x));
+    if (rows.length < 2 || !rule(rows[1])) return lines.map((l) => this.#line(l));
+    const wide = rows[0].map((_, i) => Math.max(...rows.filter((r) => !rule(r)).map((r) => width(r[i] ?? ""))));
+    if (wide.reduce((n, w) => n + w + 3, 2) > (process.stdout.columns || 100)) return lines.map((l) => this.#line(l));
+    return rows.map((r, n) => (rule(r) ? c.dim(`  ${wide.map((w) => "─".repeat(w)).join("─┼─")}`) : `  ${wide.map((w, i) => { const x = r[i] ?? ""; return `${n ? x : c.bold(x)}${" ".repeat(Math.max(0, w - width(x)))}`; }).join(c.dim(" │ "))}`));
+  }
+  #line(line) {
+    const c = this.c, mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark && (!this.fence || (mark[0] === this.fence[0] && mark.length >= this.fence.length))) { this.fence = this.fence ? null : mark; return c.dim(line); }
+    if (this.fence) return code(line, c);
+    const head = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (head && c.on) return c.bold(inline(head[2].replace(/\*\*/g, ""), c));
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) return c.dim(line);
+    const item = /^(\s*)([-*+])\s+(.*)$/.exec(line);
+    if (item && c.on) return `${item[1]}${c.violet("•")} ${inline(item[3], c)}`;
+    const quote = /^\s*>\s?(.*)$/.exec(line);
+    if (quote && c.on) return `${c.dim("│")} ${inline(quote[1], c)}`;
+    return inline(line, c);
+  }
+}
+
+export const howLong = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; };
+export const ago = (at) => { const m = Math.round((Date.now() - (typeof at === "number" ? at : Date.parse(at))) / 60_000); return !Number.isFinite(m) ? "" : m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+const MARKS = { running: ["·", "dim"], ok: ["✓", "green"], failed: ["✗", "red"], declined: ["–", "yellow"], stopped: ["–", "yellow"], held: ["–", "yellow"] };
+export function stepLine({ verb, target, state }, c, width = 100) {
+  const [mark, color] = MARKS[state] ?? MARKS.ok, room = Math.max(20, width - verb.length - 6), end = { failed: " (failed)", declined: " (not allowed)", stopped: " (stopped)", held: " (waits for the plan)" }[state] ?? "";
+  return `  ${c[color](mark)} ${verb}${target ? ` ${c.dim(target.length > room ? `${target.slice(0, room - 1)}…` : target)}` : ""}${c.dim(end)}`;
+}
