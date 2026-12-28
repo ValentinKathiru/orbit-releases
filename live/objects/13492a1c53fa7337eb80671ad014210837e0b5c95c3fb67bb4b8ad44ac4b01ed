@@ -1,0 +1,127 @@
+// The Simulator tab's side of the iOS simulator: the screen of the one in use, streamed into Orbit's side panel, with the
+// person's touches and keys passed back. The chat's tools (simulator-server.mjs) work on the same simulator.
+import { Helper, MODIFIERS, changeState, devices, edgeAt, hasSimulators, pickDevice, plainPicture, pressButton, pressKey, readState, startDevice, stopDevice, stopLater, toScreen, turnDevice, typeText } from "./simulator.mjs";
+import { spawnSync } from "node:child_process";
+
+const API = { changeState, devices, hasSimulators, plainPicture, pressButton, readState, startDevice, stopDevice, stopLater, turnDevice, typeText };
+const wrong = (message) => Object.assign(new Error(message), { status: 400 });
+const IDLE_MS = 30 * 60_000;
+// Apple's own simulator windows, or a test run: then somebody else is using it too.
+const OTHERS = "/(Simulator|DeviceHub)\\.app/Contents/MacOS/|/usr/bin/xcodebuild";
+const othersUse = () => spawnSync("/usr/bin/pgrep", ["-f", OTHERS], { timeout: 1000 }).status === 0;
+
+export class SimulatorView {
+  constructor({ api = {}, helper = null, everyMs = 2500, others = othersUse } = {}) {
+    this.api = { ...API, ...api }; this.everyMs = everyMs; this.others = others;
+    this.helper = helper ?? new Helper(); this.helper.onEvent = (e) => this.#event(e);
+    this.clients = new Set(); this.frame = null; this.meta = { devices: [] };
+    this.watching = null; // "udid:how it is held" that the helper shows
+    this.timer = null; this.busy = false; this.starting = null; this.plain = false; this.watchedAt = Date.now();
+    this.idle = setInterval(() => this.rest().catch(() => {}), 5 * 60_000); this.idle.unref();
+  }
+  available() { return this.api.hasSimulators(); }
+
+  // A watcher: gets { meta } when something about the simulators changes and { frame } for each new picture.
+  subscribe(send) {
+    this.clients.add(send);
+    send({ meta: this.meta });
+    if (this.frame) send({ frame: this.frame });
+    if (!this.timer) { this.timer = setInterval(() => this.sync().catch(() => {}), this.everyMs); this.sync().catch(() => {}); }
+    return () => {
+      this.clients.delete(send);
+      if (!this.clients.size) { clearInterval(this.timer); this.timer = null; this.watchedAt = Date.now(); this.#let(); this.helper.close(); }
+    };
+  }
+  #emit(value) { for (const send of this.clients) { try { send(value); } catch { /* a closed stream */ } } }
+  #setMeta(patch) {
+    const next = { ...this.meta, ...patch };
+    if (JSON.stringify(next) === JSON.stringify(this.meta)) return;
+    this.meta = next; this.#emit({ meta: next });
+  }
+  #let() { this.watching = null; this.frame = null; }
+  #event(e) {
+    if (e.event === "frame") { if (!this.watching?.startsWith(e.udid)) return; this.frame = { data: e.data, width: e.width, height: e.height }; this.#emit({ frame: this.frame }); }
+    else if (this.watching) { this.#let(); this.#emit({ frame: null }); } // the simulator was turned off, or the helper stopped: the next look starts over
+  }
+
+  async sync() {
+    if (this.busy || !this.clients.size) return;
+    this.busy = true;
+    try {
+      let list; try { list = await this.api.devices(); } catch (error) { this.#setMeta({ problem: error.message }); return; }
+      const state = this.api.readState(), on = list.filter((d) => d.on), current = on.length ? pickDevice(on, null, state) : null, held = current ? state.held?.[current.udid] ?? 1 : 1;
+      this.#setMeta({ problem: null, devices: list.map(({ udid, name, system, on }) => ({ udid, name, system, on })), current: current?.udid ?? null, suggested: current?.udid ?? (list.length ? pickDevice(list, null, state).udid : null), held, starting: this.starting ?? this.#chatStarts(state) });
+      if (!current) { if (this.watching) { this.#let(); await this.helper.ask("unwatch").catch(() => {}); } return; }
+      const want = `${current.udid}:${held}`;
+      if (this.watching !== want) {
+        this.frame = null; this.watching = want;
+        try { await this.helper.ask("watch", { udid: current.udid, held }); this.plain = false; this.#setMeta({ lookOnly: null }); }
+        catch (error) { this.plain = true; this.#setMeta({ lookOnly: error.message }); }
+      }
+      if (this.plain) { // slow pictures are better than none
+        const p = await this.api.plainPicture(current.udid);
+        if (p.width) this.#event({ event: "frame", udid: current.udid, ...p });
+        if (this.clients.size && !this.again) this.again = setTimeout(() => { this.again = null; this.sync().catch(() => {}); }, 700);
+      }
+    } finally { this.busy = false; this.#unwatched(); }
+  }
+  // The chat's tools run in a process of their own and say in the shared state what they are starting.
+  #chatStarts({ starting }) { return starting && Date.now() - starting.at < 300_000 ? starting.udid : null; }
+  // The last watcher may have left while the helper was being asked, which starts it again.
+  #unwatched() { if (!this.clients.size) { this.#let(); this.helper.close(); } }
+
+  async start(udid) {
+    const device = (await this.api.devices()).find((d) => d.udid === udid);
+    if (!device) throw wrong("That simulator isn't there any more.");
+    if (this.starting ?? this.#chatStarts(this.api.readState())) throw Object.assign(new Error("A simulator is already starting."), { status: 409 });
+    this.starting = udid; this.#setMeta({ starting: udid });
+    try { await this.api.startDevice(device); } catch (error) { throw Object.assign(new Error(`${error.message[0].toUpperCase()}${error.message.slice(1)}.`), { status: 422 }); }
+    finally { this.starting = null; this.#setMeta({ starting: null }); this.sync().catch(() => {}); }
+    return { ok: true };
+  }
+  async stop(udid) { this.#known(udid); await this.api.stopDevice(udid); this.sync().catch(() => {}); return { ok: true }; }
+  #known(udid) { if (!this.meta.devices.some((d) => d.udid === udid)) throw wrong("That simulator isn't there any more."); }
+
+  // The person's input. Points go from 0 to 1 over the picture as it is shown.
+  async input(ev) { try { return await this.#input(ev); } finally { this.#unwatched(); } }
+  async #input(ev) {
+    const udid = this.meta.current, held = this.meta.held ?? 1;
+    if (!udid) throw Object.assign(new Error("No simulator is on."), { status: 409 });
+    this.api.changeState({ usedAt: Date.now() });
+    if (ev.kind === "touch") {
+      const points = (Array.isArray(ev.points) ? ev.points : []).slice(0, 2).map((p) => [Number(p?.[0]), Number(p?.[1])]);
+      if (!points.length || points.flat().some((n) => !(n >= 0 && n <= 1))) throw wrong("bad touch");
+      if (ev.type === "down") this.edge = points.length === 1 ? edgeAt(points[0], held) : 0; // where it began counts until it ends
+      await this.helper.ask("touch", { udid, points: points.map((p) => toScreen(p, held)), down: ev.type !== "up", edge: this.edge ?? 0 });
+    } else if (ev.kind === "key") {
+      const usage = Number(ev.usage);
+      if (!Number.isInteger(usage) || usage < 4 || usage > 231) throw wrong("bad key");
+      await this.helper.ask("key", { udid, usage, down: ev.type !== "up" });
+    } else if (ev.kind === "combo") { // a shortcut with Cmd
+      const usage = Number(ev.usage);
+      if (!Number.isInteger(usage) || usage < 4 || usage > 82) throw wrong("bad key");
+      await pressKey(this.helper, udid, { usage, mods: [MODIFIERS.cmd, ...(ev.shift ? [MODIFIERS.shift] : [])] });
+    } else if (ev.kind === "text") { const text = String(ev.text ?? "").slice(0, 100_000); if (text) await this.api.typeText(this.helper, udid, text); }
+    else if (ev.kind === "button") await this.api.pressButton(this.helper, udid, String(ev.name), held);
+    else if (ev.kind === "turn") { if (![1, 3, 4].includes(ev.held)) throw wrong("bad turn"); await this.api.turnDevice(this.helper, udid, ev.held); this.sync().catch(() => {}); }
+    else throw wrong("unknown input");
+    return { ok: true };
+  }
+  use(udid) { this.#known(udid); this.api.changeState({ current: udid }); this.sync().catch(() => {}); return { ok: true }; }
+
+  // A simulator nobody sees keeps gigabytes of memory. One Orbit started is turned off after half an hour without anybody
+  // watching or using it, and when Orbit closes; one the person started is theirs.
+  async rest(now = Date.now()) {
+    const { started = [], usedAt = 0 } = this.api.readState();
+    if (!started.length || this.clients.size || this.starting || now - Math.max(usedAt, this.watchedAt) < IDLE_MS || this.others()) return;
+    for (const udid of started) await this.api.stopDevice(udid).catch(() => {});
+  }
+  // Orbit is closing and can't wait: a small process of its own does it.
+  leave() {
+    clearInterval(this.idle); clearInterval(this.timer); clearTimeout(this.again); this.clients.clear(); this.helper.close();
+    const started = (this.api.readState().started ?? []).filter((id) => /^[0-9A-F-]{36}$/i.test(id));
+    if (!started.length || !this.available() || this.others()) return;
+    this.api.changeState({ started: [] });
+    this.api.stopLater(started);
+  }
+}

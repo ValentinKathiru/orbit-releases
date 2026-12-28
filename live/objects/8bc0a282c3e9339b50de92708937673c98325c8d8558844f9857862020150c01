@@ -1,0 +1,256 @@
+// The iOS simulators of this Mac: which there are, starting and stopping them, and a line to the helper that shows and
+// touches one (mac-simulator.m). Used by the side panel (simulator-view.mjs) and by the chat's tools (simulator-server.mjs),
+// each with a helper of its own; what both must know is in one small file (STATE).
+//
+// No window of Apple's is opened: a simulator started here runs unseen until Orbit shows it.
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SOURCE = fileURLToPath(new URL("./mac-simulator.m", import.meta.url));
+export const homeFolder = () => join(process.env.ORBIT_HOME || join(homedir(), ".orbit"), "simulator");
+const plain = (error) => String(error?.stderr || error?.message || error).trim().split("\n").filter(Boolean).pop()?.replace(/^(xcrun: )?error: /, "") ?? "it didn't work";
+
+// ---------- Xcode ----------
+
+export function developerDir({ env = process.env, platform = process.platform } = {}) {
+  if (env.ORBIT_SIMULATOR_XCODE) return env.ORBIT_SIMULATOR_XCODE; // tests
+  if (platform !== "darwin") return null;
+  let chosen = null; try { chosen = readlinkSync("/var/db/xcode_select_link"); } catch { /* never chosen */ }
+  return [env.DEVELOPER_DIR, chosen, "/Applications/Xcode.app/Contents/Developer"].find((dir) => dir && existsSync(join(dir, "usr/bin/simctl"))) ?? null;
+}
+// Whether this computer can have a simulator at all: a Mac with Xcode (Apple's small command line tools don't have them).
+export const hasSimulators = () => Boolean(developerDir());
+
+// The language is said because an app opened from the Dock has none, and pbcopy then takes "ü" for two other letters.
+const run = (file, args, { timeout = 60_000, input = null } = {}) => new Promise((resolve, reject) => {
+  const child = execFile(file, args, { timeout, maxBuffer: 32e6, env: { ...process.env, LC_ALL: "en_US.UTF-8", DEVELOPER_DIR: developerDir() ?? "" } }, (error, stdout, stderr) => (error ? reject(Object.assign(new Error(plain({ stderr, message: error.message })), { killed: error.killed })) : resolve(stdout)));
+  if (input !== null) child.stdin.end(input);
+});
+export const simctl = (args, options) => run(join(developerDir() ?? "", "usr/bin/simctl"), args, options);
+
+// ---------- which simulators there are ----------
+
+// "com.apple.CoreSimulator.SimRuntime.iOS-26-5" -> "iOS 26.5"
+const system = (id) => { const m = /\.(iOS)-(\d+(?:-\d+)*)$/.exec(id); return m ? `iOS ${m[2].replaceAll("-", ".")}` : null; };
+const number = (s) => String(s).match(/\d+/g)?.reduce((n, part, i) => n + Number(part) / 100 ** i, 0) ?? 0;
+export function readDevices(json) {
+  return Object.entries(JSON.parse(json).devices ?? {}).flatMap(([id, list]) => {
+    const ios = system(id);
+    return ios ? list.filter((d) => d.isAvailable !== false).map((d) => ({ udid: d.udid, name: d.name, system: ios, on: d.state === "Booted", state: d.state })) : [];
+  }).sort((a, b) => Number(b.on) - Number(a.on) || number(b.system) - number(a.system) || Number(b.name.startsWith("iPhone")) - Number(a.name.startsWith("iPhone")));
+}
+export const devices = async () => readDevices(await simctl(["list", "devices", "available", "-j"]));
+
+// The one to use when nobody named one: the one in use, one that is on, the last one, then a plain iPhone.
+export function pickDevice(list, wanted, state = {}) {
+  if (!list.length) throw new Error("Xcode has no iPhone simulator yet. In Xcode, open Settings > Components and get iOS (several gigabytes)");
+  if (wanted) {
+    const w = String(wanted).trim().toLowerCase();
+    const found = list.find((d) => d.udid.toLowerCase() === w) ?? list.find((d) => d.name.toLowerCase() === w) ?? list.find((d) => `${d.name} ${d.system}`.toLowerCase().includes(w));
+    if (!found) throw new Error(`there is no simulator called ${wanted}. There are: ${[...new Set(list.map((d) => d.name))].join(", ")}`);
+    return found;
+  }
+  return list.find((d) => d.on && d.udid === state.current) ?? list.find((d) => d.on) ?? list.find((d) => d.udid === state.current) ?? list.find((d) => /^iPhone \d+$/.test(d.name)) ?? list[0];
+}
+
+// ---------- what the panel and the tools share ----------
+
+const stateFile = () => join(homeFolder(), "state.json");
+export function readState() { try { return JSON.parse(readFileSync(stateFile(), "utf8")); } catch { return {}; } }
+export function changeState(change) {
+  const next = { ...readState(), ...change };
+  mkdirSync(homeFolder(), { recursive: true });
+  const tmp = `${stateFile()}.${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(next)); renameSync(tmp, stateFile());
+  return next;
+}
+
+export async function startDevice(device) {
+  if (!device.on) {
+    const disk = statfsSync(homedir()), free = disk.bavail * disk.bsize;
+    if (free < 3e9) throw new Error(`the disk is almost full (${(free / 1e9).toFixed(1)} GB left), and a simulator needs a few gigabytes`);
+    // Told first: if Orbit is closed while this one starts, it is still known as Orbit's.
+    changeState({ started: [...new Set([...(readState().started ?? []), device.udid])], held: { ...readState().held, [device.udid]: 1 }, starting: { udid: device.udid, at: Date.now() } });
+    try { await simctl(["bootstatus", device.udid, "-b"], { timeout: 300_000 }).catch((error) => { throw new Error(error.killed ? "the simulator didn't start within five minutes" : `the simulator didn't start: ${error.message}`); }); }
+    finally { changeState({ starting: null }); }
+  }
+  changeState({ current: device.udid, usedAt: Date.now() });
+  return { ...device, on: true, state: "Booted" };
+}
+export async function stopDevice(udid) {
+  await simctl(["shutdown", udid]).catch((error) => { if (!/current state: Shutdown/i.test(error.message)) throw error; });
+  changeState({ started: (readState().started ?? []).filter((id) => id !== udid) });
+}
+
+// Without waiting for it.
+export function stopLater(udids) {
+  spawn("/bin/sh", ["-c", 'tool="$1"; shift; for id in "$@"; do "$tool" shutdown "$id"; done', "orbit-simulator", join(developerDir(), "usr/bin/simctl"), ...udids], { detached: true, stdio: "ignore", env: { ...process.env, DEVELOPER_DIR: developerDir() } }).unref();
+}
+
+// ---------- the helper ----------
+
+// Built once per version of Orbit's source and of Xcode, in a second or two.
+async function helperProgram() {
+  if (process.env.ORBIT_SIMULATOR_HELPER) return JSON.parse(process.env.ORBIT_SIMULATOR_HELPER); // tests
+  const dir = developerDir(), source = readFileSync(SOURCE);
+  let version = ""; try { version = readFileSync(join(dir, "../version.plist"), "utf8"); } catch { /* built again then */ }
+  const name = `helper-${createHash("sha256").update(source).update(dir).update(version).digest("hex").slice(0, 16)}`, file = join(homeFolder(), name);
+  if (!existsSync(file)) {
+    mkdirSync(homeFolder(), { recursive: true });
+    const tmp = `${file}.${randomUUID()}`;
+    try {
+      await run("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-fobjc-arc", "-O1", "-w", "-mmacosx-version-min=13.0", ...["Foundation", "AppKit", "CoreImage", "ImageIO", "IOSurface"].flatMap((f) => ["-framework", f]), SOURCE, "-o", tmp], { timeout: 120_000 });
+      renameSync(tmp, file);
+    } finally { rmSync(tmp, { force: true }); }
+    for (const old of readdirSync(homeFolder())) if (/^helper-[0-9a-f]{16}$/.test(old) && old !== name) rmSync(join(homeFolder(), old), { force: true });
+  }
+  return [file, dir];
+}
+
+export class Helper {
+  constructor({ onEvent = () => {} } = {}) { this.onEvent = onEvent; this.child = null; this.next = 1; this.pending = new Map(); this.starting = null; }
+
+  async #start() {
+    const [cmd, ...args] = await helperProgram();
+    const c = this.child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, DEVELOPER_DIR: developerDir() ?? "" } });
+    let parts = [], errors = "";
+    c.stdout.setEncoding("utf8");
+    c.stdout.on("data", (d) => {
+      const lines = d.split("\n");
+      while (lines.length > 1) { const line = parts.join("") + lines.shift(); parts = []; this.#line(line); }
+      if (lines[0]) parts.push(lines[0]); // a picture arrives in many pieces
+    });
+    c.stderr.on("data", (d) => { errors = (errors + d).slice(-1500); });
+    c.stdin.on("error", () => { /* the exit below says it */ });
+    const gone = (why) => {
+      const mine = this.child === c; if (mine) this.child = null; // not one that was closed and maybe followed by another
+      for (const [id, p] of this.pending) if (p.child === c) { this.pending.delete(id); clearTimeout(p.timer); p.reject(new Error(`the part of Orbit that shows the simulator stopped${why ? `: ${why}` : ""}`)); }
+      if (mine) this.onEvent({ event: "closed" });
+    };
+    c.on("error", (e) => gone(e.message)); c.on("exit", () => gone(errors.trim().split("\n").pop()?.slice(0, 200)));
+  }
+  #line(line) {
+    let m; try { m = JSON.parse(line); } catch { return; }
+    if (m.event) return this.onEvent(m);
+    const p = this.pending.get(m.id); if (!p) return;
+    this.pending.delete(m.id); clearTimeout(p.timer);
+    m.error ? p.reject(new Error(m.error)) : p.resolve(m.result);
+  }
+  async ask(op, params = {}, ms = 20_000) {
+    if (!this.child) await (this.starting ??= this.#start().finally(() => { this.starting = null; }));
+    const c = this.child, id = this.next++;
+    if (!c) throw new Error("the part of Orbit that shows the simulator didn't start");
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error("the simulator didn't answer in time")); if (this.child === c) { this.close(); this.onEvent({ event: "closed" }); } }, ms);
+      this.pending.set(id, { resolve, reject, timer, child: c });
+      c.stdin.write(`${JSON.stringify({ id, op, ...params })}\n`);
+    });
+  }
+  close() { const c = this.child; this.child = null; try { c?.kill(); } catch { /* gone */ } }
+}
+
+// Apple's own picture, for when the helper can't get one.
+export async function plainPicture(udid) {
+  const file = join(homeFolder(), `shot-${randomUUID()}.jpg`);
+  mkdirSync(homeFolder(), { recursive: true });
+  try {
+    await simctl(["io", udid, "screenshot", "--type=jpeg", file], { timeout: 20_000 });
+    await run("/usr/bin/sips", ["-Z", "1400", "-s", "formatOptions", "75", file]).catch(() => ""); // sips won't change a picture and tell its size in one go
+    const out = await run("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", file]).catch(() => "");
+    return { data: readFileSync(file).toString("base64"), width: Number(/pixelWidth: (\d+)/.exec(out)?.[1]) || 0, height: Number(/pixelHeight: (\d+)/.exec(out)?.[1]) || 0 };
+  } finally { rmSync(file, { force: true }); }
+}
+
+// ---------- fingers and keys ----------
+
+// A point from 0 to 1 as it is seen, on the upright screen the simulator knows. `held` is a UIDeviceOrientation: 1 upright,
+// 3 turned to the left (its top points left), 4 turned to the right.
+export const toScreen = ([x, y], held = 1) => (held === 3 ? [1 - y, x] : held === 4 ? [y, 1 - x] : [x, y]);
+// A swipe that begins at the bottom or top edge belongs to the system (home, notifications), and has to say so.
+// The numbers are the upright screen's edges: 1 top, 2 left, 3 bottom, 4 right.
+const EDGES = { 1: { bottom: 3, top: 1 }, 3: { bottom: 2, top: 4 }, 4: { bottom: 4, top: 2 } };
+export const edgeAt = ([, y], held = 1) => (y > 0.975 ? EDGES[held]?.bottom : y < 0.02 ? EDGES[held]?.top : 0) ?? 0;
+
+const NAMED = { enter: 40, return: 40, escape: 41, esc: 41, backspace: 42, delete: 42, tab: 43, space: 44, right: 79, left: 80, down: 81, up: 82, arrowright: 79, arrowleft: 80, arrowdown: 81, arrowup: 82, home: 74, end: 77, pageup: 75, pagedown: 78 };
+const SIGNS = "-_=+[{]}\\|\u0000\u0000;:'\"`~,<.>/?", NUMBERS = "1!2@3#4$5%6^7&8*9(0)";
+export const MODIFIERS = { ctrl: 0xe0, control: 0xe0, shift: 0xe1, alt: 0xe2, option: 0xe2, cmd: 0xe3, command: 0xe3, meta: 0xe3, mod: 0xe3 };
+// The key (USB usage code) that writes a character on a US keyboard, which is what a simulator has; null when none does.
+export function keyFor(char) {
+  if (/^[a-z]$/i.test(char)) return { usage: 4 + char.toLowerCase().charCodeAt(0) - 97, shift: char !== char.toLowerCase() };
+  if (char === "\n" || char === "\r") return { usage: 40, shift: false };
+  if (char === "\t") return { usage: 43, shift: false };
+  if (char === " ") return { usage: 44, shift: false };
+  const n = NUMBERS.indexOf(char), s = char === "\u0000" ? -1 : SIGNS.indexOf(char);
+  return n >= 0 ? { usage: 30 + (n >> 1), shift: n % 2 === 1 } : s >= 0 ? { usage: 45 + (s >> 1), shift: s % 2 === 1 } : null;
+}
+// "Cmd+Shift+H", "Enter" -> { usage, mods: [usage] }
+export function parseCombo(combo) {
+  const parts = String(combo ?? "").replace(/\+\+$/, "+plus").split("+").filter(Boolean).map((p) => (p === "plus" ? "+" : p));
+  const last = parts.pop(), key = last && (NAMED[last.toLowerCase()] ? { usage: NAMED[last.toLowerCase()], shift: false } : [...last].length === 1 ? keyFor(last) : null);
+  if (!key) throw new Error(`there is no key ${combo}`);
+  const mods = parts.map((p) => { const m = MODIFIERS[p.toLowerCase()]; if (!m) throw new Error(`there is no key ${p}`); return m; });
+  return { usage: key.usage, mods: key.shift && !mods.length ? [MODIFIERS.shift] : mods };
+}
+export async function pressKey(helper, udid, { usage, mods = [] }) {
+  const down = [];
+  try { for (const u of [...mods, usage]) { await helper.ask("key", { udid, usage: u, down: true }); down.push(u); } }
+  finally { for (const u of down.reverse()) await helper.ask("key", { udid, usage: u, down: false }); }
+}
+// Short plain text is typed; anything else goes over the simulator's clipboard, which also keeps autocorrect out of it.
+export async function typeText(helper, udid, text) {
+  const chars = [...text], keys = chars.map(keyFor);
+  if (chars.length > 200 || keys.includes(null)) {
+    await simctl(["pbcopy", udid], { input: text });
+    return pressKey(helper, udid, { usage: keyFor("v").usage, mods: [MODIFIERS.cmd] });
+  }
+  for (const k of keys) await pressKey(helper, udid, { usage: k.usage, mods: k.shift ? [MODIFIERS.shift] : [] });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A finger along points as they are seen; `two` adds a second finger mirrored at the screen's middle.
+export async function finger(helper, udid, points, { held = 1, hold = 40, ms = 250, rest = 0 } = {}) {
+  const edge = points.length > 1 ? edgeAt(points[0], held) : 0, at = (p) => ({ udid, points: [toScreen(p, held)], edge });
+  let last = points[0];
+  await helper.ask("touch", { ...at(last), down: true });
+  try {
+    await sleep(hold);
+    for (let i = 1; i < points.length; i++) {
+      const from = points[i - 1], steps = Math.max(4, Math.round(ms / 16 / (points.length - 1)));
+      for (let k = 1; k <= steps; k++) { last = [0, 1].map((j) => from[j] + (points[i][j] - from[j]) * k / steps); await helper.ask("touch", { ...at(last), down: true }); await sleep(12); }
+    }
+    // A resting finger trembles by less than a pixel or two: when it falls silent (or says the same point again), iOS counts
+    // its last speed, and a rest becomes a flick.
+    for (let end = Date.now() + rest, k = 0; Date.now() < end; k++) { await helper.ask("touch", { ...at([last[0], last[1] + (k % 2) * 0.0005]), down: true }); await sleep(12); }
+  } finally { await helper.ask("touch", { ...at(last), down: false }); }
+}
+
+// The home screen's own program has a space for a name; on an iPad a part of the Dock can stand in front of it.
+export const isHome = ({ nodes }) => ["", "DockFolderViewService"].includes((nodes[0]?.name ?? "").trim());
+// The app switcher as an outline: the home screen's program with big cards. (On an iPad the Dock's buttons show too.)
+const isCard = (o, n) => n !== o.nodes[0] && n.role === "AXGenericElement" && n.w > o.width / 6 && n.h > o.height / 6;
+export const isSwitcher = (o) => isHome(o) && o.nodes.some((n) => isCard(o, n));
+// Its cards are plain boxes to iOS, which an outline leaves out; a tap on one opens that app, so they count as buttons.
+export const withCards = (o) => o.nodes.map((n) => (isCard(o, n) && n.name ? { ...n, role: "AXButton" } : n));
+
+export const BUTTONS = ["home", "lock", "app_switcher", "siri"];
+export async function pressButton(helper, udid, name, held = 1) {
+  if (name === "home") {
+    // Out of the app switcher only a swipe leads home: the home screen's program is in front there already.
+    // Reading the whole screen can take seconds on an iPad, so an app is left without it.
+    const outline = (o) => helper.ask("outline", { udid, held, ...o });
+    if (await outline({ front: true }).then(isHome, () => false) && await outline().then(isSwitcher, () => false)) return finger(helper, udid, [[0.5, 0.99], [0.5, 0.3]], { held, ms: 150 });
+    return simctl(["launch", udid, "com.apple.springboard"]); // the button's own message is ignored since Xcode 26
+  }
+  if (name === "lock") return helper.ask("button", { udid, source: 1 });
+  if (name === "siri") return helper.ask("button", { udid, source: 0x400002, hold: 0.4 });
+  if (name === "app_switcher") return finger(helper, udid, [[0.5, 0.99], [0.5, 0.55]], { held, ms: 400, rest: 600 });
+  throw new Error(`there is no button ${name}; there are ${BUTTONS.join(", ")}`);
+}
+export async function turnDevice(helper, udid, held) {
+  await helper.ask("turn", { udid, orientation: held });
+  changeState({ held: { ...readState().held, [udid]: held } });
+}

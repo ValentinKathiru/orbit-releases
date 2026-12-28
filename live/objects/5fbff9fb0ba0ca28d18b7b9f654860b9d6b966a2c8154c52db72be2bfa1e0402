@@ -1,0 +1,229 @@
+#!/usr/bin/env node
+// Orbit Simulator: runs and uses apps in the iOS simulator, as a tool server (MCP over stdio). Only on a Mac with Xcode.
+//
+// Built like Orbit's browser tool: the screen is read as a short outline with refs (e5), an action answers with only what
+// changed, several steps go in one call, and pictures are there for how things look. The person sees the same simulator in
+// the Simulator tab (simulator-view.mjs) and can use it too.
+//
+// Tools: simulator_open, simulator_look, simulator_act, simulator_logs
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { basename, isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
+import { RefBook, clean, diffLines, filterOutline, fitLines, renderOutline } from "../browser-tools/snapshot.mjs";
+import { outlineOf } from "../computer-tools/computer-server.mjs";
+import * as sim from "./simulator.mjs";
+
+const VERSION = "1.0.0", LOOK_CHARS = 9000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const STEP = {
+  action: { type: "string", enum: ["tap", "double_tap", "long_press", "fill", "type", "press", "swipe", "scroll", "button", "rotate", "wait"],
+    description: "fill replaces a field's text, type adds where the cursor is; press takes key (Enter, Backspace, Cmd+A); swipe goes from ref or x, y to to_ref or to_x, to_y; scroll shows more in direction; button: home, lock, app_switcher; rotate: portrait, left, right" },
+  ref: { type: "string", description: "A ref from the outline, e.g. e5" },
+  x: { type: "integer", description: "Instead of ref: pixels from the left in the latest picture" }, y: { type: "integer" },
+  to_ref: { type: "string" }, to_x: { type: "integer" }, to_y: { type: "integer" },
+  text: { type: "string" }, key: { type: "string" }, button: { type: "string", enum: ["home", "lock", "app_switcher"] },
+  direction: { type: "string", enum: ["up", "down", "left", "right"] }, to: { type: "string", enum: ["portrait", "left", "right"], description: "rotate" },
+  ms: { type: "integer", description: "wait" },
+};
+export const TOOLS = [
+  { name: "simulator_open", description: "Start an iPhone or iPad simulator and run an app in it. The person sees it live inside Orbit; no Simulator window is needed. app is a built .app folder (installed and started fresh) or the id of an app that is on it; url opens a link. Build with xcodebuild first (-sdk iphonesimulator). Returns the screen as an outline with refs for simulator_act.",
+    inputSchema: { type: "object", properties: { device: { type: "string", description: 'e.g. "iPhone 17" or "iPad"; leave out for the one in use' }, app: { type: "string", description: "Absolute path of a .app, or a bundle id" }, url: { type: "string" }, arguments: { type: "array", items: { type: "string" }, description: "Launch arguments for the app" } } },
+    annotations: { title: "Open the simulator", readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+  { name: "simulator_look", description: "The simulator's screen now, as an outline with refs. picture: true adds a picture, for how it looks. simulator_open and simulator_act already return the outline or what changed.",
+    inputSchema: { type: "object", properties: { picture: { type: "boolean" }, search: { type: "string", description: "Only what contains these words" } } },
+    annotations: { title: "Look at the simulator", readOnlyHint: true, openWorldHint: false } },
+  { name: "simulator_act", description: "Use the app in the simulator: tap, type, swipe, scroll, press buttons, rotate. One action, or several as steps. Returns what changed on the screen; picture: true adds a picture.",
+    inputSchema: { type: "object", properties: { ...STEP, picture: { type: "boolean" }, steps: { type: "array", items: { type: "object" }, description: "Several actions in order, each with the same fields" } } },
+    annotations: { title: "Use the simulator", readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+  { name: "simulator_logs", description: "What the app started with simulator_open printed (print, NSLog, crash messages), newest last.",
+    inputSchema: { type: "object", properties: { search: { type: "string", description: "Only lines with this" }, lines: { type: "integer", description: "Default 60" } } },
+    annotations: { title: "Read the app's output", readOnlyHint: true, openWorldHint: false } },
+];
+
+const ROLES = { AXButton: "button", AXLink: "link", AXTextField: "textbox", AXTextArea: "textbox", AXSearchField: "textbox", AXSecureTextField: "textbox", AXCheckBox: "checkbox", AXSwitch: "switch", AXRadioButton: "radio", AXPopUpButton: "combobox", AXComboBox: "combobox", AXSlider: "slider",
+  AXStaticText: "text", AXHeading: "heading", AXImage: "image", AXTable: "list", AXList: "list", AXOutline: "list", AXToolbar: "toolbar", AXTabGroup: "tablist", AXMenu: "menu", AXMenuItem: "menuitem", AXSheet: "sheet", AXWebArea: "webarea", AXCell: "row", AXRow: "row", AXIncrementor: "stepper", AXKey: "button" };
+// The helper's list -> what outlineOf (computer-server.mjs) draws.
+export function nodesOf(raw) {
+  return raw.map((n) => {
+    const secure = n.role === "AXSecureTextField" || n.subrole === "AXSecureTextField", role = ROLES[n.subrole] ?? ROLES[n.role] ?? "group", on = ["checkbox", "switch"].includes(role);
+    return { i: n.i, parent: n.parent, role, name: n.name || (role === "text" || role === "heading" ? n.value : "") || n.id || "", value: on || role === "text" ? null : n.value ?? null, x: n.x, y: n.y, w: n.w, h: n.h, disabled: Boolean(n.disabled), checked: on && /^(1|on|true)$/i.test(n.value ?? ""), secure, can: true };
+  });
+}
+export const bundleId = (app) => new Promise((resolve, reject) => execFile("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", join(app, "Info.plist")], (e, out) => (e ? reject(new Error(`${basename(app)} isn't an app built for the simulator`)) : resolve(String(out).trim()))));
+
+export class Simulator {
+  constructor({ api = sim, helper = new sim.Helper(), idOf = bundleId } = {}) { this.api = api; this.helper = helper; this.idOf = idOf; this.refs = new RefBook(); this.lines = null; this.gen = 0; this.size = null; this.shot = null; this.device = null; }
+
+  // The simulator these steps are for: the one that was opened, as long as it is on.
+  async #ready() {
+    const list = await this.api.devices(), state = this.api.readState(), d = this.api.pickDevice(list.filter((x) => x.on).length ? list.filter((x) => x.on) : list, null, state);
+    if (!d.on) throw new Error("no simulator is on; start one with simulator_open");
+    if (this.device?.udid !== d.udid) { this.device = d; this.lines = null; this.refs = new RefBook(); this.shot = null; }
+    this.api.changeState({ current: d.udid, usedAt: Date.now() });
+    return d;
+  }
+  #held() { return this.api.readState().held?.[this.device.udid] ?? 1; }
+
+  async open({ device: wanted, app, url, arguments: args }) {
+    const list = await this.api.devices(), picked = this.api.pickDevice(list, wanted, this.api.readState()), done = [];
+    if (app && !/^[\w-]+(\.[\w-]+)+$/.test(app) && !(isAbsolute(app) && /\.app\/?$/.test(app) && existsSync(app) && statSync(app).isDirectory())) throw new Error(`${app} is neither the full path of a built .app folder nor an app's id`);
+    if (url && !/^[a-z][a-z\d+.-]*:/i.test(url)) throw new Error("url needs its beginning, e.g. https:// or myapp://");
+    const d = await this.api.startDevice(picked);
+    if (!picked.on) done.push(`Started ${d.name} (${d.system}).`);
+    this.device = d; this.lines = null; this.shot = null;
+    if (app) {
+      let id = app;
+      if (isAbsolute(app)) { id = await this.idOf(app); await this.api.simctl(["install", d.udid, app], { timeout: 180_000 }); done.push(`Installed ${basename(app)}.`); }
+      const logs = join(this.api.homeFolder(), "logs"); mkdirSync(logs, { recursive: true });
+      const file = join(logs, `${id}.txt`);
+      await this.api.simctl(["launch", "--terminate-running-process", `--stdout=${file}`, `--stderr=${file}`, d.udid, id, ...(args ?? []).map(String)]).catch((error) => { throw new Error(`${id} didn't start: ${error.message}`); });
+      this.api.changeState({ app: { id, file } }); done.push(`Started ${id}.`);
+      await sleep(this.api.settle ?? 1500);
+    }
+    if (url) { await this.api.simctl(["openurl", d.udid, url]); done.push(`Opened ${url}.`); await sleep(this.api.settle ?? 2000); }
+    if (!done.length) done.push(`${d.name} (${d.system}) is on.`);
+    return this.#after(done, { fresh: true });
+  }
+
+  async #read() {
+    const o = await this.helper.ask("outline", { udid: this.device.udid, held: this.#held() }, 30_000);
+    this.size = { w: o.width, h: o.height };
+    const switcher = sim.isSwitcher(o), nodes = nodesOf(switcher ? sim.withCards(o) : o.nodes), lines = (search) => { const tree = outlineOf(nodes, this.refs, this.gen); return renderOutline(search ? filterOutline(tree, search) : tree, search ? { runLimit: 1e9 } : {}); };
+    this.gen += 1;
+    return { app: switcher ? "the app switcher" : sim.isHome(o) ? "" : o.nodes[0].name, lines, cut: o.cut };
+  }
+  async #picture() {
+    const p = await this.helper.ask("shot", { udid: this.device.udid, held: this.#held() }).catch(() => this.api.plainPicture(this.device.udid));
+    this.shot = { w: p.width, h: p.height };
+    return { data: p.data, mimeType: "image/jpeg" };
+  }
+  async #after(done, { fresh = false, picture = false, isError = false, typed = null } = {}) {
+    const images = []; let body;
+    try {
+      const o = await this.#read(), lines = o.lines(), d = !fresh && this.lines ? diffLines(this.lines, lines) : null;
+      this.lines = lines;
+      body = d && !d.changed ? `No visible change in the outline.${typed ? " If nothing was typed, tap the field first, or tap the keys of the keyboard on the screen." : ""}` : d && d.text.length < LOOK_CHARS ? `Changes on the screen (refs not listed are as before):\n${d.text}`
+        : `In front: ${clean(o.app, 80) || "the home screen"}\n${fitLines(lines, LOOK_CHARS)}`;
+      if (lines.length < 2 && !picture) picture = true; // the app says nothing about itself
+    } catch (error) { body = `(The screen can't be read as an outline: ${error.message}. Go by the picture.)`; picture = true; }
+    if (picture) { images.push(await this.#picture()); body += `\nThe picture is ${this.shot.w} x ${this.shot.h} px; x and y are pixels in it.`; }
+    return { text: `${done.join("\n")}${done.length ? "\n" : ""}${body}`, images, isError };
+  }
+
+  async look({ picture = false, search }) {
+    await this.#ready();
+    if (!search) return this.#after([], { fresh: true, picture });
+    const o = await this.#read(), lines = o.lines(String(search));
+    return { text: lines.length ? fitLines(lines, LOOK_CHARS) : `Nothing on the screen matches "${search}".`, images: picture ? [await this.#picture()] : [] };
+  }
+
+  // Where a step points: from 0 to 1 over the screen as it is seen, and which way it is held.
+  #point(s, prefix = "") {
+    const ref = s[`${prefix}ref`], x = s[`${prefix}x`], y = s[`${prefix}y`], held = this.#held();
+    if (ref) {
+      const info = this.refs.get(ref);
+      if (!info || info.gen !== this.gen || !this.size) throw new Error(`${ref} isn't in the latest look at the simulator; look again`);
+      const [bx, by, bw, bh] = info.box, { w, h } = this.size;
+      const px = (bx + bw / 2) / w, py = (by + bh / 2) / h;
+      if (!(bw > 0 && bh > 0) || px <= 0 || py <= 0 || px >= 1 || py >= 1) throw new Error(`${ref} isn't showing on the screen; scroll to it first`);
+      // An app that stays upright on a turned device tells its places upright too.
+      return { at: [px, py], held: w > h ? held : 1, label: `${ref}${info.name ? ` "${clean(info.name, 50)}"` : ""}`, info };
+    }
+    if (x == null || y == null) throw new Error(prefix ? "swipe needs to_ref, or to_x and to_y" : "say where: a ref, or x and y");
+    if (!this.shot) throw new Error("x and y are pixels in a picture, and there is none yet; look with picture: true first");
+    if (x < 0 || y < 0 || x > this.shot.w || y > this.shot.h) throw new Error(`${x}, ${y} is outside the picture (${this.shot.w} x ${this.shot.h})`);
+    return { at: [x / this.shot.w, y / this.shot.h], held, label: `at ${x}, ${y}`, info: null };
+  }
+
+  async #step(s) {
+    const udid = this.device.udid, touch = (points, held, o = {}) => this.api.finger(this.helper, udid, points, { held, ...o });
+    switch (s.action) {
+      case "tap": case "double_tap": case "long_press": {
+        const p = this.#point(s);
+        await touch([p.at], p.held, { hold: s.action === "long_press" ? 900 : 50 });
+        if (s.action === "double_tap") { await sleep(90); await touch([p.at], p.held, { hold: 50 }); }
+        return `${{ tap: "Tapped", double_tap: "Double-tapped", long_press: "Held" }[s.action]} ${p.label}.`;
+      }
+      case "fill": case "type": {
+        const text = String(s.text ?? ""), fill = s.action === "fill";
+        if (s.ref || s.x != null || fill) { const p = this.#point(s); await touch([p.at], p.held, { hold: 50 }); await sleep(600); }
+        if (fill) { await this.api.pressKey(this.helper, udid, this.api.parseCombo("Cmd+A")); if (!text) await this.api.pressKey(this.helper, udid, this.api.parseCombo("Backspace")); }
+        if (text) await this.api.typeText(this.helper, udid, text);
+        return fill ? "Filled the field." : `Typed ${[...text].length} characters.`;
+      }
+      case "press": await this.api.pressKey(this.helper, udid, this.api.parseCombo(s.key ?? s.text)); return `Pressed ${s.key ?? s.text}.`;
+      case "swipe": { const a = this.#point(s), b = this.#point(s, "to_"); await touch([a.at, b.at], a.held, { ms: 300 }); return `Swiped from ${a.label} to ${b.label}.`; }
+      case "scroll": {
+        const dir = s.direction ?? "down", p = s.ref || s.x != null ? this.#point(s) : { at: [0.5, 0.5], held: this.#held() };
+        const [cx, cy] = p.at, far = 0.22, inside = (v) => Math.min(0.9, Math.max(0.1, v)), v = { down: [0, -far], up: [0, far], right: [-far, 0], left: [far, 0] }[dir];
+        if (!v) throw new Error("scroll goes up, down, left or right");
+        await touch([[inside(cx - v[0]), inside(cy - v[1])], [inside(cx + v[0]), inside(cy + v[1])]], p.held, { ms: 350, rest: 120 });
+        return `Scrolled ${dir}.`;
+      }
+      case "button": await this.api.pressButton(this.helper, udid, s.button, this.#held()); return `Pressed ${s.button}.`;
+      case "rotate": { const held = { portrait: 1, left: 3, right: 4 }[s.to]; if (!held) throw new Error("rotate goes to portrait, left or right"); await this.api.turnDevice(this.helper, udid, held); this.shot = null; await sleep(800); return `Turned to ${s.to}.`; }
+      case "wait": { const ms = Math.min(Math.max(Number(s.ms) || 1000, 0), 30_000); await sleep(ms); return `Waited ${ms} ms.`; }
+      default: throw new Error(`unknown action ${s.action}`);
+    }
+  }
+
+  async act(args, signal = null) {
+    await this.#ready();
+    const steps = Array.isArray(args.steps) && args.steps.length ? args.steps : [args], done = [];
+    if (!steps[0]?.action) throw new Error("say which action to take");
+    let failed = false;
+    for (const [i, s] of steps.entries()) {
+      try {
+        if (signal?.aborted) throw new Error("the person stopped this");
+        done.push(await this.#step(s));
+        if (i < steps.length - 1 && s.action !== "wait") await sleep(this.api.settle ?? 500);
+      } catch (error) {
+        const left = steps.length - i - 1; failed = true;
+        done.push(`Step ${i + 1} (${s?.action}${s?.ref ? ` ${s.ref}` : ""}) failed: ${error.message}.${left ? ` The ${left > 1 ? `${left} steps` : "step"} after it ${left > 1 ? "were" : "was"} not run.` : ""}`); break;
+      }
+    }
+    await sleep(this.api.settle ?? 700);
+    return this.#after(done, { picture: args.picture === true, isError: failed, typed: ["type", "fill"].includes(steps.at(-1).action) });
+  }
+
+  async logs({ search, lines = 60 }) {
+    const app = this.api.readState().app;
+    if (!app) throw new Error("start the app with simulator_open first; its output is kept from then on");
+    let text = ""; try { text = readFileSync(app.file, "utf8").slice(-400_000); } catch { /* it printed nothing */ }
+    const rows = text.split("\n").filter((l) => l.trim() && (!search || l.toLowerCase().includes(String(search).toLowerCase())));
+    return { text: rows.length ? rows.slice(-Math.min(Math.max(Number(lines) || 60, 1), 400)).map((l) => l.slice(0, 1000)).join("\n").slice(-20_000) : `${app.id} printed nothing${search ? " like that" : ""}.` };
+  }
+}
+
+function serve() {
+  const simulator = new Simulator(); let queue = Promise.resolve();
+  const running = new Map(), out = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const tools = { simulator_open: (a) => simulator.open(a), simulator_look: (a) => simulator.look(a), simulator_act: (a, signal) => simulator.act(a, signal), simulator_logs: (a) => simulator.logs(a) };
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    let msg; try { msg = JSON.parse(line); } catch { return; }
+    const { id, method, params } = msg;
+    if (method === "notifications/cancelled") { running.get(params?.requestId)?.abort(); return; }
+    if (id === undefined || id === null) return;
+    if (method === "initialize") return out({ id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "orbit-simulator", version: VERSION } } });
+    if (method === "ping") return out({ id, result: {} });
+    if (method === "tools/list") return out({ id, result: { tools: TOOLS } });
+    const tool = method === "tools/call" ? tools[params?.name] : null;
+    if (!tool) return out({ id, error: { code: -32601, message: `not found: ${params?.name ?? method}` } });
+    const stop = new AbortController(); running.set(id, stop);
+    queue = queue.then(async () => {
+      try {
+        if (stop.signal.aborted) return;
+        const r = await tool(params.arguments ?? {}, stop.signal);
+        out({ id, result: { content: [{ type: "text", text: r.text }, ...(r.images ?? []).map((im) => ({ type: "image", ...im }))], isError: Boolean(r.isError) } });
+      } catch (error) { out({ id, result: { content: [{ type: "text", text: `Simulator: ${error.message}.`.replace(/([.!?])\.$/, "$1") }], isError: true } }); }
+      finally { running.delete(id); }
+    });
+  });
+  const quit = () => { simulator.helper.close(); process.exit(0); };
+  rl.on("close", quit); process.on("SIGTERM", quit); process.on("SIGINT", quit);
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) serve();

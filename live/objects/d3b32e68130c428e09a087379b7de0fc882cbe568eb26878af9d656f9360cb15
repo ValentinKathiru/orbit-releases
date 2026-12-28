@@ -1,0 +1,157 @@
+// Simulator panel: the iPhone or iPad simulator of this Mac, live, in the side panel. The person taps, swipes and types in
+// it with mouse and keyboard while Orbit works in the same one. No window of Apple's opens for it.
+import { $, api, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { showMenu } from "./menus.js";
+import { S } from "./state.js";
+
+let es = null, meta = { devices: [] }, frame = null, known = false;
+
+function stopSimulatorView() { if (es) { es.close(); es = null; } }
+
+// Orbit's own simulator tools, or a command that puts something on a simulator.
+const usesSimulator = (ev) => /^simulator_(open|act)$/.test(String(ev.name || "").split("__").pop()) || (ev.name === "bash" && /\bsimctl\s+(boot|bootstatus|install|launch)\b/.test(ev.input?.command ?? ""));
+
+// Open the side panel on the Simulator tab (when Orbit starts using a simulator in a live turn).
+function openSimulatorPanel(paintThreadChrome, paintInspector) {
+  if (window.innerWidth <= 900 || !S.data?.simulators) return;
+  if (S.inspectorOpen && S.inspectorTab === "simulator") return;
+  S.inspectorOpen = true; store.set("inspector", true);
+  S.inspectorTab = "simulator"; store.set("inspectorTab", "simulator");
+  $("#app").classList.add("inspector-open"); $("#inspector").classList.remove("hidden");
+  paintThreadChrome(); paintInspector();
+}
+
+// One at a time and in order: a finger that is lifted before it was put down would hang. Moves that pile up become one.
+const waiting = [];
+let sending = false;
+async function send(ev) {
+  const last = waiting.at(-1);
+  if (ev.type === "move" && last?.type === "move") waiting.pop();
+  waiting.push(ev);
+  if (sending) return;
+  sending = true;
+  try { while (waiting.length) await api("/api/simulator/input", waiting.shift()).catch(problem); } finally { sending = false; }
+}
+let told = 0;
+function problem(error) { waiting.length = 0; if (Date.now() - told > 5000) { told = Date.now(); fail(error); } }
+
+// The key's place on a US keyboard, as USB numbers it.
+const CODES = { Enter: 40, Escape: 41, Backspace: 42, Space: 44, Minus: 45, Equal: 46, BracketLeft: 47, BracketRight: 48, Backslash: 49, Semicolon: 51, Quote: 52, Backquote: 53, Comma: 54, Period: 55, Slash: 56, CapsLock: 57, Home: 74, PageUp: 75, Delete: 76, End: 77, PageDown: 78, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82, NumpadEnter: 40,
+  ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, ControlRight: 228, ShiftRight: 229, AltRight: 230 };
+function usageOf(code) {
+  if (/^Key[A-Z]$/.test(code)) return 4 + code.charCodeAt(3) - 65;
+  if (/^(Digit|Numpad)\d$/.test(code)) return 30 + (Number(code.at(-1)) + 9) % 10;
+  return CODES[code] ?? null;
+}
+
+const nameOf = (d) => `${d.name}, ${d.system}`;
+const start = (udid) => api("/api/simulator/start", { udid }).catch(fail);
+
+function paintSimulator(body) {
+  $("#app").classList.remove("inspector-wide");
+  if (body.dataset.showing === "simulator" && $(".sv", body)) return;
+  body.dataset.showing = "simulator";
+  body.innerHTML = `<div class="pv sv">
+    <div class="pv-bar bv-bar">
+      <button class="btn sm ghost sv-device" id="sv-device" aria-haspopup="menu">${icon("phone", 14)}<span></span>${icon("chevron", 12)}</button><span class="grow"></span>
+      <button class="icon-btn" id="sv-home" title="Home">${icon("home", 15)}</button>
+      <button class="icon-btn" id="sv-turn" title="Rotate">${icon("undo", 15)}</button>
+      <button class="icon-btn" id="sv-shot" title="Add a picture of the screen to your message">${icon("image", 15)}</button>
+      <button class="icon-btn" id="sv-more" title="More" aria-haspopup="menu">${icon("more", 15)}</button>
+    </div>
+    <div class="bv-note hidden" id="sv-note"></div>
+    <div class="sv-stage" id="sv-stage"><div class="sv-phone hidden" id="sv-phone" tabindex="0" role="application" aria-label="Simulator screen. Click to tap, drag to swipe, type to write."><img id="sv-img" alt="" draggable="false"></div><div class="pv-state" id="sv-state"><span class="spin"></span></div></div>
+  </div>`;
+  const img = $("#sv-img", body), phone = $("#sv-phone", body), state = $("#sv-state", body);
+  const under = (b) => { const r = b.getBoundingClientRect(); return [r.left, r.bottom + 4]; };
+  $("#sv-device", body).onclick = (e) => showMenu(...under(e.currentTarget), meta.devices.map((d) => ({ icon: d.udid === meta.current ? "check" : d.on ? "eye" : "phone", label: nameOf(d), hint: d.on ? "On" : "", run: () => (d.on ? api("/api/simulator/use", { udid: d.udid }).catch(fail) : start(d.udid)) })));
+  $("#sv-home", body).onclick = () => send({ kind: "button", name: "home" });
+  $("#sv-turn", body).onclick = () => send({ kind: "turn", held: meta.held === 1 ? 3 : 1 });
+  $("#sv-more", body).onclick = (e) => showMenu(...under(e.currentTarget), [
+    { icon: "stack", label: "App switcher", run: () => send({ kind: "button", name: "app_switcher" }) },
+    { icon: "lock", label: "Lock or wake", run: () => send({ kind: "button", name: "lock" }) }, "-",
+    { icon: "stop", label: "Turn off this simulator", run: () => api("/api/simulator/stop", { udid: meta.current }).catch(fail) }]);
+  $("#sv-shot", body).onclick = async () => {
+    const input = $('#main .composer input[type="file"]') ?? $('.composer input[type="file"]');
+    if (!frame || !input) return;
+    const blob = await (await fetch(`data:image/jpeg;base64,${frame.data}`)).blob(), box = new DataTransfer();
+    box.items.add(new File([blob], "simulator.jpg", { type: "image/jpeg" }));
+    input.files = box.files; input.dispatchEvent(new Event("change", { bubbles: true }));
+    toast("Added to your message");
+  };
+
+  // ---------- fingers ----------
+  const within = (n) => Math.min(1, Math.max(0, n));
+  const at = (e) => { const r = img.getBoundingClientRect(); return [within((e.clientX - r.left) / r.width), within((e.clientY - r.top) / r.height)]; };
+  const fingers = (p, two) => (two ? [p, [1 - p[0], 1 - p[1]]] : [p]); // with Option: a second finger, mirrored, to zoom
+  let down = null, two = false, moved = 0, wheel = null, wheelEnd = null;
+  const endWheel = () => { if (!wheel) return; clearTimeout(wheelEnd); send({ kind: "touch", type: "up", points: [wheel] }); wheel = null; };
+  img.addEventListener("pointerdown", (e) => { if (e.button) return; e.preventDefault(); endWheel(); phone.focus({ preventScroll: true }); img.setPointerCapture(e.pointerId); down = at(e); two = e.altKey; send({ kind: "touch", type: "down", points: fingers(down, two) }); });
+  img.addEventListener("pointermove", (e) => { if (!down) return; const now = performance.now(); down = at(e); if (now - moved < 14) return; moved = now; send({ kind: "touch", type: "move", points: fingers(down, two) }); });
+  const lift = () => { if (!down) return; send({ kind: "touch", type: "up", points: fingers(down, two) }); down = null; };
+  img.addEventListener("pointerup", (e) => { if (down) down = at(e); lift(); });
+  img.addEventListener("pointercancel", lift);
+  img.addEventListener("contextmenu", (e) => e.preventDefault());
+  // The wheel is a finger that drags. At the edge it lifts and starts again from where the mouse is.
+  phone.addEventListener("wheel", (e) => {
+    e.preventDefault(); if (down || e.ctrlKey) return;
+    const r = img.getBoundingClientRect(), unit = e.deltaMode ? 16 : 1, begin = at(e).map((n) => Math.min(0.9, Math.max(0.1, n)));
+    if (wheel && (wheel[0] < 0.04 || wheel[0] > 0.96 || wheel[1] < 0.06 || wheel[1] > 0.94)) endWheel();
+    if (!wheel) { wheel = begin; send({ kind: "touch", type: "down", points: [wheel] }); }
+    wheel = [within(wheel[0] - e.deltaX * unit / r.width), within(wheel[1] - e.deltaY * unit / r.height)];
+    send({ kind: "touch", type: "move", points: [wheel] });
+    clearTimeout(wheelEnd); wheelEnd = setTimeout(endWheel, 110);
+  }, { passive: false });
+
+  // ---------- keys ----------
+  const held = new Set();
+  const letGo = () => { for (const usage of held) send({ kind: "key", type: "up", usage }); held.clear(); };
+  phone.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") return; // leaves the screen, so nobody without a mouse is stuck in it
+    const usage = usageOf(e.code);
+    if (e.metaKey) { // Orbit's own shortcuts stay Orbit's; text comes in through paste
+      if (/^(Key[ACXZ]|Arrow\w+|Backspace)$/.test(e.code)) { e.preventDefault(); e.stopPropagation(); letGo(); send({ kind: "combo", usage, shift: e.shiftKey }); }
+      return;
+    }
+    if (usage === null) return;
+    e.preventDefault(); e.stopPropagation();
+    if (!e.repeat) { held.add(usage); send({ kind: "key", type: "down", usage }); }
+  });
+  phone.addEventListener("keyup", (e) => { const usage = usageOf(e.code); if (held.delete(usage)) { e.preventDefault(); send({ kind: "key", type: "up", usage }); } });
+  phone.addEventListener("blur", letGo);
+  phone.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text) { e.preventDefault(); send({ kind: "text", text }); } });
+
+  const paint = () => {
+    if (!body.isConnected) return;
+    const current = meta.devices.find((d) => d.udid === meta.current), next = meta.devices.find((d) => d.udid === meta.suggested), starting = meta.devices.find((d) => d.udid === meta.starting);
+    $("#sv-device span", body).textContent = current ? current.name : "Choose a device";
+    $("#sv-device", body).classList.toggle("hidden", !meta.devices.length);
+    for (const id of ["home", "turn", "shot", "more"]) $(`#sv-${id}`, body).classList.toggle("hidden", !current);
+    const note = $("#sv-note", body), lookOnly = current && meta.lookOnly;
+    note.classList.toggle("hidden", !lookOnly);
+    note.innerHTML = lookOnly ? `${icon("info", 14)}<span>You can look but not tap here: Orbit doesn't know this version of Xcode yet.</span>` : "";
+    phone.classList.toggle("hidden", !(current && frame)); phone.classList.toggle("wide", Boolean(frame && frame.width > frame.height)); phone.classList.toggle("pad", Boolean(current?.name.startsWith("iPad")));
+    state.classList.toggle("hidden", Boolean(current && frame));
+    if (current && frame) { phone.style.setProperty("--shape", String(frame.width / frame.height)); return; }
+    const html = meta.problem ? `${icon("alert", 26)}<b>Xcode didn't answer</b><span>${esc(meta.problem)}</span>`
+      : starting ? `<span class="spin"></span><b>Starting ${esc(starting.name)}</b><span>The first start of a simulator can take a few minutes.</span>`
+      : current || !known ? '<span class="spin"></span>'
+      : next ? `${icon("phone", 26)}<b>No simulator is on</b><span>It opens here when Orbit runs an app in it. It uses a few gigabytes of memory while it is on.</span><div class="pv-actions"><button class="btn sm primary" id="sv-start">Start ${esc(next.name)}</button></div>`
+      : `${icon("phone", 26)}<b>Xcode has no simulator yet</b><span>In Xcode, open Settings, then Components, and get iOS. It is a download of several gigabytes.</span>`;
+    if (state.dataset.html !== html) { state.dataset.html = html; state.innerHTML = html; }
+    const go = $("#sv-start", state); if (go) go.onclick = () => start(next.udid);
+  };
+  stopSimulatorView();
+  es = new EventSource("/api/simulator/stream");
+  es.onmessage = (m) => {
+    if (!body.isConnected || body.dataset.showing !== "simulator") { stopSimulatorView(); return; }
+    const v = JSON.parse(m.data);
+    if (v.meta) { meta = v.meta; known ||= "current" in meta || Boolean(meta.problem); if (!meta.current) frame = null; }
+    if ("frame" in v) { frame = v.frame; if (frame) img.src = `data:image/jpeg;base64,${frame.data}`; }
+    paint();
+  };
+  paint();
+}
+
+export { openSimulatorPanel, paintSimulator, stopSimulatorView, usesSimulator };

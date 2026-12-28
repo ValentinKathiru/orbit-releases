@@ -1,0 +1,382 @@
+// Orbit Simulator's helper: shows a running iOS simulator's screen and touches it, without Apple's own window for it.
+// Built on the person's Mac with the compiler of their own Xcode (simulator.mjs), which anyone with a simulator has. One
+// JSON request a line on stdin, one answer a line on stdout, plus {"event":"frame"} lines while a screen is watched.
+//
+// Apple has no public way to do this, so everything here is looked up by name when it is needed. What a later Xcode has
+// taken away fails with a sentence, and simulator.mjs falls back to Apple's own `simctl` pictures.
+//
+//   screen   CoreSimulator shares it as an IOSurface; its seed changes when something is drawn
+//   touches  SimulatorKit makes "Indigo" messages, SimDeviceLegacyHIDClient delivers them. A point goes from 0 to 1 over
+//            the upright screen, whichever way the device is turned
+//   outline  AccessibilityPlatformTranslation reads the app in front, with SimDevice carrying its questions
+#import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
+#import <IOSurface/IOSurfaceObjC.h>
+#import <dlfcn.h>
+#import <mach/mach.h>
+#import <objc/message.h>
+
+#define SEND(type, ...) ((type (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+#define FAIL(...) @throw [NSException exceptionWithName:@"Orbit" reason:[NSString stringWithFormat:__VA_ARGS__] userInfo:nil]
+static SEL S(const char *name) { return sel_registerName(name); }
+static id must(id target, const char *sel) {
+  if (!target || ![target respondsToSelector:S(sel)]) FAIL(@"this version of Xcode has no %s", sel);
+  return target;
+}
+
+static void say(NSDictionary *value) {
+  static NSLock *lock; static dispatch_once_t once;
+  dispatch_once(&once, ^{ lock = [NSLock new]; });
+  NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:value options:0 error:nil] mutableCopy];
+  [line appendBytes:"\n" length:1];
+  [lock lock];
+  const char *p = line.bytes; size_t left = line.length;
+  while (left) { ssize_t n = write(1, p, left); if (n <= 0) exit(0); p += n; left -= (size_t)n; }
+  [lock unlock];
+}
+
+// ---------- the device ----------
+
+static NSString *developerDir;
+static NSMutableDictionary<NSString *, id> *devices;
+
+static void loadFrameworks(void) {
+  for (NSString *path in @[@"/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator",
+      [developerDir stringByAppendingString:@"/../SharedFrameworks/SimulatorKit.framework/SimulatorKit"], // Xcode 27
+      [developerDir stringByAppendingString:@"/Library/PrivateFrameworks/SimulatorKit.framework/SimulatorKit"]]) dlopen(path.UTF8String, RTLD_NOW);
+}
+static id deviceFor(NSString *udid) {
+  @synchronized (devices) {
+    id device = devices[udid];
+    if (!device) {
+      NSError *error = nil;
+      Class context = NSClassFromString(@"SimServiceContext");
+      id shared = SEND(id, id, NSError **)(must((id)context, "sharedServiceContextForDeveloperDir:error:"), S("sharedServiceContextForDeveloperDir:error:"), developerDir, &error);
+      id set = SEND(id, NSError **)(must(shared, "defaultDeviceSetWithError:"), S("defaultDeviceSetWithError:"), &error);
+      for (id d in [set valueForKey:@"devices"]) if ([[[d valueForKey:@"UDID"] UUIDString] isEqualToString:udid]) device = d;
+      if (!device) FAIL(@"there is no such simulator");
+      devices[udid] = device;
+    }
+    if (![[device valueForKey:@"stateString"] isEqual:@"Booted"]) FAIL(@"that simulator isn't running");
+    return device;
+  }
+}
+
+// ---------- the screen ----------
+
+@interface Watch : NSObject
+@property NSString *udid; @property NSArray *screens; @property NSMutableArray *uuids; @property dispatch_source_t timer;
+@property IOSurface *surface; @property BOOL stale; @property uint32_t seed; @property uint32_t surfaceID; @property int ticks; @property double side; @property BOOL sent; @property int held;
+@end
+@implementation Watch
+@end
+static Watch *watch;
+static dispatch_queue_t screenQueue;
+static CIContext *drawing;
+
+static NSArray *screensOf(id device) {
+  id io = SEND(id)(must(device, "io"), S("io"));
+  if ([io respondsToSelector:S("updateIOPorts")]) SEND(void)(io, S("updateIOPorts"));
+  NSMutableArray *found = [NSMutableArray array];
+  for (id port in [io valueForKey:@"deviceIOPorts"]) {
+    if (![port respondsToSelector:S("portIdentifier")] || ![port respondsToSelector:S("descriptor")]) continue;
+    if (![[SEND(id)(port, S("portIdentifier")) description] isEqualToString:@"com.apple.framebuffer.display"]) continue;
+    id screen = SEND(id)(port, S("descriptor"));
+    if ([screen respondsToSelector:S("framebufferSurface")]) [found addObject:screen];
+  }
+  if (!found.count) FAIL(@"the simulator shows no screen yet");
+  return found;
+}
+// A device has more than one: the one of its own size, else the biggest (Xcode 27 can add a huge one for its own window).
+static IOSurface *surfaceOf(id device, NSArray *screens) {
+  CGSize want = CGSizeZero;
+  id type = [device valueForKey:@"deviceType"];
+  if ([type respondsToSelector:S("mainScreenSize")]) want = SEND(CGSize)(type, S("mainScreenSize"));
+  IOSurface *best = nil;
+  for (id screen in screens) {
+    IOSurface *s = SEND(id)(screen, S("framebufferSurface"));
+    if (!s || s.width < 10) continue;
+    if (fabs(s.width - want.width) < 2 && fabs(s.height - want.height) < 2) return s;
+    if (!best || s.width * s.height > best.width * best.height) best = s;
+  }
+  return best;
+}
+// `held`: how the device is held (UIDeviceOrientation). The screen itself is always upright, so its picture is turned.
+static NSData *jpegOf(IOSurface *surface, double side, int held, double quality, CGSize *size) {
+  CIImage *image = [CIImage imageWithIOSurface:(__bridge IOSurfaceRef)surface];
+  double k = MIN(1, side / MAX(surface.width, surface.height));
+  if (k < 1) image = [image imageByApplyingFilter:@"CILanczosScaleTransform" withInputParameters:@{ @"inputScale": @(k), @"inputAspectRatio": @1 }];
+  *size = CGSizeMake(round(surface.width * k), round(surface.height * k));
+  image = [image imageByCroppingToRect:CGRectMake(0, 0, size->width, size->height)];
+  if (held == 3 || held == 4) { image = [image imageByApplyingCGOrientation:held == 3 ? kCGImagePropertyOrientationLeft : kCGImagePropertyOrientationRight]; *size = CGSizeMake(size->height, size->width); }
+  CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  NSData *data = [drawing JPEGRepresentationOfImage:image colorSpace:rgb options:@{ (__bridge id)kCGImageDestinationLossyCompressionQuality: @(quality) }];
+  CGColorSpaceRelease(rgb);
+  return data;
+}
+// The simulator only draws for somebody who asked to be told about it.
+static void hear(Watch *w) {
+  SEL sel = S("registerScreenCallbacksWithUUID:callbackQueue:frameCallback:surfacesChangedCallback:propertiesChangedCallback:");
+  w.uuids = [NSMutableArray array];
+  __weak Watch *weak = w;
+  for (id screen in w.screens) {
+    NSUUID *uuid = [NSUUID UUID];
+    [w.uuids addObject:uuid];
+    if ([screen respondsToSelector:sel]) SEND(void, id, id, id, id, id)(screen, sel, uuid, screenQueue, ^{}, ^{ weak.stale = YES; }, ^{});
+  }
+}
+static void hush(Watch *w) {
+  SEL sel = S("unregisterScreenCallbacksWithUUID:");
+  [w.screens enumerateObjectsUsingBlock:^(id screen, NSUInteger i, BOOL *stop) { if ([screen respondsToSelector:sel]) SEND(void, id)(screen, sel, w.uuids[i]); }];
+}
+static void stopWatch(void) {
+  if (!watch) return;
+  dispatch_source_cancel(watch.timer);
+  hush(watch);
+  watch = nil;
+}
+static void look(Watch *w) {
+  if (w != watch) return;
+  if (w.stale || !w.surface || w.ticks++ % 30 == 0) {
+    w.stale = NO;
+    @try { w.surface = surfaceOf(deviceFor(w.udid), w.screens); }
+    @catch (NSException *e) { stopWatch(); say(@{ @"event": @"gone", @"udid": w.udid, @"why": e.reason ?: @"" }); return; }
+    if (!w.surface && w.ticks % 30 == 0) { hush(w); @try { w.screens = screensOf(deviceFor(w.udid)); } @catch (NSException *e) { return; } hear(w); }
+  }
+  IOSurface *s = w.surface;
+  if (!s) return;
+  uint32_t seed = s.seed, sid = IOSurfaceGetID((__bridge IOSurfaceRef)s);
+  if (w.sent && seed == w.seed && sid == w.surfaceID) return;
+  w.sent = YES; w.seed = seed; w.surfaceID = sid;
+  CGSize size;
+  NSData *jpeg = jpegOf(s, w.side, w.held, 0.72, &size);
+  if (jpeg) say(@{ @"event": @"frame", @"udid": w.udid, @"width": @(size.width), @"height": @(size.height), @"data": [jpeg base64EncodedStringWithOptions:0] });
+}
+static id startWatch(NSString *udid, double side, double fps, int held) {
+  stopWatch();
+  Watch *w = [Watch new];
+  w.udid = udid; w.side = side ?: 1400; w.held = held;
+  w.screens = screensOf(deviceFor(udid));
+  hear(w);
+  w.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, screenQueue);
+  dispatch_source_set_timer(w.timer, DISPATCH_TIME_NOW, (uint64_t)(NSEC_PER_SEC / (fps ?: 30)), 2 * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(w.timer, ^{ @autoreleasepool { look(w); } });
+  watch = w;
+  dispatch_resume(w.timer);
+  return @{ @"ok": @YES };
+}
+static id shot(NSString *udid, double side, int held) {
+  Watch *w = [Watch new];
+  w.udid = udid; w.screens = screensOf(deviceFor(udid));
+  hear(w);
+  IOSurface *s = nil;
+  for (int i = 0; i < 40 && !(s = surfaceOf(deviceFor(udid), w.screens)); i++) usleep(50000);
+  usleep(50000);
+  CGSize size; NSData *jpeg = s ? jpegOf(s, side ?: 1400, held, 0.8, &size) : nil;
+  hush(w);
+  if (!jpeg) FAIL(@"the simulator shows no screen yet");
+  return @{ @"width": @(size.width), @"height": @(size.height), @"data": [jpeg base64EncodedStringWithOptions:0] };
+}
+
+// ---------- touches, keys and buttons ----------
+
+static NSMutableDictionary<NSString *, id> *clients;
+static dispatch_queue_t inputQueue;
+
+static void deliver(NSString *udid, void *message) {
+  if (!message) FAIL(@"this version of Xcode didn't take that");
+  id client = clients[udid];
+  if (!client) {
+    Class cls = NSClassFromString(@"_TtC12SimulatorKit24SimDeviceLegacyHIDClient");
+    if (!cls || ![cls instancesRespondToSelector:S("initWithDevice:error:")]) { free(message); FAIL(@"this version of Xcode doesn't let Orbit touch the simulator"); }
+    NSError *error = nil;
+    client = SEND(id, id, NSError **)([cls alloc], S("initWithDevice:error:"), deviceFor(udid), &error);
+    if (!client) { free(message); FAIL(@"%@", error.localizedDescription ?: @"the simulator takes no touches"); }
+    clients[udid] = client;
+  }
+  SEL sel = S("sendWithMessage:freeWhenDone:completionQueue:completion:");
+  if (![client respondsToSelector:sel]) { free(message); FAIL(@"this version of Xcode doesn't let Orbit touch the simulator"); }
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block NSError *problem = nil;
+  SEND(void, void *, BOOL, id, id)(client, sel, message, YES, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(NSError *e) { problem = e; dispatch_semaphore_signal(done); });
+  dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  // After a restart of the simulator the old line to it is dead: the next touch makes a new one.
+  if (problem) { [clients removeObjectForKey:udid]; FAIL(@"the simulator didn't take that: %@", problem.localizedDescription); }
+}
+static void *symbol(const char *name) {
+  void *f = dlsym(RTLD_DEFAULT, name);
+  if (!f) FAIL(@"this version of Xcode has no %s", name);
+  return f;
+}
+enum { SCREEN_TARGET = 0x32, BUTTON_TARGET = 0x33 };
+static void touch(NSString *udid, BOOL down, NSArray *points, uint32_t edge) {
+  if (!points.count) FAIL(@"a touch needs a point");
+  CGPoint a = CGPointMake([points[0][0] doubleValue], [points[0][1] doubleValue]), b = points.count > 1 ? CGPointMake([points[1][0] doubleValue], [points[1][1] doubleValue]) : CGPointZero;
+  void *(*make)(CGPoint *, CGPoint *, uint32_t, int32_t, CGFloat, CGFloat, uint32_t) = symbol("IndigoHIDMessageForMouseNSEvent");
+  deliver(udid, make(&a, points.count > 1 ? &b : NULL, SCREEN_TARGET, down ? 1 : 2, 1, 1, edge)); // a move is another "down"
+}
+static void key(NSString *udid, uint32_t usage, BOOL down) {
+  void *(*make)(uint32_t, uint32_t) = symbol("IndigoHIDMessageForKeyboardArbitrary");
+  deliver(udid, make(usage, down ? 1 : 2));
+}
+static void button(NSString *udid, int32_t source, double hold) {
+  void *(*make)(int32_t, int32_t, int32_t) = symbol("IndigoHIDMessageForButton");
+  deliver(udid, make(source, 1, BUTTON_TARGET));
+  usleep((useconds_t)(MAX(0.05, MIN(hold, 5)) * 1e6));
+  deliver(udid, make(source, 2, BUTTON_TARGET));
+}
+// How the device is held (UIDeviceOrientation, 1 to 4): a graphics event sent to the simulator's own window server.
+static void turn(NSString *udid, uint32_t orientation) {
+  id device = deviceFor(udid);
+  NSError *error = nil;
+  mach_port_t port = SEND(mach_port_t, id, NSError **)(must(device, "lookup:error:"), S("lookup:error:"), @"PurpleWorkspacePort", &error);
+  if (!port) FAIL(@"this simulator can't be turned");
+  struct { mach_msg_header_t head; uint8_t body[88]; } message = {0};
+  uint8_t *raw = (uint8_t *)&message;
+  message.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+  message.head.msgh_size = 108;
+  message.head.msgh_remote_port = port;
+  message.head.msgh_id = 0x7B;
+  *(uint32_t *)(raw + 0x18) = 50 | 0x20000; // "the device was turned", from the host
+  *(uint32_t *)(raw + 0x48) = 4;
+  *(uint32_t *)(raw + 0x4C) = orientation;
+  kern_return_t result = mach_msg(&message.head, MACH_SEND_MSG | MACH_SEND_TIMEOUT, 108, 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+  if (result != KERN_SUCCESS) FAIL(@"the simulator couldn't be turned (%d)", result);
+}
+
+// ---------- what is on the screen, as an outline ----------
+
+@interface Reader : NSObject
+@property id device; @property id translator;
+@end
+@implementation Reader
+- (id)accessibilityTranslationDelegateBridgeCallbackWithToken:(NSString *)token {
+  id device = self.device;
+  return [^id(id request) {
+    __block id answer = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    SEND(void, id, id, id)(device, S("sendAccessibilityRequestAsync:completionQueue:completionHandler:"), request, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(id response) { answer = response; dispatch_semaphore_signal(done); });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return answer ?: SEND(id)((id)NSClassFromString(@"AXPTranslatorResponse"), S("emptyResponse"));
+  } copy];
+}
+- (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect withToken:(NSString *)token { return rect; }
+- (id)accessibilityTranslationRootParentWithToken:(NSString *)token { return nil; }
+@end
+static Reader *reader;
+static dispatch_queue_t readQueue;
+static NSString *const TOKEN = @"orbit";
+
+static id elementOf(id translation) {
+  if (!translation) return nil;
+  [translation setValue:TOKEN forKey:@"bridgeDelegateToken"];
+  id e = SEND(id, id)(reader.translator, S("macPlatformElementFromTranslation:"), translation);
+  [[e valueForKey:@"translation"] setValue:TOKEN forKey:@"bridgeDelegateToken"];
+  return e;
+}
+static NSString *text(id e, NSString *name) {
+  id v = nil;
+  @try { v = [e valueForKey:name]; } @catch (NSException *x) { return nil; }
+  if ([v isKindOfClass:NSAttributedString.class]) v = [v string];
+  if ([v isKindOfClass:NSNumber.class]) v = [v stringValue];
+  return [v isKindOfClass:NSString.class] && [v length] ? ([v length] > 600 ? [v substringToIndex:600] : v) : nil;
+}
+typedef struct { CGRect full; NSTimeInterval end; } Limits;
+static void walk(id e, NSInteger parent, int depth, NSMutableArray *nodes, NSMutableArray *leaves, Limits limits) {
+  if (!e || nodes.count >= 700 || depth > 60 || NSDate.timeIntervalSinceReferenceDate > limits.end) return;
+  [[e valueForKey:@"translation"] setValue:TOKEN forKey:@"bridgeDelegateToken"];
+  CGRect f = [e accessibilityFrame];
+  NSInteger i = (NSInteger)nodes.count;
+  NSMutableDictionary *n = [@{ @"i": @(i), @"parent": @(parent), @"role": text(e, @"accessibilityRole") ?: @"", @"x": @(f.origin.x), @"y": @(f.origin.y), @"w": @(f.size.width), @"h": @(f.size.height) } mutableCopy];
+  n[@"subrole"] = text(e, @"accessibilitySubrole"); n[@"name"] = text(e, @"accessibilityLabel"); n[@"value"] = text(e, @"accessibilityValue"); n[@"id"] = text(e, @"accessibilityIdentifier"); n[@"kind"] = text(e, @"accessibilityRoleDescription");
+  @try { if (![e isAccessibilityEnabled]) n[@"disabled"] = @YES; } @catch (NSException *x) { /* not said */ }
+  [nodes addObject:n];
+  NSArray *kids = [e accessibilityChildren];
+  for (id kid in kids) walk(kid, i, depth + 1, nodes, leaves, limits);
+  if (!kids.count && f.size.width * f.size.height < 0.5 * limits.full.size.width * limits.full.size.height) [leaves addObject:[NSValue valueWithRect:f]];
+}
+// Bars and lists often don't name what they hold, so afterwards the screen is asked point by point where nothing was found.
+// The points asked about are the upright screen's, also when the app is turned (`held`), though its frames are as it is seen.
+static id outlineOf(NSString *udid, int held, BOOL frontOnly) {
+  id device = must(deviceFor(udid), "sendAccessibilityRequestAsync:completionQueue:completionHandler:");
+  if (!reader) {
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW);
+    Class cls = NSClassFromString(@"AXPTranslator");
+    id translator = SEND(id)(must((id)cls, "sharedInstance"), S("sharedInstance"));
+    must(translator, "frontmostApplicationWithDisplayId:bridgeDelegateToken:"); must(translator, "macPlatformElementFromTranslation:");
+    reader = [Reader new]; reader.translator = translator;
+    [translator setValue:reader forKey:@"bridgeTokenDelegate"];
+    [translator setValue:@YES forKey:@"supportsDelegateTokens"];
+    [translator setValue:@YES forKey:@"accessibilityEnabled"];
+  }
+  reader.device = device;
+  id app = elementOf(SEND(id, uint32_t, id)(reader.translator, S("frontmostApplicationWithDisplayId:bridgeDelegateToken:"), 0, TOKEN));
+  if (!app) FAIL(@"no app is in front yet");
+  if (frontOnly) return @{ @"nodes": @[@{ @"role": @"AXApplication", @"name": text(app, @"accessibilityLabel") ?: @"" }] };
+  Limits limits = { [app accessibilityFrame], NSDate.timeIntervalSinceReferenceDate + 8 };
+  NSMutableArray *nodes = [NSMutableArray array], *leaves = [NSMutableArray array];
+  walk(app, -1, 0, nodes, leaves, limits);
+  SEL at = S("objectAtPoint:displayId:bridgeDelegateToken:");
+  if ([reader.translator respondsToSelector:at]) for (double y = 16; y < limits.full.size.height; y += 32) for (double x = 16; x < limits.full.size.width; x += 32) {
+    if (NSDate.timeIntervalSinceReferenceDate > limits.end) break;
+    CGPoint p = CGPointMake(x, y);
+    BOOL known = NO;
+    for (NSValue *v in leaves) if (CGRectContainsPoint(v.rectValue, p)) { known = YES; break; }
+    if (known) continue;
+    CGSize seen = limits.full.size;
+    CGPoint asked = seen.width <= seen.height ? p : held == 4 ? CGPointMake(y, seen.width - x) : CGPointMake(seen.height - y, x);
+    id e = elementOf(SEND(id, CGPoint, uint32_t, id)(reader.translator, at, asked, 0, TOKEN));
+    if (!e) continue;
+    CGRect f = [e accessibilityFrame];
+    if (f.size.width >= limits.full.size.width - 1 && f.size.height >= limits.full.size.height - 1) continue;
+    BOOL listed = NO;
+    for (NSDictionary *n in nodes) if (fabs([n[@"x"] doubleValue] - f.origin.x) < 1 && fabs([n[@"y"] doubleValue] - f.origin.y) < 1 && fabs([n[@"w"] doubleValue] - f.size.width) < 1 && fabs([n[@"h"] doubleValue] - f.size.height) < 1) { listed = YES; break; }
+    if (listed) { x = MAX(x, CGRectGetMaxX(f) - 16); continue; }
+    walk(e, 0, 1, nodes, leaves, limits);
+    [leaves addObject:[NSValue valueWithRect:f]];
+  }
+  return @{ @"width": @(limits.full.size.width), @"height": @(limits.full.size.height), @"nodes": nodes, @"cut": @(NSDate.timeIntervalSinceReferenceDate > limits.end || nodes.count >= 700) };
+}
+
+// ---------- requests ----------
+
+static void answer(NSDictionary *q, id (^work)(void)) {
+  @autoreleasepool {
+    id result = nil; NSString *error = nil;
+    @try { result = work(); } @catch (NSException *e) { error = e.reason ?: @"that didn't work"; }
+    if (q[@"id"]) say(error ? @{ @"id": q[@"id"], @"error": error } : @{ @"id": q[@"id"], @"result": result ?: @{ @"ok": @YES } });
+  }
+}
+static void handle(NSDictionary *q) {
+  NSString *op = q[@"op"], *udid = q[@"udid"];
+  if ([op isEqual:@"watch"]) dispatch_async(screenQueue, ^{ answer(q, ^id { return startWatch(udid, [q[@"side"] doubleValue], [q[@"fps"] doubleValue], [q[@"held"] intValue]); }); });
+  else if ([op isEqual:@"unwatch"]) dispatch_async(screenQueue, ^{ answer(q, ^id { stopWatch(); return nil; }); });
+  else if ([op isEqual:@"shot"]) dispatch_async(readQueue, ^{ answer(q, ^id { return shot(udid, [q[@"side"] doubleValue], [q[@"held"] intValue]); }); });
+  else if ([op isEqual:@"outline"]) dispatch_async(readQueue, ^{ answer(q, ^id { return outlineOf(udid, [q[@"held"] intValue], [q[@"front"] boolValue]); }); });
+  else if ([op isEqual:@"touch"]) dispatch_async(inputQueue, ^{ answer(q, ^id { touch(udid, [q[@"down"] boolValue], q[@"points"], [q[@"edge"] unsignedIntValue]); return nil; }); });
+  else if ([op isEqual:@"key"]) dispatch_async(inputQueue, ^{ answer(q, ^id { key(udid, [q[@"usage"] unsignedIntValue], [q[@"down"] boolValue]); return nil; }); });
+  else if ([op isEqual:@"button"]) dispatch_async(inputQueue, ^{ answer(q, ^id { button(udid, [q[@"source"] intValue], [q[@"hold"] doubleValue]); return nil; }); });
+  else if ([op isEqual:@"turn"]) dispatch_async(inputQueue, ^{ answer(q, ^id { turn(udid, [q[@"orientation"] unsignedIntValue]); return nil; }); });
+  else answer(q, ^id { FAIL(@"unknown request"); });
+}
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    developerDir = argc > 1 ? @(argv[1]) : @"/Applications/Xcode.app/Contents/Developer";
+    devices = [NSMutableDictionary dictionary]; clients = [NSMutableDictionary dictionary];
+    screenQueue = dispatch_queue_create("orbit.screen", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
+    inputQueue = dispatch_queue_create("orbit.input", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
+    readQueue = dispatch_queue_create("orbit.read", NULL);
+    drawing = [CIContext contextWithOptions:@{ kCIContextCacheIntermediates: @NO }];
+    loadFrameworks();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      char *line = NULL; size_t room = 0; ssize_t n;
+      while ((n = getline(&line, &room, stdin)) > 0) @autoreleasepool {
+        NSDictionary *q = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:(NSUInteger)n] options:0 error:nil];
+        if ([q isKindOfClass:NSDictionary.class]) handle(q);
+      }
+      exit(0); // Orbit is gone
+    });
+    dispatch_main();
+  }
+}
