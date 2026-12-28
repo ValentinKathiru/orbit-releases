@@ -1,0 +1,49 @@
+// Tab completion in the person's own shell: whether it is on, and turning it on where Orbit's usual place for it
+// (../terminal-setup.mjs) isn't one the shell looks in. That takes one line in their profile, so it is asked for first.
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { cliFolder } from "./client.mjs";
+import { completionFor } from "./orbit.mjs";
+
+export const TAB_LINE = "# Orbit's Tab completion"; // ends the line in the profile; terminal-setup.mjs takes it out again
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+export const shellOf = (env = process.env) => { const s = basename(env.SHELL ?? ""); return ["zsh", "bash", "fish"].includes(s) ? s : null; };
+
+const ASKS = {
+  zsh: 'print -r -- "orbit-tab:${+_comps[orbit]}"',
+  // bash-completion loads a command's own on its first Tab.
+  bash: 'complete -p orbit >/dev/null 2>&1 || { for f in _comp_load _completion_loader __load_completion; do declare -F $f >/dev/null && $f orbit >/dev/null 2>&1; done; }; complete -p orbit >/dev/null 2>&1 && echo orbit-tab:1 || echo orbit-tab:0',
+  fish: 'complete -C "orbit " | string match -q "*review*"; and echo orbit-tab:1; or echo orbit-tab:0',
+};
+// Starts the shell as a new window would (a Mac's terminals open login shells, others don't) and asks it. True, false, or null when it doesn't say in time.
+export function tabIsOn({ env = process.env, shell = shellOf(env), wait = 6000, platform = process.platform } = {}) {
+  if (!shell || process.platform === "win32") return Promise.resolve(null);
+  return new Promise((done) => {
+    // In a session of its own: an interactive shell would otherwise take the terminal from the chat.
+    const p = spawn(env.SHELL, [platform === "darwin" ? "-lic" : "-ic", ASKS[shell]], { env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); let out = "";
+    const end = (v) => { clearTimeout(timer); done(v); }, timer = setTimeout(() => { try { process.kill(-p.pid, "SIGKILL"); } catch { /* it has ended */ } end(null); }, wait);
+    p.unref(); p.stdout.unref?.();
+    p.stdout.on("data", (d) => { out = (out + d).slice(-20_000); const m = /orbit-tab:([01])/.exec(out); if (m) end(m[1] === "1"); });
+    p.on("error", () => end(null)); p.on("close", () => end(null));
+  });
+}
+
+// The file the shell reads: the completion, and for zsh what has to be on before it.
+export const tabScript = (shell) => `${shell === "zsh" ? "(( $+functions[compdef] )) || { autoload -Uz compinit && compinit -i }\n" : ""}${completionFor(shell)}`;
+export const tabFile = (shell, env = process.env) => join(cliFolder(env), `complete.${shell}`);
+export function tabProfile(shell, { env = process.env, home = homedir(), platform = process.platform } = {}) {
+  if (shell === "zsh") return join(env.ZDOTDIR || home, ".zshrc");
+  if (platform !== "darwin") return join(home, ".bashrc");
+  // bash on a Mac reads the first of these that is there, so a new one must not come before it.
+  return [".bash_profile", ".bash_login", ".profile"].map((n) => join(home, n)).find((f) => existsSync(f)) ?? join(home, ".bash_profile");
+}
+// Turns it on for new windows. Returns the profile the line went into, or null where none was needed (fish).
+export function turnTabOn({ env = process.env, shell = shellOf(env), home = homedir(), platform = process.platform } = {}) {
+  if (shell === "fish") { const dir = join(home, ".config", "fish", "completions"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "orbit.fish"), `# Orbit's terminal command\n${completionFor("fish")}`); return null; }
+  const file = tabFile(shell, env), profile = tabProfile(shell, { env, home, platform }), had = read(profile), at = file.startsWith(`${home}/`) ? `"$HOME${file.slice(home.length)}"` : `'${file.replaceAll("'", "'\\''")}'`;
+  mkdirSync(cliFolder(env), { recursive: true }); writeFileSync(file, tabScript(shell));
+  if (!had?.includes(TAB_LINE)) appendFileSync(profile, `${had && !had.endsWith("\n") ? "\n" : ""}[ -f ${at} ] && . ${at}  ${TAB_LINE}\n`);
+  return profile;
+}
