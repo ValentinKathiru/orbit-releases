@@ -1,0 +1,68 @@
+// What Orbit fills in while someone types in a terminal chat (talk.mjs): commands, what goes after them, files, and the rest
+// of something written before. Nothing here has to be known by heart: a few letters of any part of a name are enough.
+import { readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+
+// How well a name fits what was typed: 0 is best, -1 not at all.
+export function rank(name, typed) {
+  const n = name.toLowerCase(), w = typed.trim().toLowerCase(), words = w.split(/[\s/:]+/).filter(Boolean);
+  if (!w || n === w) return 0;
+  if (n.startsWith(w)) return 1;
+  if (n.split(/[^\p{L}\p{N}]+/u).some((part) => part.startsWith(w))) return 2;
+  if (n.includes(w)) return 3;
+  if (words.length && words.every((x) => n.includes(x))) return 4;
+  let at = -1; // "sn56" is in "sonnet-5-6"
+  return w.length > 2 && [...w].every((l) => (at = n.indexOf(l, at + 1)) >= 0) ? 5 : -1;
+}
+// The ones that fit, best first. Scattered letters count only when nothing fits better.
+export function best(items, typed, nameOf) {
+  const fits = items.map((x, i) => ({ x, i, r: rank(nameOf(x), typed) })).filter((e) => e.r >= 0).sort((a, b) => a.r - b.r || a.i - b.i);
+  return fits.filter((e) => e.r < 5 || fits[0].r === 5).map((e) => e.x);
+}
+
+// The one in use, then the newest. A model that is there more than once ("max/", "team/") shows its other copies after the rest.
+export function inOrder(models, inUse) {
+  const seen = new Set(), sorted = models.map((m, i) => ({ m, i })).sort((a, b) => inUse(b.m) - inUse(a.m) || (Number(b.m.released) || 0) - (Number(a.m.released) || 0) || a.i - b.i).map((x) => x.m);
+  const again = (m) => { const key = `${m.provider} ${m.provider === "lmstudio" ? m.id : m.id.split("/").pop()}`; return seen.has(key) || !seen.add(key); }, copies = [], first = [];
+  for (const m of sorted) (again(m) ? copies : first).push(m);
+  return [...first, ...copies];
+}
+
+// The name someone meant who slipped by a letter or two, or null.
+export function near(typed, names) {
+  const slips = (a, b) => {
+    let two = [], one = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) { const row = [i]; for (let j = 1; j <= b.length; j++) { row[j] = Math.min(one[j] + 1, row[j - 1] + 1, one[j - 1] + (a[i - 1] !== b[j - 1])); if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) row[j] = Math.min(row[j], two[j - 2] + 1); } two = one; one = row; }
+    return one[b.length];
+  };
+  const w = typed.toLowerCase(), most = w.length > 5 ? 2 : 1;
+  if (w.length < 3) return null;
+  return names.map((name) => ({ name, n: slips(w, name.toLowerCase()) })).filter((x) => x.n <= most).sort((a, b) => a.n - b.n)[0]?.name ?? null;
+}
+
+// The files and folders a path that was begun can go on with.
+export function paths(begun, cwd, { only = null, home = homedir() } = {}) {
+  const cut = begun.lastIndexOf("/") + 1, dir = begun.slice(0, cut), start = begun.slice(cut).toLowerCase();
+  let found; try { found = readdirSync(resolve(cwd, dir.replace(/^~(?=\/)/, home) || "."), { withFileTypes: true }); } catch { return []; }
+  return found.filter((e) => e.name.toLowerCase().startsWith(start) && (start.startsWith(".") || !e.name.startsWith("."))).map((e) => ({ name: e.name, folder: e.isDirectory() }))
+    .filter((e) => e.folder || !only || only.test(e.name)).sort((a, b) => b.folder - a.folder || a.name.localeCompare(b.name)).slice(0, 100).map((e) => ({ label: `${e.name}${e.folder ? "/" : ""}`, text: `${dir}${e.name}${e.folder ? "/" : ""}` }));
+}
+
+let known = null;
+// The programs a command can begin with, read once.
+function programs(env) {
+  if (known) return known;
+  const all = new Set();
+  if (process.platform !== "win32") for (const dir of String(env.PATH ?? "").split(delimiter).filter(Boolean)) try { for (const name of readdirSync(join(dir))) if (!name.startsWith(".")) all.add(name); } catch { /* a folder that isn't there */ }
+  return (known = [...all].sort((a, b) => a.length - b.length || a.localeCompare(b)));
+}
+
+// After "!": a program, then files. Enter runs what is written, so these only fill in with Tab (`soft`).
+export function shellFill(before, cwd, env) {
+  const word = /(?:\\.|[^\s\\])*$/.exec(before)[0], first = /^!\s*$/.test(before.slice(0, before.length - word.length)) || before.length === word.length;
+  const begun = (first ? word.replace(/^!/, "") : word).replace(/\\(.)/g, "$1"), from = before.length - (first ? word.replace(/^!/, "") : word).length;
+  if (!begun) return null;
+  if (first && !/[/~.]/.test(begun)) return { from, soft: true, items: programs(env).filter((n) => n.startsWith(begun) && n !== begun).slice(0, 40).map((n) => ({ label: n, text: `${n} ` })) };
+  return { from, soft: true, items: paths(begun, cwd).map((x) => ({ label: x.label, text: `${x.text.replace(/[^\w@%+=:,./~\-\u0080-\uffff]/g, "\\$&")}${x.text.endsWith("/") ? "" : " "}` })) };
+}
