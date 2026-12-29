@@ -1,0 +1,35 @@
+// How much is left and what was used: /usage and `orbit usage`. The accounts are the same as in the window's Usage panel
+// (public/js/usage-groups.js decides what counts).
+import { groupNote, usageGroups } from "./usage-groups.mjs";
+import { many, money } from "./foot.mjs";
+import { flat, wait, when } from "./menu.mjs";
+
+const bar = (pct, c) => { const n = Math.max(0, Math.min(20, Math.round(pct / 5))), text = `${"█".repeat(n)}${"░".repeat(20 - n)}`; return pct >= 90 ? c.red(text) : pct >= 70 ? c.yellow(text) : c.green(text); };
+const resets = (at) => (at && Date.parse(at) > Date.now() ? `, back ${when(at)}` : "");
+export const NAMES = { short: "5 hours", weekly: "week", opus: "week, best model" };
+
+export async function usageText(t, days = 30) {
+  const { orbit, c } = t, quiet = (path) => orbit.get(path).catch(() => null);
+  const [u, s, lab] = await wait(t.box ? t : { ...t, print() {} }, "Asking your accounts…", Promise.all([orbit.get("/api/usage"), quiet("/api/savings"), quiet(`/api/lab/usage?days=${days}`)])), out = [];
+  for (const g of usageGroups(u, Date.now(), null, true)) {
+    out.push(`${c.bold(g.name)}${g.accounts.length > 1 && !g.keys ? c.dim(`  ${groupNote(g)}`) : ""}`);
+    for (const a of g.accounts) {
+      const name = flat([a.name, a.plan].filter(Boolean).join(", ")), k = a.key;
+      if (a.off) { out.push(`  ${name}  ${c.dim("turned off")}`); continue; }
+      const windows = a.account?.windows?.filter((w) => w?.usedPercent != null) ?? ["short", "weekly", "opus"].filter((w) => u[a.kind]?.[w]?.usedPercent != null).map((w) => ({ label: NAMES[w], ...u[a.kind][w] }));
+      if (k) out.push(`  ${name}  ${[k.balance ? `${money(k.balance.left)} left` : "", k.month?.usd ? `${money(k.month.usd)} this month` : "", k.month?.tokens ? `${many(k.month.tokens)} tokens this month` : ""].filter(Boolean).join(" · ") || c.dim("not used yet")}`);
+      else if (a.kind === "openrouter") out.push(`  ${money(u.openrouter.balance)} left${a.runway?.days ? `, about ${Math.max(1, Math.round(a.runway.days))} days at this week's pace` : ""}  ${c.dim(`${money(u.openrouter.week ?? 0)} this week`)}`);
+      else if (windows?.length) for (const [i, w] of windows.entries()) out.push(`  ${bar(w.usedPercent, c)} ${Math.round(w.usedPercent)}% used${w.label ?? w.name ? ` (${flat(w.label ?? w.name)})` : ""}${resets(w.resetAt)}${i ? "" : `  ${c.dim(name)}`}`);
+      else if (a.pct !== null) out.push(`  ${bar(a.pct, c)} ${Math.round(a.pct)}% used${resets(a.resetAt)}  ${c.dim(name)}`);
+      else out.push(`  ${name}  ${c.dim(a.kind === "chatgpt" ? "OpenAI doesn't say how much is left, only when it is used up" : "no reading")}`);
+    }
+  }
+  if (!out.length) out.push("No account with a limit is connected.");
+  if (lab?.total?.turns ?? lab?.models?.length) {
+    out.push("", c.bold(`Last ${lab.days} days`));
+    for (const m of lab.models.slice(0, 8)) out.push(`  ${flat(m.key)}  ${c.dim(`${many(m.tokens)} tokens${m.cost ? `, ${money(m.cost)}` : ""}`)}`);
+  }
+  if (s?.month?.saved > 0.005) out.push("", `Orbit saved you about ${money(s.month.saved)} this month${s.month.spent ? `, of ${money(s.month.saved + s.month.spent)}` : ""}.`);
+  return out.join("\n");
+}
+export async function usagePage(t) { t.print(await usageText(t)); }
