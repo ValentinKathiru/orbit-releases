@@ -1,0 +1,53 @@
+// The chats to go on with, as /chats, `orbit -r` and `orbit chats` show them: the ones of the folder you are in, said as such,
+// and in the list itself the way to your regular chats, to all of them, and to those of another folder or project.
+import { ago } from "./look.mjs";
+import { clean } from "./chat.mjs";
+import { placeFor, samePath } from "./client.mjs";
+import { count, short } from "./menu.mjs";
+
+const flat = (s) => clean(String(s ?? "")).replace(/\s+/g, " ");
+const isCode = (t) => t.kind === "code";
+export const WAYS = { regular: "Regular chats", all: "All chats", folders: "Another folder or project" };
+
+// `folder`: the one you are in, or null where new chats are regular ones. `now`: the open chat, left out.
+export async function chatPlaces(orbit, folder = null, { called = "the folder you're in", now = null } = {}) {
+  const [all, at] = await Promise.all([orbit.chats().then((list) => list.filter((t) => t.file !== now)), folder ? placeFor(orbit, folder).catch(() => ({ project: folder, name: folder.split(/[\\/]/).findLast(Boolean) ?? folder, chats: [] })) : null]);
+  const known = new Set(at?.chats.map((c) => c.file)), regular = all.filter((t) => !isCode(t)), views = {
+    regular: { key: "regular", title: "Your regular chats", short: "Regular chats", chats: regular },
+    all: { key: "all", title: "All your chats", short: "All chats", chats: all },
+  };
+  if (at) views.here = { key: "here", title: `Chats in ${flat(at.name)}, ${called}`, called, short: `Chats in ${flat(at.name)}`, path: at.project, chats: all.filter((t) => isCode(t) && (known.has(t.file) || samePath(t.project, at.project))) };
+  // Every folder and project that has chats, the last used first.
+  const groups = new Map();
+  for (const t of all) { const key = isCode(t) ? t.place && t.project : t.chatProject && `chats:${t.chatProject}`; if (!key) continue; const g = groups.get(key) ?? { key, title: `Chats in ${flat(t.place)}`, short: flat(t.place), path: isCode(t) ? t.project : null, chats: [] }; g.chats.push(t); groups.set(key, g); }
+  return { all, views, first: views.here ?? views.regular, folders: [...groups.values()] };
+}
+
+// What stands beside a chat. Its project only where the list has more than one.
+export const chatNote = (t, view = null) => [ago(t.mtime), view && !["all", "regular"].includes(view.key) ? "" : t.place ? flat(t.place) : view?.key === "regular" ? "" : isCode(t) ? "" : "regular chat", ["working", "starting"].includes(t.status) ? "working" : ""].filter(Boolean).join(" · ");
+export const titleOf = (view) => (view.chats.length ? view.title : view.key === "here" ? `No chats in ${view.short.replace(/^Chats in /, "")} yet, ${view.called}` : "No chats here yet");
+
+// The ways on from a list, always in sight under its chats.
+export function waysFrom(view, p) {
+  const to = (v) => ({ label: `→ ${v.short}`, note: count(v.chats.length, "chat"), to: v });
+  const others = p.folders.filter((f) => f.key !== view.key && !(view.key === "here" && samePath(f.path, view.path)));
+  return [
+    ...(p.views.here && view.key !== "here" ? [to(p.views.here)] : []), ...["regular", "all"].filter((k) => k !== view.key && p.views[k].chats.length).map((k) => to(p.views[k])),
+    ...(others.length ? [{ label: `→ ${WAYS.folders}`, note: others.slice(0, 3).map((f) => f.short).join(", ") + (others.length > 3 ? "…" : ""), folders: true }] : []),
+  ].map((x) => ({ ...x, stay: true }));
+}
+
+// Lets someone choose; gives the chat's row, or null. `start`: the list to begin with, or "folders". Esc goes back a list.
+export async function pickFrom(box, p, { start = p.first } = {}) {
+  const back = []; let at = start;
+  for (;;) {
+    const esc = back.length ? "Esc goes back" : "Esc closes"; let x;
+    if (at === "folders") x = await box.pick({ title: "Chats of which folder or project?", search: true, hint: `Enter shows its chats · type to search · ${esc}`, items: p.folders.map((f) => ({ label: f.short, note: `${count(f.chats.length, "chat")} · ${f.path ? short(f.path) : "project for regular chats"}`, to: f })) });
+    else {
+      const view = at, inside = new Set(view.chats.map((t) => t.file)), row = (v) => (t) => ({ label: flat(t.title), note: chatNote(t, v), row: t });
+      x = await box.pick({ title: titleOf(view), search: true, hint: `Enter goes on with it · type to find any chat · ${esc}`, items: [...view.chats.map(row(view)), ...waysFrom(view, p)], more: p.all.filter((t) => !inside.has(t.file)).map(row(p.views.all)) });
+    }
+    if (x?.row) return x.row;
+    if (x) { back.push(at); at = x.folders ? "folders" : x.to; } else if (back.length) at = back.pop(); else return null;
+  }
+}
