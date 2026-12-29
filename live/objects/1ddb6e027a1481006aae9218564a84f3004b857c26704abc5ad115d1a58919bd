@@ -1,0 +1,281 @@
+// Pictures on the person's ChatGPT plan, made by OpenAI's own Codex. Orbit's ChatGPT sign-in can't make pictures, but
+// Codex can (https://learn.chatgpt.com/docs/image-generation), and OpenAI offers its app server for use inside other
+// programs, sign-in included (https://learn.chatgpt.com/docs/app-server). So Orbit downloads Codex when the person turns
+// this on, lets it sign them in, asks it for one picture at a time and takes the file.
+//
+// It is a Codex of Orbit's own, in <data>/codex, apart from one the person may have: its settings, sign-in and history
+// are separate, and removed when this is turned off. Orbit never reads the sign-in, and only accepts a ChatGPT plan: an
+// API key would cost money nobody was shown.
+//
+// Codex is an agent with a computer to work on. Here it gets no commands, no web, no connected tools, no changes to
+// files, an empty folder to stand in, and a stop as soon as the picture is there.
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+
+const START_MS = 20_000, WAIT_MS = 6 * 60_000;
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+// The one build Orbit was tested with, from OpenAI's npm package, with npm's checksum of each file.
+const VERSION = "0.180.0";
+export const CODEX_BUILDS = {
+  "darwin-arm64": { size: 147801584, sha512: "19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA==" },
+  "darwin-x64": { size: 159255419, sha512: "ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA==" },
+  "linux-arm64": { size: 165824016, sha512: "8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==" },
+  "linux-x64": { size: 163489578, sha512: "J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==" },
+  "win32-arm64": { size: 160998024, sha512: "Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw==" },
+  "win32-x64": { size: 173135347, sha512: "d2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q==" },
+};
+
+// Codex's settings, written before each start. `file` keeps the sign-in in Codex's own folder, readable by this user only.
+const SETTINGS = `forced_login_method = "chatgpt"
+cli_auth_credentials_store = "file"
+check_for_update_on_startup = false
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+project_doc_max_bytes = 0
+[analytics]
+enabled = false
+[history]
+persistence = "none"
+[features]
+image_generation = true
+${["shell_tool", "multi_agent", "multi_agent_v2", "apps", "plugins", "hooks", "memories"].map((f) => `${f} = false`).join("\n")}
+`;
+const SHAPES = { square: "Square, 1:1.", landscape: "Landscape, 3:2, wider than tall.", portrait: "Portrait, 2:3, taller than wide." };
+const INSTRUCTIONS = "You make one picture for another program. Call the built-in image generation tool exactly once with the user's description as it stands, adding nothing they didn't ask for. If pictures are attached, they are what to change or build on. Use no other tool and never an API key or a script. If the tool isn't there, fails or refuses, don't try again: say why in one sentence, with its own words.";
+
+// One running app server, spoken to in JSON lines.
+class Codex {
+  #id = 0; #waiting = new Map(); #listeners = new Set(); #left = "";
+  constructor({ bin, home, env = process.env, settings = "", watch = (child) => child, cwd = home }) {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, "config.toml"), settings + SETTINGS, { mode: 0o600 });
+    // Keys and addresses meant for other programs must not decide who pays or where this goes.
+    const clean = Object.fromEntries(Object.entries(env).filter(([k]) => !/^(OPENAI|CODEX)_/i.test(k) || k === "CODEX_CA_CERTIFICATE"));
+    this.child = watch(spawn(bin, ["app-server"], { cwd, env: { ...clean, CODEX_HOME: home }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }));
+    this.child.stdin.on("error", () => {});
+    this.child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      const lines = (this.#left + chunk).split("\n"); this.#left = lines.pop();
+      for (const line of lines) { let m; try { m = JSON.parse(line); } catch { continue; } this.#take(m); }
+    });
+    const gone = () => { this.closed = true; for (const w of this.#waiting.values()) w.reject(new Error("Codex stopped")); this.#waiting.clear(); for (const l of this.#listeners) l({ method: "closed" }); };
+    this.child.on("error", gone); this.child.on("close", gone);
+  }
+  #send(m) { this.child.stdin.write(`${JSON.stringify(m)}\n`); }
+  #take(m) {
+    // Codex asks for something (to run a command, change a file, answer a question): never here.
+    if (m.method && m.id !== undefined) return this.#send({ id: m.id, error: { code: -32601, message: "Not available: only a picture is wanted." } });
+    if (m.method) { for (const l of this.#listeners) l(m); return; }
+    const w = this.#waiting.get(m.id); this.#waiting.delete(m.id);
+    if (m.error) w?.reject(new Error(String(m.error.message ?? "Codex refused"))); else w?.resolve(m.result);
+  }
+  ask(method, params, ms = START_MS) {
+    if (this.closed) return Promise.reject(new Error("Codex stopped"));
+    return new Promise((resolve, reject) => {
+      const id = this.#id += 1, timer = setTimeout(() => { this.#waiting.delete(id); reject(new Error("Codex didn't answer")); }, ms);
+      this.#waiting.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+      this.#send({ id, method, params });
+    });
+  }
+  listen(fn) { this.#listeners.add(fn); return () => this.#listeners.delete(fn); }
+  async start(version) {
+    await this.ask("initialize", { clientInfo: { name: "orbit", title: "Orbit", version }, capabilities: null });
+    this.#send({ method: "initialized" });
+  }
+  stop() { this.child.stdin.end(); if (!this.closed) this.child.kill(); }
+}
+
+const LIMIT = "The user's ChatGPT plan has no Codex usage left for pictures right now";
+const AGAIN = "They can sign in again in Settings > Tools > Make pictures with your ChatGPT plan.";
+const clock = (resetsAt) => (resetsAt ? ` It resets ${new Date(resetsAt * 1000).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })}.` : "");
+
+// Makes them one after the other. `sources`: [{ mimeType, data }]. Returns { pictures: [Buffer], error?, limitUntil? }.
+async function codexPictures(options, r, { sources = [], signal, waitMs = WAIT_MS } = {}) {
+  if (signal?.aborted) return { pictures: [], error: "Stopped by the user before the picture was made." };
+  const pictures = [], cwd = mkdtempSync(join(tmpdir(), "orbit-picture-"));
+  let codex, stop;
+  const end = (error, more) => ({ pictures, error, ...more });
+  try {
+    const files = sources.map((s, i) => { const path = join(cwd, `picture-${i + 1}.${s.mimeType.split("/")[1]}`); writeFileSync(path, s.data); return path; });
+    codex = new Codex({ ...options, cwd });
+    stop = () => codex.stop();
+    signal?.addEventListener("abort", stop, { once: true });
+    await codex.start(options.version);
+    const { account } = await codex.ask("account/read", { refreshToken: false });
+    if (account?.type !== "chatgpt") return end(`The user's ChatGPT sign-in for pictures has ended, so no picture was made. ${AGAIN}`, { signedOut: true });
+    for (let i = 0; i < r.count; i += 1) {
+      const { thread } = await codex.ask("thread/start", { cwd, ephemeral: true, sandbox: "read-only", approvalPolicy: "never", developerInstructions: INSTRUCTIONS, serviceName: "orbit" }, 60_000);
+      const one = await onePicture(codex, thread.id, r, files, waitMs);
+      if (one.data) pictures.push(one.data); else return signal?.aborted ? end("Stopped by the user while the picture was being made. It may still count toward their plan.") : end(one.error, one);
+    }
+    return { pictures };
+  } catch (error) {
+    return end(signal?.aborted ? "Stopped by the user while the picture was being made. It may still count toward their plan." : `Codex couldn't make the picture: ${error.message}.`);
+  } finally { signal?.removeEventListener("abort", stop); codex?.stop(); rmSync(join(options.home, "generated_images"), { recursive: true, force: true, maxRetries: 3 }); rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
+function onePicture(codex, threadId, r, files, waitMs) {
+  return new Promise((resolve) => {
+    let said = "", turnId = null;
+    const done = (value) => { clearTimeout(timer); off(); resolve(value); if (turnId && value.data) codex.ask("turn/interrupt", { threadId, turnId }).catch(() => {}); };
+    const timer = setTimeout(() => done({ error: "Codex took too long, so no picture arrived. It may still count toward the user's plan. Don't try again unless they ask." }), waitMs);
+    const off = codex.listen(({ method, params }) => {
+      if (method === "closed") return done({ error: "Codex stopped before the picture arrived. It may still count toward the user's plan. Don't try again unless they ask." });
+      if (params?.threadId !== threadId) return;
+      if (method === "turn/started") turnId = params.turn?.id;
+      if (method === "item/completed" && params.item?.type === "agentMessage") said = String(params.item.text ?? "");
+      if (method === "item/completed" && params.item?.type === "imageGeneration") {
+        const { failure, savedPath, result } = params.item;
+        if (failure?.type === "usageLimitExceeded") return done({ error: `${LIMIT}.${clock(failure.resetsAt)}`, limitUntil: failure.resetsAt ? failure.resetsAt * 1000 : Date.now() + 3_600_000 });
+        const data = pictureOf(savedPath, result);
+        if (data) return done({ data });
+      }
+      if (method === "turn/completed") {
+        const e = params.turn?.error;
+        const info = e?.codexErrorInfo, status = Object.values(typeof info === "object" ? info ?? {} : {})[0]?.httpStatusCode;
+        if (info === "usageLimitExceeded" || status === 429 || /usage limit|\b429\b/i.test(e?.message ?? said)) return done({ error: `${LIMIT}.`, limitUntil: Date.now() + 3_600_000 });
+        if (info === "unauthorized" || status === 401) return done({ error: `The user's ChatGPT sign-in for pictures has ended, so no picture was made. ${AGAIN}`, signedOut: true });
+        const why = String(e?.message ?? said).replace(/\s+/g, " ").trim().slice(0, 300);
+        done({ error: `Codex didn't make the picture${why ? `: ${why}` : "."} Tell the user. Don't reword the request to get around a refusal.` });
+      }
+    });
+    const text = [r.prompt, SHAPES[r.shape], ...(files.length ? [`Pictures to change or build on:\n${files.join("\n")}`] : [])].join("\n\n");
+    codex.ask("turn/start", { threadId, input: [{ type: "text", text, text_elements: [] }, ...files.map((path) => ({ type: "localImage", path }))] }, 60_000)
+      .then((x) => { turnId ??= x?.turn?.id; }, (error) => done({ error: `Codex couldn't start on the picture: ${error.message}` }));
+  });
+}
+
+function pictureOf(path, base64) {
+  for (const read of [() => path && readFileSync(path), () => base64 && Buffer.from(base64, "base64")]) {
+    try { const data = read(); if (data && data.subarray(0, 4).equals(PNG)) return data; } catch { /* the other way */ }
+  }
+  return null;
+}
+
+const FREE_AN_HOUR = 20; // pictures made without asking, for someone who chose that; more than this and Orbit asks again
+
+// Turning it on and off, and what Settings shows. `fetchFile(url, target, { job, size, hash })` is Providers' download.
+export class ChatGPTPictures {
+  constructor({ dir, fetchFile, tar = "tar", version = "0", watch, env = process.env, settings = "", platform = process.platform, arch = process.arch, builds = CODEX_BUILDS, signInMs = 10 * 60_000 }) {
+    Object.assign(this, { dir, fetchFile, tar, version, watch, env, settings, platform, signInMs });
+    this.build = builds[`${platform}-${arch}`] ? { ...builds[`${platform}-${arch}`], id: `${platform}-${arch}` } : null;
+    this.job = null; this.limitUntil = 0; this.unasked = [];
+    try { this.on = JSON.parse(readFileSync(join(dir, "on.json"), "utf8")); } catch { this.on = null; }
+  }
+  get bin() { return join(this.dir, VERSION, this.platform === "win32" ? "codex.exe" : "codex"); }
+  #options() { return { bin: this.bin, home: join(this.dir, "home"), env: this.env, settings: this.settings, watch: this.watch, version: this.version }; }
+  available() { return Boolean(this.on); }
+  // Out of usage: an API key, if there is one, is offered until it resets.
+  limited() { return Date.now() < this.limitUntil; }
+  // The person's choice to have pictures made without their OK each time. It goes with the sign-in it was made for.
+  setAsk(ask) {
+    if (!this.on) throw Object.assign(new Error("Turn on pictures with your ChatGPT plan first."), { status: 409 });
+    this.#save({ ...this.on, noAsk: !ask });
+    return this.status();
+  }
+  mayGoAhead(count) {
+    if (!this.on?.noAsk) return false;
+    this.unasked = this.unasked.filter((at) => at > Date.now() - 3_600_000);
+    if (this.unasked.length + count > FREE_AN_HOUR) return false;
+    for (let i = 0; i < count; i += 1) this.unasked.push(Date.now());
+    return true;
+  }
+  status() {
+    const j = this.job;
+    return { supported: Boolean(this.build), on: Boolean(this.on), asks: !this.on?.noAsk, plan: this.on?.plan ?? null, bytes: this.build && !existsSync(this.bin) ? this.build.size : 0, disk: this.platform === "win32" ? 480e6 : 380e6, // on disk, for the two programs kept
+      job: j && { state: j.state, got: j.got, total: j.total, url: j.url ?? null, reason: j.reason ?? null } };
+  }
+  start() {
+    if (!this.build) throw Object.assign(new Error("This isn't available for this kind of computer."), { status: 409 });
+    if (this.job && ["download", "signin"].includes(this.job.state)) return this.status();
+    const job = this.job = { state: "download", got: 0, total: existsSync(this.bin) ? 0 : this.build.size, controller: new AbortController() };
+    job.ended = this.#turnOn(job).then(() => { job.state = "done"; }, (error) => { job.state = job.controller.signal.aborted ? "cancelled" : "failed"; job.reason = error.message; job.url = null; });
+    return this.status();
+  }
+  async cancel() { this.job?.controller.abort(); await this.job?.ended; this.job = null; return this.status(); }
+  async #turnOn(job) {
+    if (!existsSync(this.bin)) await this.#install(job);
+    job.controller.signal.throwIfAborted();
+    job.state = "signin";
+    const plan = await this.#signIn(job);
+    this.#save({ plan });
+    this.limitUntil = 0;
+  }
+  #save(on) {
+    this.on = on;
+    mkdirSync(this.dir, { recursive: true });
+    if (on) writeFileSync(join(this.dir, "on.json"), JSON.stringify(on)); else rmSync(join(this.dir, "on.json"), { force: true });
+  }
+  // Only the two programs a picture needs; the package also holds voice and search parts.
+  async #install(job) {
+    const work = join(this.dir, ".setup"), archive = join(work, "codex.tgz");
+    rmSync(work, { recursive: true, force: true });
+    try {
+      await this.fetchFile(`https://registry.npmjs.org/@openai/codex/-/codex-${VERSION}-${this.build.id}.tgz`, archive, { job, size: this.build.size, hash: `sha512-${this.build.sha512}` });
+      await promisify(execFile)(this.tar, ["-xzf", archive, "-C", work], { timeout: 600_000, signal: job.controller.signal });
+      const vendor = join(work, "package", "vendor"), bin = join(vendor, readdirSync(vendor)[0], "bin");
+      for (const old of readdirSync(this.dir)) if (/^\d+\.\d+/.test(old)) rmSync(join(this.dir, old), { recursive: true, force: true });
+      renameSync(bin, join(this.dir, VERSION));
+      if (!existsSync(this.bin)) throw new Error("The download did not look right. Try again.");
+    } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
+  }
+  async #signIn(job) {
+    const codex = new Codex(this.#options()), stop = () => codex.stop();
+    job.controller.signal.addEventListener("abort", stop, { once: true });
+    try {
+      await codex.start(this.version);
+      const plan = async () => { const { account } = await codex.ask("account/read", { refreshToken: false }); return account?.type === "chatgpt" ? account.planType ?? "unknown" : null; };
+      const already = await plan();
+      if (already) return already;
+      let off;
+      const finished = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("The sign-in wasn't finished in time. Try again.")), this.signInMs);
+        off = codex.listen(({ method, params }) => {
+          if (method === "closed") reject(new Error("The sign-in stopped. Try again."));
+          if (method === "account/login/completed") { if (params.success) resolve(); else reject(new Error(String(params.error || "The sign-in didn't finish. Try again."))); }
+        });
+        const clear = () => { clearTimeout(timer); off(); };
+        job.clear = clear;
+      });
+      finished.catch(() => {});
+      try {
+        job.url = (await codex.ask("account/login/start", { type: "chatgpt" })).authUrl;
+        await finished;
+      } finally { job.clear(); job.url = null; }
+      const now = await plan();
+      if (!now) throw new Error("That sign-in isn't a ChatGPT plan, so it can't make pictures.");
+      return now;
+    } finally { job.controller.signal.removeEventListener("abort", stop); codex.stop(); }
+  }
+  // Signs out at OpenAI as far as Codex can, then removes the program and everything it kept.
+  async turnOff() {
+    await this.cancel();
+    if (existsSync(this.bin)) {
+      let codex;
+      try { codex = new Codex(this.#options()); await codex.start(this.version); await codex.ask("account/logout", undefined); } catch { /* the files go in any case */ } finally { codex?.stop(); }
+      if (codex && !codex.closed) await new Promise((resolve) => { codex.child.once("close", resolve); setTimeout(resolve, 3000).unref(); });
+    }
+    this.#save(null);
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    return this.status();
+  }
+  async make(r, options) {
+    // Orbit was updated to a newer build of Codex since: fetched on the way.
+    if (!existsSync(this.bin)) {
+      const job = { got: 0, total: this.build.size, controller: new AbortController() };
+      const stop = () => job.controller.abort();
+      options.signal?.addEventListener("abort", stop, { once: true });
+      try { await (this.installing ??= this.#install(job).finally(() => { this.installing = null; })); }
+      catch (error) { return { pictures: [], error: `The part of Orbit that makes pictures could not be downloaded: ${error.message}` }; }
+      finally { options.signal?.removeEventListener("abort", stop); }
+    }
+    const made = await codexPictures(this.#options(), r, options);
+    if (made.limitUntil) this.limitUntil = made.limitUntil;
+    if (made.signedOut) { this.#save(null); rmSync(join(this.dir, "home", "auth.json"), { force: true }); } // or it would look signed in still
+    return made;
+  }
+}

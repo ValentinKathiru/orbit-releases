@@ -1,0 +1,316 @@
+// Settings > Tools > Terminal and editors: puts the `orbit` command where a terminal finds it, and Orbit's extension into
+// the editors on this computer (docs/terminal-and-editors.md). Nothing is put anywhere before the person asks.
+//
+// ~/.orbit/cli holds the command's own files and orbit.json, which says where this Orbit is. Both are written again each
+// time Orbit starts, so an update of Orbit updates the command and the extension too.
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, posix, win32 } from "node:path";
+import { completionFor } from "./cli/orbit.mjs";
+import { TAB_LINE, tabProfile, tabScript } from "./cli/tab.mjs";
+import { ORBIT_HOME, UI_DIR } from "./config.mjs";
+import { cmdLine } from "./engine/spawn.mjs";
+import { shellPath } from "./engine/this-computer.mjs";
+import { log } from "./log.mjs";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+import { zip } from "./zip.mjs";
+
+const MARK = "Orbit's terminal command"; // in every file that is ours, so nobody else's `orbit` is touched
+const LINE = `# ${MARK}`;
+const shQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
+const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+const writable = (dir) => { try { accessSync(dir, constants.W_OK); return statSync(dir).isDirectory(); } catch { return false; } };
+
+const run = (file, args, { env = process.env, timeout = 120_000 } = {}) => new Promise((done) => {
+  const script = process.platform === "win32" && /\.(cmd|bat)$/i.test(file);
+  const clean = { ...env }; delete clean.ELECTRON_RUN_AS_NODE;
+  execFile(script ? process.env.ComSpec ?? "cmd.exe" : file, script ? ["/d", "/s", "/c", cmdLine(file, args)] : args, { env: clean, timeout, windowsHide: true, windowsVerbatimArguments: script, maxBuffer: 4_000_000 },
+    (error, stdout, stderr) => done({ ok: !error, out: `${stdout}${stderr}`.trim() }));
+});
+
+// ---------- editors ----------
+
+// name, its command, its app on a Mac, its folder on Windows. All are built on VS Code and take the same extensions.
+const EDITORS = [
+  ["vscode", "VS Code", "code", "Visual Studio Code", "Microsoft VS Code"], ["cursor", "Cursor", "cursor", "Cursor", "cursor"], ["windsurf", "Windsurf", "windsurf", "Windsurf", "Windsurf"],
+  ["antigravity", "Antigravity", "antigravity", "Antigravity", "Antigravity"], ["kiro", "Kiro", "kiro", "Kiro", "Kiro"], ["trae", "Trae", "trae", "Trae", "Trae"], ["positron", "Positron", "positron", "Positron", "Positron"],
+  ["vscodium", "VSCodium", "codium", "VSCodium", "VSCodium"], ["insiders", "VS Code Insiders", "code-insiders", "Visual Studio Code - Insiders", "Microsoft VS Code Insiders"],
+];
+export function editorPlaces([, , command, app, folder], { platform, env, home, path }) {
+  if (platform === "darwin") return ["/Applications", posix.join(home, "Applications")].map((d) => posix.join(d, `${app}.app`, "Contents", "Resources", "app", "bin", command));
+  if (platform === "win32") return [env.LOCALAPPDATA && win32.join(env.LOCALAPPDATA, "Programs"), env.ProgramFiles, env["ProgramFiles(x86)"]].filter(Boolean)
+    .flatMap((d) => [win32.join(d, folder, "bin", `${command}.cmd`), win32.join(d, folder, "resources", "app", "bin", `${command}.cmd`)]);
+  return String(path ?? "").split(delimiter).filter(Boolean).map((d) => join(d, command));
+}
+
+const EXTENSION = "orbitharness.orbit";
+const SHARED = ["tool-words", "attachment-text", "usage-groups"]; // the window's own files that the command uses too
+// The extension as one file editors install: a zip with a list of what is in it.
+export function extensionFile({ from = join(UI_DIR, "editor"), cli = join(UI_DIR, "cli") } = {}) {
+  const files = [];
+  const walk = (dir, at) => { for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) { if (e.name.startsWith(".")) continue; if (e.isDirectory()) walk(join(dir, e.name), `${at}${e.name}/`); else files.push([`extension/${at}${e.name}`, readFileSync(join(dir, e.name))]); } };
+  walk(from, "");
+  for (const name of ["client.mjs", "chat.mjs", "changes.mjs"]) files.push([`extension/lib/${name}`, readFileSync(join(cli, name))]);
+  files.push(["extension/media/highlight.js", readFileSync(join(UI_DIR, "public", "vendor", "highlight", "highlight.min.js"))]);
+  files.push(["extension/lib/model-names.mjs", readFileSync(join(UI_DIR, "public", "js", "model-names.js"))]);
+  for (const name of ["tool-words", "attachment-text"]) files.push([`extension/lib/${name}.mjs`, readFileSync(join(UI_DIR, "public", "js", `${name}.js`))]);
+  const p = JSON.parse(readFileSync(join(from, "package.json"), "utf8")), x = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+  const manifest = `<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="${x(p.name)}" Version="${x(p.version)}" Publisher="${x(p.publisher)}"/>
+    <DisplayName>${x(p.displayName)}</DisplayName><Description xml:space="preserve">${x(p.description)}</Description><Tags>${x(p.keywords.join(","))}</Tags><Categories>${x(p.categories.join(","))}</Categories>
+    <Properties>
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${x(p.engines.vscode)}"/>
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="${x(p.extensionKind.join(","))}"/>
+    </Properties>
+    <Icon>extension/${x(p.icon)}</Icon>
+  </Metadata>
+  <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation>
+  <Dependencies/>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/${x(p.icon)}" Addressable="true"/>
+  </Assets>
+</PackageManifest>
+`;
+  const types = `<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">${[["json", "application/json"], ["js", "application/javascript"], ["mjs", "application/javascript"], ["css", "text/css"], ["svg", "image/svg+xml"], ["png", "image/png"], ["md", "text/markdown"], ["vsixmanifest", "text/xml"]].map(([e, t]) => `<Default Extension=".${e}" ContentType="${t}"/>`).join("")}</Types>
+`;
+  const data = zip([["extension.vsixmanifest", Buffer.from(manifest)], ["[Content_Types].xml", Buffer.from(types)], ...files]);
+  return { data, version: p.version, hash: createHash("sha256").update(data).digest("hex").slice(0, 16) };
+}
+
+// ---------- the PATH on Windows ----------
+
+// The person's own PATH is read and written as it stands, with names like %USERPROFILE% left in it. Setting any variable
+// through .NET tells the programs that are open that something changed.
+const WINDOWS_PATH = (dir, add) => `$d = ${`'${dir.replaceAll("'", "''")}'`}; $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$old = [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $list = @($old.Split(';') | Where-Object { $_ -and $_.TrimEnd('\\') -ne $d })
+${add ? "$list += $d" : ""}
+$new = $list -join ';'; if ($new -ne $old) { $k.SetValue('Path', $new, 'ExpandString'); [Environment]::SetEnvironmentVariable('ORBIT_CLI_CHANGED', $null, 'User') }`;
+
+export class TerminalSetup {
+  // url: where this server answers. app: the desktop app's own program when Orbit runs in one, or null.
+  constructor({ home = homedir(), orbitHome = ORBIT_HOME, dataDir, url, desktop = Boolean(process.env.ORBIT_DESKTOP), env = process.env, platform = process.platform, exec = process.execPath, headless = false, runner = run, pathOf = () => shellPath({ env, platform }) }) {
+    Object.assign(this, { home, dir: join(orbitHome, "cli"), dataDir, url, desktop, env, platform, exec, headless, run: runner, pathOf });
+    this.stateFile = join(this.dir, "setup.json"); this.busy = Promise.resolve();
+  }
+  // One change at a time: two clicks, or a start and a click, must not write over each other.
+  #inTurn(work) { const next = this.busy.then(work, work); this.busy = next.catch(() => {}); return next; }
+  #state() { const s = readJsonFile(this.stateFile); return { command: s.command ?? null, editors: s.editors ?? {}, package: s.package === true }; }
+  #save(state) { writeFileSafe(this.stateFile, JSON.stringify(state, null, 2) + "\n"); }
+  get #app() {
+    if (!this.desktop) return null;
+    if (this.env.APPIMAGE) return this.env.APPIMAGE; // the program itself is in a place that goes when it closes
+    const bundle = this.platform === "darwin" ? /^(.*?\.app)\/Contents\/MacOS\//.exec(this.exec)?.[1] : null;
+    return bundle ?? this.exec;
+  }
+
+  // What cli/start.mjs needs to run this Orbit without the app: the app's folders, as its server is told of them.
+  #shell() {
+    const { ORBIT_LLAMA_BUNDLED: llama, ORBIT_SHELL_VERSION, PI_LAB_PI_BIN } = this.env, bin = String(this.env.PATH ?? "").split(delimiter)[0], resources = llama ? dirname(dirname(llama)) : null;
+    if (!resources || basename(bin) !== "bin") return {};
+    return { userData: dirname(bin), resources, ...(basename(resources) === "stage" ? { shellDir: dirname(resources) } : {}), env: { ORBIT_SHELL_VERSION, PI_LAB_PI_BIN }, ...(this.headless ? { headless: true } : { shell: process.ppid }) };
+  }
+
+  // The command's files, and where this Orbit is.
+  #writeFiles() {
+    mkdirSync(this.dir, { recursive: true });
+    for (const name of readdirSync(join(UI_DIR, "cli"))) if (name.endsWith(".mjs") && !SHARED.includes(name.slice(0, -4))) copyFileSync(join(UI_DIR, "cli", name), join(this.dir, name));
+    for (const name of SHARED) copyFileSync(join(UI_DIR, "public", "js", `${name}.js`), join(this.dir, `${name}.mjs`));
+    writeFileSafe(join(this.dir, "orbit.json"), JSON.stringify({ url: this.url, pid: process.pid, dataDir: this.dataDir, app: this.#app ? { path: this.#app } : null, exec: this.env.APPIMAGE ?? this.exec, ...(this.desktop ? this.#shell() : {}) }, null, 2) + "\n", { mode: 0o600 });
+    for (const shell of ["zsh", "bash"]) if (existsSync(join(this.dir, `complete.${shell}`))) writeFileSync(join(this.dir, `complete.${shell}`), tabScript(shell)); // cli/tab.mjs
+    this.#writeCommand(this.dir); // for the `orbit` of a package (packages/), which runs this one
+  }
+  // site/install.sh and install.ps1 leave a note that the person asked for the command. The desktop app does the rest, now
+  // or as soon as it is new enough to know the note.
+  async #asked() {
+    const note = join(this.dir, "wanted");
+    if (!this.desktop || !existsSync(note)) return;
+    const by = read(note)?.trim();
+    rmSync(note, { force: true });
+    await (by === "package" ? this.#forPackage() : this.addCommand()).catch((error) => log.warn(`terminal command not added: ${error.message}`));
+  }
+  // pip, npm and Homebrew (packages/) bring an `orbit` of their own, which only needs the command's files.
+  #forPackage() { return this.#inTurn(async () => { this.#writeFiles(); this.#save({ ...this.#state(), package: true }); await this.#packageCompletion(); }); }
+  async #packageCompletion() {
+    const dir = String((await this.pathOf()) ?? "").split(delimiter).find((d) => d && existsSync(join(d, "orbit")));
+    if (dir) this.#writeCompletion(dir);
+  }
+  watch(every = 3000) { setInterval(() => { this.#asked(); }, every).unref(); return this.#asked(); }
+  // Called when Orbit starts. Another Orbit on this computer (a developer's, a test's) leaves what the person set up alone.
+  started() {
+    return this.#inTurn(async () => {
+      const state = this.#state();
+      if (!state.command && !state.package && !Object.keys(state.editors).length) return;
+      const owner = readJsonFile(join(this.dir, "orbit.json")).dataDir;
+      if (owner && owner !== this.dataDir && !this.desktop) return;
+      this.#writeFiles();
+      if (state.command && existsSync(state.command.file)) { this.#writeCommand(dirname(state.command.file)); this.#writeCompletion(dirname(state.command.file)); }
+      else if (state.package) await this.#packageCompletion(); // the app may have moved
+      await this.#refreshEditors(state);
+    }).catch((error) => log.warn(`terminal command not brought up to date: ${error.message}`));
+  }
+
+  // ---------- the command ----------
+
+  #scripts(dir) {
+    const script = join(this.dir, "orbit.mjs"), runs = this.env.APPIMAGE ?? this.exec;
+    const sh = `#!/bin/sh\n${LINE}. Orbit writes this file; Settings > Tools > Terminal and editors takes it away.\nexe=${shQuote(runs)}\nif [ -x "$exe" ]; then ELECTRON_RUN_AS_NODE=1 exec "$exe" ${shQuote(script)} "$@"; fi\nif command -v node >/dev/null 2>&1; then exec node ${shQuote(script)} "$@"; fi\necho "orbit: the Orbit app isn't where it was. Open it once and try again." >&2\nexit 4\n`;
+    if (this.platform !== "win32") return [[join(dir, "orbit"), sh]];
+    // Node when it is there: Windows doesn't let people type into a program that has a window of its own, which the app has.
+    const cmd = ["@echo off", `rem ${MARK}. Orbit writes this file.`, "setlocal", `set "ORBIT_EXE=${runs.replaceAll("%", "%%")}"`, `set "ORBIT_CLI=${script.replaceAll("%", "%%")}"`, "where node >nul 2>nul", "if not errorlevel 1 goto node",
+      'if not exist "%ORBIT_EXE%" goto gone', "set ELECTRON_RUN_AS_NODE=1", '"%ORBIT_EXE%" "%ORBIT_CLI%" %*', "exit /b %errorlevel%", ":node", 'node "%ORBIT_CLI%" %*', "exit /b %errorlevel%", ":gone", "echo orbit: the Orbit app isn't where it was. Open it once and try again. 1>&2", "exit /b 4", ""].join("\r\n");
+    return [[join(dir, "orbit.cmd"), cmd], [join(dir, "orbit"), sh.replaceAll("\\", "/")]]; // the second one for Git Bash
+  }
+  // Tab completion, for the shells that look for it in a folder of their own: next to the command (Homebrew's, on a Mac) for
+  // zsh, in the person's own folders for bash and fish. A shell without such a folder is left as it is.
+  #writeCompletion(dir) {
+    if (this.platform === "win32") return;
+    const fish = join(this.home, ".config", "fish"), zsh = join(dirname(dir), "share", "zsh", "site-functions"), bash = join(this.home, ".local", "share", "bash-completion", "completions");
+    const places = [["zsh", zsh, "_orbit", writable(zsh)], ["fish", join(fish, "completions"), "orbit.fish", writable(fish)], ["bash", bash, "orbit", basename(this.env.SHELL ?? "") === "bash"]];
+    for (const [shell, folder, name, there] of places) {
+      const file = join(folder, name);
+      if (!there || !this.#ours(file)) continue;
+      try {
+        const [first, ...more] = completionFor(shell).split("\n"), text = shell === "zsh" ? [first, LINE, ...more].join("\n") : [LINE, first, ...more].join("\n"); // zsh reads its first line
+        if (read(file) !== text) { mkdirSync(folder, { recursive: true }); writeFileSync(file, text); }
+      } catch (error) { log.debug?.(`no Tab completion for ${shell}: ${error.message}`); }
+    }
+  }
+  #removeCompletion(dir) {
+    for (const file of [join(dirname(dir), "share", "zsh", "site-functions", "_orbit"), join(this.home, ".config", "fish", "completions", "orbit.fish"), join(this.home, ".local", "share", "bash-completion", "completions", "orbit")]) if (read(file)?.includes(MARK)) rmSync(file, { force: true });
+    // Where the person had Tab turned on with a line of its own (cli/tab.mjs).
+    for (const shell of ["zsh", "bash"]) {
+      const profile = tabProfile(shell, { env: this.env, home: this.home, platform: this.platform }), text = read(profile);
+      if (text?.includes(TAB_LINE)) writeFileSync(realpathSync(profile), text.split("\n").filter((l) => !l.endsWith(TAB_LINE)).join("\n"));
+      rmSync(join(this.dir, `complete.${shell}`), { force: true });
+    }
+  }
+  #writeCommand(dir) {
+    mkdirSync(dir, { recursive: true });
+    for (const [file, text] of this.#scripts(dir)) if (read(file) !== text) writeFileSync(file, text, { mode: 0o755 });
+    return this.#scripts(dir)[0][0];
+  }
+  #ours(file) { const text = read(file); return text === null ? !existsSync(file) : text.includes(MARK); }
+  // Where a new command goes on a Mac or Linux: a folder terminals look in already, else ~/.local/bin and a line that adds it.
+  async #place() {
+    if (this.platform === "win32") return { dir: join(this.env.LOCALAPPDATA ?? join(this.home, "AppData", "Local"), "Orbit", "bin"), onPath: false };
+    const path = String((await this.pathOf()) ?? "").split(":");
+    const known = [join(this.home, ".local", "bin"), join(this.home, "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+    for (const dir of known) if (read(join(dir, "orbit"))?.includes(MARK) && path.includes(dir) && writable(dir)) return { dir, onPath: true, path }; // it stays where it is
+    for (const dir of known) if (path.includes(dir) && writable(dir) && this.#ours(join(dir, "orbit"))) return { dir, onPath: true, path };
+    // The installer's own, in a folder that isn't on this Orbit's PATH yet.
+    const there = known.find((dir) => read(join(dir, "orbit"))?.includes(MARK) && writable(dir));
+    if (there && there !== known[0]) return { dir: there, onPath: true, path };
+    const own = known[0];
+    if (!this.#ours(join(own, "orbit"))) throw Object.assign(new Error(`There is another program called orbit in ${own}. Orbit left it alone.`), { status: 409 });
+    return { dir: own, onPath: path.includes(own), path };
+  }
+  #profile() {
+    const shell = basename(this.env.SHELL ?? (this.platform === "darwin" ? "zsh" : "bash"));
+    if (shell === "fish") return { file: join(this.home, ".config", "fish", "conf.d", "orbit.fish"), line: `fish_add_path -g "$HOME/.local/bin" ${LINE}` };
+    const file = shell === "zsh" ? join(this.env.ZDOTDIR || this.home, ".zshrc") : shell !== "bash" ? join(this.home, ".profile") : this.platform !== "darwin" ? join(this.home, ".bashrc")
+      // bash on a Mac reads the first of these that is there, so a new one must not come before it.
+      : [".bash_profile", ".bash_login", ".profile"].map((n) => join(this.home, n)).find((f) => existsSync(f)) ?? join(this.home, ".bash_profile");
+    return { file, line: `export PATH="$HOME/.local/bin:$PATH" ${LINE}` };
+  }
+  addCommand() {
+    return this.#inTurn(async () => {
+      const { dir, onPath } = await this.#place();
+      this.#writeFiles();
+      const file = this.#writeCommand(dir), state = this.#state();
+      this.#writeCompletion(dir);
+      let profile = state.command?.profile ?? null;
+      if (this.platform === "win32") {
+        const r = await this.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PATH(dir, true)]);
+        if (!r.ok) throw new Error("Windows didn't let Orbit add its command to your PATH.");
+      } else if (!onPath) {
+        const p = this.#profile(), had = read(p.file);
+        if (!had?.includes(LINE)) { mkdirSync(dirname(p.file), { recursive: true }); writeFileSync(p.file, `${had && !had.endsWith("\n") ? "\n" : ""}${p.line}\n`, { flag: "a" }); }
+        profile = p.file;
+      } else if (!profile && dir === join(this.home, ".local", "bin") && read(this.#profile().file)?.includes(LINE)) profile = this.#profile().file; // the installer's line
+      this.#save({ ...state, command: { file, profile } });
+      return this.status();
+    });
+  }
+  removeCommand() {
+    return this.#inTurn(async () => {
+      const state = this.#state(), c = state.command;
+      if (c) {
+        const dir = dirname(c.file);
+        this.#removeCompletion(dir);
+        for (const [file] of this.#scripts(dir)) if (read(file)?.includes(MARK)) rmSync(file, { force: true });
+        if (this.platform === "win32") await this.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PATH(dir, false)]);
+        const text = c.profile && read(c.profile);
+        if (text?.includes(LINE)) {
+          const left = text.split("\n").filter((l) => !l.endsWith(LINE)).join("\n");
+          // Written into the file that is there, which may be a link into a folder of settings the person keeps in git.
+          if (left.trim() || !c.profile.endsWith("orbit.fish")) writeFileSync(realpathSync(c.profile), left); else rmSync(c.profile);
+        }
+      }
+      this.#save({ ...state, command: null });
+      return this.status();
+    });
+  }
+
+  // ---------- editors ----------
+
+  async #editors() {
+    const path = this.platform === "linux" ? (await this.pathOf()) ?? this.env.PATH : null, found = [];
+    for (const e of EDITORS) { const command = editorPlaces(e, { platform: this.platform, env: this.env, home: this.home, path }).find((p) => existsSync(p)); if (command) found.push({ id: e[0], name: e[1], command }); }
+    return found;
+  }
+  async #install(command) {
+    const { data, version, hash } = extensionFile(), file = join(tmpdir(), `orbit-${version}-${hash}-${process.pid}.vsix`);
+    writeFileSync(file, data);
+    try { const r = await this.run(command, ["--install-extension", file, "--force"]); return { ...r, hash }; } finally { rmSync(file, { force: true }); }
+  }
+  addEditor(id) {
+    return this.#inTurn(async () => {
+      const e = (await this.#editors()).find((x) => x.id === id);
+      if (!e) throw Object.assign(new Error("That editor isn't on this computer any more."), { status: 404 });
+      this.#writeFiles();
+      const r = await this.#install(e.command);
+      if (!r.ok) { log.warn(`${e.name}: extension not installed: ${r.out.slice(-1500)}`); throw new Error(`${e.name} didn't take the extension. Close ${e.name} and try again.`); }
+      const state = this.#state(); state.editors[id] = r.hash; this.#save(state);
+      return this.status();
+    });
+  }
+  removeEditor(id) {
+    return this.#inTurn(async () => {
+      const e = (await this.#editors()).find((x) => x.id === id), state = this.#state();
+      if (e) { const r = await this.run(e.command, ["--uninstall-extension", EXTENSION]); if (!r.ok && !/not installed/i.test(r.out)) throw new Error(`${e.name} didn't remove the extension. You can do it there, under Extensions.`); }
+      delete state.editors[id]; this.#save(state);
+      return this.status();
+    });
+  }
+  // The extension changes with Orbit. One the person removed in the editor itself stays removed.
+  async #refreshEditors(state) {
+    const { hash } = extensionFile();
+    if (Object.values(state.editors).every((h) => h === hash)) return;
+    for (const e of await this.#editors()) {
+      if (!state.editors[e.id] || state.editors[e.id] === hash) continue;
+      const list = await this.run(e.command, ["--list-extensions"]);
+      if (!list.ok) continue;
+      if (!list.out.toLowerCase().split(/\s+/).includes(EXTENSION)) { delete state.editors[e.id]; continue; }
+      const r = await this.#install(e.command);
+      if (r.ok) state.editors[e.id] = hash; else log.warn(`${e.name}: extension not updated: ${r.out.slice(-500)}`);
+    }
+    this.#save(state);
+  }
+
+  // { command: { file, hiddenBy } or null, editors: [{ id, name, on }] }
+  async status() {
+    const { command, editors } = this.#state(), list = (await this.#editors()).map(({ id, name }) => ({ id, name, on: Boolean(editors[id]) }));
+    if (!command || !existsSync(command.file)) return { command: null, editors: list };
+    // Another program of that name that terminals find first (Orbit's own package on Linux has one, which opens the window).
+    // Where the profile line was added, our folder comes first in a new terminal.
+    const first = this.platform === "win32" || command.profile ? null : String((await this.pathOf()) ?? "").split(":").filter(Boolean).map((d) => join(d, "orbit")).find((f) => existsSync(f));
+    return { command: { file: command.file, ...(first && first !== command.file ? { hiddenBy: first } : {}) }, editors: list };
+  }
+}

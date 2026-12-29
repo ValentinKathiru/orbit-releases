@@ -1,0 +1,85 @@
+// How what a person sends along is written inside a message, and read back out of it: attached files, long pastes, the file
+// open in their editor, what a command in their terminal said. The model reads it as written; the person sees their own words
+// and a card for each of these. Pure, and the one place that knows: used by the window, share-links.mjs, chat-memory.mjs,
+// link/remote-view.mjs, and by the terminal and the editors as a copy (terminal-setup.mjs).
+const ATTACH_LINE = /^\[Attached file: (.+)\]\s*$/;
+const ATTACH_DEFAULT = "Please look at the attached file(s).";
+// How the model is told a message arrived mid-answer (local-sessions.mjs #drainSteering); the person never sees it.
+const SENT_WHILE = /^\[Sent while you were working\]\n/;
+const attachLine = (path) => `[Attached file: ${path}]`;
+const nameOf = (path) => String(path).split(/[\\/]/).pop();
+
+// Long text a person pastes rides inside the message, between these two lines, so every engine reads it as is.
+// The transcript and the composer show it as a "Pasted text" card instead of a wall of words.
+const PASTE_OPEN = "<pasted_text>";
+const PASTE_CLOSE = "</pasted_text>";
+const PASTE_DEFAULT = "Please look at the pasted text.";
+// A paste this long becomes a card; shorter pastes go into the text box as usual.
+const PASTE_CARD_CHARS = 1200;
+const PASTE_CARD_LINES = 20;
+const isLongPaste = (text) => text.length >= PASTE_CARD_CHARS || text.split("\n").length >= PASTE_CARD_LINES;
+const pastedEntry = (text) => ({ name: "Pasted text", pasted: true, text, path: null, size: null });
+
+// What an editor or a terminal sends along (editor/extension.js, cli/talk.mjs, cli/acp.mjs): a line in brackets, for an open
+// file maybe a sentence about it, and maybe text between two fences.
+const NOTE = /(?:^|\n\n)(\[(?:In my editor: (?<file>[^\n]+)|From my terminal|I ran `(?<ran>[\s\S]+?)` in my terminal\. (?:It was stopped|Exit code -?\d+)\. It said(?::| nothing\.))\](?:\nThis is the file I have open\. When I say [^\n]*)?(?:\n(?<fence>`{3,})\n(?<body>[\s\S]*?)\n\k<fence>)?)(?=\n|$)/g;
+const PLACE = /^(.*?)( \(not saved yet\))?(?:, (cell \d+))?(?:, (lines? \d+(?: to \d+)?) selected)?$/, LINES = /^(.+\.\w+):(\d+)(?:-(\d+))?$/;
+// Said for the person when they send what was queued right away (thread.js).
+const STOPPED = "(I stopped your last step to send this — read it, then carry on with the work.)";
+function noteEntry(raw, { file, ran, body }) {
+  if (!file) return { name: ran ? ran.replace(/\s+/g, " ") : "From the terminal", pasted: true, terminal: true, text: body ?? "It said nothing.", path: null, size: null, raw };
+  const [, named, unsaved, cell, lines] = PLACE.exec(file), at = LINES.exec(named), path = at ? at[1] : named;
+  const where = [cell, lines ?? (at ? (at[3] ? `lines ${at[2]} to ${at[3]}` : `line ${at[2]}`) : null), unsaved ? "not saved yet" : null].filter(Boolean).join(", ");
+  return { path: unsaved ? null : path, name: nameOf(path), seen: true, where, ...(body === undefined ? {} : { text: body }), size: null, raw };
+}
+
+// { text, files }: the words the person typed, and what they sent along. A file is { path, name }, a long paste
+// { name, pasted, text }. What came from an editor or a terminal also has `raw`, the way it was written: an open file is
+// { path, name, seen, where, text } (where: "cell 8", "lines 3 to 7"), a command's output { name, pasted, terminal, text }.
+function splitAttachments(text) {
+  const files = []; const kept = []; let paste = null;
+  for (const line of String(text ?? "").replace(SENT_WHILE, "").split("\n")) {
+    if (paste) { if (line === PASTE_CLOSE) { files.push(pastedEntry(paste.join("\n"))); paste = null; } else paste.push(line); continue; }
+    if (line === PASTE_OPEN) { paste = []; continue; }
+    const hit = line.match(ATTACH_LINE);
+    if (hit) files.push({ path: hit[1].trim(), name: nameOf(hit[1].trim()) }); else kept.push(line);
+  }
+  if (paste) kept.push(PASTE_OPEN, ...paste); // never closed: it was not ours, so show it as written
+  const notes = [];
+  let rest = kept.join("\n").replace(NOTE, (_, raw, ...more) => { notes.push(noteEntry(raw, more.at(-1))); return ""; }).trim();
+  if (rest.endsWith(`\n\n${STOPPED}`)) rest = rest.slice(0, -STOPPED.length).trim();
+  files.push(...notes);
+  if (files.length && (rest === ATTACH_DEFAULT || rest === PASTE_DEFAULT)) rest = "";
+  return { text: rest, files };
+}
+function joinAttachments(text, files) {
+  if (!files.length) return text;
+  const notes = files.filter((f) => f.raw), pasted = files.filter((f) => f.pasted && !f.raw), docs = files.filter((f) => !f.pasted && !f.raw);
+  const typed = text.trim() || (docs.length || notes.length ? ATTACH_DEFAULT : PASTE_DEFAULT);
+  return [typed, ...pasted.map((f) => `${PASTE_OPEN}\n${f.text}\n${PASTE_CLOSE}`), ...(docs.length ? [docs.map((f) => attachLine(f.path)).join("\n")] : []), ...notes.map((f) => f.raw)].join("\n\n");
+}
+// The same as one piece of plain text, for lists, titles, searches and copies: the words, then the names of what went along.
+const cardWords = (f) => `${f.name}${f.where ? `, ${f.where}` : ""}`;
+function plainMessage(text) {
+  const said = splitAttachments(text), names = said.files.map(cardWords).join("; ");
+  return said.text && names ? `${said.text} (${names})` : said.text || names;
+}
+// The message with a long paste left in and only the notes from an editor or a terminal made short: what a search looks through.
+const withoutNotes = (text) => String(text).replace(NOTE, (all, raw, ...more) => { const f = noteEntry(raw, more.at(-1)); return `${all.startsWith("\n") ? "\n\n" : ""}(${cardWords(f)})`; });
+// A file as an absolute path; what an editor or a person names may be meant from the chat's folder.
+const isFullPath = (path) => /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path);
+const fullPath = (path, cwd) => (!path || isFullPath(path) ? path : cwd ? `${cwd.replace(/[\\/]+$/, "")}${cwd.includes("\\") ? "\\" : "/"}${path.replace(/^\.[\\/]/, "")}` : null);
+
+// Files named with "@" in the words themselves: [text, { path, name, where }, text, ...]. A full path may hold spaces.
+const MENTION = /(^|[\s(])@((?:[a-z]:[\\/]|~?\/)[^\n@]*?\.\w{1,8}|[\w.()[\]-]+(?:[\\/][\w.()[\]-]+)*\.[a-z]\w{0,7})(?::(\d+)(?:-(\d+))?)?(?=[\s,;:!?)]|\.(?:\s|$)|$)/gi;
+function mentions(text) {
+  const out = []; let at = 0;
+  for (const m of text.matchAll(MENTION)) {
+    const from = m.index + m[1].length; if (from > at) out.push(text.slice(at, from));
+    out.push({ path: m[2], name: nameOf(m[2]), where: m[3] ? (m[4] ? `lines ${m[3]} to ${m[4]}` : `line ${m[3]}`) : "" }); at = m.index + m[0].length;
+  }
+  if (at < text.length || !out.length) out.push(text.slice(at));
+  return out;
+}
+
+export { ATTACH_DEFAULT, PASTE_CLOSE, PASTE_OPEN, STOPPED, attachLine, cardWords, fullPath, isLongPaste, joinAttachments, mentions, nameOf, pastedEntry, plainMessage, splitAttachments, withoutNotes };

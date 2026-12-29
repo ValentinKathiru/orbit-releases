@@ -1,0 +1,109 @@
+// The lists that open in the chat's page: models, permissions, projects and chats. One look and one set of keys for all:
+// type to search, arrows and Enter to choose, Esc to close.
+import { el, say } from "./page.js";
+
+let shut = null;
+export const closeMenu = (back = false) => shut?.(back);
+
+const svg = (path, box = "0 0 16 16") => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", box); s.setAttribute("aria-hidden", "true"); const p = document.createElementNS(s.namespaceURI, "path"); p.setAttribute("d", path); s.append(p); return s; };
+export const icons = {
+  down: () => svg("M4 6l4 4 4-4"), check: () => svg("M3.5 8.5l3 3 6-7"), star: () => svg("M8 2.2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4L2.2 6.5l4-.6z"),
+  folder: () => svg("M2 4.5v7.5h12V5.5H8L6.5 4H2z"), tab: () => svg("M2.5 3h11v10h-11zM8 3v10"), settings: () => svg("M2 5h6.5M12.5 5H14M2 11h1.5M7.5 11H14M10.5 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4M5.5 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4"), shield: () => svg("M8 2l5 1.8v3.9c0 3-2.1 5.2-5 6.3-2.9-1.1-5-3.3-5-6.3V3.8z"), eye: () => svg("M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6"),
+  file: () => svg("M4 2h5l3 3v9H4zM9 2v3h3"), terminal: () => svg("M2 3h12v10H2zM4.5 6l2 2-2 2M8.5 10h3"), close: () => svg("M4.5 4.5l7 7M11.5 4.5l-7 7"), plus: () => svg("M8 3v10M3 8h10"), search: () => svg("M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9M10.3 10.3l3.2 3.2"),
+};
+
+// anchor: the button it belongs to. sections(q): [{ label, star, rows: [{ text, note, title, on, act, more, side }] }].
+// act(): chosen, and it closes unless that gives true. more: a row that only opens more of the list. foot: a node below it.
+function open(anchor, host, { search = null, sections, head = null, foot = null, empty = "Nothing found." }) {
+  const again = shut?.anchor === anchor; closeMenu(); if (again) return null;
+  const list = el("div", { class: "list", role: "listbox", id: "drop-list" }), input = search ? el("input", { type: "text", role: "combobox", "aria-expanded": "true", "aria-controls": "drop-list", "aria-autocomplete": "list", placeholder: search, "aria-label": search, spellcheck: false }) : null;
+  const box = el("div", { class: "drop", tabindex: "-1" }, input ? el("div", { class: "find" }, icons.search(), input) : null, head, list, foot);
+  let rows = [], at = 0;
+  const mark = (to, scroll = true) => { at = Math.max(0, Math.min(rows.length - 1, to)); rows.forEach((r, i) => r.node.classList.toggle("at", i === at)); const now = rows[at]?.node; if (now) { (input ?? box).setAttribute("aria-activedescendant", now.id); if (scroll) now.scrollIntoView({ block: "nearest" }); } };
+  const act = (row) => { if (!row) return; if (row.act() === true) draw(at); else shut?.(true); };
+  function draw(to = null) {
+    const q = (input?.value ?? "").trim().toLowerCase(), was = list.scrollTop; rows = [];
+    const parts = sections(q).filter((s) => s.rows.length).map((s) => el("div", { role: "group", "aria-label": s.label ?? "" },
+      s.label ? el("div", { class: "head" }, el("span", {}, s.label), s.star ? el("button", { type: "button", class: `star${s.star.on ? " on" : ""}`, title: s.star.on ? "Remove star" : "Star to keep at the top", "aria-label": `Star ${s.label}`, "aria-pressed": String(s.star.on), onclick: () => { s.star.set(!s.star.on); draw(at); } }, icons.star()) : null) : null,
+      ...s.rows.map((r) => {
+        const node = el("div", { class: `op${r.more ? " more" : ""}`, role: "option", id: `op-${rows.length}`, "aria-selected": String(Boolean(r.on ?? r.turned)), title: r.title ?? r.text }, r.flat ? null : el("span", { class: "tick" }, r.on ? icons.check() : null),
+          el("span", { class: r.about ? "two" : "one" }, el("span", { class: "text" }, r.text), r.about ? el("span", { class: "about" }, r.about) : null), r.note ? el("span", { class: "note" }, r.note) : null, r.turned === undefined ? null : el("span", { class: `switch${r.turned ? " on" : ""}` }), r.side ?? null), i = rows.length;
+        rows.push({ node, ...r }); node.addEventListener("mousemove", () => { if (at !== i) mark(i, false); }); node.addEventListener("click", (e) => { if (!e.target.closest("button")) act(rows[i]); }); return node;
+      })));
+    list.replaceChildren(...(rows.length ? parts : [el("p", { class: "none" }, empty)]));
+    const on = rows.findIndex((r) => r.on); list.scrollTop = was; mark(to ?? (q ? 0 : Math.max(0, on)));
+  }
+  box.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); shut?.(true); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); mark(at + (e.key === "ArrowDown" ? 1 : -1)); }
+    else if (e.key === "Enter" && !e.target.closest("button")) { e.preventDefault(); act(rows[at]); }
+  });
+  input?.addEventListener("input", () => { list.scrollTop = 0; draw(); });
+  const outside = (e) => { if (!box.contains(e.target) && !anchor.contains(e.target)) shut?.(); }, left = () => shut?.();
+  shut = (back = false) => { shut = null; box.remove(); anchor.setAttribute("aria-expanded", "false"); document.removeEventListener("mousedown", outside, true); removeEventListener("blur", left); if (back) (anchor.isConnected && !anchor.hidden ? anchor : document.querySelector("textarea"))?.focus(); };
+  shut.anchor = anchor; anchor.setAttribute("aria-expanded", "true"); host.append(box); draw(); (input ?? box).focus({ preventScroll: true });
+  document.addEventListener("mousedown", outside, true); addEventListener("blur", left);
+  return { draw };
+}
+
+const has = (q, ...texts) => { const all = texts.join(" ").toLowerCase(); return q.split(/\s+/).every((w) => all.includes(w)); };
+
+// m: { groups: [{ key, label, star, rows: [{ value, name, note, title, older, on }] }], thinking: { now, choices } }
+export function modelMenu(anchor, host, m) {
+  const opened = new Set(), { groups } = m; let { now } = m.thinking;
+  const think = () => el("div", { class: "seg", role: "radiogroup", "aria-label": "Thinking" }, el("span", {}, "Thinking"), el("div", {}, ...m.thinking.choices.map(([value, label, about]) => el("button", { type: "button", role: "radio", "aria-checked": String(value === now), title: about, onclick: (e) => { now = value; say("pick", { what: "thinking", value }); const next = think(); e.currentTarget.closest(".seg").replaceWith(next); next.querySelector("[aria-checked=true]").focus(); } }, label))));
+  open(anchor, host, {
+    search: "Search models", foot: groups.length ? think() : null, empty: groups.length ? "No model has that name." : "No models yet. Connect one in Orbit.",
+    sections: (q) => [...groups.filter((g) => g.star), ...groups.filter((g) => !g.star)].map((g) => {
+      const all = g.rows.filter((r) => !q || has(q, r.name, r.title, g.label)), rest = q || opened.has(g.key) ? [] : all.filter((r) => r.older && !r.on);
+      const rows = all.filter((r) => !rest.includes(r)).map((r) => ({ text: r.name, note: r.note, title: r.title, on: r.on, act: () => { say("pick", { what: "model", value: r.value }); } }));
+      if (rest.length) rows.push({ text: `See ${rest.length} more`, more: true, act: () => { opened.add(g.key); return true; } });
+      return { label: g.label, star: groups.length > 1 ? { on: Boolean(g.star), set: (on) => { g.star = on; if (on) { groups.splice(groups.indexOf(g), 1); groups.splice(groups.filter((x) => x.star).length, 0, g); } say("star", { key: g.key, on }); } } : null, rows };
+    }),
+  });
+}
+export const askMenu = (anchor, host, m) => open(anchor, host, { sections: () => [{ label: "When Orbit asks, in this chat", rows: m.choices.map((c) => ({ text: c.label, about: c.about, on: c.value === m.now, act: () => { say("pick", { what: "ask", value: c.value }); } })) },
+  { rows: [m.folder && m.own ? { text: `Use “${m.choices.find((c) => c.value === m.now)?.label ?? "this"}” for every chat in this folder`, more: true, act: () => { say("pick", { what: "asks", value: "folder" }); } } : null, m.own ? { text: `Follow the ${m.folder ? "folder or " : ""}default again`, more: true, act: () => { say("pick", { what: "asks", value: "clear" }); } } : null].filter(Boolean) }] });
+
+// m: { used: { tokens, of }, busy, keeps: { now, most }, ask, file: { name, on }, relay: { on }, fence: { on } }; a part that is null isn't shown.
+const short = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}K` : String(n));
+export function settingsMenu(anchor, host, m) {
+  let sizes = false; const pick = (what, value) => say("pick", { what, value }), part = m.used ? Math.min(100, Math.round((m.used.tokens / m.used.of) * 100)) : 0;
+  const flip = (what, at, text, about) => ({ flat: true, text, about, turned: at.on, act: () => { at.on = !at.on; pick(what, at.on); return true; } });
+  const fill = el("i"); fill.style.width = `${part}%`;
+  const head = el("div", { class: "used" }, el("div", {}, el("span", {}, "Context"), el("span", { class: "note" }, m.used ? `${short(m.used.tokens)} of ${short(m.used.of)} tokens, ${part}% full` : "Nothing used yet")), el("div", { class: "bar" }, fill),
+    m.used && !m.busy ? el("button", { type: "button", class: "link", title: "Orbit replaces the earlier part of this chat with a summary", onclick: () => { closeMenu(true); pick("compact", ""); } }, "Shorten it now") : null);
+  const all = [500000, 200000, 100000, 50000].filter((n) => !m.keeps?.most || n < m.keeps.most);
+  open(anchor, host, { head, foot: el("div", { class: "who" }, el("button", { type: "button", class: "link", onclick: () => { closeMenu(); say("settings"); } }, "All settings in Orbit")), sections: () => [
+    { label: "This chat", rows: [
+      m.keeps ? { flat: true, text: "Keeps in mind", note: `${m.keeps.now ? `${short(m.keeps.now)} tokens` : "As much as fits"} ${sizes ? "▴" : "▾"}`, act: () => { sizes = !sizes; return true; } } : null,
+      ...(m.keeps && sizes ? [null, ...all].map((n) => ({ text: n ? `${short(n)} tokens` : "As much as fits", about: n ? (n >= 200000 ? "Plenty for most chats" : "Faster, but older messages get summarized sooner") : `All the model can hold${m.keeps.most ? `, ${short(m.keeps.most)} tokens` : ""}`, on: (m.keeps.now ?? null) === n, act: () => { m.keeps.now = n; sizes = false; pick("keeps", n ?? ""); return true; } })) : []),
+      { flat: true, text: "Permissions", note: m.ask, act: () => { closeMenu(); say("menu", { what: "ask" }); return true; } },
+      m.file ? flip("file", m.file, "Send the open file along", m.file.name ?? "No file is open") : null,
+      m.relay ? flip("relay", m.relay, "Relay", "Orbit's own way of getting work done for less") : null].filter(Boolean) },
+    { label: "All chats", rows: m.fence ? [flip("fence", m.fence, "Stay in the project", "Commands can only change files in the project's folder")] : [] }] });
+}
+
+// m: { off, follow, files: [{ value, name, at, on, front }] }: what Orbit looks at in this chat.
+export function seesMenu(anchor, host, m) {
+  const pick = (value) => () => { say("pick", { what: "sees", value }); };
+  open(anchor, host, { search: m.files.length > 7 ? "Find an open file" : null, sections: (q) => [
+    { label: "Orbit sees in this chat", rows: m.files.filter((f) => !q || has(q, f.name, f.at)).map((f) => ({ text: f.name, note: f.front ? "In front" : "", title: `${f.at}/${f.name}`, on: !m.off && !m.follow && f.on, act: pick(f.value) })) },
+    { rows: q ? [] : [{ text: "Whatever I have in front", about: "Changes with the tab you are on", on: !m.off && m.follow, act: pick("follow") }, { text: "No file", on: m.off, act: pick("none") }] }] });
+}
+
+// m: { folder, name, project, why, projects: [{ path, name, at }], account: { email, trusted, says } }
+export function projectMenu(anchor, host, m) {
+  const { account } = m, own = { path: m.folder, name: m.folderName, at: m.folderAt }, list = [...(m.projects.some((p) => p.path === m.folder) ? [] : [own]), ...m.projects].sort((a, b) => Number(b.path === m.project) - Number(a.path === m.project));
+  const foot = account ? el("div", { class: "who" }, el("span", {}, account.email), account.trusted ? el("span", {}, account.says) : el("button", { type: "button", class: "link", onclick: () => { closeMenu(); say("account", { do: "approve" }); } }, "Turn on sync")) : null;
+  open(anchor, host, { search: m.projects.length > 6 ? "Find a project" : null, foot, sections: (q) => [{ label: "Chats from this folder go to", rows: list.filter((p) => !q || has(q, p.name, p.at)).map((p) => ({ text: p.name, note: p.at, title: p.path, on: p.path === m.project, act: () => { if (p.path !== m.project) say("pick", { what: "project", value: p.path }); } })) }] });
+}
+export const ago = (at) => { const s = Math.max(0, (Date.now() - at) / 1000); return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : s < 604800 ? `${Math.floor(s / 86400)}d` : new Date(at).toLocaleDateString([], { month: "short", day: "numeric" }); };
+export const state = (c) => (c.asks ? "Needs you" : c.working ? "Working" : ago(c.mtime));
+export function chatMenu(anchor, host, m) {
+  let all = false; // the others: a few, until more are asked for or searched
+  open(anchor, host, { search: "Search chats", empty: m.groups.some((g) => g.chats.length) ? "No chat has that name." : "No chats yet.", sections: (q) => m.groups.map((g, i) => { const found = g.chats.filter((c) => !q || has(q, c.title, c.place ?? "")), few = i && !all && !q && found.length > 9; return { label: g.name, rows: [...(few ? found.slice(0, 8) : found).map((c) => ({
+    text: c.title, about: c.place ?? undefined, note: state(c), on: c.file === m.now, act: () => { say("open", { file: c.file }); },
+    side: el("button", { type: "button", class: "aside", title: "Open in a tab", "aria-label": `Open in a tab: ${c.title}`, onclick: () => { closeMenu(); say("open", { file: c.file, tab: true }); } }, icons.tab()) })), ...(few ? [{ text: `See ${found.length - 8} more`, more: true, act: () => { all = true; return true; } }] : [])] }; }) });
+}
