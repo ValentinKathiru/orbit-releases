@@ -1,0 +1,42 @@
+// A chat that stays open for days runs the files it began with, while Orbit puts newer ones in their place. This notices them,
+// and brings them into the same process: from a copy in a folder of their own, because a program reads each file only once and
+// what is still to be read must fit what was. The chat, the screen and what is being written stay (talk.mjs, `switchOver`).
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import { alive, cliFolder } from "./client.mjs";
+
+const OWN = import.meta.dirname, programs = (dir) => readdirSync(dir).filter((n) => n.endsWith(".mjs")).sort();
+const stampOf = (dir) => { const h = createHash("sha256"); for (const n of programs(dir)) h.update(n).update("\0").update(readFileSync(join(dir, n))).update("\0"); return h.digest("hex"); };
+const looks = (dir) => programs(dir).map((n) => { const s = statSync(join(dir, n)); return `${n} ${s.size} ${s.mtimeMs}`; }).join("\n");
+// Only the installed command: one run from Orbit's source, as developers do, has nothing newer.
+const installed = (env) => { try { const home = realpathSync(cliFolder(env)), own = realpathSync(OWN); return own === home || own.startsWith(home + sep); } catch { return false; } };
+
+// Tells `found` once, when other files than these have been there for two looks: they are written one after the other.
+export function watchNewer(env, found, every = 20_000) {
+  if (!installed(env)) return () => {};
+  let own; try { own = stampOf(OWN); } catch { return () => {}; }
+  let seen = null, before = own;
+  const timer = setInterval(() => {
+    try {
+      const dir = cliFolder(env), now = looks(dir); if (now === seen && before === own) return; seen = now;
+      const is = stampOf(dir); if (is !== own && is === before) { clearInterval(timer); found(); } before = is;
+    } catch { /* being written, or gone */ }
+  }, every); timer.unref();
+  return () => clearInterval(timer);
+}
+
+let made = 0; const mine = [];
+// The newer program, ready to go on with. Throws when it can't be read as a whole.
+export async function loadNewer(env) {
+  const dir = cliFolder(env), open = join(dir, "open");
+  try { for (const n of readdirSync(open)) if (!alive(Number(n.split("-")[0]))) rmSync(join(open, n), { recursive: true, force: true }); } catch { /* none yet */ }
+  const to = join(open, `${process.pid}-${Date.now().toString(36)}${made++}`), was = stampOf(dir); mkdirSync(to, { recursive: true, mode: 0o700 });
+  if (!mine.length) process.on("exit", () => { for (const d of mine) rmSync(d, { recursive: true, force: true }); }); mine.push(to);
+  for (const n of programs(dir)) copyFileSync(join(dir, n), join(to, n));
+  if (stampOf(to) !== was || stampOf(dir) !== was) throw new Error("The newer version is still being written.");
+  const program = await import(pathToFileURL(join(to, "orbit.mjs")).href);
+  if (typeof program.goOn !== "function") throw new Error("That version can't take over an open chat.");
+  return program;
+}
