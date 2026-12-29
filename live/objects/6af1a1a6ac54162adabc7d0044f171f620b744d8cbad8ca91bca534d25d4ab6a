@@ -1,0 +1,240 @@
+#!/usr/bin/env node
+// `orbit`: Orbit in the terminal and in scripts (docs/terminal-and-editors.md). It has no engine of its own: it talks to
+// the Orbit on this computer, so its chats are in Orbit's window too, with the same models, permissions and settings.
+import { fstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, parse, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { EXIT, Orbit, findModel, openApp, problem, refOf, whereIsOrbit } from "./client.mjs";
+import { ASK_MODES } from "./chat.mjs";
+import { choices } from "./choices.mjs";
+import { completion } from "./completion.mjs";
+import { inOrder } from "./fill.mjs";
+import { ago, painter } from "./look.mjs";
+import { forTerminal } from "./menu.mjs";
+import { PAGE_COMMANDS, pageCommand } from "./pages.mjs";
+import { schemaFile } from "./schema.mjs";
+import { lightIn } from "./themes.mjs";
+
+export const THINKING = ["off", "low", "medium", "high", "xhigh", "max"];
+
+const HELP = `Orbit in your terminal
+
+  orbit                       chat about the folder you are in
+  orbit "fix the login test"  the same, starting with that
+  orbit -p "..."              answer once and exit, for scripts
+  git diff | orbit -p "review this"
+
+  -c, --continue              go on with the latest chat of this folder
+  -r, --resume [id]           choose an earlier chat, or name one
+  -m, --model <name>          the model to use, like "opus" (see: orbit models)
+      --thinking <level>      ${THINKING.join(", ")}
+      --ask <when>            when Orbit asks you first: each, auto or never
+      --copy                  work on a copy of the project, on its own branch
+  -C, --cwd <folder>          work in another folder
+  -i, --image <file>          send a picture along (as often as you like)
+
+  With -p:
+      --output <format>       text (default), json, or events (a JSON line for each)
+      --schema <file>         answer in JSON that fits this JSON Schema
+      --goal                  keep going until what you say is true
+      --check <command>       the same, and this command has to pass
+      --time <minutes>        stop looking after this long and answer
+  -q, --quiet                 don't show the steps
+
+  orbit cmd <what to do>      the command for it, ready to run: orbit cmd find big files here
+  orbit review [what]         look over the changes in this folder
+  orbit chats [--all]         the chats of this folder, or of all
+  orbit models                the models you can use
+  orbit accounts [name]       your model accounts: sign in, add a key, disconnect
+  orbit login                 sign in to Orbit
+  orbit settings [name] [to]  everything you can set: orbit settings offline on
+  orbit projects              your projects, and new ones
+  orbit find [words]          look inside your earlier chats
+  orbit jobs [what to do]     work on a schedule, or when something happens
+  orbit tools [name]          Gmail, Slack, a database: add, switch, sign in
+  orbit skills                know-how for certain jobs
+  orbit memory [text]         what Orbit remembers, or something to remember
+  orbit repos [address]       link GitHub or GitLab, clone a repository
+  orbit library [words]       models to download for this computer
+  orbit devices               your computers and phones
+  orbit usage [days]          limits, credit, what you used and saved
+  orbit feedback              tell the Orbit team something
+  orbit open [folder]         open a folder in Orbit's window
+  orbit status                whether Orbit is running
+  orbit doctor                check the setup, updates and sign-in, and fix what it can
+  orbit acp                   for editors that start Orbit themselves (Zed, JetBrains)
+  orbit completion <shell>    Tab completion for zsh, bash or fish
+
+  With -p nobody is there to ask, so what needs your OK is not done, and the exit
+  code is 3. Exit codes: 0 done, 1 failed, 2 wrong use, 3 something wasn't allowed,
+  4 Orbit isn't there, 5 not signed in, 130 stopped.`;
+
+const OPTIONS = {
+  print: { type: "boolean", short: "p", note: "answer once and exit" }, continue: { type: "boolean", short: "c", note: "go on with the latest chat here" }, resume: { type: "boolean", short: "r", note: "go on with an earlier chat" },
+  model: { type: "string", short: "m", note: "the model to use" }, thinking: { type: "string", note: "how long it thinks" }, ask: { type: "string", note: "when Orbit asks you first" }, copy: { type: "boolean", note: "work on a copy of the project" }, cwd: { type: "string", short: "C", note: "work in another folder" },
+  goal: { type: "boolean", note: "keep going until it is done" }, check: { type: "string", note: "a command that has to pass" }, image: { type: "string", short: "i", multiple: true, note: "send a picture along" }, output: { type: "string", note: "what comes out" }, "output-format": { type: "string", hidden: true }, schema: { type: "string", note: "answer in JSON that fits this" }, time: { type: "string", note: "minutes until it has to answer" }, quiet: { type: "boolean", short: "q", note: "no steps" },
+  all: { type: "boolean", note: "chats of every folder" }, json: { type: "boolean", note: "as JSON" }, help: { type: "boolean", short: "h", note: "how to use it" }, version: { type: "boolean", short: "v", note: "which Orbit this is" },
+};
+const COMMANDS = [["cmd", "the command for what you want to do"], ["review", "look over the changes here"], ["chats", "the chats of this folder"], ["models", "the models you can use"], ["accounts", "sign in, add a key, disconnect"], ["login", "sign in to Orbit"], ...PAGE_COMMANDS.map(([n, note]) => [n, note.replaceAll("'", "").replace(/^[A-Z](?=[a-z])/, (l) => l.toLowerCase()).replace(/: .*/, "")]), ["open", "open a folder in the app"], ["status", "whether Orbit is running"], ["doctor", "check the setup and fix what it can"], ["completion", "Tab completion for your shell"], ["acp", "for editors that start Orbit themselves"], ["help", "how to use it"], ["version", "which Orbit this is"]];
+const TAKES_ONE = ["open", "completion", "accounts", "usage", "find", "memory", "tools", "jobs", "repos", "library", "settings"]; // "orbit jobs" and one word, or more in quotes
+export const completionFor = (shell) => completion(shell, { commands: COMMANDS, options: OPTIONS, thinking: THINKING });
+const usage = (message) => problem(`${message}\nSee: orbit --help`, "usage");
+
+export function read(argv) {
+  let values, positionals;
+  // What follows `cmd` is plain words, also when one of them begins with a dash.
+  if (argv[0] === "cmd") { const more = argv.slice(1), model = /^(-m|--model)$/.test(more[0] ?? "") ? more.splice(0, 2)[1] : null; if (/^(-h|--help)$/.test(more[0] ?? "")) return read(["help"]); if (!more.join(" ").trim()) throw usage("Say what you want to do, like: orbit cmd find big files here"); return { ...read(["status"]), command: "cmd", message: more.join(" "), model: model ?? null }; }
+  try { ({ values, positionals } = parseArgs({ args: argv, options: Object.fromEntries(Object.entries(OPTIONS).map(([k, { type, short, multiple }]) => [k, { type, ...(short ? { short } : {}), ...(multiple ? { multiple } : {}) }])), allowPositionals: true })); }
+  catch (error) { throw usage(error.message.split(". ")[0].replace(/\.$/, "") + "."); }
+  // One word that is a command is the command; "orbit open the door" is a message.
+  // `review` is a message Orbit knows, with anything after it.
+  if (positionals[0] === "review") positionals[0] = "/review";
+  const command = COMMANDS.some(([n]) => n === positionals[0]) && (positionals.length === 1 || (TAKES_ONE.includes(positionals[0]) && positionals.length === 2) || positionals[0] === "settings" && positionals.length <= 4) && !values.print ? positionals.shift() : values.help ? "help" : values.version ? "version" : null;
+  const output = { text: "text", json: "json", events: "events", "stream-json": "events" }[values.output ?? values["output-format"] ?? (values.json ? "json" : "text")];
+  if (!output) throw usage("--output is text, json or events.");
+  if (values.ask && !Object.hasOwn(ASK_MODES, values.ask)) throw usage("--ask is each, auto or never.");
+  if (values.thinking && !THINKING.includes(values.thinking)) throw usage(`--thinking is one of ${THINKING.join(", ")}.`);
+  const minutes = values.time === undefined ? null : Number(values.time);
+  if (minutes !== null && !(minutes > 0)) throw usage("--time is a number of minutes.");
+  if (values.continue && values.resume) throw usage("Use --continue or --resume, not both.");
+  if (values.copy && (values.continue || values.resume)) throw usage("--copy is for a new chat.");
+  const schema = values.schema ? schemaFile(resolve(values.cwd ?? ".", values.schema)) : null;
+  // The word after --resume is a chat when it looks like one, else it belongs to the message.
+  const resume = values.resume ? (/^(local:)?[\w-]{6,}$/.test(positionals[0] ?? "") && /\d/.test(positionals[0]) ? positionals.shift() : true) : null;
+  if ((values.goal || values.check) && !(values.print || schema)) throw usage("--goal and --check go with -p. In a chat, type /goal and what should be true.");
+  return { command, print: Boolean(values.print) || Boolean(schema), schema, goal: Boolean(values.goal || values.check), check: values.check ?? null, images: values.image ?? [], shell: command === "completion" ? positionals[0] ?? null : null, message: command ? "" : positionals.join(" "), folder: TAKES_ONE.includes(command) && command !== "completion" ? positionals.join(" ") || null : null, continue: Boolean(values.continue), resume, model: values.model ?? null, thinking: values.thinking ?? null,
+    ask: values.ask ?? null, copy: Boolean(values.copy), cwd: resolve(values.cwd ?? process.cwd()), output, timeLimit: minutes && Math.round(minutes * 60), quiet: Boolean(values.quiet), all: Boolean(values.all), json: Boolean(values.json) || output === "json" };
+}
+
+// What was piped in. With a message on the command line too, a pipe nobody writes to (cron, CI) must not hold it up.
+async function piped({ wait }) {
+  if (process.stdin.isTTY) return "";
+  try { const s = fstatSync(0); if (!s.isFIFO() && !s.isFile() && !s.isSocket()) return ""; } catch { return ""; }
+  return new Promise((done, fail) => {
+    const parts = []; let size = 0;
+    const timer = wait ? setTimeout(() => { process.stdin.destroy(); done(""); }, wait) : null;
+    process.stdin.on("data", (d) => { clearTimeout(timer); size += d.length; if (size > 5_000_000) fail(problem("That is more than Orbit can take in one message (5 MB). Save it as a file and name the file instead.", "usage")); else parts.push(d); });
+    process.stdin.on("end", () => { clearTimeout(timer); done(Buffer.concat(parts).toString("utf8").trimEnd()); });
+    process.stdin.on("error", () => { clearTimeout(timer); done(""); });
+  });
+}
+
+// In the colors the person chose. Whether the terminal is light, only a chat asks it.
+function colored(stream) { const c = painter(stream), kept = choices(); c.use(kept.theme, kept.look === "light" || kept.look !== "dark" && lightIn(process.env)); return c; }
+
+export const isProject = (cwd) => cwd !== homedir() && cwd !== parse(cwd).root && dirname(cwd) !== cwd;
+
+// Which chat to open, as Chat.open takes it.
+export async function chosenChat(orbit, o, pick = null) {
+  const model = o.model ? await orbit.models().then(({ models }) => findModel(models, o.model)) : null;
+  if (o.model && !model) throw problem(`No model here is called "${o.model}". See: orbit models`, "usage");
+  const rest = { model, thinking: o.thinking, ask: o.ask };
+  if (o.continue || o.resume) {
+    const chats = await orbit.chats(typeof o.resume === "string" ? null : o.cwd);
+    const row = typeof o.resume === "string" ? chats.find((t) => t.file.replace(/^local:/, "") === o.resume.replace(/^local:/, "")) : o.continue ? chats[0] : pick ? await pick(chats) : null;
+    if (row) return { ...rest, resume: row.file };
+    if (typeof o.resume === "string") throw problem(`There is no chat ${o.resume}. See: orbit chats --all`, "usage");
+    if (o.resume && chats.length) throw problem("Say which chat to go on with: orbit chats shows them.", "usage");
+    throw problem("There is no chat for this folder yet.", "usage");
+  }
+  return isProject(o.cwd) ? { ...rest, cwd: o.cwd, copy: o.copy, about: o.message.slice(0, 200) } : { ...rest, plain: true };
+}
+
+async function main(argv) {
+  delete process.env.ELECTRON_RUN_AS_NODE; // how the app runs this file; the person's own commands must not get it
+  const o = read(argv), c = colored(), say = (text) => { if (!o.quiet) process.stderr.write(`${text}\n`); };
+  if (o.command === "help") return console.log(HELP);
+  if (o.command === "completion") return process.stdout.write(completionFor(o.shell));
+  if (o.command === "version") { const orbit = await Orbit.connect({ start: false }).catch(() => null), about = await orbit?.get("/api/about"); return console.log(about?.version ? `Orbit ${about.version}` : "Orbit isn't running."); }
+  // An AI's own command must not start a chat that is held to less than it is. commandRisk asks the person about it too.
+  if (process.env.ORBIT_IN_CHAT) throw problem("This is a command inside an Orbit chat, which can't start another one this way.", "usage");
+  if (o.command === "acp") { const { serve } = await import("./acp.mjs"); return serve(); }
+  if (o.command === "status") {
+    const at = whereIsOrbit(), orbit = await Orbit.connect({ start: false }).catch((error) => { if (error.code !== "no-orbit") throw error; return null; });
+    if (o.json) console.log(JSON.stringify({ running: Boolean(orbit), url: orbit?.url ?? null }));
+    else console.log(orbit ? `Orbit is running at ${orbit.url}` : at ? "Orbit isn't running. It starts when you need it." : "Orbit isn't set up for the terminal on this computer.");
+    process.exitCode = orbit ? 0 : EXIT["no-orbit"];
+    return;
+  }
+  if (o.command === "doctor") { const { doctor } = await import("./doctor.mjs"); process.exitCode = await doctor(o, { c }); return; }
+  if (o.command === "cmd") {
+    const { commandOnce } = await import("./command.mjs"), model = o.model && (async (orbit) => { const m = findModel((await orbit.models()).models, o.model); if (!m) throw problem(`No model here is called "${o.model}". See: orbit models`, "usage"); return m; });
+    process.exitCode = await commandOnce(async () => { const orbit = await Orbit.connect({}); await orbit.ready(); return orbit; }, o, { c, model });
+    return;
+  }
+  const print = o.print || (!o.command && (!process.stdout.isTTY || !process.stdin.isTTY));
+  if (print && !o.command) {
+    const extra = await piped({ wait: o.message ? 3000 : 0 });
+    if (extra) o.message = o.message ? `${o.message}\n\n${extra}` : extra;
+    if (!o.message.trim() && !o.images.length) throw usage("Say what Orbit should do.");
+  }
+  const orbit = await Orbit.connect({ say });
+  const person = process.stdin.isTTY && process.stdout.isTTY && !o.print && !o.json;
+  if (o.command === "login" || o.command === "accounts" && !o.json) {
+    if (!person) throw usage(`orbit ${o.command} asks you things, so it needs a terminal.`);
+    process.exitCode = await withBox(orbit, c, async (t, accounts) => {
+      const link = await orbit.get("/api/link"), out = link.configured && !link.signedIn;
+      if (o.command === "login" && !out) { t.print(link.configured ? `You are signed in to Orbit as ${link.email}. For ChatGPT, OpenRouter or a key: orbit accounts` : "This Orbit works without an account. For ChatGPT, OpenRouter or a key: orbit accounts"); return EXIT.ok; }
+      if (out && (o.command === "login" || link.required) && !await accounts.signInToOrbit(t)) return EXIT["sign-in"];
+      if (o.command === "accounts") await accounts.modelAccounts(t, o.folder ?? "");
+      return EXIT.ok;
+    });
+    return;
+  }
+  // Someone who is here signs in right here.
+  try { await orbit.ready(); } catch (error) { if (error.code !== "sign-in" || !person || !await withBox(orbit, c, (t, accounts) => accounts.signInToOrbit(t))) throw error; }
+  if (o.command === "accounts") return console.log(JSON.stringify((await orbit.get("/api/providers")).providers.map((p) => ({ id: p.slug, name: p.label, kind: p.kind, models: p.models, signedOut: Boolean(p.signedOut) }))));
+  if (o.command === "models") {
+    const { models, usual, chats } = await orbit.models();
+    if (o.json) return console.log(JSON.stringify(models.map((m) => ({ name: refOf(m), context: Number(m.contextWindow) || null, usual: refOf(m) === (usual && refOf({ provider: usual.provider, id: usual.model })) }))));
+    if (!models.length) return console.log("No models yet. Connect one: orbit accounts");
+    const isUsual = (m) => (isProject(o.cwd) ? Boolean(usual) && refOf(m) === refOf({ provider: usual.provider, id: usual.model }) : chats === (m.provider === "lmstudio" ? m.id : `${m.provider}:${m.id}`));
+    for (const m of inOrder(models, isUsual)) console.log(`${refOf(m)}${isUsual(m) ? c.dim("  (used when you don't say)") : ""}`);
+    return;
+  }
+  if (o.command === "chats") {
+    const chats = await orbit.chats(o.all ? null : o.cwd);
+    if (o.json) return console.log(JSON.stringify(chats.map((t) => ({ id: t.file.replace(/^local:/, ""), title: t.title, folder: t.project ?? t.cwd, at: t.mtime, working: ["working", "starting"].includes(t.status) }))));
+    if (!chats.length) return console.log(o.all ? "No chats yet." : "No chats for this folder yet. For all of them: orbit chats --all");
+    for (const t of chats.slice(0, 50)) console.log(`${t.file.replace(/^local:/, "")}  ${c.dim(ago(t.mtime).padEnd(10))}  ${t.title}${o.all ? c.dim(`  ${t.project ?? t.cwd}`) : ""}`);
+    return;
+  }
+  if (PAGE_COMMANDS.some(([n]) => n === o.command)) {
+    const shell = { orbit, c, env: process.env, cwd: o.cwd, print: console.log, box: null };
+    process.exitCode = person ? await withBox(orbit, c, (t) => pageCommand({ ...t, cwd: o.cwd }, o.command, o.folder ?? "", { person, json: false })) : await pageCommand(shell, o.command, o.folder ?? "", { person, json: o.json });
+    return;
+  }
+  if (o.command === "open") {
+    const folder = resolve(o.folder ?? o.cwd);
+    await orbit.post("/api/window/show", isProject(folder) ? { folder } : {});
+    return showWindow();
+  }
+  if (print) { const { printOnce } = await import("./print.mjs"); process.exitCode = await printOnce(orbit, o, await chosenChat(orbit, o)); return; }
+  const { talk } = await import("./talk.mjs");
+  process.exitCode = await talk(orbit, o);
+}
+
+// A box to ask things in, outside a chat.
+async function withBox(orbit, c, run) {
+  const accounts = await import("./accounts.mjs"), { Prompt } = await import("./prompt.mjs");
+  const box = new Prompt({ colors: c, on: { menu: () => null, key: () => true, send: () => {} } });
+  box.start();
+  try { return await run({ orbit, box, c, env: process.env, print: (text) => box.print(text) }, accounts); } finally { box.close(); }
+}
+
+export function showWindow() {
+  if (!openApp(whereIsOrbit()?.app, { front: true })) console.log(`Orbit is at ${whereIsOrbit()?.url}`);
+}
+
+// Run as a program, not imported by a test.
+const started = (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
+if (started) {
+  // A reader that has enough (head, a closed pager) is no error.
+  process.stdout.on("error", (error) => { if (error.code === "EPIPE") process.exit(0); throw error; });
+  main(process.argv.slice(2)).then(() => { process.stdin.destroy(); }, (error) => {
+    process.stderr.write(`${painter(process.stderr).red("orbit:")} ${error.code === "no-orbit" ? error.message : forTerminal(error.message).replace(/(^|\s)\/(accounts|repos|tools|jobs|devices|settings)\b/g, "$1orbit $2")}\n`);
+    process.exit(EXIT[error.code] ?? EXIT.failed);
+  });
+}

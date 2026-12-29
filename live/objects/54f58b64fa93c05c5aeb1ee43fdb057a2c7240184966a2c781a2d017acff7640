@@ -1,0 +1,135 @@
+// Menus in the terminal: a page of rows with what each is set to, that stays open while things are changed. Everything
+// under /settings is made of these (settings.mjs and the files next to it). A page is asked for again after each change, so
+// it shows what Orbit has, not what was meant.
+//
+// t: { orbit, box, print, c, env, cwd, chat }. `box` is null when a script changes one setting (orbit settings offline on):
+// then nothing can be asked, so what needs a yes is refused.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { clean } from "./chat.mjs";
+import { openPage, problem } from "./client.mjs";
+import { folded } from "./look.mjs";
+
+export const BACK = "back", DONE = "done"; // what a row can answer: close this page, or close them all
+export const flat = (text) => clean(String(text ?? "")).replace(/\s+/g, " ").trim();
+export const count = (n, one, many = `${one}s`) => `${Number(n).toLocaleString("en-US")} ${n === 1 ? one : many}`;
+export const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.max(1, Math.round((b || 0) / 1000))} KB`);
+export const day = (at) => new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+export const when = (at) => new Date(at).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+export const short = (path) => String(path ?? "").replace(homedir(), "~");
+export const enc = encodeURIComponent;
+export const said = (t, text) => t.print(`${t.c.green("✓")} ${flat(text)}`);
+export const warn = (t, text) => t.print(t.c.yellow(clean(String(text))));
+
+// ---------- rows ----------
+// { label, note, help, also, is, set, go }. `help` is shown over the list while the arrow is at the row, `also` are more words
+// to find it by. `is` and `set` let a script read and change it; `takes` are the words `set` knows.
+export const link = (label, note, go, more = {}) => ({ label, note, go, ...more });
+export const line = (label, note = "", more = {}) => ({ label, note, ...more });
+export const onOff = (label, is, save, more = {}) => ({ label, note: is ? "on" : "off", is: is ? "on" : "off", takes: ["on", "off"], set: (t, to) => save(t, to === "on"), go: (t) => save(t, !is), ...more });
+// options: [[value, its name, what it means]]
+export const oneOf = (label, is, options, save, more = {}) => ({
+  label, note: options.find(([v]) => v === is)?.[1] ?? "", is: String(is), takes: options.map(([v]) => String(v)), set: (t, to) => save(t, options.find(([v]) => String(v) === to)[0]),
+  go: async (t) => { const x = await t.box.pick({ title: label, on: Math.max(0, options.findIndex(([v]) => v === is)), items: options.map(([v, name, note]) => ({ label: name, note: [v === is ? "now" : "", note].filter(Boolean).join(" · "), v })) }); if (x && x.v !== is) return save(t, x.v); },
+  ...more });
+
+// Shows a page until Esc. `make(t)` gives { title, text, rows, search }. `at`: the row to begin at.
+export async function page(t, make, { at = null } = {}) {
+  let on = 0, key = at;
+  for (;;) {
+    const p = await make(t), rows = p.rows.filter(Boolean), found = key === null ? -1 : rows.findIndex((r) => r.label === key);
+    if (!rows.length) { t.print(p.none ?? "There is nothing here yet."); return undefined; }
+    if (rows[on]?.label === key) { /* still there */ } else if (found >= 0) on = found; else on = Math.min(on, rows.length - 1);
+    let here = rows[on]; const room = Math.max(30, (t.box.output.columns || 100) - 6), helps = Math.max(0, ...rows.map((r) => (r.help ? folded(r.help, room).length : 0)));
+    const above = () => { const text = p.text ? folded(p.text, room) : [], help = folded(here?.help ?? "", room); return [...text, ...(helps ? [...help, ...Array(Math.min(3, helps) - Math.min(3, help.length)).fill("")].slice(0, 3) : [])].map((l) => t.c.dim(`  ${l}`)); };
+    const x = await t.box.pick({ title: p.title, on, search: p.search ?? rows.length > 12, above: p.text || helps ? above : null, moved: (i) => { here = i?.r; }, items: rows.map((r) => ({ label: flat(r.label), note: flat(r.note), also: r.also ?? "", r })), hint: p.hint ?? "Enter opens or changes it · Esc goes back" });
+    if (!x) return undefined;
+    on = rows.indexOf(x.r); key = x.r.label;
+    try { const r = await x.r.go?.(t); if (r === DONE) return DONE; if (r === BACK) return undefined; }
+    catch (error) { warn(t, forTerminal(error.message)); }
+  }
+}
+
+// ---------- asking ----------
+export async function yes(t, title, { yes: label = "Yes", no = "No", note = "" } = {}) {
+  if (!t.box) throw problem(`${title} That needs your yes, so run it in a terminal.`, "refused");
+  return Boolean((await t.box.pick({ title, items: [{ label: no }, { label, note, ok: true }], keys: { n: 0, y: 1 } }))?.ok);
+}
+export const ask = async (t, title, o = {}) => { const text = await t.box.ask({ title, ...o }); return text === null ? null : text.trim(); };
+// Asks until Orbit takes the answer. Null when it was closed.
+export async function until(t, title, send, o = {}) {
+  for (let start = o.start ?? "", hidden = o.hidden; ;) {
+    const text = await ask(t, title, { ...o, start: hidden ? "" : start }); if (text === null || !text && !o.empty) return null;
+    try { return await send(text); } catch (error) { warn(t, forTerminal(error.message)); start = text; }
+  }
+}
+// Several of a list: Enter ticks one, the first row is done with it. items: [{ label, note, id }]. Null when closed.
+export async function several(t, title, items, { on = [], done = "Done", most = Infinity } = {}) {
+  const picked = new Set(on); let at = 0;
+  for (;;) {
+    const x = await t.box.pick({ title, search: items.length > 12, on: at, items: [{ label: `${done}${picked.size ? ` (${picked.size})` : ""}`, ok: true }, ...items.map((i) => ({ label: `${picked.has(i.id) ? "✓" : " "} ${flat(i.label)}`, note: flat(i.note), id: i.id }))], hint: "Enter ticks one · the first line is for when you're done · Esc closes" });
+    if (!x) return null; if (x.ok) return [...picked];
+    if (!picked.delete(x.id)) { if (picked.size < most) picked.add(x.id); else warn(t, `At most ${most}.`); }
+    at = 1 + items.findIndex((i) => i.id === x.id);
+  }
+}
+// A folder, or a file (`only`: which ones), found by going through folders, or typed. Null when closed.
+export async function pickPath(t, title, { only = null, from = t.cwd ?? homedir(), confirm = "Use this folder" } = {}) {
+  let dir = resolve(from);
+  for (;;) {
+    let found = []; try { found = readdirSync(dir, { withFileTypes: true }); } catch (error) { warn(t, error.code === "EACCES" || error.code === "EPERM" ? "Your computer doesn't let the terminal look in there." : "That folder isn't there."); dir = dirname(dir) === dir ? homedir() : dirname(dir); continue; }
+    const items = found.filter((e) => !e.name.startsWith(".") && (e.isDirectory() || only?.test(e.name))).sort((a, b) => b.isDirectory() - a.isDirectory() || a.name.localeCompare(b.name));
+    const x = await t.box.pick({ title: `${title}  ${short(dir)}`, search: true, items: [...(only ? [] : [{ label: confirm, note: short(dir), use: true }]), { label: "Type its path", type: true }, ...(dirname(dir) !== dir ? [{ label: "..", note: "one folder up", to: dirname(dir) }] : []), ...items.map((e) => ({ label: `${e.name}${e.isDirectory() ? "/" : ""}`, to: join(dir, e.name), file: !e.isDirectory() }))], hint: "Enter opens a folder · type to search · Esc closes" });
+    if (!x) return null; if (x.use) return dir; if (x.file) return x.to;
+    if (!x.type) { dir = x.to; continue; }
+    const typed = await ask(t, only ? "The file" : "The folder", { start: `${short(dir)}/` }); if (!typed) continue;
+    const path = resolve(dir, typed.replace(/^~(?=\/|$)/, homedir()));
+    try { const isDir = statSync(path).isDirectory(); if (isDir && !only) return path; if (!isDir && only) return path; dir = isDir ? path : dirname(path); } catch { warn(t, `${typed} isn't there.`); }
+  }
+}
+// Longer text in the person's own editor. Null when it didn't open.
+export function inEditor(box, env, text) {
+  const dir = mkdtempSync(join(tmpdir(), "orbit-")), file = join(dir, "text.md"), editor = env.VISUAL || env.EDITOR || (process.platform === "win32" ? "notepad" : "vi");
+  try {
+    writeFileSync(file, text, { mode: 0o600 }); box.sleep();
+    const r = spawnSync(`${editor} "${file}"`, { shell: true, stdio: "inherit" }), out = r.status === 0 ? readFileSync(file, "utf8").trimEnd() : null;
+    box.wake(); if (out === null) box.print(`${editor} didn't open. Set EDITOR to the one you use.`);
+    return out;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+// Text that may be long: one line right here, or as much as wanted in the editor.
+export async function longText(t, title, text = "") {
+  const x = await t.box.pick({ title, items: [{ label: "Write one line here", here: true }, { label: "Write it in your editor", note: flat(t.env.VISUAL || t.env.EDITOR || (process.platform === "win32" ? "Notepad" : "vi")) }] });
+  if (!x) return null;
+  return x.here ? ask(t, title, { start: text.includes("\n") ? "" : text }) : inEditor(t.box, t.env, text);
+}
+
+// ---------- waiting ----------
+export async function wait(t, text, promise) { const timer = setTimeout(() => t.print(t.c.dim(text)), 400); try { return await promise; } finally { clearTimeout(timer); } }
+// Opens a page and asks `done` until it says so. Esc gives up. Null when it was given up or took too long.
+export async function inBrowser(t, url, done, { minutes = 15, every = 1500 } = {}) {
+  const opened = await openPage(url, t.env);
+  t.print(t.c.dim(opened ? "Finish in your browser. If nothing opened there, open this page yourself:" : "Open this page in a browser on this computer:")); t.print(url);
+  return watch(t, "Waiting for your browser…", done, { minutes, every });
+}
+export async function watch(t, title, done, { minutes = 15, every = 1500 } = {}) {
+  let given = false; const waiting = t.box.pick({ title, items: [{ label: "Stop waiting" }] }).then(() => { given = true; });
+  try {
+    for (const end = Date.now() + minutes * 60_000; Date.now() < end;) {
+      await Promise.race([new Promise((r) => setTimeout(r, t.env.ORBIT_BROWSER ? 150 : every)), waiting]);
+      if (given) return null;
+      const r = await done(); if (r) return r;
+    }
+    t.print(t.c.yellow("That took too long. Try again.")); return null;
+  } finally { if (!given) t.box.closeList(); }
+}
+export async function browse(t, url) { if (!await openPage(url, t.env)) t.print("Open this page in a browser:"); t.print(url); }
+// An answer that isn't there yet: a short break counts as "not yet", a no is said.
+export const soft = (promise) => promise.catch((error) => { if (error.status >= 400 && error.status < 500 && error.status !== 429) throw error; return null; });
+
+// Orbit's own words point at its window. Here they name the command that does the same.
+const WAYS = [[/Settings > Models > Accounts/g, "/accounts"], [/Settings > Tools > Repositories/g, "/repos"], [/Settings > Tools > Your tools/g, "/tools"], [/Settings > Tools > Jobs/g, "/jobs"], [/Settings > You > Devices/g, "/devices"], [/Settings > (?:You|Models|Tools|Safety|App|Look)(?: > [A-Z][\w ]*?)?(?=[.,;)]|$| (?:to|and|or|on)\b)/g, "/settings"]];
+export const forTerminal = (text) => WAYS.reduce((s, [what, to]) => s.replace(what, to), String(text ?? ""));
+export const nameOf = (path) => basename(String(path ?? "")) || String(path ?? "");

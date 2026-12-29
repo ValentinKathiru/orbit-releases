@@ -1,0 +1,189 @@
+// One chat with Orbit as the terminal and editors see it: what Orbit's own window is told (local-sessions.mjs, #push),
+// made into a few plain events.
+//
+//   opened   { messages, working }     what was said before, once, as [{ role: "user" | "assistant", text }]
+//   user     { text }                  a message was added (also one written in Orbit's window)
+//   text     { text }                  the next piece of an answer
+//   answer   { text }                  that answer, whole
+//   tool     { id, name, input, verb, target, state }   state: running, ok, failed, declined, stopped, held
+//   ask      { id, title, message, reason, questions }  Orbit waits for an answer: allow() or reply()
+//   asked    { id, answer }            it was answered, here or elsewhere
+//   notice   { level, text }
+//   rewound  { messages }              an earlier message was changed or asked again; what came after it is gone
+//   waits    { messages }              sent while it works, and not read yet
+//   files    { count, uid }            files the message changed
+//   state    { model, permission, thinking }
+//   title    { title }
+//   busy     { }                       a turn began
+//   done     { how, stats }            it ended: done, error, aborted or closed
+//   lost     { }                       Orbit was closed or restarted, and the chat is gone from it for now
+import { editOf } from "./changes.mjs";
+import { problem } from "./client.mjs";
+import { FRIENDLY_TOOLS, baseName, plainToolName, stepOutcome } from "./tool-words.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// What a model or a file says is shown in a terminal: codes that move the cursor or change its title are taken out.
+export const clean = (text) => String(text ?? "").replace(/\r\n/g, "\n").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+const textOf = (m) => (m.parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").replace(/^\[Sent while you were working\]\n/, "").trim();
+const oneLine = (text, max = 160) => { const t = clean(text).replace(/\s+/g, " ").trim(); return t.length > max ? `${t.slice(0, max - 1)}…` : t; };
+
+// [done, doing, what it wanted to do], and what it was done to
+const CODE = {
+  read: (i) => ["Read", "Reading", "Read", i.path], write: (i) => ["Wrote", "Writing", "Write", i.path], edit: (i) => ["Edited", "Editing", "Edit", i.path], bash: (i) => ["Ran", "Running", "Run", i.command],
+  grep: (i) => ["Searched for", "Searching for", "Search for", i.pattern], find: (i) => ["Looked for files", "Looking for files", "Look for files", i.pattern], ls: (i) => ["Looked in", "Looking in", "Look in", i.path || "the folder"],
+};
+// "/goal all tests pass" keeps a chat going until that is so. In the chat it is just "all tests pass".
+export const goalSaid = (text) => /^\/goal\s+(\S[\s\S]*)$/i.exec(String(text).trim())?.[1] ?? null;
+export const asShown = (text) => goalSaid(text) ?? text;
+const PAUSED = { person: "Paused", time: "Paused: its time is used up", needs: "Paused: it needs your answer", stuck: "Paused: it isn't getting any further", unsure: "Paused: you decide whether it is done", error: "Paused after a problem", refused: "Paused: the model declined to go on", full: "Paused: this chat is full" };
+export function goalWords(goal, working) { return goal.state === "paused" ? PAUSED[goal.why] ?? "Paused" : working ? "Working until it's done" : "Goes on by itself"; }
+
+export function stepWords(name, input = {}, state = "ok") {
+  const tool = String(name ?? "").split("__").pop(), known = FRIENDLY_TOOLS[tool];
+  if (CODE[tool]) { const [done, doing, wanted, target] = CODE[tool](input ?? {}); return { verb: { running: doing, declined: wanted, held: wanted }[state] ?? done, target: oneLine(target) }; }
+  if (known) { const w = known(input ?? {}, state === "running" ? "running" : "done"); return { verb: w.verb, target: oneLine(w.target) }; }
+  return { verb: plainToolName(name), target: "" };
+}
+export { baseName };
+const nameFor = (m) => (m.provider === "lmstudio" ? m.id : `${m.provider}:${m.id}`); // Orbit's own name for a model
+const said = ({ id, provider }) => (provider && id.startsWith(`${provider}:`) ? `${provider}/${id.slice(provider.length + 1)}` : id); // and the one people type
+
+export const ASK_MODES = { each: "manual", auto: "auto", never: "bypass" }; // the names people type, and Orbit's own
+export const askName = (mode) => Object.keys(ASK_MODES).find((k) => ASK_MODES[k] === mode) ?? mode;
+
+export class Chat {
+  constructor(orbit, on) {
+    Object.assign(this, { orbit, on, id: null, file: null, cwd: null, title: null, model: null, permission: null, thinking: null, working: false, stats: null, lastUid: null, said: false, goal: null });
+    this.sent = []; // the person's messages: { uid, text }
+    this.waiting = new Map(); // what Orbit waits for an answer to
+    this.tools = new Map();
+    this.doing = new Map(); // steps that have begun
+    this.seen = 0; // the next event's number
+    this.stopWatching = null;
+  }
+
+  // A new chat in `cwd`, or a saved one (`resume`: its file). `plain`: an ordinary chat, which has no folder to change;
+  // `chatProject`: the project of chats it belongs to; `temporary`: never saved.
+  async open({ cwd = null, model = null, thinking = null, ask = null, copy = false, resume = null, about = "", plain = false, chatProject = null, temporary = false } = {}) {
+    const row = await this.orbit.post("/api/threads", resume ? { resumeFile: resume }
+      : { ...(plain ? { engine: "local", ...(chatProject ? { chatProject } : {}), ...(temporary ? { temporary } : {}) } : { cwd, place: true }), ...(model ? (plain ? { model: nameFor(model) } : { provider: model.provider, model: model.id }) : {}), ...(thinking ? { thinking } : {}), ...(copy ? { copy: true, about } : {}) });
+    Object.assign(this, { id: row.id, file: row.sessionFile, cwd: row.cwd, title: row.title, permission: row.permission?.mode ?? null, thinking: row.thinking ?? null, plain: plain || Boolean(resume) && row.kind !== "code", fresh: !resume, said: false });
+    const [, by, id] = /^([\w-]+):(.+)$/.exec(row.model ?? "") ?? [null, null, row.model]; // a model on this computer may take a while to say it is ready
+    if (id) this.model = { id, ref: by ? `${by}/${id}` : id, provider: by ?? "lmstudio" };
+    if (ask) await this.setAsk(ask);
+    if (model && resume) await this.setModel(model);
+    if (thinking && resume) await this.orbit.post("/api/live/thinking", { id: this.id, level: thinking });
+    await this.#watch();
+    return this;
+  }
+
+  async #watch() {
+    const stop = new AbortController();
+    this.stopWatching = () => stop.abort();
+    let opened, failed;
+    const first = new Promise((ok, no) => { opened = ok; failed = no; });
+    const before = { messages: [], timer: null, done: false };
+    const settle = () => { if (before.done) return; before.done = true; this.on({ type: "opened", messages: before.messages, working: this.working }); for (const ask of this.waiting.values()) this.on({ type: "ask", ...ask }); opened(); };
+    // What happened before now arrives at once, in one go.
+    const later = () => { clearTimeout(before.timer); before.timer = setTimeout(settle, 80); };
+    (async () => {
+      const started = Date.now();
+      for (let tries = 0; !stop.signal.aborted;) {
+        try {
+          for await (const { event, open } of this.orbit.events(this.id, this.seen, stop.signal)) {
+            tries = 0;
+            if (open) { later(); continue; }
+            this.seen = (event.seq ?? this.seen) + 1;
+            const old = !before.done && (event.at ?? 0) <= started;
+            if (!before.done && !old) settle();
+            if (old) later();
+            this.#take(event, old ? before.messages : null);
+          }
+        } catch (error) {
+          if (stop.signal.aborted) return;
+          if (!before.done && error.status) return failed(error);
+          if (error.status === 404) break; // Orbit was started again and doesn't have it open
+        }
+        if (stop.signal.aborted) return;
+        tries += 1;
+        if (tries > 20) break;
+        await sleep(Math.min(250 * tries, 2000));
+      }
+      if (stop.signal.aborted) return;
+      clearTimeout(before.timer);
+      this.waiting.clear();
+      const was = this.working; this.working = false;
+      if (!before.done) return failed(problem("Orbit doesn't answer. It may have been closed.", "unreachable"));
+      this.on({ type: "lost", working: was });
+    })();
+    await first;
+  }
+  close() { this.stopWatching?.(); }
+  // Closes it for good when nothing was ever said in it, so looking in leaves no empty chat behind (nor its copy).
+  async leave() {
+    this.close();
+    if (this.fresh && !this.said && !this.working) await this.orbit.post("/api/chat/delete", { file: this.file }).catch(() => {});
+  }
+
+  // `past`: where messages from before go instead of being told one by one.
+  #take(e, past) {
+    const tell = (event) => { if (!past) this.on(event); };
+    switch (e.type) {
+      case "history": this.sent = []; if (past) past.length = 0; { const all = past ?? []; for (const m of e.messages ?? []) this.#message(m, all, () => {}); tell({ type: "rewound", messages: all }); } break;
+      case "message": this.#message(e.message, past, tell); break;
+      case "delta": if (e.kind === "text") tell({ type: "text", text: clean(e.delta) }); else if (e.kind === "thinking") tell({ type: "thought", text: clean(e.delta) }); break;
+      case "tool_start": { const t = { id: e.id, name: e.name, input: e.input ?? {}, change: past ? null : editOf(e.name, e.input, this.cwd) }; this.tools.set(e.id, t); this.doing.set(e.id, t); tell({ type: "tool", ...t, ...stepWords(t.name, t.input, "running"), state: "running" }); break; }
+      case "tool_end": { const t = this.tools.get(e.id); this.doing.delete(e.id); if (!t) break; const state = stepOutcome({ status: e.isError ? "error" : "ok", text: e.text }); tell({ type: "tool", ...t, ...stepWords(t.name, t.input, state), state, text: clean(e.text) }); break; }
+      case "ui_request": {
+        const r = e.request, ask = { id: String(r.id), title: clean(r.title), message: clean(r.message), reason: r.reason ? clean(r.reason) : null, notes: (r.notes ?? []).map((n) => clean(typeof n === "string" ? n : n?.text)).filter(Boolean),
+          questions: r.method === "ask" ? r.questions.map((q) => ({ question: clean(q.question), options: q.options.map(clean), suggested: clean(q.suggested) })) : null };
+        if (r.kind) { const step = [...this.doing.values()].findLast((t) => t.name === r.kind); if (step) Object.assign(ask, { step: step.id, change: step.change }); } // what it would change, to be seen first
+        this.waiting.set(ask.id, ask); tell({ type: "ask", ...ask }); break;
+      }
+      case "ui_resolved": this.waiting.delete(String(e.id)); tell({ type: "asked", id: String(e.id), answer: clean(e.answer) }); break;
+      case "notice": tell({ type: "notice", level: e.level ?? "info", text: clean(e.text), errorCode: e.errorCode ?? null, fixes: (e.actions ?? []).map((a) => a.id) }); break;
+      case "crash": tell({ type: "notice", level: "error", text: clean(e.text) }); break;
+      case "queue": tell({ type: "waits", messages: [...(e.queue?.steering ?? []), ...(e.queue?.followUp ?? [])].map(clean) }); break;
+      case "turn_files": tell({ type: "files", count: e.count, uid: e.uid }); break;
+      case "stats": this.stats = e.stats; tell({ type: "stats" }); break;
+      case "renamed": if (e.name || e.title) { this.title = clean(e.name || e.title); tell({ type: "title", title: this.title }); } break;
+      case "state": {
+        const s = e.state; this.cwd = s.cwd ?? this.cwd; this.model = s.model ? { id: s.model.name ?? s.model.id, ref: said(s.model), provider: s.model.provider } : this.model; this.permission = s.permission?.mode ?? this.permission; this.thinking = s.thinking ?? this.thinking; this.goal = s.goal ?? null;
+        tell({ type: "state", model: this.model, permission: this.permission, thinking: this.thinking }); break;
+      }
+      case "status":
+        if (e.status === "working") { if (!this.working) { this.working = true; tell({ type: "busy" }); } }
+        else if (this.working && ["ready", "ended", "error"].includes(e.status)) { this.working = false; tell({ type: "done", how: e.status === "ready" ? e.lastStatus ?? "done" : e.status === "error" ? "error" : "closed", stats: this.stats }); }
+        break;
+      case "locked": tell({ type: "notice", level: "warn", text: "This project was locked, so its chat is closed." }); break;
+      default: break;
+    }
+  }
+  #message(m, past, tell) {
+    const text = clean(textOf(m)).replace(/\s*_Stopped\._$/, ""); // `done` says it was stopped
+    if (m.role === "user") { this.said = true; this.lastUid = m.uid ?? null; const was = this.sent.findIndex((x) => x.uid === m.uid); if (was >= 0) this.sent.length = was; this.sent.push({ uid: m.uid, text }); const said = { text, uid: m.uid ?? null, pictures: (m.parts ?? []).filter((p) => p.kind === "image").length }; if (past) past.push({ role: "user", ...said }); tell({ type: "user", ...said }); }
+    else if (m.role === "assistant" && text) { if (past) past.push({ role: "assistant", text }); tell({ type: "answer", text }); }
+  }
+
+  // mode: "plan" (answer with a plan, change nothing), "go" (start that plan) or null. person: someone is here to answer.
+  // Returns { queued } when Orbit was still working, so the message goes into that work.
+  send(message, { mode = null, person = true, timeLimit = null, images = [], goal = null } = {}) { this.said = true; return this.orbit.post("/api/live/prompt", { id: this.id, message, attended: person, ...(mode ? { mode } : {}), ...(goal ? { goal } : {}), ...(timeLimit ? { timeLimit } : {}), ...(images.length ? { images: images.map(({ mimeType, data }) => ({ mimeType, data })) } : {}) }); }
+  // Pause, resume, end or change (its check and hours) the goal of this chat (engine/goals.mjs).
+  async goalDo(action, more = {}) { this.goal = (await this.orbit.post("/api/live/goal", { id: this.id, action, attended: true, ...more })).goal; }
+  stop() { return this.orbit.post("/api/live/abort", { id: this.id }); }
+  allow(id, yes) { return this.orbit.post("/api/live/ui-response", { id: this.id, requestId: id, answer: { confirmed: Boolean(yes) } }); }
+  reply(id, answers) { return this.orbit.post("/api/live/ui-response", { id: this.id, requestId: id, answer: answers ? { answers } : { cancelled: true } }); }
+  setModel(m) { return this.orbit.post("/api/live/model", { id: this.id, provider: m.provider, model: nameFor(m) }); }
+  setAsk(name) { const mode = ASK_MODES[name] ?? name; this.permission = mode; return this.orbit.post("/api/live/permission", { id: this.id, scope: "chat", mode }); }
+  setThinking(level) { return this.orbit.post("/api/live/thinking", { id: this.id, level }); }
+  async changedFiles() { return this.lastUid ? this.filesSince(this.lastUid) : []; }
+  // Goes back to an earlier message and sends this instead. `files`: what changed since is put back too.
+  sendAgain(uid, message, { files = false } = {}) { return this.orbit.post("/api/live/edit", { id: this.id, uid, message, undoFiles: files }); }
+  retry(uid) { return this.orbit.post("/api/live/retry", { id: this.id, uid }); }
+  async filesSince(uid) { return (await this.orbit.get(`/api/live/turn-files?id=${encodeURIComponent(this.id)}&uid=${encodeURIComponent(uid)}`)).files; }
+  compact() { return this.orbit.post("/api/live/compact", { id: this.id }); }
+  rename(name) { return this.orbit.post("/api/live/rename", { id: this.id, name }); }
+  async fork() { const row = await this.orbit.post("/api/live/fork", { id: this.id }); return row.sessionFile ?? row.file ?? `local:${row.id}`; }
+  async spoken() { return (await this.orbit.get(`/api/thread?file=${encodeURIComponent(this.file)}`)).messages.map((m) => ({ role: m.role, text: clean(textOf(m)) })).filter((m) => ["user", "assistant"].includes(m.role) && m.text); }
+  undo() { return this.orbit.post("/api/live/undo-files", { id: this.id, uid: this.lastUid }); }
+}

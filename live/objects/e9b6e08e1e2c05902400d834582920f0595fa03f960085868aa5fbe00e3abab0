@@ -1,0 +1,247 @@
+// Everything under Settings in Orbit's window, in the terminal: /settings, `orbit settings`, and `/settings offline on` or
+// `orbit settings offline on` for one of them. Same words, same groups, same Orbit behind it (public/js/settings-view.js).
+// A NEW SETTING in the window belongs here too: a row on its page, and its name in PLACES so it can be found by typing.
+import { modelAccounts, signInToOrbit } from "./accounts.mjs";
+import { ACCOUNT_PAGES } from "./settings-account.mjs";
+import { TOOL_PAGES } from "./settings-tools.mjs";
+import { localModels, tokenSaving } from "./library.mjs";
+import { usagePage } from "./usage.mjs";
+import { refOf, problem } from "./client.mjs";
+import { ago } from "./look.mjs";
+import { ask, browse, count, enc, flat, forTerminal, line, link, longText, oneOf, onOff, page, pickPath, said, short, soft, until, warn, yes } from "./menu.mjs";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const HERE = "this computer", KEEP = { 0: "never", 7: "after 7 days", 30: "after 30 days", 90: "after 90 days", 365: "after 1 year" };
+const ASKS = [["manual", "Everything", "Before every change and every command"], ["auto", "Risky things", "Orbit judges each step and asks when it could do harm"], ["bypass", "Nothing", "Orbit never stops to ask"]];
+
+// The settings kept with memory: one switch each.
+const own = async (t) => (await t.orbit.get("/api/memory")).settings;
+const flip = (label, key, s, more = {}) => onOff(label, more.off ? s[key] === true : s[key] !== false, async (t, on) => { await t.orbit.post("/api/memory/settings", { [key]: on }); }, more);
+// Something that was sent or learned, as a file in this folder.
+export function keepFile(t, name, text) { const file = join(t.cwd ?? process.cwd(), name); writeFileSync(file, text, { mode: 0o600 }); said(t, `Saved as ${short(file)}`); }
+
+// ---------- models ----------
+async function modelsPage(t) {
+  const [s, { models, usual, chats }, p] = await Promise.all([own(t), t.orbit.models(), t.orbit.get("/api/providers")]);
+  const choose = (plain) => async (x) => {
+    const m = (await x.box.pick({ title: plain ? "Model for new chats" : "Model for new code work", search: true, items: models.map((y) => ({ label: refOf(y), note: y.provider === "lmstudio" ? `on ${HERE}` : "", y })) }))?.y;
+    if (m) await x.orbit.useModel(m, plain);
+  };
+  const chat = models.find((m) => chats === (m.provider === "lmstudio" ? m.id : `${m.provider}:${m.id}`));
+  return { title: "Models", rows: [
+    link("New chats", chat ? refOf(chat) : "choose", choose(true), { is: chat ? refOf(chat) : "", set: named(models, true) }),
+    link("New code work", usual ? refOf({ provider: usual.provider, id: usual.model }) : "choose", choose(false), { is: usual ? refOf({ provider: usual.provider, id: usual.model }) : "", set: named(models, false) }),
+    link("Accounts", p.providers.length ? count(p.providers.length, "account") : "none yet", async (x) => { await modelAccounts(x); }),
+    link(`On ${HERE}`, count(models.filter((m) => m.provider === "lmstudio").length, "model"), (x) => page(x, localModels)),
+    flip("Save tokens", "relay", s, { help: "Orbit's own way of getting your work done for less, with the same quality. It's called Relay in Orbit's window. /relay turns it off for one chat." }),
+    link("More ways to save", "which models Relay may use, the cheapest seller", (x) => page(x, tokenSaving)),
+    link("Usage", "limits, credit and what was saved", (x) => usagePage(x)),
+  ] };
+}
+const named = (models, plain) => async (t, to) => { const m = models.filter((x) => refOf(x).toLowerCase().includes(to.toLowerCase())), exact = m.find((x) => refOf(x).toLowerCase() === to.toLowerCase()) ?? (m.length === 1 ? m[0] : null); if (!exact) throw problem(m.length ? `More than one model fits "${to}": ${m.slice(0, 6).map(refOf).join(", ")}` : `No model here is called "${to}".`, "usage"); await t.orbit.useModel(exact, plain); };
+
+// ---------- safety ----------
+async function safetyPage(t) {
+  const [perm, fence, p] = await Promise.all([t.orbit.get("/api/permissions"), t.orbit.get("/api/command-fence"), t.orbit.get("/api/privacy")]);
+  return { title: "Safety", rows: [
+    oneOf("Ask me before", perm.default, ASKS, (x, mode) => x.orbit.post("/api/permissions", { scope: "default", mode }), { help: "For every chat that has no choice of its own. /ask changes it for one chat.", also: "permissions approval yolo bypass", takes: ["everything", "risky", "nothing"], is: { manual: "everything", auto: "risky", bypass: "nothing" }[perm.default], set: (x, to) => x.orbit.post("/api/permissions", { scope: "default", mode: { everything: "manual", risky: "auto", nothing: "bypass" }[to] }) }),
+    link("For one project", Object.keys(perm.projects ?? {}).length ? `${Object.keys(perm.projects).length} changed` : "as above", (x) => page(x, projectAsks)),
+    onOff("Stay in the project", fence.on, (x, on) => x.orbit.post("/api/command-fence", { on }), { note: !fence.on ? "off" : fence.settingUp ? "on, setting up" : fence.held ? "on" : `on, but ${HERE} can't enforce it`, help: "Commands Orbit runs can change files only in the project's folder, temporary folders and the caches of package managers. They can still read other files. When a command has to change something elsewhere, \"Ask me before\" decides whether Orbit asks you.", also: "fence sandbox" }),
+    link("Other folders", fence.folders?.length ? count(fence.folders.length, "folder") : "none", (x) => page(x, fenceFolders), { help: "Folders commands may change too, wherever they run." }),
+    offlineRow(p), hideRow(p), keepRow(p),
+    link("Memory", "what Orbit remembers", (x) => page(x, memoryPage)),
+    link("More privacy", "", (x) => page(x, privacyPage)),
+  ] };
+}
+async function projectAsks(t) {
+  const [{ projects }, perm] = await Promise.all([t.orbit.get("/api/overview"), t.orbit.get("/api/permissions")]);
+  const set = perm.projects ?? {}, base = ASKS.find(([v]) => v === perm.default)?.[1] ?? "";
+  const paths = [...new Set([...Object.keys(set), ...projects.filter((p) => p.exists && !p.hidden && !p.chatOnly).map((p) => p.path)])];
+  return { title: "When Orbit asks first, by project", none: "No projects yet.", rows: paths.map((path) => oneOf(projects.find((p) => p.path === path)?.name ?? short(path), set[path] ?? null, [[null, "As everywhere", base], ...ASKS], (x, mode) => x.orbit.post("/api/permissions", { scope: "project", project: path, mode }), { also: path, note: set[path] ? ASKS.find(([v]) => v === set[path])?.[1] : `as everywhere (${base})` })) };
+}
+async function fenceFolders(t) {
+  const { folders = [] } = await t.orbit.get("/api/command-fence");
+  return { title: "Folders commands may change too", rows: [link("Add a folder", "", async (x) => { const dir = await pickPath(x, "Which folder?"); if (dir) await x.orbit.post("/api/command-fence", { add: dir }); }), ...folders.map((f) => link(short(f), "take it off the list", async (x) => { if (await yes(x, `Keep commands out of ${short(f)} again?`, { yes: "Yes, take it off" })) await x.orbit.post("/api/command-fence", { remove: f }); }))] };
+}
+
+// ---------- privacy ----------
+const save = (t, patch) => t.orbit.post("/api/privacy", patch);
+const offlineRow = (p) => onOff("Offline", p.offline, async (t, on) => {
+  if (on && p.atWork && !await yes(t, `${count(p.atWork, "agent or command", "agents or commands")} still working will be stopped.`, { yes: "Stop them and go offline" })) return;
+  await save(t, { offline: on }); said(t, on ? "Orbit is offline." : "Orbit is back online.");
+}, { help: `Only models on ${HERE} answer. Orbit makes no other connections: no online models, web search, connected apps, sync, phone or agents. ${p.enforcement?.commands === "blocked" ? "Commands and code the AI runs are cut off from the network too." : "Commands the AI runs are told to stay offline, but Orbit can't force them to on this computer."}`, also: "internet airplane" });
+const hideRow = (p) => onOff("Hide private details", p.hideDetails, (t, on) => save(t, { hideDetails: on }), { help: "Email addresses, phone numbers, card and bank numbers, ID numbers and keys are swapped for placeholders before a message goes to an online model, and put back in the answer. It works by pattern, so it can miss some. Pictures are sent as they are.", also: "personal data" });
+const keepRow = (p) => oneOf("Delete old chats", p.deleteAfter, p.keepDays.map((d) => [d, KEEP[d] ?? `after ${d} days`]), async (t, days) => {
+  const old = days ? await t.orbit.get(`/api/privacy/old-chats?days=${days}`) : { count: 0 };
+  if (old.count) {
+    t.print(`Nobody used ${old.count === 1 ? "it" : "them"} for that long: ${flat(old.titles.join(", "))}${old.count > old.titles.length ? ` and ${old.count - old.titles.length} more` : ""}.\nThis can't be undone. From now on, Orbit deletes chats that reach that age without asking again. Pin a chat to keep it.`);
+    if (!await yes(t, `Delete ${count(old.count, "chat")} now?`, { yes: `Delete ${count(old.count, "chat")}` })) return;
+  }
+  await save(t, { deleteAfter: days });
+}, { help: `Chats nobody used for this long are deleted for good from ${HERE} and your linked computers. Pinned chats stay, and so do files the chats made.`, takes: p.keepDays.map((d) => (d ? String(d) : "never")), is: p.deleteAfter ? String(p.deleteAfter) : "never", set(t, to) { return keepSet(t, p, to); } });
+const keepSet = async (t, p, to) => { const days = to === "never" ? 0 : Number(to), old = days ? await t.orbit.get(`/api/privacy/old-chats?days=${days}`) : { count: 0 }; if (old.count && !await yes(t, `This deletes ${count(old.count, "chat")} for good now.`, { yes: `Delete ${count(old.count, "chat")}` })) return; await save(t, { deleteAfter: days }); };
+
+async function privacyPage(t) {
+  const quiet = (path) => t.orbit.get(path).catch(() => null);
+  const [p, vault, learn, stats, errors, deep] = await Promise.all([t.orbit.get("/api/privacy"), quiet("/api/privacy/vault"), quiet("/api/learning"), quiet("/api/stats/settings"), quiet("/api/errors/settings"), quiet("/api/telemetry/settings")]);
+  const want = vault && (vault.pending ?? vault.on);
+  return { title: "Privacy", text: `Your chats are saved on ${HERE}. When you use an online model, web search or a connected app, what it needs goes to that company, under its own terms.`, rows: [
+    offlineRow(p),
+    ...p.programs.map((x) => onOff(`${x.name} runs its models on ${HERE}`, x.here, (y, on) => save(y, { localEndpoints: on ? [...p.localEndpoints, x.slug] : p.localEndpoints.filter((s) => s !== x.slug) }), { help: `${x.name} is another program here that Orbit sends messages to. Orbit can't see whether it passes them on. Turn this on only if its models run on ${HERE}, and it can be used offline and in private projects.` })),
+    onOff("Ask for no retention", p.noRetention, (x, on) => save(x, { noRetention: on }), { help: `Through OpenRouter, Orbit only uses sellers that say they don't keep your messages or train on them. Some models then cost more or aren't available. With an OpenAI API key, Orbit asks OpenAI not to store the chat.${p.openRouter ? "" : " You haven't connected OpenRouter."}`, also: "zero data retention zdr training" }),
+    hideRow(p),
+    onOff("Search the web without private details", p.privateSearch || p.hideDetails, (x, on) => { if (p.hideDetails) throw new Error("It stays on while private details are hidden."); return save(x, { privateSearch: on }); }, { help: "Takes the same details, and your words below, out of what Orbit searches for." }),
+    link("Words to always hide", p.words.length ? p.words.join(", ") : "none", (x) => page(x, hiddenWords), { help: "Names, companies, places, project names." }),
+    keepRow(p),
+    ...(p.folders.length ? [line("Projects that stay here", p.folders.map(short).join(", "), { help: "Change this on the project's own page: /projects" })] : []),
+    link("What Orbit connected to", p.network.rows.length ? count(p.network.rows.length, "address", "addresses") : "nothing yet", connections, { also: "network log" }),
+    link("Shared chats", "links you made", async (x) => (await import("./chats.mjs")).sharedLinks(x)),
+    ...(vault?.supported ? [onOff(`Encrypt my data on ${HERE}`, want, (x, on) => x.orbit.post("/api/privacy/vault", { on }), { note: vault.error ? vault.error : vault.pending !== null && vault.pending !== undefined ? `Orbit will ${vault.pending ? "encrypt" : "decrypt"} your data the next time it opens. Quit it and open it again.` : vault.on ? "on" : "off", help: `Chats, code history, what agents remember, sign-ins and uploads. ${vault.kind === "apfs" ? "The key stays in your Mac's Keychain, so backups and cloud copies can't be read." : "Uses Windows file encryption, tied to your sign-in."}`, also: "vault encryption" })] : []),
+    ...(learn ? [link("Learning", learn.on ? "on" : "off", (x) => page(x, learningPage), { help: "What Orbit learns from your work, on this computer." })] : []),
+    ...(deep?.available ? [onOff("Detailed data for the Orbit team", deep.enabled, (x, on) => x.orbit.post("/api/telemetry/settings", { on }), { help: deep.level === "text" ? "Your account is part of the Orbit team, so Orbit sends the team everything it does here: your chats, code, commands and their results in full. Passwords and keys are removed first." : "You help test Orbit, so Orbit sends detailed data on how it works for you: timings, models, costs, tools, clicks, errors. Never your messages, answers, code or files.", also: "telemetry" })] : []),
+    ...(stats ? [onOff("Share anonymous usage statistics", stats.enabled, (x, on) => x.orbit.post("/api/stats/settings", { on }), { help: "Once a day Orbit sends counts of what was used that day, its version and your kind of computer. There is no id in it, so it can't be tied to you. Never your messages, answers, files, folder names or keys.", also: "statistics analytics telemetry" })] : []),
+    ...(errors ? [onOff("Send error reports", errors.enabled, (x, on) => { if (errors.forcedOff) throw new Error("Error reports are turned off on this computer."); return x.orbit.post("/api/errors/settings", { on }); }, { help: "When something goes wrong, Orbit sends its own server the error's code, type and trace, Orbit's version and your kind of computer. Never your messages, answers, files, folder names, keys or account.", also: "crash" })] : []),
+    link("See what's sent", "saves it as a file here", async (x) => {
+      const what = await x.box.pick({ title: "Which data?", items: [{ label: "Error reports", path: "/api/errors/sent", list: "reports", file: "orbit-error-reports.jsonl" }, { label: "Usage statistics", path: "/api/stats/sent", list: "pings", file: "orbit-usage-statistics.jsonl" }, ...(deep?.available ? [{ label: "Detailed data for the team", path: "/api/telemetry/sent", list: "batches", file: "orbit-telemetry.jsonl" }] : [])] });
+      if (!what) return; const got = await x.orbit.get(what.path), rows = got[what.list];
+      if (!rows?.length) return void x.print("Nothing has been sent yet."); keepFile(x, what.file, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`);
+    }),
+  ] };
+}
+async function hiddenWords(t) {
+  const { words } = await t.orbit.get("/api/privacy");
+  return { title: "Words to always hide", rows: [link("Add one", "a name, a company, a place", async (x) => { const w = await ask(x, "Which word, or words?"); if (w) await save(x, { words: [...words, w].join("\n") }); }), ...words.map((w) => link(w, "Enter takes it off", (x) => save(x, { words: words.filter((y) => y !== w).join("\n") })))] };
+}
+async function connections(t) {
+  const { network } = await t.orbit.get("/api/privacy"); if (!network.rows.length) return void t.print("Nothing yet.");
+  await page(t, async () => ({ title: "What Orbit connected to", text: `Every address outside ${HERE} that Orbit's own code connected to. The list is kept only here and holds no messages. Not in it: tool servers, agents, commands the AI runs, and the app's update check.`, rows: [link("Clear the list", "", async (x) => { await x.orbit.post("/api/privacy/network/clear"); return "back"; }), ...network.rows.map((r) => line(r.label ?? r.host, `${r.label ? `${r.host} · ` : ""}${count(r.count, "connection")}${r.blocked ? ` · ${r.blocked} blocked` : ""} · ${ago(r.last)}`))] }));
+}
+const PARTS = { router: ["Picking the model for each request", "Learns from your own chats which model suits a request, so your plan lasts longer."], playbooks: ["Project lessons", "After work in a project, Orbit notes what it learned there and reads those notes next time."], reader: ["Reading long outputs on this computer", "The model on this computer reads long results and passes on only what matters, so online models cost less."], verifier: ["Checking work on this computer", "The model on this computer checks finished work instead of an online model, once its checks have matched the online ones often enough."], draftMemory: ["Faster writing on this computer", "Learns how the model on this computer usually writes, so it can write ahead."] };
+const STAGE = { off: "off", waiting: "waiting for a model on this computer", paused: "paused, it didn't help", on: "on", testing: "testing on half of your chats", learning: "learning quietly" };
+async function learningPage(t) {
+  const st = await t.orbit.get("/api/learning"), turns = st.summary?.turns ?? 0;
+  return { title: "Learning", text: "A small note of each turn (which model, cost, whether tests passed, whether you asked again), never your messages, answers, code or file names. It stays on your computers.", rows: [
+    onOff("Learn from my work", st.on, (x, on) => x.orbit.post("/api/memory/settings", { learn: on })),
+    ...Object.entries(PARTS).filter(([id]) => st.parts[id]).map(([id, [title, help]]) => oneOf(title, st.parts[id].choice, [["auto", "Auto", "kept only if it helps"], ["on", "On"], ["off", "Off"]], (x, choice) => x.orbit.post("/api/learning/choice", { part: id, choice }), { help, note: `${st.parts[id].choice} · ${STAGE[st.parts[id].stage] ?? ""}` })),
+    link("Save what's been learned", turns ? `${count(turns, "turn")} recorded` : "nothing yet", async (x) => keepFile(x, "orbit-learning.json", JSON.stringify(await x.orbit.get("/api/learning/export"), null, 1))),
+    link("Forget what's been learned", "", async (x) => { if (await yes(x, st.sharing?.on ? "Forget all of it, on every computer of yours?" : "Forget all of it?", { yes: "Forget" })) { await x.orbit.post("/api/learning/clear"); said(x, "Orbit forgot what it learned."); } }),
+  ] };
+}
+
+// ---------- memory ----------
+export async function memoryPage(t) {
+  const { entities, settings } = await t.orbit.get("/api/memory"), post = (x, op) => x.orbit.post("/api/memory", op);
+  return { title: "Memory", text: `What Orbit remembers about you and your work. Kept on ${HERE}; the model that answers a chat gets it too.`, search: true, rows: [
+    link("Remember something", "", async (x) => { const what = await ask(x, "What should Orbit remember?"); if (what) { await post(x, { action: "add", name: "User", observation: what }); said(x, "Remembered."); } }),
+    flip("Use memory", "memory", settings), flip("Look things up in past chats", "pastChats", settings),
+    ...entities.flatMap((e) => e.observations.map((o, i) => link(o, e.name === "User" ? "about you" : e.name, async (x) => {
+      const what = await x.box.pick({ title: flat(o).slice(0, 100), items: [{ label: "Change it", to: "change" }, { label: "Forget it", to: "forget" }, ...(e.observations.length > 1 && e.name !== "User" ? [{ label: `Forget everything about ${flat(e.name)}`, to: "all" }] : [])] });
+      if (what?.to === "change") { const text = await ask(x, "Change it", { start: flat(o) }); if (text) await post(x, { action: "update", name: e.name, index: i, observation: text }); }
+      if (what?.to === "forget") { await post(x, { action: "remove-observation", name: e.name, index: i }); said(x, "Forgotten."); }
+      if (what?.to === "all" && await yes(x, `Forget everything about ${flat(e.name)}?`, { yes: "Forget" })) await post(x, { action: "remove-entity", name: e.name });
+    }))),
+  ] };
+}
+
+// ---------- look and app ----------
+async function lookPage(t) {
+  const s = await own(t);
+  return { title: "Look", rows: [
+    ...(t.theme ? [link("Colors in the terminal", "", (x) => x.theme())] : []),
+    flip("Avoid long dashes", "noEmDash", s, { help: "Rewrites the long dash as a comma or colon. Code is never changed.", also: "em dash" }),
+    ...(t.alerts ? [link("When Orbit calls you", "", (x) => x.alerts(), { also: "alerts notifications sound" })] : []),
+  ] };
+}
+async function appPage(t) {
+  const [s, awake, about, l] = await Promise.all([own(t), t.orbit.get("/api/awake/setting").catch(() => ({})), t.orbit.get("/api/about").catch(() => ({})), t.orbit.get("/api/link").catch(() => ({}))]);
+  return { title: "App", rows: [
+    flip("Continue after limits", "resumeAfterLimit", s, { help: "When a provider's limit stops a chat, Orbit goes on by itself once the limit resets." }),
+    ...(awake.available ? [oneOf(`Keep ${HERE} awake`, awake.mode, [["off", "Off"], ["plugged", "When plugged in"], ["always", "Always"]], (x, mode) => x.orbit.post("/api/awake/setting", { mode }), { help: "While Orbit works or waits a few hours for a limit. The screen can still turn off, and closing a laptop still puts it to sleep.", also: "sleep" })] : []),
+    link("Updates", [about.version ? `Orbit ${about.version}` : "", about.builtAt ? `from ${ago(about.builtAt)}` : ""].filter(Boolean).join(", "), async (x) => { const { checks } = await import("./doctor.mjs"); for await (const r of checks({ env: x.env, tab: async () => true })) if (r.name === "Updates") x.print(flat(r.text)); x.print(x.c.dim("Orbit updates by itself: most changes within minutes, the app itself when you quit it or it's idle.")); }),
+    ...(l.signedIn && l.beta ? [link("Feedback", l.beta.feedback ? "tell the Orbit team something" : "early versions", (x) => feedback(x), { also: "bug idea problem report beta" })] : []),
+    link("Website", "", (x) => browse(x, "https://orbitharness.ai")), link("Terms", "", (x) => browse(x, "https://orbitharness.ai/terms")), link("Privacy Policy", "", (x) => browse(x, "https://orbitharness.ai/privacy")),
+  ] };
+}
+const KINDS = [["problem", "Problem", "What happened, and what did you expect?"], ["idea", "Idea", "What would you like Orbit to do?"], ["praise", "Something good", "What do you like?"]];
+export async function feedback(t) {
+  const l = await t.orbit.get("/api/link").catch(() => ({})), b = l.beta;
+  if (!b?.feedback && !b?.agreement && !b?.open && !b?.joined) return void t.print("Write to support@orbitharness.ai. Sending it from here is for people who test Orbit.");
+  if (b.agreement && !b.agreed) {
+    t.print(`To get new features before everyone else, you agree to this:\n${b.agreement.points.map((p) => `  - ${flat(p)}`).join("\n")}`);
+    if (!await yes(t, "Agree?", { yes: "I agree" })) return; await t.orbit.post("/api/beta/agree", { version: b.agreement.version }); said(t, "Thank you. Beta features are on.");
+  }
+  if (!b.feedback) {
+    if (b.joined) { if (await yes(t, "You asked for early versions. Take that back?", { yes: "Take it back" })) await t.orbit.post("/api/beta/leave"); return; }
+    if (!await yes(t, "Ask to get early versions of Orbit?", { yes: "Ask" })) return;
+    const about = await ask(t, "What do you use Orbit for? Or just Enter", { empty: true }); if (about === null) return;
+    await t.orbit.post("/api/beta/join", { platform: { darwin: "mac", win32: "windows" }[process.platform] ?? "linux", about }); return said(t, "You're on the list.");
+  }
+  const k = await t.box.pick({ title: "What kind of feedback?", items: KINDS.map(([id, label, asks]) => ({ label, id, asks })) }); if (!k) return;
+  const text = await longText(t, k.asks); if (!text) return;
+  const { details } = await soft(t.orbit.get("/api/feedback/details")).then((d) => ({ details: d?.details ?? d })).catch(() => ({ details: null }));
+  let along = null; if (details) { t.print(t.c.dim(Object.entries(details).map(([a, v]) => `${a}: ${Array.isArray(v) ? v.join("; ") : v}`).join("\n"))); const y = await t.box.pick({ title: "Send these details along?", items: [{ label: "Yes", on: true }, { label: "No, only what I wrote" }] }); if (!y) return; along = y.on ? details : null; }
+  await t.orbit.post("/api/feedback", { kind: k.id, text, details: along }); said(t, "Thank you. Your feedback was sent.");
+}
+
+// ---------- all of it ----------
+// [id, name, what is in it, the page, more words]
+export const PAGES = [
+  ["models", "Models", "which model, accounts, saving tokens, usage", modelsPage],
+  ["safety", "Safety", "when Orbit asks you, folders, offline", safetyPage],
+  ["privacy", "Privacy", "what leaves this computer, old chats, learning", privacyPage],
+  ["memory", "Memory", "what Orbit remembers", memoryPage],
+  ...TOOL_PAGES,
+  ...ACCOUNT_PAGES,
+  ["look", "Look", "colors, long dashes, alerts", lookPage],
+  ["app", "App", "limits, sleep, updates, feedback", appPage],
+];
+// What can be named after /settings and on the command line: [the page, the row's name, what to type for it].
+export const PLACES = [
+  ["models", "New chats", "chat-model"], ["models", "New code work", "code-model"], ["models", "Save tokens", "save-tokens"],
+  ["safety", "Ask me before", "ask"], ["safety", "Stay in the project", "stay-in-project"], ["safety", "Offline", "offline"], ["privacy", "Hide private details", "hide-details"], ["privacy", "Delete old chats", "delete-old-chats"], ["privacy", "Ask for no retention", "no-retention"], ["privacy", "Search the web without private details", "private-search"], ["privacy", "Share anonymous usage statistics", "usage-statistics"], ["privacy", "Send error reports", "error-reports"],
+  ["memory", "Use memory", "use-memory"], ["memory", "Look things up in past chats", "past-chats"], ["look", "Avoid long dashes", "avoid-long-dashes"], ["app", "Continue after limits", "continue-after-limits"], ["app", `Keep ${HERE} awake`, "keep-awake"],
+];
+// For filling in: every page, then every setting with the words it takes.
+export const settingNames = () => [...PAGES.map(([id, , note]) => [id, note]), ...PLACES.map(([, label, name]) => [name, label])];
+
+const word = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+// What a row takes, for filling in: `/settings offline ` gives on and off.
+export async function takes(t, name) { const p = PLACES.find(([, , n]) => n === name); if (!p) return []; const { rows } = await PAGES.find(([id]) => id === p[0])[3](t), r = rows.find((x) => x?.label === p[1]); return (r?.takes ?? []).map((v) => [v, v === r.is ? "now" : ""]); }
+
+// Every setting with a value, as [name, what it is, its label].
+export async function values(t) {
+  const made = new Map(); for (const id of new Set(PLACES.map(([p]) => p))) made.set(id, (await PAGES.find(([p]) => p === id)[3](t)).rows);
+  return PLACES.flatMap(([id, label, name]) => { const r = made.get(id).find((x) => x?.label === label); return r ? [{ name, value: r.is, label, takes: r.takes ?? null }] : []; });
+}
+
+// /settings, /settings privacy, /settings offline, /settings offline on
+export async function settings(t, want = "") {
+  const words = want.trim().split(/\s+/).filter(Boolean), whole = word(want);
+  const pageOf = (id) => PAGES.find(([p]) => p === id);
+  if (words.length) {
+    const direct = PAGES.find(([id, name]) => word(id) === whole || word(name) === whole); if (direct) return page(t, direct[3]);
+    const place = (s) => s && PLACES.find(([, label, name]) => word(name) === s || word(label) === s);
+    const only = place(whole); if (only) { if (t.box) return page(t, pageOf(only[0])[3], { at: only[1] }); const v = (await values(t)).find((x) => x.name === only[2]); return t.print(v?.value ?? ""); }
+    const value = words.at(-1), named = place(word(words.slice(0, -1).join(" ")));
+    if (named) {
+      const { rows } = await pageOf(named[0])[3](t), row = rows.find((r) => r?.label === named[1]); if (!row) throw problem(`${named[1]} isn't there on this computer.`, "usage");
+      const to = row.takes ? row.takes.find((v) => v.toLowerCase() === value.toLowerCase()) : value;
+      if (!to) throw problem(`${named[1]} takes ${row.takes.join(", ")}.`, "usage");
+      let told = false; await row.set({ ...t, print: (x) => { told = true; t.print(x); } }, to); if (told) return undefined; const now = (await pageOf(named[0])[3](t)).rows.find((r) => r?.label === named[1]); return said(t, `${named[1]}: ${now?.is ?? to}`);
+    }
+    if (!t.box) throw problem(`There is no setting "${want}". See them all: orbit settings`, "usage");
+    // Part of a name: the first that fits.
+    const near = PLACES.find(([, label, name]) => word(`${label}${name}`).includes(whole)); if (near) return page(t, pageOf(near[0])[3], { at: near[1] });
+    const some = PAGES.find(([id, name, note]) => word(`${id}${name}${note}`).includes(whole)); if (some) return page(t, some[3]);
+    warn(t, `Nothing in the settings is called "${want}".`);
+  }
+  return page(t, async (x) => {
+    const l = await x.orbit.get("/api/link").catch(() => ({}));
+    return { title: "Settings", search: true, hint: "Enter opens · type to search · Esc closes", rows: [
+      ...(l.configured && !l.signedIn ? [link("Sign in to Orbit", "for your other computers and your phone", async (y) => { await signInToOrbit(y); })] : []),
+      ...PAGES.filter(([, , , , needs]) => !needs || l.signedIn).map(([, name, note, make]) => link(name, note, (y) => page(y, make))),
+      ...PLACES.map(([id, label]) => ({ ...link(label, `in ${pageOf(id)[1]}`, (y) => page(y, pageOf(id)[3], { at: label })) })),
+    ] };
+  });
+}

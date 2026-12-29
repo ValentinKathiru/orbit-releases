@@ -1,0 +1,75 @@
+// The commands that open a part of Orbit, the same in a chat (/jobs) and in a shell (orbit jobs): what each is called, what
+// may follow it, and what a script gets when nobody is there to choose.
+import { page, enc, count, flat, said, short } from "./menu.mjs";
+import { problem } from "./client.mjs";
+
+const local = (o) => o.threads.filter((t) => t.engine === "local" && !t.origin && t.file);
+// name, note, what it does (t, words), what a script gets: { json, text }
+export const PAGE_COMMANDS = [
+  ["settings", "Everything you can set, or one of them: settings offline on", async (t, w) => (await import("./settings.mjs")).settings(t, w), async (t) => {
+    const v = await (await import("./settings.mjs")).values(t); return { json: v, text: v.map((x) => `${x.name.padEnd(24)}${flat(x.value || "-").padEnd(12)}  ${t.c.dim(x.label)}`).join("\n") };
+  }],
+  ["usage", "Limits, credit, what you used and saved", async (t, w) => t.print(await (await import("./usage.mjs")).usageText(t, Number(w) || 30)), async (t, w) => ({ json: await t.orbit.get(`/api/usage?days=${Number(w) || 30}`), text: await (await import("./usage.mjs")).usageText(t, Number(w) || 30) })],
+  ["projects", "Your projects: chats, instructions, files, a new one", async (t) => page(t, (await import("./chats.mjs")).projectsPage), async (t) => {
+    const [o, { projects }] = await Promise.all([t.orbit.get("/api/overview"), t.orbit.get("/api/chat-projects")]), all = [...o.projects.filter((p) => !p.chatOnly && !p.hidden && p.path !== o.generalWorkspace).map((p) => ({ name: p.name, kind: "code", folder: p.path, chats: local(o).filter((c) => c.project === p.path && !c.archived).length })), ...projects.map((p) => ({ name: p.name, kind: "chats", folder: p.path, chats: local(o).filter((c) => c.chatProject === p.name && !c.archived).length }))];
+    return { json: all, text: all.map((p) => `${flat(p.name).padEnd(28)}${t.c.dim(`${p.kind === "code" ? short(p.folder) : "project for chats"} · ${count(p.chats, "chat")}`)}`).join("\n") };
+  }],
+  ["find", "Look inside your earlier chats", async (t, w) => (await import("./chats.mjs")).findIn(t, w), async (t, w) => {
+    if (!w) throw problem("Say what to look for: orbit find \"login page\"", "usage"); const { results } = await t.orbit.get(`/api/chat-search?q=${enc(w)}`);
+    return { json: results.map((r) => ({ id: String(r.chat).replace(/^local:/, ""), title: r.title, date: r.date, text: r.snippet })), text: results.map((r) => `${String(r.chat).replace(/^local:/, "")}  ${t.c.dim(flat(r.date))}  ${flat(r.title)}\n    ${t.c.dim(flat(r.snippet).slice(0, 160))}`).join("\n") };
+  }],
+  ["memory", "What Orbit remembers about you", async (t, w) => { if (w) { await t.orbit.post("/api/memory", { action: "add", name: "User", observation: w }); return said(t, "Remembered."); } return page(t, (await import("./settings.mjs")).memoryPage); }, async (t) => {
+    const { entities } = await t.orbit.get("/api/memory"), all = entities.flatMap((e) => e.observations.map((text) => ({ about: e.name === "User" ? "you" : e.name, text }))); return { json: all, text: all.map((x) => `${t.c.dim(`${flat(x.about)}:`)} ${flat(x.text)}`).join("\n") };
+  }],
+  ["tools", "Gmail, Slack, web search, a database: add, switch, sign in", async (t, w) => { const m = await import("./settings-tools.mjs"); return w ? m.openTool(t, w) : page(t, m.toolsPage); }, async (t) => {
+    const d = await t.orbit.get("/api/capabilities"), all = [...d.servers.map((s) => ({ name: s.name, title: s.title, on: Object.values(s.modes).some(Boolean), signedIn: s.signedIn ?? null, error: s.error ?? null })), ...d.builtins.map((b) => ({ name: b.id, title: b.name, on: b.on, signedIn: null, error: null }))];
+    return { json: all, text: all.map((x) => `${flat(x.title).padEnd(32)}${t.c.dim(x.signedIn === false ? "signed out" : x.error ? "didn't start" : x.on ? "on" : "off")}`).join("\n") };
+  }],
+  ["skills", "Know-how for certain jobs", async (t) => page(t, (await import("./settings-tools.mjs")).skillsPage), async (t) => {
+    const { skills } = await t.orbit.get("/api/capabilities"), all = skills.map((k) => ({ name: k.name, on: Object.values(k.modes).some(Boolean), description: k.description })); return { json: all, text: all.map((k) => `${flat(k.name).padEnd(32)}${t.c.dim(`${k.on ? "on" : "off"} · ${flat(k.description).slice(0, 80)}`)}`).join("\n") };
+  }],
+  ["jobs", "Work on a schedule, or say what a new one should do", async (t, w) => { const m = await import("./settings-tools.mjs"); return w ? m.newJob(t, w) : page(t, m.jobsPage); }, async (t) => {
+    const [{ jobs }, m] = await Promise.all([t.orbit.get("/api/jobs"), import("./settings-tools.mjs")]); return { json: jobs.map((j) => ({ id: j.id, name: j.name, status: j.status, on: j.enabled, when: j.trigger ? j.when : j.schedule?.text ?? "once", next: j.nextRun ?? null, does: j.prompt })), text: jobs.map((j) => `${flat(j.name).padEnd(32)}${t.c.dim(flat(m.jobNote(j)))}`).join("\n") };
+  }],
+  ["repos", "GitHub, GitLab: link an account, clone one", async (t, w) => { const m = await import("./settings-tools.mjs"); return w ? m.cloneRepo(t, w) : page(t, m.reposPage); }, async (t) => {
+    const { connections } = await t.orbit.get("/api/repos"); return { json: connections.map((x) => ({ host: x.label, login: x.login })), text: connections.map((x) => `${flat(x.label).padEnd(16)}${flat(x.login || x.name)}`).join("\n") };
+  }],
+  ["library", "Models to download, for this computer", async (t, w) => { const m = await import("./library.mjs"); return w ? m.library(t, w) : page(t, m.localModels); }, async (t) => {
+    const { models } = await t.orbit.models(), here = models.filter((m) => m.provider === "lmstudio"); return { json: here.map((m) => ({ id: m.id, bytes: m.bytes ?? null })), text: here.map((m) => m.id).join("\n") };
+  }],
+  ["devices", "Your computers and phones: approve, send, space", async (t) => (await import("./settings.mjs")).settings(t, "devices"), async (t) => {
+    const s = await t.orbit.get("/api/link"), all = (s.devices ?? []).map((d) => ({ name: d.name, kind: d.kind === "viewer" ? "phone or browser" : "computer", online: Boolean(d.online), waiting: d.status === "pending" })); return { json: all, text: all.map((d) => `${flat(d.name).padEnd(28)}${t.c.dim(`${d.kind}${d.waiting ? " · waits for your approval" : d.online ? " · online" : ""}`)}`).join("\n") };
+  }],
+  ["feedback", "Tell the Orbit team something", async (t) => (await import("./settings.mjs")).feedback(t), null],
+];
+// Other words for a part of these, in a chat: "/privacy" is /settings privacy.
+export const PAGE_WORDS = {
+  config: "settings", preferences: "settings", privacy: "settings privacy", safety: "settings safety", offline: "settings offline", plus: "settings plus", upgrade: "settings plus", billing: "settings plus", team: "settings team", account: "settings account", sync: "settings account", password: "settings signin", updates: "settings app", hooks: "settings setup", import: "settings setup",
+  mcp: "tools", connectors: "tools", plugins: "tools", apps: "tools", schedule: "jobs", loop: "jobs", telegram: "jobs", clone: "repos", github: "repos", download: "library", remember: "memory", search: "find", project: "projects", phone: "devices", computers: "devices", limits: "usage", stats: "usage", bug: "feedback",
+};
+
+export async function fillPage(t, name, arg) {
+  const parts = arg.split(/\s+/);
+  if (name === "settings") {
+    const { settingNames, takes } = await import("./settings.mjs"), names = settingNames();
+    if (parts.length > 1 && names.some(([n]) => n === parts[0])) return (await takes(t, parts[0])).map(([v, note]) => ({ label: v, note, text: `${parts[0]} ${v}`, run: true, of: parts.slice(1).join(" ") }));
+    return names.map(([n, note]) => ({ label: n, note, text: n, run: true, of: arg }));
+  }
+  if (name === "tools") { const d = await t.orbit.get("/api/capabilities"); return [...d.servers.map((s) => ({ label: s.name, note: "added", text: s.name, run: true, of: arg })), ...d.gallery.filter((g) => !g.added).map((g) => ({ label: g.id, note: flat(g.blurb), text: g.id, run: true, of: arg }))]; }
+  if (name === "usage") return [["7", "the last week"], ["30", "the last month"], ["90", "the last 3 months"]].map(([n, note]) => ({ label: n, note, text: n, run: true, of: arg }));
+  return [];
+}
+
+// In a shell. `person`: someone is there to choose. Gives the exit code.
+export async function pageCommand(t, name, words, { person, json, print = console.log }) {
+  const [, , open, script] = PAGE_COMMANDS.find(([n]) => n === name);
+  if (person) { await open(t, words); return 0; }
+  if (name === "settings" && words) {
+    const { settings, values } = await import("./settings.mjs"); if (!json) { await settings({ ...t, box: null, print }, words); return 0; }
+    const one = (await values(t)).find((x) => x.name === words); if (one) { print(JSON.stringify(one)); return 0; } await settings({ ...t, box: null, print: () => {} }, words); print(JSON.stringify((await values(t)).find((x) => x.name === words.split(" ")[0]) ?? { ok: true })); return 0;
+  }
+  if (name === "memory" && words) { await open({ ...t, box: null, print }, words); return 0; }
+  if (!script) throw problem(`orbit ${name} asks you things, so it needs a terminal.`, "usage");
+  if (words && ["tools", "jobs", "repos", "library"].includes(name)) throw problem(`orbit ${name} ${words} asks you things, so it needs a terminal.`, "usage");
+  const r = await script(t, words); print(json ? JSON.stringify(r.json) : r.text || { projects: "No projects yet.", find: `Nothing found for "${words}".`, memory: "Orbit remembers nothing yet. To add something: orbit memory \"I prefer short answers\"", jobs: "No jobs yet. To make one: orbit jobs", repos: "No code host is linked yet. To link one: orbit repos", library: "No models on this computer yet. To get one: orbit library", devices: "You aren't signed in to Orbit, so there are no other devices: orbit login" }[name] || "Nothing yet."); return 0;
+}

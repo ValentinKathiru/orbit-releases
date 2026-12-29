@@ -1,0 +1,213 @@
+// Chats and projects from the terminal: finding, pinning, moving, archiving, deleting, sharing by link, sending to another
+// computer, pull requests, and what a project is told and knows. In the window these are the "..." menus, the project pages
+// (public/js/chat.js, project.js, share.js, computers.js, pulls.js, locked-projects.js).
+import { readFileSync, statSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { samePath } from "./client.mjs";
+import { ago } from "./look.mjs";
+import { ask, browse, count, day, enc, flat, inEditor, line, link, nameOf, oneOf, onOff, page, pickPath, said, short, size, several, until, wait, warn, yes } from "./menu.mjs";
+import { copyText } from "./pictures.mjs";
+
+const idOf = (file) => String(file ?? "").replace(/^local:/, "");
+const theirs = (o) => o.threads.filter((t) => t.engine === "local" && !t.origin && t.file);
+const about = (o, t) => [t.pinned ? "pinned" : "", ["working", "starting"].includes(t.status) ? "working" : "", t.chatProject ?? (t.kind === "code" ? o.projects.find((p) => p.path === t.project)?.name ?? nameOf(t.cwd) : ""), ago(t.mtime)].filter(Boolean).join(" · ");
+const openIt = async (t, file) => { if (t.openChat) { await t.openChat(file); return "done"; } t.print(`Go on with it: orbit --resume ${idOf(file)}`); return "done"; };
+
+// ---------- every chat ----------
+export async function allChats(t, { archived = false } = {}) {
+  return page(t, async (x) => {
+    const o = await x.orbit.get("/api/overview"), list = theirs(o).filter((c) => Boolean(c.archived) === archived).toSorted((a, b) => Boolean(b.pinned) - Boolean(a.pinned) || b.mtime - a.mtime);
+    return { title: archived ? "Archived chats" : "Chats", search: true, none: archived ? "No chat is archived." : "No chats yet.", hint: "Enter shows what you can do · type to search · Esc closes", rows: [
+      ...(archived ? [] : [link("Look inside chats", "find words that were said", (y) => findIn(y), { also: "search find" }), link("Archived chats", "", (y) => allChats(y, { archived: true }))]),
+      ...list.map((c) => link(c.title, about(o, c), (y) => oneChat(y, c.file))),
+    ] };
+  });
+}
+export async function findIn(t, words = "") {
+  const q = words || await ask(t, "What was it about?"); if (!q) return undefined;
+  const { results } = await t.orbit.get(`/api/chat-search?q=${enc(q)}`); if (!results.length) return void t.print(`Nothing found for "${flat(q)}".`);
+  const x = await t.box.pick({ title: `Chats with "${flat(q)}"`, search: true, items: results.map((r) => ({ label: flat(r.title), note: `${flat(r.date ?? ago(r.when))} · ${flat(r.snippet ?? r.text).slice(0, 160)}`, r })) });
+  return x ? openIt(t, String(x.r.chat ?? x.r.id).startsWith("local:") ? x.r.chat ?? x.r.id : `local:${x.r.chat ?? x.r.id}`) : undefined;
+}
+
+// ---------- one chat ----------
+export async function oneChat(t, file, { go = null } = {}) {
+  const make = async (x) => {
+    const [o, l] = await Promise.all([x.orbit.get("/api/overview"), x.orbit.get("/api/link").catch(() => ({}))]), c = theirs(o).find((y) => y.file === file), here = x.chat?.file === file;
+    if (!c && !here) return { title: "Chat", rows: [], none: "That chat is gone." };
+    const title = c?.title ?? x.chat.title, meta = (input) => x.orbit.post("/api/thread-meta", { file, ...input }), code = c ? c.kind === "code" : !x.chat.plain;
+    return { title: flat(title), rows: [
+      ...(here ? [] : [link("Open it", "", (y) => openIt(y, file))]),
+      link("Rename", "", async (y) => { const name = await ask(y, "Its name", { start: flat(title) }); if (name) { if (here) await y.chat.rename(name); else await meta({ name }); } }),
+      onOff("Pinned", Boolean(c?.pinned), (y, pinned) => meta({ pinned }), { help: "Pinned chats come first, and are never deleted for being old." }),
+      link("Move to a project", c?.chatProject ?? (code ? short(c?.cwd ?? x.chat.cwd) : "none"), (y) => moveChat(y, file, code, o)),
+      ...(o.sharing?.on ? [link("Share by link", "", (y) => share(y, file))] : []),
+      ...(l.signedIn && (l.devices?.length ?? 0) > 1 ? [link("Send to another computer", "", (y) => sendTo(y, file)), link("Keep on a computer", "", (y) => keepOn(y, { chat: idOf(file) }))] : []),
+      ...(c?.copyOf ? [link("Put its changes in the project", "this chat works on a copy", async (y) => { const { files } = await y.orbit.post("/api/copies/apply", { chat: idOf(file) }); said(y, files.length ? `${count(files.length, "file")} changed in the project.` : "The project has all of it already."); }, { also: "apply copy merge" }), link("Bring its copy up to date", "with what changed in the project", async (y) => { const r = await y.orbit.post("/api/copies/catch-up", { chat: idOf(file) }); said(y, r.clean ? "It's up to date already." : "Orbit works on it in this chat."); })] : []),
+      ...(code ? [link("Pull request", "", (y) => pullRequest(y, { file, cwd: c?.cwd ?? y.chat.cwd, title }))] : []),
+      link(c?.archived ? "Bring back from the archive" : "Archive", c?.archived ? "" : "it stays, out of the way", async (y) => { await meta({ archived: !c?.archived }); said(y, c?.archived ? "It's back." : "Archived. Find it again under /chat all."); return here ? undefined : "back"; }),
+      link("Delete for good", "", async (y) => { if (!await yes(y, `Delete "${flat(title)}" for good?`, { yes: "Delete", note: l.signedIn ? "here and on your linked computers; this can't be undone" : "this can't be undone" })) return undefined; await y.orbit.post("/api/chat/delete", { file }); said(y, "Deleted."); if (here) { await y.newChat?.(); return "done"; } return "back"; }),
+    ] };
+  };
+  return page(t, make, { at: go });
+}
+async function moveChat(t, file, code, o) {
+  if (code) {
+    const x = await t.box.pick({ title: "To which project?", search: true, items: [...o.projects.filter((p) => p.exists && !p.hidden && !p.chatOnly).map((p) => ({ label: flat(p.name), note: short(p.path), path: p.path })), { label: "Another folder", other: true }] }); if (!x) return;
+    const folder = x.other ? await pickPath(t, "Which folder?") : x.path; if (!folder) return; await t.orbit.post("/api/chat/move", { file, folder }); said(t, `It works in ${short(folder)} now.`);
+  } else {
+    const { projects } = await t.orbit.get("/api/chat-projects"), x = await t.box.pick({ title: "To which project?", search: true, items: [{ label: "None", none: true }, ...projects.map((p) => ({ label: flat(p.name), note: flat(p.description), p }))] }); if (!x) return;
+    await t.orbit.post("/api/chat/move", { file, project: x.none ? null : x.p.name }); said(t, x.none ? "It isn't in a project now." : `It's in ${x.p.name} now.`);
+  }
+}
+const computers = async (t) => (await t.orbit.get("/api/link/computers")).computers ?? [];
+async function pickComputer(t, title, first = []) { return t.box.pick({ title, items: [...first, ...(await computers(t)).map((c) => ({ label: flat(c.name), note: c.me ? "this computer" : c.online ? "online" : "off right now", c }))] }); }
+export async function sendTo(t, file) {
+  const x = await pickComputer(t, "Send this chat to"); if (!x) return;
+  const r = await t.orbit.post("/api/link/send", { id: idOf(file), device: x.c.id });
+  t.print(x.c.me ? "Moving it here." : r.already ? `It is already on ${flat(r.name)}.` : r.running ? `Moving to ${flat(r.name)} after this step.` : r.online ? `Sent to ${flat(r.name)}. It's ready to open there.` : `${flat(r.name)} is off. The chat is there when it's back on.`);
+}
+async function keepOn(t, what) {
+  const x = await pickComputer(t, "Run it on", [{ label: "Wherever I am", note: "the computer you type on", any: true }]); if (!x) return;
+  await t.orbit.post("/api/link/pin", { ...what, device: x.any ? null : x.c.id }); t.print(x.any ? "It runs wherever you are." : `It runs on ${flat(x.c.name)} now, whichever computer you type on.`);
+}
+
+// ---------- sharing by link ----------
+const DETAILS = { EMAIL: "email addresses", BANK: "bank accounts", CARD: "card numbers", ID: "ID numbers", PHONE: "phone numbers", IP: "IP addresses", PRIVATE: "your own private words" }, LASTS = { 7: "1 week", 30: "1 month", 0: "until you stop it" };
+export async function share(t, file) {
+  const chat = idOf(file), p = await t.orbit.get(`/api/share?chat=${enc(chat)}`);
+  if (p.link) {
+    t.print(p.link.url);
+    const x = await t.box.pick({ title: `Anyone with this link can read the copy from ${ago(p.link.updated)}${p.link.expires ? `, until ${day(p.link.expires)}` : ""}`, items: [{ label: "Copy the link", to: "copy" }, { label: p.link.newer ? "Add newer messages" : "Update it", note: "the link stays the same", to: "update" }, { label: "Stop sharing", to: "stop" }] });
+    if (x?.to === "copy") t.print(await copyText(p.link.url, { env: t.env, output: t.box.output }) ? "Copied." : "It couldn't be copied. The link is above.");
+    if (x?.to === "stop") await stopShare(t, p.link.id); if (x?.to !== "update") return;
+  }
+  const found = Object.keys(DETAILS).filter((k) => p.found?.[k]);
+  t.print(`Anyone with the link can read a copy of this chat as it is now: ${count(p.messages, "message")}${p.pictures ? ` and ${count(p.pictures, "picture")}` : ""}. Later messages, files and Orbit's steps aren't in it. The copy is locked before it leaves this computer; the key is in the link.${p.found?.KEY ? ` ${count(p.found.KEY, "key")} found in it will be taken out.` : ""}\n${t.c.yellow("Read it through first: Orbit can't spot names or other personal things.")}`);
+  let hide = true; if (found.length) { const x = await t.box.pick({ title: `Hide the ${found.map((k) => DETAILS[k]).join(", ")} in it?`, items: [{ label: "Yes, hide them", hide: true }, { label: "No, leave them in", hide: false }] }); if (!x) return; hide = x.hide; }
+  const d = await t.box.pick({ title: "How long does the link work?", on: Math.max(0, p.days.indexOf(p.link?.days ?? 30)), items: p.days.map((n) => ({ label: LASTS[n] ?? `${n} days`, n })) }); if (!d) return;
+  if (!await yes(t, p.link ? "Update the shared copy?" : "Create the link?", { yes: p.link ? "Update it" : "Create it" })) return;
+  const r = await wait(t, "Sharing…", t.orbit.post("/api/share", { chat, days: d.n, hide })), url = r.link?.url ?? r.url ?? (await t.orbit.get(`/api/share?chat=${enc(chat)}`)).link?.url;
+  if (r.left) warn(t, `${count(r.left, "large picture")} didn't fit.`); if (!url) return void said(t, "Shared.");
+  said(t, `Shared${await copyText(url, { env: t.env, output: t.box.output }) ? ", and the link is copied" : ""}:`); t.print(url);
+}
+async function stopShare(t, id) { const r = await t.orbit.post("/api/share/stop", { id }); t.print(r.waiting ? "Orbit can't reach its server right now, so the link still works. It stops as soon as Orbit is back online." : "Stopped sharing. The link no longer opens the chat."); }
+export const sharedLinks = (t) => page(t, async (x) => {
+  const { links } = await x.orbit.get("/api/shares");
+  return { title: "Shared links", none: "You aren't sharing any chats.", text: "Copies of chats that anyone with the link can read. Stopping one deletes its copy; what someone already saved stays with them.", rows: links.map((l) => link(l.title ?? `Shared from ${flat(l.computer ?? "another computer")}`, l.ending ? "stops when Orbit is back online" : l.expires ? `until ${day(l.expires)}` : "until you stop it", async (y) => {
+    if (l.url) y.print(l.url); const w = await y.box.pick({ title: flat(l.title ?? "Shared chat"), items: [...(l.url ? [{ label: "Copy the link", copy: true }] : []), ...(l.ending ? [] : [{ label: "Stop sharing", stop: true }])] });
+    if (w?.copy) y.print(await copyText(l.url, { env: y.env, output: y.box.output }) ? "Copied." : "It couldn't be copied. The link is above."); if (w?.stop) await stopShare(y, l.id);
+  })) };
+});
+
+// ---------- pull requests ----------
+export async function pullRequest(t, { file, cwd, title = "" }) {
+  const chat = idOf(file), post = (what, input = {}) => t.orbit.post(`/api/pulls/${what}`, { chat, ...input }), mine = async () => (await t.orbit.get("/api/pulls")).pulls.find((p) => p.chat === chat);
+  if (await mine()) return page(t, async () => {
+    const p = await mine(); if (!p) return { title: "Pull request", rows: [], none: "This chat doesn't follow it any more." };
+    const over = ["merged", "closed"].includes(p.status), c = p.checks;
+    return { title: `#${p.number} ${flat(p.title)}`, text: `${flat(p.text)}. ${p.branch} into ${p.base} of ${p.repo}.${c?.total ? ` Checks: ${c.passed} passed${c.pending ? `, ${c.pending} running` : ""}${c.failed ? `, ${c.failed} failed` : ""}.` : ""}`, rows: [
+      ...(p.can === "merge" ? [link("Merge it", `into ${p.base}`, async (x) => { if (await yes(x, `Merge #${p.number} into ${flat(p.base)} of ${flat(p.repo)}, for everyone who uses it?`, { yes: "Merge" })) { await post("merge"); said(x, `Merged #${p.number}.`); } })] : p.can === "push" ? [link("Push the changes", "", () => post("push"))] : p.can === "fix" ? [link(p.status === "stuck" ? "Try to fix it again" : "Fix it", "", () => post("fix"))] : []),
+      ...(p.comments?.length && !p.fork ? [link("Work on the review comments", count(p.comments.length, "comment"), async (x) => { x.print(p.comments.map((k) => `${x.c.dim(`${flat(k.author)}${k.path ? ` on ${flat(k.path)}${k.line ? `:${k.line}` : ""}` : ""}`)}\n${flat(k.text)}`).join("\n\n")); if (await yes(x, "Work on them?", { yes: "Work on them", note: "Orbit pushes the changes; it writes nothing on the site" })) await post("answer"); })] : []),
+      ...(over || p.fork ? [] : [onOff("Fix failures by itself", p.fix, (x, on) => post("fix", { on }), { help: "When a check fails or there are conflicts, this chat fixes it and Orbit pushes the fix to this branch. You merge." })]),
+      link("Open it in the browser", p.host, (x) => browse(x, p.url)), ...(c?.failing ?? []).map((f) => line(f.name, `failed${f.url ? ` · ${f.url}` : ""}`)),
+      link(over ? "Take it off this chat" : "Stop following it", "", async () => { await post("stop"); return "back"; }),
+    ] };
+  });
+  const plan = await wait(t, "Looking at the changes…", t.orbit.get(`/api/pulls/plan?cwd=${enc(cwd)}`));
+  const fixes = async () => t.box.pick({ title: "Should this chat fix what fails by itself?", items: [{ label: "Yes", note: "failing checks and conflicts; Orbit pushes the fixes, you merge", on: true }, { label: "No, only watch" }] });
+  if (plan.existing) { if (!await yes(t, `This branch already has ${flat(plan.noun)} #${plan.existing.number}, ${flat(plan.existing.title)}. Follow it?`, { yes: "Follow it" })) return undefined; const f = await fixes(); if (!f) return undefined; await post("follow", { cwd, number: plan.existing.number, fix: Boolean(f.on) }); said(t, `Following #${plan.existing.number}. See it with /pr.`); return undefined; }
+  if (!plan.files.length && !plan.commits.length) return void t.print(`Nothing to open: there are no changes here that aren't in ${flat(plan.base)}.`);
+  t.print(`${flat(plan.repo)} on ${flat(plan.host)}, from ${plan.onBase ? "a new branch" : flat(plan.branch)} into ${flat(plan.base)}.${plan.files.length ? ` ${count(plan.files.length, "file")} not committed yet: Orbit commits ${plan.files.length === 1 ? "it" : "them"} first.\n${t.c.dim(plan.files.slice(0, 20).map((f) => `  ${flat(f)}`).join("\n"))}${plan.files.length > 20 ? t.c.dim(`\n  and ${plan.files.length - 20} more`) : ""}` : ""}`);
+  const name = await ask(t, "Title", { start: flat(plan.title || (title === "New chat" ? "" : title)) }); if (!name) return undefined; let body = plan.body ?? "";
+  if (body) t.print(t.c.dim(body)); const d = await t.box.pick({ title: "Description", items: [{ label: body ? "Use this one" : "None" }, { label: "Write it in your editor", edit: true }] }); if (!d) return undefined; if (d.edit) body = inEditor(t.box, t.env, body) ?? body;
+  const f = await fixes(); if (!f) return undefined; const go = await t.box.pick({ title: `Open the ${flat(plan.noun)}?`, items: [{ label: "Open it", ok: true }, { label: "Open it as a draft", note: "not ready for review yet", ok: true, draft: true }, { label: "No" }] }); if (!go?.ok) return undefined;
+  const r = await wait(t, "Opening it…", post("open", { cwd, title: name, body, draft: Boolean(go.draft), fix: Boolean(f.on) })); said(t, `${r.already ? "Following" : "Opened"} #${r.number}. See how it does with /pr.`); if (r.url) t.print(r.url); return undefined;
+}
+
+// ---------- projects ----------
+export const projectsPage = async (t) => {
+  const [o, { projects, canEncrypt }] = await Promise.all([t.orbit.get("/api/overview"), t.orbit.get("/api/chat-projects")]), code = o.projects.filter((p) => !p.chatOnly && p.path !== o.generalWorkspace), chats = theirs(o);
+  return { title: "Projects", search: true, rows: [
+    link("New project for chats", "instructions and files every chat in it uses", async (x) => { const name = await ask(x, "Its name", { ghost: "Quarterly report" }); if (!name) return undefined; await x.orbit.post("/api/chat-projects", { name, instructions: "" }); said(x, `${name} is there.`); return page(x, (y) => chatProject(y, name)); }),
+    link("Add a folder with code", "", async (x) => { const path = await pickPath(x, "Which folder?"); if (path) { await x.orbit.post("/api/projects", { path, kind: "engineering" }); said(x, `${nameOf(path)} is there.`); } }),
+    ...(canEncrypt ? [link("Open an encrypted copy", "with its recovery key", async (x) => { const folder = await pickPath(x, "The copy's folder"); if (folder && await until(x, "Its recovery key", (key) => x.orbit.post("/api/locked/restore", { folder, key }), { hidden: true })) said(x, "It's open."); })] : []),
+    ...projects.map((p) => link(p.name, `chats · ${p.encrypted && !p.encrypted.open ? (p.encrypted.state === "ready" ? "locked" : "destroyed") : `${count(p.files, "file")}, ${count(chats.filter((c) => c.chatProject === p.name && !c.archived).length, "chat")}`}`, (x) => page(x, (y) => chatProject(y, p.name)))),
+    ...code.filter((p) => !p.hidden).toSorted((a, b) => Boolean(b.pinned) - Boolean(a.pinned) || (b.lastActive ?? 0) - (a.lastActive ?? 0)).map((p) => link(p.name, `code · ${short(p.path)}${p.exists ? "" : " · its folder is gone"}${p.pinned ? " · pinned" : ""}`, (x) => page(x, (y) => codeProject(y, p.path)))),
+    ...(code.some((p) => p.hidden) ? [link("Hidden projects", String(code.filter((p) => p.hidden).length), (x) => page(x, async (y) => ({ title: "Hidden projects", none: "None is hidden.", rows: (await y.orbit.get("/api/overview")).projects.filter((p) => p.hidden).map((p) => link(p.name, "Enter shows it again", (z) => z.orbit.post("/api/projects", { path: p.path, hidden: false }))) })))] : []),
+  ] };
+};
+const ASKS = [[null, "As everywhere"], ["manual", "Everything"], ["auto", "Risky things"], ["bypass", "Nothing"]];
+async function codeProject(t, path) {
+  const [o, perm, l] = await Promise.all([t.orbit.get("/api/overview"), t.orbit.get("/api/permissions"), t.orbit.get("/api/link").catch(() => ({}))]), p = o.projects.find((x) => x.path === path); if (!p) return { title: nameOf(path), rows: [], none: "It was removed." };
+  const list = theirs(o).filter((c) => samePath(c.project, path) && !c.archived), save = (input) => (x) => x.orbit.post("/api/projects", { path, ...input });
+  return { title: p.name, text: short(path), rows: [
+    ...(t.newChat && p.exists ? [link("New chat here", "", async (x) => { await x.newChat({ cwd: path }); return "done"; })] : []),
+    ...list.map((c) => link(c.title, about(o, c), (x) => oneChat(x, c.file))),
+    oneOf("Ask me before", perm.projects?.[path] ?? null, ASKS, (x, mode) => x.orbit.post("/api/permissions", { scope: "project", project: path, mode })),
+    link("Rename", "", async (x) => { const name = await ask(x, "Its name in Orbit", { start: p.name }); if (name) await save({ name })(x); }), onOff("Pinned", p.pinned, (x, pinned) => save({ pinned })(x)),
+    ...(l.signedIn && (l.devices?.length ?? 0) > 1 ? [link("Keep on a computer", "", (x) => keepOn(x, { cwd: path }))] : []),
+    ...(list.length ? [link("Archive all its chats", count(list.length, "chat"), async (x) => { if (await yes(x, `Archive ${count(list.length, "chat")}?`, { yes: "Archive" })) await x.orbit.post("/api/thread-meta", { files: list.map((c) => c.file), archived: true }); })] : []),
+    link("Hide it", "the folder and its chats stay", async (x) => { await save({ hidden: true })(x); return "back"; }),
+  ] };
+}
+async function chatProject(t, name) {
+  const p = await t.orbit.get(`/api/chat-project?name=${enc(name)}`), e = p.encrypted, up = (input) => t.orbit.post("/api/chat-project/update", { name, ...input });
+  if (e && !e.open) return { title: name, text: e.state === "ready" ? `Locked.${e.left !== undefined && e.left !== null ? ` ${count(e.left, "try", "tries")} left before it destroys itself.` : ""}` : "It was destroyed.", rows: e.state === "ready" ? [link("Open it", "", async (x) => { if (e.level === "locked") { const passcode = await ask(x, "Its passcode", { hidden: true }); if (!passcode) return; await x.orbit.post("/api/locked/open", { id: e.id, passcode }); } else await x.orbit.post("/api/locked/open", { id: e.id }); }), destroy(e)] : [link("Take it off the list", "", async (x) => { await x.orbit.post("/api/locked/forget", { id: e.id }); return "back"; })] };
+  const o = await t.orbit.get("/api/overview"), list = theirs(o).filter((c) => c.chatProject === p.name && !c.archived), first = (text) => flat(text).slice(0, 80) || "nothing yet";
+  return { title: p.name, rows: [
+    ...(t.newChat ? [link("New chat in it", "", async (x) => { await x.newChat({ chatProject: p.name }); return "done"; })] : []),
+    ...list.map((c) => link(c.title, about(o, c), (x) => oneChat(x, c.file))),
+    link("Instructions", first(p.instructions), async (x) => { const text = inEditor(x.box, x.env, p.instructions ?? ""); if (text !== null) await up({ instructions: text }); }, { help: "How the model should work in this project. Opens in your editor." }),
+    link("Notes", first(p.notes), async (x) => { const text = inEditor(x.box, x.env, p.notes ?? ""); if (text !== null) await up({ notes: text }); }),
+    link("Add a file", "every chat in it can use it", async (x) => { const path = await pickPath(x, "Which file?", { only: /./ }); if (!path) return; if (statSync(path).size > 22 * 1024 * 1024) throw new Error(`${basename(path)} is larger than 22 MB.`); await x.orbit.post("/api/upload", { name: basename(path), data: readFileSync(path).toString("base64"), project: p.name }); said(x, `Added ${basename(path)}.`); }),
+    ...p.files.map((f) => link(f.name, `file, ${size(f.size)}`, async (x) => { if (await yes(x, `Take ${flat(f.name)} out of the project?`, { yes: "Remove" })) await x.orbit.post("/api/chat-project/remove-file", { name: p.name, file: f.name }); })),
+    ...(p.files.length ? [link("Read the files again", "", async (x) => { const r = await wait(x, "Reading…", x.orbit.post("/api/chat-project/reindex", { name: p.name })); if (r.errors?.length) warn(x, `Some couldn't be read: ${r.errors.join("; ")}`); else said(x, "Done."); })] : []),
+    ...(e ? encrypted(p, e) : [
+      onOff("Stays on this computer", p.localOnly, (x, on) => x.orbit.post("/api/privacy/folder", { project: p.name, on }), { help: "Only models on this computer answer in it. No web or sync.", also: "privacy local" }),
+      ...(p.canEncrypt ? [link("Encrypt it", "can't be undone", (x) => encrypt(x, p))] : []),
+      link("Rename", "", async (x) => { const to = await ask(x, "Its name", { start: p.name }); if (!to || to === p.name) return undefined; await x.orbit.post("/api/chat-project/rename", { name: p.name, to }); said(x, `It's called ${to} now.`); return "back"; }),
+      link("Delete it", "its chats are archived", async (x) => { if (!await yes(x, `Delete ${flat(p.name)}?`, { yes: "Delete", note: "you can take it back right after" })) return undefined; const undo = await x.orbit.post("/api/chat-project/delete", { name: p.name }); const w = await x.box.pick({ title: `Deleted ${flat(p.name)}`, items: [{ label: "OK" }, { label: "Undo", back: true }] }); if (w?.back) { await x.orbit.post("/api/chat-project/restore", undo); said(x, "It's back."); return undefined; } return "back"; }),
+    ]),
+  ] };
+}
+
+// ---------- encrypted projects (a Mac for now) ----------
+const TRIES = [[5, "5 wrong tries"], [10, "10 wrong tries"], [20, "20 wrong tries"], [0, "never"]], AFTER = [[5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"]];
+async function twice(t) { const a = await ask(t, "Passcode: 8 or more characters, several words are best", { hidden: true }); if (!a) return null; if (a.length < 8) throw new Error("Use at least 8 characters."); const b = await ask(t, "The same again", { hidden: true }); if (b === null) return null; if (a !== b) throw new Error("The two passcodes aren't the same."); return a; }
+const choose = async (t, title, options, now) => (await t.box.pick({ title, on: Math.max(0, options.findIndex(([v]) => v === now)), items: options.map(([v, label]) => ({ label, v })) }))?.v;
+async function lockHow(t, e = {}) { const limit = await choose(t, "Destroy it after", TRIES, e.limit ?? 10); if (limit === undefined) return null; const lockAfter = await choose(t, "Lock it after no use for", AFTER, e.lockAfter ?? 15); return lockAfter === undefined ? null : { limit, lockAfter }; }
+const plainNow = (p) => (p.files.length || p.outputs?.length ? " What's in it now was saved unencrypted, so traces can stay on this disk, in backups and on your other computers. An empty project is safest." : "");
+async function encrypt(t, p) {
+  const x = await t.box.pick({ title: `Encrypt ${flat(p.name)}`, items: [{ label: "Academic", note: "encrypted, with a record of AI use for your paper", level: "academic" }, { label: "Locked", note: "encrypted, behind a passcode", level: "locked" }] }); if (!x) return;
+  t.print(t.c.yellow(x.level === "academic" ? `You can't go back down. Its files and chats stay encrypted, open with Orbit, and never sync.${plainNow(p)}` : `You can't go back down, and nobody can reset the passcode. If you forget it, everything in this project is gone. There is no sync and no Time Machine copy.${plainNow(p)}`));
+  let more = {}; if (x.level === "locked") { const passcode = await twice(t); if (!passcode) return; const how = await lockHow(t); if (!how) return; more = { passcode, ...how }; } else { const end = await ask(t, "End date, like 2027-06-30, or just Enter", { empty: true }); if (end === null) return; more = { endDate: end || null }; }
+  if (!await yes(t, "Encrypt it for good?", { yes: "I understand, encrypt it" })) return;
+  const r = await wait(t, "Encrypting, up to 20 seconds…", t.orbit.post("/api/locked/create", { name: p.name, level: x.level, ...more })); said(t, r.localModel ? "This project is encrypted." : "This project is encrypted. Download a model to chat in it: /library"); if (x.level === "academic") await key(t, r.project);
+}
+async function key(t, e) { if (!await yes(t, "Show its recovery key here?", { yes: "Show it", note: "it opens the project if this computer is lost" })) return; const { key: k } = await t.orbit.post("/api/locked/key", { id: e.id }); t.print(`\n  ${flat(k)}\n\nKeep it in a password manager or on paper, apart from the copies. Anyone with both can open the project.`); }
+const destroy = (e) => link("Destroy it", "for good, no undo", async (x) => { const done = await until(x, `Everything in it is gone after this. Type ${flat(e.name)} to go on`, (name) => x.orbit.post("/api/locked/destroy", { id: e.id, name })); if (!done) return undefined; said(x, `${e.name} was destroyed.`); return "back"; });
+function encrypted(p, e) {
+  const change = (x, patch) => x.orbit.post("/api/locked/change", { id: e.id, ...patch }), make = (path) => async (x) => { const r = await x.orbit.post(path, { id: e.id }); said(x, `Saved: ${r.files.map(short).join(", ")}`); };
+  return [
+    ...(e.level === "locked" ? [link("Lock it now", "", async (x) => { await x.orbit.post("/api/locked/close", { id: e.id }); said(x, "Locked."); return "back"; })] : [link("Add a passcode", "can't be undone", async (x) => { x.print(x.c.yellow("Nobody can reset the passcode. If you forget it, everything in this project is gone.")); const newPasscode = await twice(x); if (!newPasscode) return; const how = await lockHow(x); if (how && await yes(x, "Lock it for good?", { yes: "I understand, lock it" })) await wait(x, "Locking, about 15 seconds…", change(x, { level: "locked", newPasscode, ...how })); })]),
+    onOff("Online models", e.cloud, async (x, cloud) => { if (cloud && !await yes(x, "Let it use OpenRouter models, only from companies that say they don't keep or train on what they get?", { yes: "Allow, strictly", note: "the company still reads each message to answer it" })) return; const passcode = cloud && e.level === "locked" ? await ask(x, "Its passcode", { hidden: true }) : undefined; if (passcode !== null) await change(x, { cloud, passcode }); }),
+    link("Make an AI use statement", "for your paper", make("/api/locked/record")), link("Make a data handling note", "", make("/api/locked/handling")),
+    link("Replace names with codes", "", (x) => names(x, e)),
+    link("End date", e.endDate ?? "none", async (x) => { const d = await ask(x, "End date, like 2027-06-30, or just Enter for none", { start: e.endDate ?? "", empty: true }); if (d !== null) await change(x, { endDate: d || null }); }, { help: "Orbit reminds you to destroy it then, and never does so by itself." }),
+    ...(e.level === "locked" ? [link("Change how it locks", "", async (x) => { const passcode = await ask(x, "Passcode now", { hidden: true }); if (!passcode) return; const w = await x.box.pick({ title: "A new passcode?", items: [{ label: "Keep it" }, { label: "Change it", on: true }] }); if (!w) return; const newPasscode = w.on ? await twice(x) : undefined; if (newPasscode === null) return; const how = await lockHow(x, e); if (how) { await change(x, { passcode, newPasscode, ...how }); said(x, "Saved."); } })]
+      : [link("Recovery key", "", (x) => key(x, e)), link("Save an encrypted copy", "", async (x) => { const folder = await pickPath(x, "Where should the copy go?"); if (folder) { await wait(x, "Copying…", x.orbit.post("/api/locked/copy", { id: e.id, folder })); said(x, "Saved. It opens only with the recovery key."); await key(x, e); } })]),
+    destroy(e),
+  ];
+}
+async function names(t, e) {
+  const f = await wait(t, "Looking for names…", t.orbit.post("/api/locked/names", { id: e.id })), rows = [...f.people.map((p) => ({ code: p.code, names: p.names })), ...f.maybe.map((m) => ({ names: [m.name] }))];
+  if (f.done?.files) { const w = await t.box.pick({ title: "Names were replaced before", items: [{ label: "Replace more" }, { label: "Put the names back", back: true }] }); if (!w) return; if (w.back) { await t.orbit.post("/api/locked/names/back", { id: e.id }); return void said(t, "Names are back in the files."); } }
+  if (f.left.length) warn(t, `Orbit can't change these files, so names in them stay: ${f.left.slice(0, 6).join(", ")}`);
+  t.print(t.c.dim("Orbit can miss nicknames and misspellings, and a place or a job can still say who someone is."));
+  const extra = await ask(t, "Names it should add, with commas, or just Enter", { empty: true }); if (extra === null) return; for (const n of extra.split(",").map((s) => s.trim()).filter(Boolean)) rows.push({ names: [n], added: true });
+  if (!rows.length) return void t.print("Orbit found no names.");
+  const on = await several(t, "Which are people's names?", rows.map((r, i) => ({ label: r.names.join(", "), note: r.code ?? "", id: i })), { on: rows.flatMap((r, i) => (r.code || r.added ? [i] : [])), done: "Replace these" }); if (!on?.length) return;
+  const used = new Set(rows.map((r) => r.code)), next = () => { for (let n = 1; ; n += 1) { const c = `P${String(n).padStart(2, "0")}`; if (!used.has(c)) { used.add(c); return c; } } };
+  const r = await wait(t, "Replacing…", t.orbit.post("/api/locked/names/replace", { id: e.id, people: on.map((i) => ({ code: rows[i].code ?? next(), names: rows[i].names })) })); said(t, `Changed ${count(r.files, "file")}.`);
+}

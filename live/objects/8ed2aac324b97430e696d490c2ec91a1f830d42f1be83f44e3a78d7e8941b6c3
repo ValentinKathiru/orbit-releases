@@ -1,0 +1,79 @@
+// Models on this computer, and the ways to save tokens: /settings models, `orbit library`. The same lists as Orbit's window
+// (public/js/library.js, local-settings.js, meters.js).
+import { ask, count, day, enc, flat, line, link, oneOf, onOff, page, said, several, size, wait, warn, yes } from "./menu.mjs";
+
+const FIT = { fast: "runs well", ok: "runs", slow: "slow here", no: "doesn't fit", unknown: "" };
+const DOING = { setup: "Setting up the MLX engine", engine: "Getting the model engine" };
+const part = (d) => (d.phase === "setup" ? DOING.setup : `${DOING[d.phase] ?? `Downloading ${flat(d.model)}`}, ${d.total ? Math.min(100, Math.floor((100 * d.got) / d.total)) : 0}%`);
+
+export async function localModels(t) {
+  const [{ models, chats }, d, { settings }, p, link_] = await Promise.all([t.orbit.models(), t.orbit.get("/api/library/download"), t.orbit.get("/api/memory"), t.orbit.get("/api/providers"), t.orbit.get("/api/link").catch(() => ({}))]);
+  const here = models.filter((m) => m.provider === "lmstudio"), best = p.local?.choices?.find((c) => c.id === p.local.recommended);
+  return { title: "Models on this computer", text: "Private, free, and they work without internet.", rows: [
+    ...(d.state === "running" ? [link(part(d), "Enter to watch or stop it", (x) => follow(x))] : []),
+    ...(best && !best.installed && d.state !== "running" ? [link(`Get ${best.name}`, "the best one for this computer", async (x) => { await x.orbit.post("/api/providers/local/download", { model: best.id }); await follow(x); })] : []),
+    link("Find a model", "hundreds to download", (x) => library(x)),
+    ...here.map((m) => link(m.name ?? m.id, [chats === m.id ? "new chats use it" : "", m.bytes ? size(m.bytes) : "", m.loaded ? "running" : ""].filter(Boolean).join(" · "), async (x) => {
+      const w = await x.box.pick({ title: flat(m.name ?? m.id), items: [{ label: "Use it for new chats", to: "use" }, ...(m.repo ? [{ label: "Remove it", note: "deletes the file", to: "out" }] : [])] });
+      if (w?.to === "use") await x.orbit.useModel(m, true);
+      if (w?.to === "out") { const copies = here.filter((y) => y.repo === m.repo).length; if (await yes(x, `Delete ${flat(m.repo)} from this computer?`, { yes: "Delete", note: `${copies > 1 ? `all ${copies} versions of it · ` : ""}you can download it again` })) { await x.orbit.post("/api/library/remove", { repo: m.repo }); said(x, "Removed."); } }
+    })),
+    onOff("Read long results first (being tested)", settings.localReader === true, (x, on) => x.orbit.post("/api/memory/settings", { localReader: on }), { help: "When an online model gets a very long result, like a web page or a PDF, the model on this computer reads it first and passes on the parts that matter." }),
+    ...(link_.signedIn ? [onOff("Share with my other computers", settings.shareModels !== false, (x, on) => x.orbit.post("/api/memory/settings", { shareModels: on }), { help: "Your other computers can run chats on the models here, end-to-end encrypted." })] : []),
+  ] };
+}
+
+// Waits for a download and says how far it is. Esc leaves it going.
+async function follow(t) {
+  for (;;) {
+    const d = await t.orbit.get("/api/library/download"); if (d.state !== "running") break;
+    let left = false; const box = t.box.pick({ title: `${part(d)}…`, items: [{ label: "Go on without watching", note: "it carries on by itself" }, { label: "Stop the download", stop: true }] }).then((x) => { left = true; return x; });
+    for (let last = part(d); !left;) { await Promise.race([box, new Promise((r) => setTimeout(r, 1000))]); if (left) break; const n = await t.orbit.get("/api/library/download").catch(() => null); if (n && n.state !== "running") { t.box.closeList(); break; } if (n && part(n) !== last) { last = part(n); t.box.retitle(`${last}…`); } }
+    const x = await box; if (x?.stop) { await t.orbit.post("/api/providers/local/cancel"); return void t.print("Stopped."); } if (left && x) return;
+    if ((await t.orbit.get("/api/library/download")).state === "running") return;
+  }
+  const d = await t.orbit.get("/api/library/download");
+  if (d.state === "failed") return warn(t, d.error || "The download failed.");
+  if (d.state !== "done") return;
+  said(t, `${flat(d.model)} is ready.`);
+  const m = (await t.orbit.models()).models.find((x) => x.provider === "lmstudio" && [x.id, x.twin].some((y) => String(y ?? "").toLowerCase().startsWith(String(d.modelId).toLowerCase())));
+  if (m && await yes(t, "Use it for new chats?", { yes: "Yes" })) await t.orbit.useModel(m, true);
+}
+
+export async function library(t, words = "") {
+  let q = words;
+  for (;;) {
+    const got = await wait(t, "Asking Hugging Face…", t.orbit.get(`/api/library?format=gguf${q ? `&q=${enc(q)}` : ""}`)), rank = { fast: 0, ok: 1, slow: 2, unknown: 3, no: 4 };
+    const list = got.models.toSorted((a, b) => (rank[a.fit] ?? 3) - (rank[b.fit] ?? 3) || (b.quality?.score ?? 0) - (a.quality?.score ?? 0) || (b.downloads ?? 0) - (a.downloads ?? 0));
+    const x = await t.box.pick({ title: q ? `Models for "${q}"` : "Models to download", search: true, items: [{ label: "Search for another…", more: true }, ...list.map((m) => ({ label: flat(m.name ?? m.id), note: [m.installed ? "you have it" : "", FIT[m.fit], m.need ? `needs ~${size(m.need)}` : "", m.speed ? `~${m.speed} tokens a second` : "", m.quality?.score ? `quality ${Math.round(m.quality.score)}` : ""].filter(Boolean).join(" · "), also: m.id, m }))], hint: "Best for this computer first · type to search this list · Esc closes" });
+    if (!x) return;
+    if (x.more) { const w = await ask(t, "What are you looking for?", { ghost: "qwen, coding, small…" }); if (w) q = w; continue; }
+    const { m } = x;
+    const f = await t.orbit.get(`/api/library/files?repo=${enc(m.id)}`).catch((error) => { warn(t, error.message); return null; }); if (!f) continue;
+    if (m.gated) t.print("Its maker wants you to accept their terms first, on Hugging Face: https://huggingface.co/" + m.id);
+    const v = await t.box.pick({ title: `Which version of ${flat(m.name ?? m.id)}?`, on: Math.max(0, f.quants.findIndex((y) => y.quant === f.recommended)), items: f.quants.map((y) => ({ label: y.quant, note: [size(y.bytes), `needs ~${size(y.need)}`, FIT[y.fit], y.quant === f.recommended ? "best for this computer" : "", y.installed ? "you have it" : ""].filter(Boolean).join(" · "), y })) });
+    if (!v) continue;
+    if (v.y.fit === "no" && !await yes(t, "It doesn't fit in this computer's memory. Download it anyway?", { yes: "Download" })) continue;
+    const d = await t.orbit.post("/api/library/download", { repo: m.id, quant: v.y.quant }); if (d.state === "failed") { warn(t, d.error); continue; }
+    return follow(t);
+  }
+}
+
+// ---------- saving tokens ----------
+export async function tokenSaving(t) {
+  const [{ models, chosen }, router] = await Promise.all([t.orbit.get("/api/relay/models"), t.orbit.get("/api/router").catch(() => null)]), policy = router?.policy ?? {};
+  const per = (n) => (n === null || n === undefined ? "?" : `$${(n * 1e6).toFixed(n * 1e6 < 0.1 ? 4 : 2)}`);
+  return { title: "Saving tokens", rows: [
+    link("Models Relay may use", chosen.length ? count(chosen.length, "model") : "Auto, Orbit decides", async (x) => {
+      const w = await x.box.pick({ title: "Models Relay may use", items: [{ label: "Auto", note: "Orbit decides" }, { label: "Choose", pick: true }] }); if (!w) return;
+      const on = w.pick ? await several(x, "Which ones?", models.map((m) => ({ label: m.name ?? m.ref, note: m.provider, id: m.ref })), { on: chosen, done: "Save" }) : []; if (on) await x.orbit.post("/api/memory/settings", { relayModels: on });
+    }),
+    ...(router ? [
+      onOff("Skip lower-quality copies", Boolean(policy.excludeQuantizations?.includes("fp4")), (x, on) => x.orbit.post("/api/router/policy", { policy: { excludeQuantizations: on ? ["fp4", "int4"] : [] } }), { help: "Some OpenRouter models are sold by several companies at different prices. Orbit starts new chats on the cheapest one for how you use it, and asks before moving a chat." }),
+      oneOf("Suggest a cheaper seller", [0.1, 0.15, 0.25, 0.4].find((v) => Math.abs((policy.minSavings ?? 0.15) - v) < 1e-9) ?? 0.15, [0.1, 0.15, 0.25, 0.4].map((v) => [v, `when it saves at least ${Math.round(v * 100)}%`]), (x, minSavings) => x.orbit.post("/api/router/policy", { policy: { minSavings } })),
+      link("Check prices now", router.scannedAt ? `last ${day(router.scannedAt)}` : "never checked", async (x) => { await wait(x, "Checking prices…", x.orbit.post("/api/router/scan")); said(x, "Checked."); }),
+      ...(router.alerts ?? []).map((a) => link(`A cheaper seller for ${flat(a.model)}`, `${flat(a.bestName ?? a.best)}${a.savingsPct ? `, ${Math.round(a.savingsPct)}% less` : ""}`, async (x) => { x.print(`Switching costs about $${Number(a.switchCost ?? 0).toFixed(3)} once${a.breakEven ? ` and pays for itself after about ${a.breakEven} calls` : ""}.`); const w = await x.box.pick({ title: `Move that chat to ${flat(a.bestName ?? a.best)}?`, items: [{ label: "Move it", go: true }, { label: "Keep it where it is" }] }); if (w) await x.orbit.post(w.go ? "/api/router/switch" : "/api/router/dismiss", w.go ? { file: a.file, model: a.model, host: a.best } : { id: a.id }); })),
+      ...Object.entries(router.models ?? {}).map(([id, m]) => { const top = (m.ranked ?? []).find((h) => !h.excluded.length); return line(id, top ? `cheapest: ${flat(top.name ?? top.host)}, ${per(top.prices.prompt)} in, ${per(top.prices.completion)} out for a million tokens` : "no seller compared yet"); }),
+    ] : []),
+  ] };
+}
