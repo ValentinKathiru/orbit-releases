@@ -1,0 +1,52 @@
+// One Orbit server at a time on one data folder. The desktop app starts one, and `orbit` in a terminal starts one without
+// a window when the app is closed (cli/start.mjs, headless.mjs). Whoever starts says so in a note next to the data folder, which nobody has to take away:
+//   - the app opens while a windowless one runs: that one is asked to hand over, and this one waits until it has ended
+//   - a windowless one starts while another Orbit runs: it isn't needed, and ends at once
+// This runs before anything in the data folder is read (vault-boot.mjs), and nothing else may start meanwhile, so all of
+// it is synchronous.
+import { execFileSync } from "node:child_process";
+import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const NOT_NEEDED = 75; // how a windowless Orbit ends when another one is there
+export const noteOf = (dataDir) => `${dataDir}.serving.json`; // not in the folder: that may still be locked away
+export const carryOnFile = (dataDir) => join(dataDir, "carry-on.json");
+export const headless = process.argv.includes("--headless");
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export const alive = (pid) => { if (!Number.isInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+const readNote = (dataDir) => { try { return JSON.parse(readFileSync(noteOf(dataDir), "utf8")); } catch { return null; } };
+// The number of an ended program can be another one's by now.
+function isServer(pid) {
+  if (process.platform === "win32") return true; // asked over its port below, which only Orbit answers
+  try { return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 3000 }).includes("server.mjs"); } catch { return false; }
+}
+// Asks the Orbit at `port` to hand over. True when it said yes.
+function ask(dataDir, port) {
+  const script = `fetch("http://127.0.0.1:${Number(port)}/api/quit",{method:"POST",headers:{"x-orbit-token":process.env.KEY,"content-type":"application/json"},body:'{"handOver":true}',signal:AbortSignal.timeout(4000)}).then((r)=>r.json()).then((r)=>process.exit(r.quitting===true?0:1),()=>process.exit(1))`;
+  let key = ""; try { key = readFileSync(join(dataDir, "server-token"), "utf8").trim(); } catch { return false; }
+  try { execFileSync(process.execPath, ["-e", script], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", KEY: key }, stdio: "ignore", timeout: 8000, windowsHide: true }); return true; } catch { return false; }
+}
+function endOther(dataDir, note, { wait }) {
+  const gone = (ms) => { for (const end = Date.now() + ms; alive(note.pid); pause(50)) if (Date.now() > end) return false; return true; };
+  if (ask(dataDir, note.port)) { if (gone(wait)) return; } else if (process.platform === "win32") return; // not Orbit, or beyond asking
+  for (const signal of ["SIGTERM", "SIGKILL"]) { try { process.kill(note.pid, signal); } catch { return; } if (gone(5000)) return; }
+}
+
+// False when this Orbit isn't needed.
+export function claim({ dataDir, port, windowless = headless, wait = 15_000 }) {
+  const file = noteOf(dataDir), mine = JSON.stringify({ pid: process.pid, port, headless: windowless });
+  for (let tries = 0; tries < 5; tries++) {
+    try { const fd = openSync(file, "wx", 0o600); try { writeFileSync(fd, mine); } finally { closeSync(fd); } break; }
+    catch (error) { if (error.code !== "EEXIST") return true; } // no place to write: as before there was a note
+    let other = readNote(dataDir);
+    if (!other) { pause(50); other = readNote(dataDir); } // written this very moment
+    if (other && other.pid !== process.pid && alive(other.pid) && isServer(other.pid)) {
+      if (windowless) return false;
+      if (other.headless) endOther(dataDir, other, { wait });
+    }
+    if ((readNote(dataDir)?.pid ?? null) !== (other?.pid ?? null)) continue; // someone else was quicker
+    try { rmSync(file, { force: true }); } catch { return true; }
+  }
+  return true;
+}

@@ -1,0 +1,129 @@
+// Starts Orbit without its app: the same server the app runs, from the same files and with the same data, but no window and
+// nothing in the Dock. `orbit` and the editor extension run this when Orbit isn't open, with the app's own program as Node
+// (nothing else has to be installed). What it needs to know the app's server wrote to orbit.json (../terminal-setup.mjs);
+// it follows the app's start (desktop/electron/main.cjs, startServer) and shares its live updates.
+//
+//   start.mjs                         start Orbit, unless one runs or is about to
+//   start.mjs --after <pid>           the same, once that one has ended
+//   start.mjs --update --channel <c> --build <n>   fetch a live update newer than <n>, and say which: {"build":123}
+import { execFileSync, spawn } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { alive, cliFolder, openApp } from "./client.mjs";
+
+const NOT_NEEDED = 75; // serving.mjs: another Orbit is there
+const PORT = 4688;     // the app's own ports begin at 4588; its window's saved settings belong to them, so they stay free
+const LIVE = process.env.ORBIT_LIVE_FEED?.replace(/\/+$/, "") || "https://raw.githubusercontent.com/ValentinKathiru/orbit-releases/live/live";
+const PI = join("node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const args = process.argv.slice(2), opt = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : null; };
+const json = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+const written = () => json(join(cliFolder(), "orbit.json"));
+
+async function answers(at) {
+  if (!at || !alive(at.pid)) return false;
+  try { const r = await fetch(`${at.url}/api/engines`, { signal: AbortSignal.timeout(3000) }); return r.status === 200 || r.status === 401; } catch { return false; }
+}
+// Whether the app that ran the last server is still open: then it starts its server again itself (an update, a restart).
+function appOpen(at) {
+  if (!at?.shell || !alive(at.shell)) return false;
+  const [command, a] = process.platform === "win32" ? ["tasklist", ["/FI", `PID eq ${at.shell}`, "/FO", "CSV", "/NH"]] : ["ps", ["-o", "command=", "-p", String(at.shell)]];
+  try { return /orbit|electron/i.test(execFileSync(command, a, { encoding: "utf8", timeout: 5000, windowsHide: true })); } catch { return false; }
+}
+const portFree = (p) => new Promise((done) => { const s = createServer().once("error", () => done(false)).once("listening", () => s.close(() => done(true))); s.listen(p, "127.0.0.1"); });
+
+// The app's own parts: which files Orbit runs from, and its live updates. Null when the app isn't there or looks different.
+function appParts(at) {
+  // An AppImage is unpacked anew for each program that runs from it, so its place is this program's own.
+  const res = process.env.APPIMAGE ? join(dirname(process.execPath), "resources") : at.resources;
+  if (!res || !at.userData) return null;
+  const inner = [at.shellDir, join(res, "app.asar"), join(res, "app")].find((d) => d && existsSync(join(d, "payload.cjs")));
+  if (!inner) return null;
+  const load = createRequire(join(inner, "payload.cjs")), payload = load("./payload.cjs"), channels = load("./updates.cjs");
+  const tools = join(res, existsSync(join(res, "tools")) ? "tools" : `tools-${process.arch}`), liveRoot = join(at.userData, "live"), stateFile = join(liveRoot, "state.json");
+  const shell = { version: json(join(inner, "package.json"))?.version ?? at.env?.ORBIT_SHELL_VERSION, tools: json(join(tools, "versions.json")) ?? {} };
+  let publicKey = null; try { publicKey = readFileSync(join(inner, "update-key.pub"), "utf8"); } catch { /* no live updates */ }
+  const state = () => { const s = payload.readObject(stateFile); return { ...s, bad: Array.isArray(s.bad) ? s.bad : [], good: Array.isArray(s.good) ? s.good : [] }; };
+  return { res, tools, shell, payload, channels, publicKey, liveRoot, bundled: join(res, "orbit"), state, save: (s) => payload.writeObject(stateFile, s),
+    choose: (skip = []) => payload.choose({ bundled: join(res, "orbit"), liveRoot, shell, publicKey, bad: new Set([...state().bad, ...skip]), good: new Set(state().good) }) };
+}
+
+// `node`, `npm`, `npx` and `pi` for Orbit's own commands, as the app writes them. An AppImage's are somewhere else each time.
+function shims(dir, pi) {
+  if (!process.env.APPIMAGE && existsSync(join(dir, process.platform === "win32" ? "node.cmd" : "node"))) return;
+  if (process.platform === "win32") return; // the app wrote them, and nothing moves
+  const npm = join(pi.slice(0, -PI.length), "node_modules", "npm", "bin");
+  mkdirSync(dir, { recursive: true });
+  for (const [name, script] of Object.entries({ node: "", npm: join(npm, "npm-cli.js"), npx: join(npm, "npx-cli.js"), pi }))
+    writeFileSync(join(dir, name), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath.replace(/"/g, '\\"')}" ${script ? `"${script}" ` : ""}"$@"\n`, { mode: 0o755 });
+}
+// The app's own logs folder, so everything about one Orbit is in one place.
+const logsOf = (at) => process.env.ORBIT_LOG_HOME || (process.platform === "darwin" ? join(homedir(), "Library", "Logs", "Orbit") : join(at.userData, "logs"));
+
+async function start() {
+  const after = Number(opt("after"));
+  if (after) for (const end = Date.now() + 20_000; alive(after) && Date.now() < end;) await sleep(100);
+  let at = written();
+  if (!at) return 1;
+  if (await answers(at)) return 0;
+  for (const end = Date.now() + 25_000; appOpen(at) && Date.now() < end; at = written() ?? at) { await sleep(300); if (await answers(at)) return 0; }
+  const app = appParts(at), skip = [];
+  for (let tries = 0; tries < 4; tries++) {
+    const run = app?.choose(skip);
+    // An Orbit from before this can only run in its app.
+    if (!run || !existsSync(join(run.dir, "workbench", "ui", "headless.mjs"))) {
+      console.error(app ? `The newest Orbit here (${run?.build ?? "none"}) only runs in its app, so the app is opened.` : `The Orbit app's files weren't found in ${at.resources ?? "the place it was last run from"}. Open the app once from where it is now.`);
+      return openApp(at.app) ? 0 : 1;
+    }
+    let port = PORT; while (!await portFree(port)) port += 1;
+    const bin = join(at.userData, "bin"), uv = join(app.tools, "bin", process.platform === "win32" ? "uv.exe" : "uv");
+    const pi = !process.env.APPIMAGE && existsSync(at.env?.PI_LAB_PI_BIN ?? "") ? at.env.PI_LAB_PI_BIN : join(app.tools, PI);
+    try { shims(bin, pi); } catch { /* Orbit itself runs without them */ }
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1", ORBIT_DATA_DIR: at.dataDir, ORBIT_PORT: String(port), ORBIT_UV: uv, ORBIT_LLAMA_BUNDLED: join(app.tools, "llama.cpp"), PI_LAB_PI_BIN: pi,
+      ORBIT_DESKTOP: "electron", ORBIT_SHELL_OFFLINE: "1", ORBIT_SHELL_RESTARTS: "1", ORBIT_SHELL_VERSION: app.shell.version ?? "",
+      PATH: [bin, dirname(uv), process.env.PATH || process.env.Path || "/usr/bin:/bin:/usr/sbin:/sbin", ...(process.platform === "win32" ? [] : ["/opt/homebrew/bin", "/usr/local/bin"])].join(delimiter) };
+    for (const k of ["NODE_OPTIONS", "ORBIT_IN_CHAT", "ORBIT_URL", "ORBIT_TOKEN", "ORBIT_PASSKEY_URL"]) delete env[k]; // the terminal's own
+    if (process.platform === "win32") delete env.Path;
+    let out = "ignore"; try { mkdirSync(logsOf(at), { recursive: true }); out = openSync(join(logsOf(at), "server.log"), "a"); } catch { /* no reason not to start */ }
+    const began = Date.now(), child = spawn(process.execPath, [join(run.dir, "workbench", "ui", "server.mjs"), "--port", String(port), "--host", "127.0.0.1", "--headless"], { cwd: run.dir, env, detached: true, stdio: ["ignore", out, out], windowsHide: true });
+    if (typeof out === "number") closeSync(out);
+    const ended = new Promise((done) => { child.on("error", () => done({ code: 1 })); child.on("exit", (code, signal) => done({ code, signal })); });
+    // An update that ends within its first minute is taken back, as the app does it. One that lasts is known to work.
+    const how = await Promise.race([ended, sleep(60_000).then(() => null)]);
+    if (!how) {
+      if (run.live && !app.state().good.includes(run.build)) { const s = app.state(); app.save({ ...s, good: [...new Set([...s.good, run.build])].slice(-5) }); }
+      child.unref();
+      if (process.env.APPIMAGE) await ended; // its files are there only as long as this program is
+      return 0;
+    }
+    if (how.code === 0 || how.code === NOT_NEEDED) return 0;
+    if (how.signal || !run.live) { console.error(`Orbit ended while starting (${how.signal ?? how.code}). More in ${join(logsOf(at), "server.log")}`); if (tries > 1) return 1; continue; }
+    skip.push(run.build);
+    if (Date.now() - began < 60_000 && app.payload.freeSpace(at.userData) > 20 * 1048576) { const s = app.state(); app.save({ ...s, bad: [...new Set([...s.bad, run.build])] }); }
+  }
+  return 1;
+}
+
+async function update() {
+  const at = written(), app = at && appParts(at), settings = app?.payload.readObject(join(at.userData, "desktop.json"));
+  if (!app?.publicKey || settings.checkUpdates === false) return 0;
+  const have = Math.max(Number(opt("build")) || 0, app.choose().build), bad = new Set(app.state().bad);
+  const fetchBytes = async (url) => { const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(60_000) }); if (!r.ok) throw new Error(`${r.status} for ${url.split("/").pop()}`); return Buffer.from(await r.arrayBuffer()); };
+  const found = await app.payload.newestOffer({ base: LIVE, channel: app.channels.channelInUse(opt("channel") ?? "stable", settings.updateChannel), fetchBytes, publicKey: app.publicKey,
+    usable: (m) => m.build > have && !bad.has(m.build) && !app.payload.incompatibility(m, app.shell) });
+  if (found) {
+    const { manifest, bytes, signature } = found, inUse = app.choose().dir;
+    await app.payload.install({ manifest, manifestBytes: bytes, signature, liveRoot: app.liveRoot, current: [inUse, app.bundled], fetchObject: (hash) => fetchBytes(`${LIVE}/objects/${hash}`) });
+    app.payload.prune(app.liveRoot, inUse);
+  }
+  console.log(JSON.stringify({ build: app.choose().build }));
+  return 0;
+}
+
+// Run as a program, not looked into by a test.
+const asked = (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
+if (asked) (args.includes("--update") ? update() : start()).then((code) => process.exit(code), (error) => { console.error(error.message); process.exit(1); });

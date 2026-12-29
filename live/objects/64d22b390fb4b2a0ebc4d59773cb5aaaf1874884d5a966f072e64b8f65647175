@@ -1,0 +1,20 @@
+// The server's first import: opens Orbit's encrypted data folder (or turns encryption on or off, as asked in
+// Settings) before any other module touches a file in it. See vault.mjs.
+import { DATA_DIR, DEFAULT_PORT, MEMORY_FILE_FALLBACK } from "./config.mjs";
+import { NOT_NEEDED, claim } from "./serving.mjs";
+import { boot } from "./vault.mjs";
+
+// Another Orbit on the same data folder ends first, or this one does (serving.mjs).
+const serves = /[\\/]server\.mjs$/.test(process.argv[1] ?? "") && !process.env.ORBIT_WORKER_HOST_SOCKET;
+if (serves && !claim({ dataDir: DATA_DIR, port: Number(process.argv[process.argv.indexOf("--port") + 1]) || DEFAULT_PORT })) process.exit(NOT_NEEDED);
+
+export let bootResult = { action: "off" };
+if (process.env.ORBIT_VAULT !== "off" && !process.env.ORBIT_WORKER_HOST_SOCKET) {
+  try {
+    bootResult = boot({ dataDir: DATA_DIR, memoryFile: MEMORY_FILE_FALLBACK, keychain: process.env.ORBIT_VAULT_KEYCHAIN || null });
+    if (bootResult.action !== "off" && bootResult.action !== "unsupported") console.log(`Orbit private data: ${bootResult.action}${bootResult.error ? ` (${bootResult.error})` : ""}`);
+  } catch (error) {
+    console.error(`Orbit can't open its private data: ${error.message}`);
+    process.exit(78);
+  }
+}

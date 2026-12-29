@@ -1,0 +1,59 @@
+// Orbit without its app: `orbit` in a terminal starts this server by itself when the app is closed (cli/start.mjs). No
+// window and nothing in the Dock. What the app's shell does for a server (desktop/electron/main.cjs) is done here: live
+// updates, keeping the computer awake while work runs, and ending. It ends once no terminal needs it and nothing runs, and
+// hands over when the app is opened (serving.mjs).
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { join } from "node:path";
+import { alive } from "./serving.mjs";
+
+const MINUTE = 60_000;
+const onBattery = () => { try { return /Battery Power/.test(execFileSync("/usr/bin/pmset", ["-g", "batt"], { encoding: "utf8", timeout: 3000 })); } catch { return false; } };
+export class Headless {
+  // busy(): whether anything runs. quit(): ends this server. starter: cli/start.mjs. channel(): the account's update channel.
+  constructor({ busy, quit, starter, build = 0, offline = () => false, channel = () => "stable", awake = () => false, env = process.env, now = Date.now, log = () => {} }) {
+    Object.assign(this, { busy, quit, starter, build, offline, channel, awake, env, now, log });
+    this.idle = (Number(env.ORBIT_HEADLESS_IDLE) || 600) * 1000; // settable for testing, in seconds
+    this.last = this.used = now(); this.terminals = new Set(); this.next = null; this.holding = null; this.ended = false;
+  }
+  // Every request: a terminal says which program it is, and is waited for as long as that runs.
+  heard(request) {
+    this.last = this.now(); if (request.method !== "GET") this.used = this.last; // an open terminal also asks things by itself
+    const pid = Number(request.headers["x-orbit-terminal"]);
+    if (Number.isInteger(pid) && pid > 1) this.terminals.add(pid);
+  }
+  start() {
+    setInterval(() => this.look(), Math.min(20_000, this.idle / 3)).unref();
+    if (!this.build) return this; // run from its source: nothing to update
+    setTimeout(() => this.update(), 20_000).unref();
+    setInterval(() => this.update(), 30 * MINUTE).unref();
+    return this;
+  }
+  look() {
+    if (this.ended) return;
+    for (const pid of this.terminals) if (!alive(pid)) this.terminals.delete(pid);
+    this.#hold();
+    if (this.busy()) { this.last = this.used = this.now(); return; }
+    const quiet = this.now() - this.last;
+    if (!this.terminals.size && quiet >= this.idle) { this.ended = true; this.log("no terminal needs Orbit any more: ending"); this.quit(); return; }
+    // A newer Orbit goes in while nobody is at it. The terminals that are open go on with the new one.
+    if (this.next && this.now() - this.used >= Math.min(this.idle, 5 * MINUTE)) { this.ended = true; this.log(`going on as build ${this.next}`); this.#starter(["--after", String(process.pid)]).unref(); this.quit(); }
+  }
+  // Fetching and checking an update takes a while and a lot of reading, so another program does it.
+  update() {
+    if (this.offline() || this.ended) return;
+    execFile(process.execPath, [this.starter, "--update", "--channel", this.channel() || "stable", "--build", String(this.build)], { env: this.#env(), timeout: 15 * MINUTE, windowsHide: true }, (error, out) => {
+      const build = Number(/"build":(\d+)/.exec(String(out))?.[1]);
+      if (error) this.log(`live update: ${error.message.split("\n")[0]}`);
+      else if (build > this.build) this.next = build;
+    });
+  }
+  #env() { return { ...this.env, ELECTRON_RUN_AS_NODE: "1" }; }
+  #starter(args) { return spawn(process.execPath, [this.starter, ...args], { env: this.#env(), detached: true, stdio: "ignore", windowsHide: true }).on("error", (error) => this.log(error.message)); }
+  // A Mac can be held awake by a program of its own; it ends with this one.
+  #hold() {
+    const on = process.platform === "darwin" && this.awake({ battery: false }) && this.awake({ battery: onBattery() });
+    if (on && !this.holding) this.holding = spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {});
+    else if (!on && this.holding) { this.holding.kill(); this.holding = null; }
+  }
+}
+export const starterIn = (cliDir) => join(cliDir, "start.mjs");

@@ -1,0 +1,489 @@
+// `orbit` in a terminal: a chat you type into. What Orbit does scrolls by above the box you write in (prompt.mjs), which is
+// there all the time: what you send while it works goes into that work, as in Orbit's window.
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { modelAccounts, signIn } from "./accounts.mjs";
+import { ALERTS, alert, play } from "./alerts.mjs";
+import { gitFiles } from "./changes.mjs";
+import { Chat, ASK_MODES, asShown, askName, clean, goalWords } from "./chat.mjs";
+import { choices, choose } from "./choices.mjs";
+import { EXIT, Orbit, cliFolder, findModel, refOf } from "./client.mjs";
+import { commandFor, riskLines } from "./command.mjs";
+import { best, inOrder, near, paths, shellFill } from "./fill.mjs";
+import { foot } from "./foot.mjs";
+import { forTerminal } from "./menu.mjs";
+import { PAGE_COMMANDS, PAGE_WORDS, fillPage } from "./pages.mjs";
+import { Answer, ago, changeLines, filesChanged, glow, howLong, painter, stepLine, welcome, working } from "./look.mjs";
+import { THINKING, chosenChat, showWindow } from "./orbit.mjs";
+import { copiedPicture, copyText, droppedPicture, pictureFile } from "./pictures.mjs";
+import { Prompt } from "./prompt.mjs";
+import { shellOf, tabIsOn, turnTabOn } from "./tab.mjs";
+import { LOOKS, THEMES, isLight, lightIn } from "./themes.mjs";
+
+const ASKS = { each: ["Asks before each step", "Orbit asks before every change and command"], auto: ["Asks before risky steps", "Everyday work goes on without asking"], never: ["Never asks", "Orbit does everything without asking"] };
+// name, what it does, what has to come after it, whether something may
+const COMMANDS = [
+  ["new", "Start a new chat"], ["chats", "Go on with an earlier chat", null, true], ["model", "Change the model", null, true], ["thinking", "How long it thinks before it answers", null, true], ["ask", "When Orbit asks you first (Shift+Tab)", null, true],
+  ["plan", "See a plan before anything changes", "what to plan"], ["go", "Start the plan"], ["goal", "Keep going until it's done", "how it looks when it is done, like: all tests pass"], ["review", "Look over the changes in this project"], ["changes", "What differs from the last commit"], ["undo", "Put back what the last message changed"],
+  ["rewind", "Go back to an earlier message"], ["fork", "Go on in a copy of this chat"], ["image", "Send a picture along (or Ctrl+V)", "which file"], ["copy", "Copy the last answer"], ["export", "Save this chat as a file", null, true],
+  ["context", "How full this chat is, and what it used"], ["compact", "Shorten what Orbit remembers of this chat"], ["cmd", "The command for what you want to do", "what to do, like: find big files here"], ["init", "Write down how this project works, for every later chat"], ["rename", "Name this chat", "a name"],
+  ["chat", "Pin, move, archive, delete, or send this chat elsewhere"], ["share", "Share a copy of this chat by link"], ["pr", "Open a pull request, or see how it does"], ["temporary", "A new chat that is never saved"], ["relay", "Saving tokens in this chat: on or off", null, true],
+  ...PAGE_COMMANDS.map(([name, note]) => [name, note, null, ["settings", "usage", "find", "memory", "tools", "jobs", "repos", "library"].includes(name)]),
+  ["theme", "Colors, light or dark", null, true], ["alerts", "How Orbit calls you when you are elsewhere", null, true], ["accounts", "Sign in, add a key, or disconnect: ChatGPT, OpenRouter, your own", null, true], ["doctor", "Check the setup, updates and sign-in"], ["app", "Open this chat in Orbit's window"], ["stop", "Stop the work (Esc)"], ["help", "Keys and commands"], ["exit", "Leave. Orbit finishes what it is doing"],
+];
+const ALSO = { login: "accounts", signin: "accounts", logout: "accounts", connect: "accounts", keys: "accounts", quit: "exit", clear: "new", resume: "chats", models: "model", permissions: "ask", effort: "thinking", diff: "changes", cost: "context", status: "context", window: "app", colors: "theme", color: "theme", notifications: "alerts", sound: "alerts", bell: "alerts", command: "cmd", pin: "chat pin", archive: "chat archive", delete: "chat delete", move: "chat move", send: "chat send", handoff: "chat send", apply: "chat apply", pull: "pr", pullrequest: "pr", temp: "temporary", incognito: "temporary", ...PAGE_WORDS };
+const CHAT_ROWS = { pin: "Pinned", archive: "Archive", delete: "Delete for good", move: "Move to a project", send: "Send to another computer", apply: "Put its changes in the project" }; // where /pin and the like begin in /chat
+const PICTURES = /\.(png|jpe?g|gif|webp)$/i;
+const KEYS = [["Enter", "send, also while Orbit works"], ["Shift+Enter, Ctrl+J", "new line"], ["@", "name a file"], ["/", "commands"], ["!", "run a command of your own; Orbit reads what it says"], ["Shift+Tab", "when Orbit asks first, or plan first"], ["Esc", "stop the work; twice: go back to an earlier message"],
+  ["Ctrl+V", "paste a picture"], ["Ctrl+G", "write in your own editor"], ["Ctrl+R", "find something you sent before"], ["Ctrl+O", "all that the last step returned"], ["Ctrl+C twice", "leave"]];
+const INIT = "Look through this project and write AGENTS.md at its top: what the project is, how it is laid out, how to build it, run it and test it, and the conventions its code follows that aren't obvious. Keep it short and only write what you checked. If the file is there already, improve it instead of replacing it.";
+const HISTORY = 500;
+
+export async function talk(orbit, o, { input = process.stdin, output = process.stdout, env = process.env } = {}) {
+  const c = painter(output, env), kept = choices(env); let light = lightIn(env); // null: the terminal hasn't said
+  const paint = (name = kept.theme) => c.use(name, kept.look === "light" || kept.look !== "dark" && light);
+  paint();
+  const keep = (change) => { Object.assign(kept, change); choose(change, env); };
+  const wide = () => output.columns || 100;
+  let chat = null, answer = null, began = 0, doing = "", files = 0, lost = false, planned = false, ending = null, ctrlC = 0, escAt = 0, known = [], quiet = false, said = "", waits = [], lastStep = null, asking = false;
+  let pictures = (o.images ?? []).map((p) => pictureFile(p, o.cwd)), ran = []; // go along with the next message
+  const mine = [], asks = []; // messages sent from here; what Orbit waits for
+  const over = new Promise((r) => { ending = r; }); over.then(() => { over.ended = true; });
+  const historyFile = join(cliFolder(env), "history.json"), history = (() => { try { const h = JSON.parse(readFileSync(historyFile, "utf8")); return Array.isArray(h) ? h.filter((x) => typeof x === "string").slice(-HISTORY) : []; } catch { return []; } })();
+  const remember = () => { try { writeFileSync(historyFile, JSON.stringify(history.slice(-HISTORY)), { mode: 0o600 }); } catch { /* only this time's history is lost */ } };
+
+  // Lists that are asked for with every letter, kept for a moment.
+  const held = new Map(), recent = (what, get) => { const h = held.get(what); if (h && Date.now() - h.at < 15_000) return h.list; const list = get(); held.set(what, { at: Date.now(), list }); list.catch(() => held.delete(what)); return list; };
+  const room = (m) => { const n = Number(m.contextWindow) || 0; return m.context && /[KM]$/i.test(m.context) ? m.context : n ? (n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : `${Math.round(n / 1000)}K`) : ""; };
+  const inUse = (m) => refOf(m) === chat?.model?.ref;
+  const modelNote = (m) => [inUse(m) ? "in use" : "", room(m), m.provider === "lmstudio" ? "on this computer" : ""].filter(Boolean).join(" · ");
+  const modelList = async () => inOrder((await recent("models", () => orbit.models())).models, inUse);
+  const chatList = async () => (await recent(`chats ${chat.cwd}`, () => orbit.chats(chat.plain ? null : chat.cwd))).filter((t) => t.file !== chat.file);
+  let meant = null; // the chat taken from the menu: two can have one title
+
+  // What may come after a command.
+  async function after(name, arg) {
+    const run = (x) => ({ ...x, run: true });
+    if (name === "model") return best(await modelList(), arg, refOf).map((m) => run({ label: refOf(m), note: modelNote(m), text: refOf(m) }));
+    if (name === "thinking") return best(THINKING, arg, String).map((t) => run({ label: t, note: t === chat.thinking ? "now" : "", text: t }));
+    if (name === "ask") return best(Object.keys(ASKS), arg, String).map((n) => run({ label: n, note: `${ASKS[n][1]}${askName(chat.permission) === n ? " (now)" : ""}`, text: n }));
+    if (name === "chats") return best(await chatList(), arg, (t) => clean(t.title)).slice(0, 100).map((t) => run({ label: clean(t.title).replace(/\s+/g, " ").slice(0, 60), note: ago(t.mtime), text: clean(t.title).replace(/\s+/g, " "), taken: () => { meant = t; } }));
+    if (name === "theme") return best([...THEMES.map((t) => [t.name, t.note]), ...LOOKS.map((l) => [l, l === "auto" ? "light or dark, as your terminal is" : `always for a ${l} terminal`])], arg, ([n]) => n).map(([n, note]) => run({ label: n, note: `${note}${n === c.theme || n === (kept.look ?? "auto") ? " (now)" : ""}`, text: n }));
+    if (name === "alerts") return best(Object.keys(ALERTS), arg, String).map((n) => run({ label: n, note: `${ALERTS[n].join(". ")}${n === (kept.alerts ?? "sound") ? " (now)" : ""}`, text: n }));
+    if (name === "relay") return best(["on", "off"], arg, String).map((n) => run({ label: n, note: n === "on" ? "as in Settings" : "the model you picked does everything", text: n }));
+    if (PAGE_COMMANDS.some(([n]) => n === name)) { const all = await recent(`${name} ${arg.includes(" ") ? arg.split(" ")[0] : ""}`, () => fillPage(tools(), name, arg)); return best(all, arg.includes(" ") && name === "settings" ? arg.slice(arg.indexOf(" ") + 1).trim() : arg, (x) => x.label).slice(0, 100); }
+    if (name === "image" || name === "export") return paths(arg, chat.cwd, name === "image" ? { only: PICTURES } : {}).map((x) => (name === "image" && !x.text.endsWith("/") ? run(x) : x));
+    return [];
+  }
+  // What opens while someone types: commands after / and what they take, files after @ or as a path, programs after !.
+  async function menu(before) {
+    const command = /^\/(\S*)$/.exec(before), taking = /^\/(\S+)[ ]+([^\n]*)$/.exec(before), file = /(?:^|\s)@([^\s@]*)$/.exec(before), path = /(?:^|\s)((?:~|\.{1,2})\/\S*)$/.exec(before);
+    if (answering) return null;
+    if (command) {
+      const w = command[1], own = known.filter((k) => !COMMANDS.some(([n]) => n === k.name)).map((k) => [k.name, k.description ?? "", "", false]), all = [...COMMANDS, ...own];
+      const others = w ? Object.entries(ALSO).filter(([k, to]) => k.startsWith(w.toLowerCase()) && !to.startsWith(w.toLowerCase())).map(([k, to]) => { const [, note, more, may] = COMMANDS.find(([n]) => n === to.split(" ")[0]); return [k, to.includes(" ") ? `/${to}` : note, more, may]; }) : [];
+      return { from: 0, items: best([...all, ...others], w, ([n]) => n).map(([name, note, more, may]) => ({ label: `/${name}`, note, text: `/${name}${typeof more === "string" ? " " : ""}`, tab: `/${name}${typeof more === "string" || may ? " " : ""}`, run: typeof more !== "string" })) };
+    }
+    if (!chat?.id || lost) return null;
+    if (before.startsWith("!")) return before.includes("\n") ? null : shellFill(before, chat.cwd, env);
+    if (taking && !file) {
+      const [name, ...part] = (ALSO[taking[1]] ?? taking[1]).split(" "), first = part.length ? `${part.join(" ")} ` : "", items = (await after(name, first + taking[2])).map((x) => (first && x.text.startsWith(first) ? { ...x, text: x.text.slice(first.length) } : x)); // "/offline " is "/settings offline "
+      if (items.length) return { from: before.length - taking[2].length, items, soft: name === "export" };
+    }
+    if (file) {
+      const { files: found } = await orbit.get(`/api/files/find?cwd=${encodeURIComponent(chat.cwd)}&q=${encodeURIComponent(file[1])}`);
+      return { from: before.length - file[1].length - 1, items: found.slice(0, 40).map((f) => ({ label: f, text: `@${f} ` })) };
+    }
+    return path ? { from: before.length - path[1].length, soft: true, items: paths(path[1], chat.cwd).filter((x) => x.text !== path[1]) } : null;
+  }
+  // Behind the cursor: what a command wants to know, or the rest of the last message that began like this one.
+  function ghost(text) {
+    const [, name, space] = /^\/(\S+)( ?)$/.exec(text) ?? [], wants = name && COMMANDS.find(([n]) => n === name)?.[2];
+    if (wants) return name === "rename" && space && chat?.title ? { rest: clean(chat.title).replace(/\s+/g, " "), takes: true } : { rest: `${space ? "" : " "}${wants}`, takes: false };
+    if (text.length < 2 || answering || name) return null;
+    const was = history.findLast((h) => h.length > text.length && h.startsWith(text));
+    return was ? { rest: was.slice(text.length), takes: true } : null;
+  }
+  const box = new Prompt({ input, output, colors: c, history, env, on: { menu, ghost, key: (k) => pressed(k), send: (text) => { remember(); typed(text).catch(trouble); }, paste: (text) => pasted(text), resize: () => label(),
+    focus: (here) => { if (here) { called = null; retitle(); box.askBackground(); readLeft(); } }, // whoever comes back may have changed the terminal to dark
+    background: (text) => { const is = isLight(text); if (is !== null && is !== light) { light = is; paint(); label(); } told(); } } });
+  let told; const background = new Promise((r) => { told = r; }); let called = null; // why Orbit called, until someone looks
+
+  let again = null, planFirst = false; // the message being changed; plans before it does anything
+  let blank = false; // never two empty lines in a row
+  const print = (text = "") => { const t = blank ? text.replace(/^\n+/, "") : text; if (blank && !t) return; blank = !t || t.endsWith("\n"); box.print(t); };
+  const trouble = (error) => { print(c.red(clean(forTerminal(error.message)))); label(); };
+  const retitle = (text = chat && !chat.fresh ? chat.title : null) => title(`${called ?? ""}${text ? `Orbit: ${text}` : "Orbit"}`); // the window's name says it too
+  const title = (text) => { if (output.isTTY && c.on) output.write(`\x1b]0;${clean(text).replace(/\n/g, " ").slice(0, 80)}\x07`); };
+
+  const status = () => [chat?.working && !lost ? `${working(clean(doing || "Working").replace(/\s+/g, " ").slice(0, Math.max(20, wide() - 24)), c, Date.now() - began)} ${c.dim(`· ${howLong(Date.now() - began)} · Esc stops`)}` : "", ...waits.map((w) => c.dim(`  Next: ${w.split("\n")[0]}`))].filter(Boolean).slice(0, 4).join("  ");
+  function label() {
+    const stats = chat?.stats?.contextUsage, full = stats?.contextWindow ? Math.round((stats.tokens / stats.contextWindow) * 100) : null;
+    box.foot = !chat ? "" : foot({ goal: chat.goal ? goalWords(chat.goal, chat.working) : null, mode: planFirst ? "Plans first" : ASKS[askName(chat.permission)]?.[0], brief: planFirst ? "Plans first" : { each: "Asks each step", auto: "Asks if risky", never: "Never asks" }[askName(chat.permission)], model: chat.model?.id, thinking: chat.thinking, worked: worked + (chat.working && !lost ? Date.now() - began : 0), cost: chat.stats?.cost ?? 0, full, left: left?.ref === chat.model?.ref ? left?.is : null }, c, wide() - 4);
+    if (chat?.model?.ref && chat.model.ref !== left?.ref) readLeft();
+    box.chips = [...(again ? [`replaces "${again.text.replace(/\s+/g, " ").slice(0, 60)}" and what came after (Esc twice: don't)`] : []), ...pictures.map((p) => p.name), ...ran.map((r) => `what ! ${r.command} said`)];
+    box.hint = ""; box.status = status();
+    box.draw();
+  }
+  // What is left of the model's usage limit: asked for now and then, and never waited for.
+  let left = null, worked = 0, offered = false, refused = null, away = false; // whether signing in was offered; how the last answer's failure can be fixed
+  function readLeft() {
+    const ref = chat?.model?.ref; if (!ref || lost || away || left?.ref === ref && Date.now() - left.at < 45_000) return;
+    left = { ref, at: Date.now(), is: left?.ref === ref ? left.is : null };
+    if (ref.includes("/")) orbit.get(`/api/usage/left?model=${encodeURIComponent(ref)}`).then((r) => { if (left.ref !== ref) return; left.is = r.left; label(); if (r.signIn && !offered && !chat.working && !chat.said) signInAgain(); }, () => {});
+  }
+  const usage = setInterval(readLeft, 60_000);
+  const moving = setInterval(() => { if (c.on && chat?.working && !lost && !box.list) box.restatus(status()); }, 100);
+  const clock = setInterval(() => { if (chat?.working && !box.list) label(); }, 1000);
+  const endAnswer = () => { answer?.end(); answer = null; };
+
+  const hear = (e) => {
+    if (e.type === "opened") {
+      const last = e.messages.slice(Math.max(0, e.messages.findLastIndex((m) => m.role === "user")));
+      said = e.messages.findLast((m) => m.role === "assistant")?.text ?? "";
+      if (last.length && !quiet) { print(`${c.dim(`${chat.title ?? "Chat"}, last said:`)}\n`); for (const m of last) if (m.role === "user") print(you(m.text)); else { print(); const a = new Answer(print, c); a.add(`${m.text}\n`); a.end(); } print(); }
+      if (e.working) { began ||= Date.now(); label(); }
+    } else if (e.type === "user") {
+      const at = mine.indexOf(e.text);
+      if (at >= 0) mine.splice(at, 1); else print(`\n${c.dim("From Orbit's window:")} ${e.text}`);
+    } else if (e.type === "busy") { began = Date.now(); files = 0; doing = "Thinking"; label(); }
+    else if (e.type === "text") { if (!answer) { print(); answer = new Answer(print, c); doing = "Writing"; } answer.add(e.text); }
+    else if (e.type === "answer") { said = e.text; if (answer) endAnswer(); else { print(); const a = new Answer(print, c); a.add(`${e.text}\n`); a.end(); } print(); }
+    else if (e.type === "tool") {
+      if (e.state === "running") { endAnswer(); doing = `${e.verb} ${e.target}`.trim(); label(); }
+      else {
+        doing = "Thinking"; lastStep = e;
+        const change = e.change && e.state === "ok" && !shownFor.delete(e.change) ? changeLines(e.change, c, { wide: wide(), most: 30 }) : null;
+        print(`${stepLine(e, c, wide())}${change ? ` ${change.count}\n${change.text}` : ""}${e.state === "failed" && e.text ? `\n${c.dim(e.text.trim().split("\n").slice(0, 3).map((l) => `    ${l.slice(0, wide() - 6)}`).join("\n"))}` : ""}`);
+      }
+    } else if (e.type === "notice") { if (e.fixes?.includes("chatgpt")) refused = "chatgpt"; const text = forTerminal(e.text); print(e.level === "error" ? c.red(text) : e.level === "warn" ? c.yellow(text) : c.dim(text)); }
+    else if (e.type === "waits") { waits = e.messages; label(); }
+    else if (e.type === "ask") { endAnswer(); asks.push(e); call("asks", e.questions ? `Orbit asks: ${e.questions[0].question}` : `Orbit wants to: ${e.title.replace(/\?$/, "")}`); next(); }
+    else if (e.type === "asked") { const at = asks.findIndex((a) => a.id === e.id); if (at === 0 && asking && !asks[0].mine) { asks.shift(); print(c.dim(`Answered somewhere else: ${e.answer}`)); asking = false; box.closeList(); next(); } else if (at >= 0) asks.splice(at, 1); }
+    else if (e.type === "files") files = e.count;
+    else if (e.type === "title") retitle(e.title);
+    else if (e.type === "state") label();
+    else if (e.type === "done") {
+      endAnswer(); asks.length = 0; if (asking) { asking = false; box.closeList(); }
+      const time = Date.now() - began, changed = files ? ` · ${files} file${files === 1 ? "" : "s"} changed, /undo puts ${files === 1 ? "it" : "them"} back` : "";
+      if (e.how === "closed") { print(c.dim("This chat was closed in Orbit. Your next message opens it again.")); lost = true; }
+      else print(c.dim(`${{ done: "Done", aborted: "Stopped", error: "Not finished" }[e.how] ?? "Done"} in ${howLong(time)}${changed}`));
+      if (planned && e.how === "done") startPlan().catch(trouble);
+      if (e.how === "error" && refused) signInAgain(chat.lastUid);
+      refused = null;
+      worked += time; if (time > (box.focused === false ? 8000 : 20_000) && e.how !== "aborted") call("done", `${e.how === "error" ? "Orbit stopped before it was done" : "Orbit is done"}${chat.title && chat.title !== "New chat" ? `: ${chat.title}` : ""} (${howLong(time)})`);
+      if (left) left.at = 0; readLeft();
+      label();
+    } else if (e.type === "away") { away = true; if (asking) box.closeList(); endAnswer(); asks.length = 0; asking = false; waits = []; if (e.working) print(c.dim("Orbit was opened, closed or updated meanwhile. Going on with this…")); label(); }
+    else if (e.type === "back") { away = false; if (left) left.at = 0; readLeft(); label(); }
+    // With nothing under way there is nothing to say: the next message starts Orbit again and goes on from here.
+    else if (e.type === "lost") { lost = true; away = false; if (e.working) print(c.yellow("Orbit was closed before it was done. Your next message goes on from here.")); label(); }
+  };
+  const shownFor = new Set(); // changes that were on the screen already, with the question about them
+  const you = (text) => { const l = text.split("\n"); return `${c.violet("›")} ${(l.length > 14 ? [...l.slice(0, 6), c.dim(`… ${l.length - 6} more lines`)] : l).join("\n  ")}`; };
+  function call(kind, text) {
+    if (!output.isTTY) return;
+    const { write, sound } = alert(kind, clean(text), { how: kept.alerts, focused: box.focused, env });
+    if (write) output.write(write); if (sound) play(sound);
+    if (box.focused === false) { called = kind === "asks" ? "? " : "✓ "; retitle(); }
+  }
+
+  // What Orbit waits for, one at a time.
+  function next() { if (asking) return; if (!asks.length) { label(); return; } asking = true; answerTo(asks[0]).catch(trouble); }
+  async function answerTo(a) {
+    const mark = () => { if (asks[0] === a) asks.shift(); asking = false; next(); }, open = () => asks[0] === a && asking;
+    if (a.questions) {
+      const answers = [];
+      for (const [i, q] of a.questions.entries()) {
+        const own = { label: "Something else" }, said_ = await box.pick({ sudden: true, title: `${a.questions.length > 1 ? `${i + 1} of ${a.questions.length}. ` : ""}${q.question}`, items: [...q.options.map((x) => ({ label: x, note: x === q.suggested ? "suggested" : "" })), own], numbers: true, on: Math.max(0, q.options.indexOf(q.suggested)), hint: "Enter picks · Esc lets Orbit decide" });
+        if (!open()) return;
+        const words = said_ === own ? await ask(q.question) : said_?.label;
+        if (!open()) return;
+        answers.push(words || q.suggested); print(`${c.violet("?")} ${q.question} ${c.bold(answers.at(-1))}`);
+      }
+      a.mine = true; await chat.reply(a.id, answers); return mark();
+    }
+    const change = a.change ? changeLines(a.change, c, { wide: wide(), most: Math.max(20, (output.rows || 30) - 12) }) : null;
+    print(`\n${c.yellow("Orbit wants to:")} ${c.bold(a.title.replace(/\?$/, ""))}${change ? ` ${change.count}\n${change.text}` : a.message ? `\n${a.message.split("\n").slice(0, 40).map((l) => `    ${l}`).join("\n")}` : ""}${a.reason ? `\n${c.dim(`  ${a.reason}`)}` : ""}${a.notes.length ? `\n${c.dim(a.notes.map((n) => `  ${n}`).join("\n"))}` : ""}`);
+    if (a.change) shownFor.add(a.change);
+    const items = [{ label: "Don't allow", yes: false }, { label: "Allow once", yes: true }, { label: "Allow, and stop asking in this chat", yes: true, always: true }, { label: "Don't allow, and say what to do instead", yes: false, instead: true }];
+    const picked = await box.pick({ sudden: true, title: "Allow this?", items, numbers: true, keys: { n: 0, y: 1, a: 2 }, hint: "y allows · n doesn't · Esc stops the work" });
+    if (!open()) return;
+    a.mine = true;
+    if (!picked) { await chat.allow(a.id, false); mark(); stop(); return; }
+    if (picked.instead) { a.mine = false; const words = await ask("What should Orbit do instead?"); if (!open()) return; a.mine = true; if (words) { print(you(words)); mine.push(words); await chat.send(words); } }
+    if (picked.always) await chat.setAsk("never");
+    await chat.allow(a.id, picked.yes);
+    return mark();
+  }
+  // One line of the person's own words, asked for in between.
+  let answering = null;
+  const ask = (question) => new Promise((r) => { print(c.dim(question)); const kept = box.draft; box.set(""); box.hint = "Enter answers · Esc closes"; box.draw(); answering = (text) => { answering = null; box.draft = kept; r(text); label(); }; });
+
+  async function startPlan() {
+    const x = await box.pick({ sudden: true, title: "Start this plan?", items: [{ label: "Start it", go: true }, { label: "Change something first" }], numbers: true });
+    if (x?.go) { planFirst = false; print(you("Go ahead with the plan.")); await send("Go ahead with the plan.", { mode: "go" }); } else print(c.dim("Say what to change in the plan, or start it with /go."));
+  }
+
+  function stop() { if (!chat?.working || lost) return false; asks.length = 0; asking = false; box.closeList(); chat.stop().catch(trouble); doing = "Stopping"; label(); return true; }
+  function pressed(k) {
+    const empty = !box.draft.text;
+    if (k.name === "escape") {
+      if (answering) { answering(null); return true; }
+      if (stop()) return true;
+      if (Date.now() - escAt < 600) { escAt = 0; if (empty) rewind().catch(trouble); else { history.push(box.draft.value); again = null; box.set(""); label(); } return true; }
+      escAt = Date.now(); return true;
+    }
+    if (k.ctrl && k.name === "c") {
+      if (answering) { answering(null); return true; }
+      if (!empty || pictures.length || ran.length || again) { pictures = []; ran = []; again = null; box.set(""); label(); return true; }
+      if (stop()) return true;
+      if (Date.now() - ctrlC < 2000) { ending(EXIT.ok); return true; }
+      ctrlC = Date.now(); print(c.dim("Press Ctrl+C again to leave.")); return true;
+    }
+    if (k.ctrl && k.name === "d" && empty) { ending(EXIT.ok); return true; }
+    if (k.name === "tab" && k.shift) { if (chat) turnMode().then(label, trouble); return true; }
+    if (k.text === "?" && empty) { help(); return true; }
+    if (k.ctrl && k.name === "l") { output.write("\x1b[2J\x1b[H"); box.drawn = { rows: 0, cursor: 0, lines: [] }; box.draw(); return true; }
+    if (k.ctrl && k.name === "g") { write(); return true; }
+    if (k.ctrl && k.name === "o") { print(lastStep ? `${c.dim(`${lastStep.verb} ${lastStep.target}:`)}\n${(lastStep.text ?? "").trim() || c.dim("It returned nothing.")}\n` : c.dim("No step yet.")); return true; }
+    if (k.ctrl && k.name === "r") { search().catch(trouble); return true; }
+    if (k.ctrl && k.name === "v") { copiedPicture().then((p) => { if (p) { pictures.push(p); label(); } else print(c.dim("There is no copied picture.")); }, trouble); return true; }
+    if (k.ctrl && k.name === "z" && process.platform !== "win32") { box.sleep(); process.once("SIGCONT", () => box.wake()); process.kill(process.pid, "SIGTSTP"); return true; }
+    return false;
+  }
+  // Shift+Tab: asks before each step, asks before risky ones, plans first. Never asking takes /ask, so no slip of a key does it.
+  async function turnMode() {
+    const now = askName(chat.permission);
+    if (planFirst) { planFirst = false; await chat.setAsk("each"); } else if (now === "each") await chat.setAsk("auto"); else planFirst = true;
+  }
+  function pasted(text) {
+    const file = droppedPicture(text);
+    if (file) { try { pictures.push(pictureFile(file)); label(); return true; } catch { return false; } }
+    if (!text.trim()) { copiedPicture().then((p) => { if (p) { pictures.push(p); label(); } }, () => {}); return true; } // some terminals paste nothing when a picture was copied
+    return false;
+  }
+  // The message in the person's own editor.
+  function write() {
+    const dir = mkdtempSync(join(tmpdir(), "orbit-")), file = join(dir, "message.md"), editor = env.VISUAL || env.EDITOR || (process.platform === "win32" ? "notepad" : "vi");
+    try {
+      writeFileSync(file, box.draft.value, { mode: 0o600 }); box.sleep();
+      const r = spawnSync(`${editor} "${file}"`, { shell: true, stdio: "inherit" }), text = r.status === 0 ? readFileSync(file, "utf8").trimEnd() : null;
+      box.wake(); if (text === null) print(c.yellow(`${editor} didn't open. Set EDITOR to the one you use.`)); else box.set(text);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  async function search() { const seen = new Set(), x = await box.pick({ title: "Sent before", search: true, items: history.toReversed().filter((h) => !seen.has(h) && seen.add(h)).map((h) => ({ label: h.replace(/\s+/g, " ").slice(0, 200), text: h })) }); if (x) box.set(x.text); }
+
+  async function pickChat(chats) {
+    if (!chats.length) return null;
+    return (await box.pick({ title: "Go on with", search: true, items: chats.slice(0, 200).map((t) => ({ label: clean(t.title), note: `${ago(t.mtime)}${["working", "starting"].includes(t.status) ? " · working" : ""}`, row: t })) }))?.row ?? null;
+  }
+  async function rewind() {
+    if (chat.working) { print("Stop the work first, or wait until it is done."); return; }
+    if (!chat.sent.length) { print("There is nothing to go back to yet."); return; }
+    const x = await box.pick({ title: "Go back to which message?", items: chat.sent.toReversed().map((m) => ({ label: m.text.replace(/\s+/g, " ").slice(0, 200), m })) }); if (!x) return;
+    const changed = await chat.filesSince(x.m.uid).catch(() => []);
+    let back = false;
+    if (changed.length) { const y = await box.pick({ title: `${changed.length} file${changed.length === 1 ? "" : "s"} changed since: ${changed.slice(0, 4).map((f) => f.name).join(", ")}${changed.length > 4 ? "…" : ""}`, items: [{ label: "Go back in the chat only", back: false }, { label: "Go back, and put the files back too", back: true }] }); if (!y) return; back = y.back; }
+    again = { uid: x.m.uid, files: back, text: x.m.text }; box.set(x.m.text); label();
+  }
+
+  async function open(how, silent = false) { // silent: it is on the screen already
+    quiet = silent; const old = chat, made = new Chat(orbit, (e) => { if (chat === made) hear(e); });
+    chat = made; lost = false; worked = 0; endAnswer(); asks.length = 0; planned = false; again = null; waits = [];
+    try { await made.open(how); } catch (error) { chat = old; throw error; }
+    old?.leave(); mine.length = 0;
+    called = null; retitle();
+    orbit.get(`/api/commands?cwd=${encodeURIComponent(made.cwd)}`).then((r) => { known = r.commands; }).catch(() => {});
+    label();
+  }
+  const where = () => `${c.bold("Orbit")} ${c.dim(`${chat.plain ? "" : `in ${chat.cwd.replace(homedir(), "~")} `}· ${chat.model?.id ?? "no model"}`)}`;
+
+  async function send(text, options = {}) {
+    const reopen = async () => { await orbit.again({ say: (t) => print(c.dim(t)) }); await open(chat.how, true); mine.push(asShown(message)); };
+    const extra = ran.map((r) => `[I ran \`${r.command}\` in my terminal. ${r.code === null ? "It was stopped" : `Exit code ${r.code}`}.${r.out ? " It said:]" : " It said nothing.]"}${r.out ? `\n\`\`\`\n${r.out}\n\`\`\`` : ""}`).join("\n\n");
+    const message = [text, extra].filter(Boolean).join("\n\n"), images = pictures;
+    if (again && images.length) { pictures = []; label(); box.set(text); throw new Error("A changed message keeps the pictures it had. Send the new one as a message of its own."); }
+    if (lost) { const went = again; await reopen(); mine.pop(); again = went; }
+    const shown = asShown(message); mine.push(shown); pictures = []; ran = [];
+    try {
+      const go = () => (again ? chat.sendAgain(again.uid, message, { files: again.files }) : chat.send(message, { ...options, images }));
+      // Orbit was started again this very moment, and doesn't have the chat open yet.
+      const r = await go().catch(async (error) => { if (error.status !== 404 && error.code !== "unreachable") throw error; await reopen(); return go(); });
+      again = null; planned = options.mode === "plan" || (planned && !options.mode);
+      if (r.queued === "remote") print(c.dim(`This chat runs on ${r.on ?? "another of your computers"}, so the answer comes there and in Orbit's window.`));
+    } catch (error) { const at = mine.indexOf(shown); if (at >= 0) mine.splice(at, 1); pictures = images; if (!box.draft.text) box.set(text); throw error; }
+    label();
+  }
+  // A command of the person's own. It runs as they are, not as Orbit, and Orbit reads what it said with the next message.
+  function shell(command) {
+    if (!command) { print(c.dim("Type a command after the !, like !git status")); return; }
+    print(`${c.yellow("!")} ${command}`);
+    return new Promise((done) => {
+      const p = spawn(command, { shell: env.SHELL && process.platform !== "win32" ? env.SHELL : true, cwd: chat.cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }), out = []; let kept = "";
+      const hear = (d) => { const t = clean(d); out.push(t); kept += t; const end = kept.lastIndexOf("\n"); if (end >= 0) { print(kept.slice(0, end)); kept = kept.slice(end + 1); } };
+      p.stdout.setEncoding("utf8").on("data", hear); p.stderr.setEncoding("utf8").on("data", hear); p.on("error", (error) => hear(`${error.message}\n`));
+      const was = box.on.key; box.on.key = (k) => { if (k.name === "escape" || k.ctrl && k.name === "c") { p.kill(); return true; } return was(k); };
+      p.on("close", (code) => { box.on.key = was; if (kept) print(kept); if (code) print(c.dim(`Exit code ${code}`)); const all = out.join("").trim(); ran.push({ command, code, out: all.length > 12_000 ? `${all.slice(0, 3000)}\n…\n${all.slice(-9000)}` : all }); label(); done(); });
+    });
+  }
+  // The shown changes, words and mark in the theme the arrow is at.
+  const sample = () => ["", `  ${glow("Orbit", c)}  ${c.violet("❯")} ${c.bold("a name")}  ${c.cyan("some code")}  ${c.yellow("a warning")}`, ...changeLines({ before: "const price = 10;\n", after: "const price = 12; // with tax\n" }, c, { wide: Math.min(60, wide()) }).text.split("\n"), ""];
+  async function pickTheme() {
+    const looks = { auto: `As your terminal is${light === null ? "" : ` (${light ? "light" : "dark"} now)`}`, light: "Always for a light terminal", dark: "Always for a dark terminal" };
+    const x = await box.pick({ title: "Colors", on: THEMES.findIndex((t) => t.name === c.theme), above: sample, moved: (t) => paint(t?.theme), items: [...THEMES.map((t) => ({ label: t.name, note: t.note, theme: t.name })), { label: "light or dark", note: looks[kept.look ?? "auto"], look: true }], hint: "The arrows show each one · Enter picks · Esc closes" });
+    paint();
+    if (!x?.look) return x?.theme ?? null;
+    return (await box.pick({ title: "Light or dark", on: LOOKS.indexOf(kept.look ?? "auto"), above: sample, moved: (l) => c.use(c.theme, l.look === "light" || l.look === "auto" && light), items: LOOKS.map((l) => ({ label: looks[l], look: l })) }))?.look ?? (paint(), null);
+  }
+  // Once, at the first start: whether Tab should fill in `orbit`'s own commands in the shell. Never in the way of a message.
+  async function offerTab() {
+    const shell = shellOf(env); if (kept.tabAsked || !shell || env.CI || o.message || !input.isTTY || await tabIsOn({ env, shell }) !== false) return;
+    if (box.draft.text || box.list || chat.said || chat.working || asking || answering) return; // next time
+    let typed = false; // someone who just wants to write is asked once more another time
+    const x = await box.pick({ sudden: true, yields: () => { typed = true; }, title: `Turn on Tab for orbit in ${shell}?`, items: [{ label: "Yes", note: "orbit -m son and Tab gives the whole name", yes: true }, { label: "No", note: "orbit doctor turns it on later" }], hint: "Enter picks · Esc closes · or just write" });
+    keep(typed && !kept.tabPassed ? { tabPassed: true } : { tabAsked: true });
+    if (x?.yes) { const p = turnTabOn({ env, shell }); print(c.dim(`Tab works in new terminal windows${p ? `. One line in ${p.replace(homedir(), "~")} does it` : ""}.`)); }
+  }
+  const tools = () => ({ orbit, box, print, c, env, chat, cwd: chat?.cwd ?? o.cwd, theme: () => typed("/theme", true), alerts: () => typed("/alerts", true), openChat: (file) => open({ resume: file }), newChat: async (how = {}) => { await newChat(how); } });
+  const newChat = async (how = {}) => { await open(how.temporary || how.chatProject ? { ...await chosenChat(orbit, { ...o, cwd: homedir(), continue: false, resume: null, copy: false, message: "" }), ...how } : await chosenChat(orbit, { ...o, ...how, continue: false, resume: null, message: "" })); print(`\n${where()}`); };
+  // The ChatGPT plan's sign-in is gone: signs in right here, through the browser, and then answers what was asked (`uid`).
+  function signInAgain(uid = null) { offered = true; askSignIn(uid).catch(trouble); }
+  async function askSignIn(uid) {
+    if (box.list || asking || answering) return;
+    const was = chat, x = await box.pick({ sudden: true, yields: () => {}, title: uid ? "Sign in to ChatGPT again?" : "Your ChatGPT sign-in ended. Sign in again?", items: [{ label: "Sign in", note: `opens your browser${uid ? ", then your message is answered" : ""}`, to: "in" }, { label: "Use another model", to: "model" }, { label: "Not now", note: "/accounts does it later" }], hint: "Enter picks · Esc closes · or just write" });
+    if (x?.to === "in") { if (over.ended || !await signIn(tools(), "chatgpt")) return; held.clear(); if (left) left.at = 0; readLeft(); }
+    else if (x?.to === "model") { const before = chat.model?.ref; await typed("/model"); if (chat.model?.ref === before) return; }
+    else return;
+    if (uid && chat === was && !chat.working && chat.lastUid === uid) { mine.push(chat.sent.findLast((m) => m.uid === uid)?.text); await chat.retry(uid); }
+  }
+  async function checkSetup() {
+    const { checks } = await import("./doctor.mjs");
+    for await (const { fix, ...x } of checks({ env })) {
+      print(`${{ ok: c.green("✓"), note: c.yellow("!"), bad: c.red("✗") }[x.state]} ${c.bold(x.name.padEnd(9))} ${x.text}`);
+      if (fix && (await box.pick({ title: fix.ask, items: [{ label: "Yes", yes: true }, { label: "No" }], keys: { y: 0, n: 1 } }))?.yes) print(`${c.green("✓")} ${c.bold(x.name.padEnd(9))} ${fix.does()}`);
+    }
+  }
+  const help = () => print(`\n${KEYS.map(([k, what]) => `  ${c.violet(k.padEnd(21))}${what}`).join("\n")}\n\n${COMMANDS.map(([n, what]) => `  ${c.violet(`/${n}`.padEnd(21))}${what}`).join("\n")}\n`);
+
+  let opening = null; // the first chat. What is typed before it is there waits for it.
+  async function typed(text, inside = false) { // inside: from a page, not from the person's keyboard
+    if (answering) { answering(text); return; }
+    await opening;
+    if (text.startsWith("!")) return shell(text.slice(1).trim());
+    const [, word, rest] = /^\/(\S+)\s*([\s\S]*)$/.exec(text) ?? [], name = word && !known.some((k) => k.name === word && !COMMANDS.some(([n]) => n === word)) ? (ALSO[word] ?? word).split(" ")[0] : word, arg = [name !== word ? ALSO[word]?.split(" ").slice(1).join(" ") : "", rest?.trim()].filter(Boolean).join(" ") || rest?.trim();
+    if (!inside) print(`\n${you(text || "(a picture)")}`);
+    if (word && name === word && !COMMANDS.some(([n]) => n === word) && !known.some((k) => k.name === word)) {
+      const to = near(word, [...COMMANDS.map(([n]) => n), ...Object.keys(ALSO), ...known.map((k) => k.name)]);
+      if (to) { print(c.dim(`There is no /${word}. Enter does /${to} instead.`)); box.set(`/${to}${rest ? ` ${rest}` : ""}`); return; }
+    }
+    if (!name || name === "review" || !COMMANDS.some(([n]) => n === name)) return send(text, planFirst ? { mode: "plan" } : {});
+    switch (name) {
+      case "help": help(); break;
+      case "exit": ending(EXIT.ok); break;
+      case "stop": if (!stop()) print("Nothing is going on."); break;
+      case "new": await newChat(); break;
+      case "temporary": await newChat({ temporary: true }); print(c.dim("This chat isn't saved, and nothing in it is remembered. It's gone when you leave it.")); break;
+      case "chat": { const { oneChat } = await import("./chats.mjs"); await oneChat(tools(), chat.file, { go: CHAT_ROWS[arg] ?? null }); label(); break; }
+      case "share": { const { share } = await import("./chats.mjs"); if (!chat.said && chat.fresh) { print("There is nothing to share yet."); break; } await share(tools(), chat.file); break; }
+      case "pr": { if (chat.plain) { print("This chat has no project folder, so there is nothing to open a pull request for."); break; } const { pullRequest } = await import("./chats.mjs"); await pullRequest(tools(), { file: chat.file, cwd: chat.cwd, title: chat.title }); break; }
+      case "relay": { const to = ["on", "off"].includes(arg) ? arg : (await box.pick({ title: "Relay in this chat: Orbit's own way of getting work done for less", items: [{ label: "As in Settings", to: "on" }, { label: "Off in this chat", note: "the model you picked does everything", to: "off" }] }))?.to; if (!to) break; await orbit.post("/api/live/relay", { id: chat.id, mode: to === "off" ? "off" : "auto" }); print(c.dim(to === "off" ? "Relay is off in this chat." : "This chat uses Relay as your settings say.")); break; }
+      case "chats": {
+        const flat = (t) => clean(t.title).replace(/\s+/g, " "), chats = (await orbit.chats(chat.plain ? null : chat.cwd)).filter((t) => t.file !== chat.file), fits = arg ? best(chats, arg, flat) : chats, took = meant; meant = null;
+        const row = arg && took && flat(took) === arg ? took : arg && fits.length === 1 ? fits[0] : await pickChat(fits.length ? fits : chats);
+        if (row) await open({ resume: row.file }); else if (!chats.length) print(chat.plain ? "There is no other chat yet." : "There is no other chat for this folder."); break;
+      }
+      case "fork": { if (!chat.said && chat.fresh) { print("There is nothing to copy yet."); break; } const file = await chat.fork(); await open({ resume: file }, true); print(c.dim("You are in a copy of the chat now. The first one stays as it is: /chats")); break; }
+      case "accounts": {
+        if (!await modelAccounts(tools(), arg)) break;
+        held.clear(); if (left) left.at = 0; readLeft(); if (!chat.model?.id) await typed("/model"); break;
+      }
+      case "model": {
+        const models = await modelList();
+        const m = (arg && findModel(models, arg)) || (await box.pick({ title: arg ? `No model here is called "${arg}". Which one?` : "Model for this chat, and for new ones", search: true, items: models.map((x) => ({ label: refOf(x), note: modelNote(x), m: x })) }))?.m;
+        if (!m) break;
+        await chat.setModel(m); o.model = refOf(m); orbit.useModel(m, chat.plain).catch(() => {}); print(c.dim(`Now ${refOf(m)}.`)); break;
+      }
+      case "ask": {
+        const names = Object.keys(ASK_MODES), to = arg ? (names.find((n) => n.startsWith(arg.toLowerCase())) ?? null) : (await box.pick({ title: "When does Orbit ask you first, in this chat?", on: names.indexOf(askName(chat.permission)), items: names.map((n) => ({ label: ASKS[n][0], note: ASKS[n][1], n })) }))?.n;
+        if (!to) { if (arg) print("Say each, auto or never."); break; } await chat.setAsk(to); print(c.dim(`${ASKS[to][0]} in this chat.`)); label(); break;
+      }
+      case "thinking": {
+        const to = arg ? (THINKING.includes(arg) ? arg : null) : (await box.pick({ title: "How long it thinks", on: Math.max(0, THINKING.indexOf(chat.thinking)), items: THINKING.map((t) => ({ label: t, note: t === chat.thinking ? "now" : "" })) }))?.label;
+        if (!to) { if (arg) print(`Say ${THINKING.join(", ")}.`); break; } await chat.setThinking(to); print(c.dim(`Thinking is ${to} now.`)); break;
+      }
+      case "plan": if (!arg) { print("Say what to plan: /plan add a login page"); break; } await send(arg, { mode: "plan" }); break;
+      case "go": if (!planned) { print("There is no plan to start. Ask for one with /plan."); break; } planFirst = false; await send(arg || "Go ahead with the plan.", { mode: "go" }); break;
+      case "goal": {
+        if (arg) { await send(`/goal ${arg}`); break; }
+        const g = chat.goal; if (!g) { print("Say when it is done: /goal all tests pass"); break; }
+        const spent = Math.round(g.workedMs / 60_000), x = await box.pick({ title: `${g.text.replace(/\s+/g, " ").slice(0, 200)} (${goalWords(g, chat.working)}${spent ? `, ${spent} min of work` : ""})`, items: [
+          g.state === "paused" ? { label: "Go on", act: "resume" } : { label: "Pause", act: "pause" },
+          ...(chat.plain ? [] : [{ label: "A command that has to pass", note: g.check ?? "none", act: "change" }]), { label: "End this goal", act: "end" }] }); if (!x) break;
+        if (x.act !== "change") { await chat.goalDo(x.act); print(c.dim({ resume: "It goes on.", pause: "Paused.", end: chat.working ? "Goal ended. Orbit finishes what it is doing." : "Goal ended." }[x.act])); label(); break; }
+        const check = await ask("Which command? Orbit runs it in this folder, and while it fails the goal isn't met."); if (!check) break;
+        await chat.goalDo("change", { check, hours: g.hours }); print(c.dim(`The goal is met when ${check} passes too.`)); break;
+      }
+      case "cmd": {
+        if (!arg) { print("Say what to do: /cmd find big files here"); break; }
+        const from = Date.now(), turning = setInterval(() => { if (chat.working) return; box.status = working("Looking for the command", c, Date.now() - from); box.draw(); }, 100);
+        const r = await commandFor(orbit, arg, { cwd: chat.cwd, model: { provider: chat.model?.provider, id: chat.model?.ref?.replace(`${chat.model.provider}/`, "") }, env }).finally(() => { clearInterval(turning); label(); });
+        if (!r.command) { print(r.note); break; }
+        print([r.note ? c.dim(clean(r.note)) : "", ...riskLines(r.risks, c, wide()), c.dim("Enter runs it.")].filter(Boolean).join("\n"));
+        if (box.draft.text) print(r.command); else box.set(`!${r.command}`);
+        break;
+      }
+      case "theme": {
+        const to = arg?.toLowerCase() || await pickTheme(); if (!to) break;
+        if (LOOKS.includes(to)) keep({ look: to }); else if (THEMES.some((t) => t.name === to)) keep({ theme: to }); else { print(`There is no theme called ${arg}. ${THEMES.map((t) => t.name).join(", ")}, or ${LOOKS.join(", ")}.`); break; }
+        paint(); print(c.dim(LOOKS.includes(to) ? `${to === "auto" ? "Light or dark as your terminal is" : `Always for a ${to} terminal`}.` : `The colors are ${to} now, here and in new chats.`)); label(); break;
+      }
+      case "alerts": {
+        const names = Object.keys(ALERTS), to = arg ? names.find((n) => n.startsWith(arg.toLowerCase())) ?? null : (await box.pick({ title: "How Orbit calls you when it's done or needs an answer", on: names.indexOf(kept.alerts ?? "sound"), items: names.map((n) => ({ label: ALERTS[n][0], note: ALERTS[n][1], n })) }))?.n;
+        if (!to) { if (arg) print(`Say ${names.join(", ")}.`); break; }
+        keep({ alerts: to }); print(c.dim({ sound: "Orbit calls you with a sound and a notification when you are in another window.", quiet: "Orbit calls you without a sound.", off: "Orbit doesn't call you any more." }[to])); break;
+      }
+      case "doctor": await checkSetup(); break;
+      case "init": await send(INIT); break;
+      case "image": if (!arg) { print("Say which file: /image screenshot.png"); break; } pictures.push(pictureFile(arg.replace(/^@/, ""), chat.cwd)); label(); break;
+      case "copy": print(said && await copyText(said, { env, output }) ? c.dim("Copied.") : "There is no answer to copy yet."); break;
+      case "export": { const file = resolve(chat.cwd, arg || `orbit-chat-${chat.id}.md`); writeFileSync(file, `# ${chat.title}\n\n${(await chat.spoken()).map((m) => `**${m.role === "user" ? "You" : "Orbit"}**\n\n${m.text}\n`).join("\n")}`, { flag: "wx" }); print(c.dim(`Saved as ${file.replace(homedir(), "~")}`)); break; }
+      case "context": { const s = chat.stats, u = s?.contextUsage, t = s?.tokens, n = (x) => Math.round(x ?? 0).toLocaleString("en-US"); print(!t ? "Nothing used yet." : `${u?.contextWindow ? `${bar(u.tokens / u.contextWindow)} ${n(u.tokens)} of ${n(u.contextWindow)} tokens\n` : ""}${c.dim(`In all: ${n((t.input ?? 0) + (t.cacheRead ?? 0) + (t.cacheWrite ?? 0))} read (${n(t.cacheRead)} from cache), ${n(t.output)} written${s.cost ? `, $${s.cost.toFixed(s.cost < 1 ? 3 : 2)}` : ""}`)}`); break; }
+      case "compact": doing = "Shortening"; await chat.compact(); print(c.dim("Done.")); break;
+      case "rename": if (!arg) { print("Say the name: /rename login page"); break; } await chat.rename(arg); print(c.dim(`This chat is called ${arg} now.`)); break;
+      case "changes": changes(); break;
+      case "undo": { if (chat.working) { print("Stop the work first, or wait until it is done."); break; } if (!chat.lastUid) { print("There is nothing to undo."); break; } const { undone, kept } = await chat.undo(); files = 0; print(undone.length ? `Put back: ${undone.join(", ")}` : "Nothing was put back."); if (kept.length) print(c.yellow(`Left alone: ${kept.map((k) => k.name).join(", ")}. Something else changed them since.`)); break; }
+      case "rewind": await rewind(); break;
+      case "app": await showWindow(orbit, { chat: chat.file }, print); break;
+      default: { const p = PAGE_COMMANDS.find(([n]) => n === name); if (p) { await p[2](tools(), arg ?? ""); held.clear(); if (left) left.at = 0; readLeft(); label(); } }
+    }
+  }
+  const bar = (part) => { const n = Math.round(Math.min(1, part) * 24); return `${(part > 0.85 ? c.yellow : c.violet)("█".repeat(n))}${c.dim("░".repeat(24 - n))}`; };
+  function changes() {
+    const git = (...args) => spawnSync("git", args, { cwd: chat.cwd, encoding: "utf8", windowsHide: true, maxBuffer: 20_000_000 }), diff = git("-c", "core.quotepath=on", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"), extra = git("ls-files", "--others", "--exclude-standard");
+    if (diff.status !== 0) { print("This folder has no commit to compare with."); return; }
+    const files = gitFiles(diff.stdout), lines = files.reduce((n, f) => n + f.lines.length, 0), added = extra.stdout.trim().split("\n").filter(Boolean);
+    print([filesChanged(files, c, { most: 200, wide: wide() }), lines > 200 ? c.dim("All of it: !git diff") : "", added.length ? `${added.slice(0, 30).map((f) => ` ${f} ${c.green("(new)")}`).join("\n")}${added.length > 30 ? `\n and ${added.length - 30} more` : ""}` : ""].filter(Boolean).join("\n") || "Nothing has changed since the last commit.");
+  }
+
+  const leave = () => ending(EXIT.stopped);
+  process.on("SIGTERM", leave); process.on("SIGHUP", leave);
+  try {
+    if (c.on) output.write("\x1b[22;0t"); // the terminal keeps its title, to have it back at the end
+    box.start(); box.askBackground();
+    opening = chosenChat(orbit, o, pickChat).then((how) => open(how)); await opening;
+    const branch = chat.plain ? "" : spawnSync("git", ["branch", "--show-current"], { cwd: chat.cwd, encoding: "utf8", windowsHide: true }).stdout?.trim();
+    if (c.on && light === null) await Promise.race([background, new Promise((r) => { setTimeout(r, 60); })]); // it has had all the time the chat took to open
+    const mark = chat.fresh && !o.message ? welcome(["", c.bold(glow("Orbit", c)), `${chat.model?.id ?? "No model"}${chat.thinking ? c.dim(` · thinking ${chat.thinking}`) : ""}`, c.dim(chat.plain ? "An ordinary chat, not in a project" : `${chat.cwd.replace(homedir(), "~")}${branch ? ` · ${clean(branch)}` : ""}`), "", c.dim("/ commands   @ files   ! run something")], c, output) : null;
+    print(mark ? `\n${mark}\n` : `${where()}${chat.plain ? `\n${c.dim("Not in a project folder, so this is an ordinary chat.")}` : ""}\n`);
+    if (o.message) { print(you(o.message)); await send(o.message).catch(trouble); }
+    offerTab().catch(() => {});
+    const code = await over;
+    box.close();
+    if (chat.working && !lost) output.write(`${c.dim("Orbit goes on with this. Come back to it with: orbit -c")}\n`);
+    else if (chat.said || !chat.fresh) output.write(`${c.dim(`Go on with this chat: orbit -r ${chat.id}`)}\n`);
+    return code;
+  } finally { clearInterval(clock); clearInterval(moving); clearInterval(usage); box.close(); if (c.on) output.write("\x1b[23;0t"); process.off("SIGTERM", leave); process.off("SIGHUP", leave); await chat?.leave(); }
+}
