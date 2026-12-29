@@ -1,0 +1,280 @@
+// The Tools group of the settings, in the terminal: what Orbit can use, skills, repositories, jobs, what comes from Claude Code
+// and Codex, and the editors (public/js/tools-settings.js, repos-settings.js, agents-settings.js, setup-settings.js,
+// editors-settings.js in the window).
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { refOf } from "./client.mjs";
+import { copyText } from "./pictures.mjs";
+import { ago } from "./look.mjs";
+import { ask, count, day, enc, flat, inBrowser, line, link, longText, nameOf, onOff, page, pickPath, said, several, short, soft, until, wait, warn, watch, when, yes } from "./menu.mjs";
+
+const caps = (t) => t.orbit.get("/api/capabilities"), cap = (t, path, input) => t.orbit.post(`/api/capabilities/${path}`, input);
+const MODES = [["chat", "Chat"], ["code", "Code"], ["agents", "Agents"]];
+const where = (modes) => { const on = MODES.filter(([m]) => modes[m]).map(([, l]) => l); return on.length === 3 ? "on" : on.length ? `on in ${on.join(" and ")}` : "off"; };
+const modeRows = (modes, save) => MODES.map(([m, label]) => onOff(`On in ${label}`, Boolean(modes[m]), (t, on) => save(t, { [m]: on })));
+
+// ---------- tools ----------
+const state = (s, installs) => (Object.values(s.modes).every((v) => !v) ? "off" : s.signedIn === false ? "signed out" : s.error ? "didn't start" : installs?.[s.name]?.state === "running" ? "downloading, only this once" : [where(s.modes), s.running && s.tools ? count(s.tools.length, "tool") : ""].filter(Boolean).join(" · "));
+export async function toolsPage(t) {
+  const d = await caps(t);
+  return { title: "Tools", search: true, rows: [
+    link("Add a tool", `${d.gallery.length} ready: Gmail, Slack, Linear, a database…`, (x) => addTool(x)),
+    link("Bring over from Claude Code or Codex", "", bringTools),
+    ...d.servers.map((s) => link(s.title, state(s, d.installs), (x) => page(x, (y) => serverPage(y, s.name)), { also: `${s.name} ${s.blurb}`, help: s.blurb })),
+    ...d.builtins.map((b) => onOff(b.name, b.on, (x, on) => cap(x, "builtin", { id: b.id, on }), { help: b.blurb, note: `${b.on ? "on" : "off"} · Orbit's own` })),
+    ...(d.pictures?.supported ? [link("Pictures on your ChatGPT plan", d.pictures.on ? "on" : "off", planPictures, { help: "Orbit uses OpenAI's own Codex for this, and you sign in once more. Pictures count toward your plan's Codex limits." })] : []),
+  ] };
+}
+async function planPictures(t) {
+  const at = "/api/pictures/chatgpt", p = await t.orbit.get(at);
+  if (p.on) {
+    if (!await yes(t, "Stop using your ChatGPT plan for pictures?", { yes: "Turn off", note: "Orbit signs out and removes what it downloaded; your pictures stay" })) return;
+    await t.orbit.post(`${at}/off`, {}); said(t, "Pictures no longer use your ChatGPT plan."); return;
+  }
+  if (!await yes(t, "Use your ChatGPT plan for pictures?", { yes: "Use it", note: `${p.bytes ? `downloads ${Math.round(p.bytes / 1e6)} MB, then ` : ""}opens OpenAI's sign-in in your browser` })) return;
+  await t.orbit.post(`${at}/start`, {});
+  const ready = async () => { for (;;) { const { job } = await t.orbit.get(at); if (job?.url || !["download", "signin"].includes(job?.state)) return job; await new Promise((r) => setTimeout(r, 500)); } };
+  const job = await wait(t, "Getting it ready…", ready());
+  if (job?.url && !await inBrowser(t, job.url, async () => ((await t.orbit.get(at)).job?.state === "signin" ? null : { done: true }))) { await t.orbit.post(`${at}/cancel`, {}); return; }
+  const now = await t.orbit.get(at);
+  if (now.on) said(t, "Pictures now use your ChatGPT plan."); else warn(t, `It didn't work: ${now.job?.reason ?? "the sign-in didn't finish."}`);
+}
+async function serverPage(t, name) {
+  const s = (await caps(t)).servers.find((x) => x.name === name); if (!s) return { title: name, rows: [], none: "It was removed." };
+  return { title: s.title, text: s.blurb, rows: [
+    ...(s.signedIn === false ? [line("Signed out", "sign in again to use it")] : s.error ? [line("It didn't start", s.error.split("\n")[0])] : []),
+    ...modeRows(s.modes, (x, modes) => cap(x, "server/modes", { name, modes })),
+    link("What it can do", s.off.length ? `${s.off.length} switched off` : "each can be switched off", async (x) => {
+      const r = await wait(x, "Starting it to see what it can do…", cap(x, "server/check", { name })); if (!r.ok) return warn(x, r.error); if (!r.tools.length) return x.print("It offers no tools.");
+      await page(x, async (y) => { const off = (await caps(y)).servers.find((z) => z.name === name)?.off ?? []; return { title: `What ${flat(s.title)} can do`, rows: r.tools.map((k) => onOff(k.name, !off.includes(k.name), (z, on) => cap(z, "server/tool", { server: name, tool: k.name, on }), { help: k.description })) }; });
+    }),
+    link("Test it", "", async (x) => { const r = await wait(x, "Starting it…", cap(x, "server/check", { name })); if (r.ok) said(x, `${s.title} works: ${count(r.tools.length, "tool")}.`); else warn(x, r.error); }),
+    ...(s.signedIn !== null && s.signedIn !== undefined ? [link("Sign in again", "in your browser", async (x) => toolSignIn(x, (await cap(x, "server/signin", { name })).signIn, s.title))] : []),
+    ...(s.builtin ? [] : [link("Remove it", "", async (x) => { if (!await yes(x, `Remove ${flat(s.title)}?`, { yes: "Remove", note: "you can add it again" })) return undefined; await cap(x, "server/remove", { name }); said(x, `Removed ${s.title}.`); return "back"; })]),
+  ] };
+}
+async function toolSignIn(t, { url, state: st }, label) {
+  const r = await inBrowser(t, url, async () => { const a = await soft(t.orbit.get(`/api/capabilities/server/signin?state=${enc(st)}`)); return a?.done ? a : null; }); if (!r) return false;
+  if (!r.ok) { warn(t, r.error ?? "The sign-in didn't finish."); return false; }
+  if (r.problem) warn(t, `You're signed in to ${flat(label)}, but it didn't start: ${r.problem}`); else said(t, `${label} is connected.`); return true;
+}
+// By name: one that is here opens, any other is added.
+export async function openTool(t, want) { const s = (await caps(t)).servers.find((x) => [x.name, x.title].some((y) => String(y).toLowerCase() === want.toLowerCase())); return s ? page(t, (x) => serverPage(x, s.name)) : addTool(t, want); }
+const HOW = { oauth: "sign in", key: "needs a key", open: "free" };
+export async function addTool(t, want = "") {
+  const d = await caps(t), low = want.toLowerCase(), hit = want && d.gallery.find((g) => g.id === low || g.name.toLowerCase() === low);
+  let g = hit;
+  if (!g) {
+    const item = (x) => ({ label: flat(x.name), note: `${x.added ? "added" : HOW[x.auth] ?? (x.local ? "on this computer" : "")} · ${flat(x.blurb)}`, also: x.category ?? "", g: x });
+    const x = await t.box.pick({ title: want ? `Nothing here is called "${want}". Which tool?` : "Which tool?", search: true, items: [...d.gallery.filter((y) => !y.added).map(item), { label: "Search for something else…", note: "in the official MCP registry", also: "registry more other", more: true }, { label: "A tool server of your own", note: "an address or a command", also: "custom mcp server", own: true }] });
+    if (!x) return false; if (x.own) return ownServer(t);
+    if (x.more) {
+      const q = await ask(t, "What are you looking for?"); if (!q) return false;
+      const { results } = await wait(t, "Searching…", t.orbit.get(`/api/capabilities/registry?q=${enc(q)}`)); if (!results.length) { t.print("Nothing found."); return false; }
+      t.print(t.c.dim("Published by their makers, not checked by Orbit."));
+      const y = await t.box.pick({ title: `For "${q}"`, search: true, items: results.slice(0, 50).map((r) => ({ ...item(r), note: [r.publisher, flat(r.blurb)].filter(Boolean).join(" · ") })) }); if (!y) return false; g = y.g;
+    } else g = x.g;
+  }
+  t.print(`${t.c.bold(flat(g.name))}  ${flat(g.blurb)}`);
+  if (g.remote) t.print(t.c.dim("This tool runs on the company's servers. What Orbit sends it follows their privacy terms."));
+  if (g.registryName && g.local) { t.print(t.c.yellow(`This runs on your computer as you: ${flat(g.publisher)} wrote it, not Orbit. Only add tools you trust.`)); if (!await yes(t, "Add it?", { yes: "I trust it" })) return false; }
+  if (g.redirect) t.print(`Redirect address, for the app you make there: ${g.redirect}`);
+  const answers = {};
+  for (const q of [...g.ask, ...(g.client ? [{ key: "clientId", label: "Client id", type: "text", help: g.clientHelp }, { key: "clientSecret", label: "Client secret", type: "secret" }] : [])]) {
+    if (q.help) t.print(t.c.dim(flat(q.help)));
+    const v = q.type === "folder" ? await pickPath(t, "Which folder can it use?") : await ask(t, `${flat(q.label)}${q.optional ? ", or just Enter" : ""}`, { hidden: q.type === "secret", empty: Boolean(q.optional) });
+    if (v === null) return false; answers[q.key] = v;
+  }
+  const r = await wait(t, g.remote ? "Connecting…" : "Downloading, only this once…", cap(t, "server/connect", { id: g.id, answers }));
+  if (r.signIn) return toolSignIn(t, r.signIn, g.name);
+  if (r.check?.ok) said(t, `${g.name} is ready.`); else warn(t, `${flat(g.name)} was added but didn't start: ${r.check?.error ?? ""}`); return true;
+}
+async function ownServer(t) {
+  const name = await ask(t, "A name for it", { ghost: "weather" }); if (!name) return false;
+  const how = await t.box.pick({ title: "How is it reached?", items: [{ label: "A web address", url: true }, { label: "A command", note: "it runs on this computer as you; only add ones you trust" }] }); if (!how) return false;
+  let input;
+  if (how.url) { const url = await ask(t, "Its address", { ghost: "https://example.com/mcp" }); if (!url) return false; const token = await ask(t, "Its token, or just Enter if it needs none", { hidden: true, empty: true }); if (token === null) return false; input = { name, url, token }; }
+  else { const text = await ask(t, "Its command", { ghost: "/path/to/server --stdio" }); if (!text) return false; const parts = (text.match(/"[^"]*"|\S+/g) ?? []).map((a) => a.replace(/^"|"$/g, "")); input = { name, command: parts.shift() ?? "", args: parts }; }
+  const r = await wait(t, "Connecting…", cap(t, "server/add", input));
+  if (r.signIn) return toolSignIn(t, r.signIn, r.name);
+  if (r.check?.ok) said(t, `${r.name} is ready: ${count(r.check.tools.length, "tool")}.`); else warn(t, `Added, but it didn't start: ${r.check?.error ?? ""}`); return true;
+}
+async function bringTools(t) {
+  const { servers } = await t.orbit.get("/api/capabilities/elsewhere"), fresh = servers.filter((s) => !s.added);
+  if (!fresh.length) return void t.print(servers.length ? "Everything set up for Claude Code, Codex and your projects is already here." : "Orbit found no tool servers set up for Claude Code or Codex, and none in your projects.");
+  t.print(t.c.dim("Each of these runs a program or connects to an address. Add the ones you know. They will be on for Code."));
+  const ids = await several(t, "Which ones?", fresh.map((s) => ({ label: s.name, note: `${flat(s.runs)} · ${flat(s.from)}${s.project ? `, only in ${nameOf(s.project)}` : ""}`, id: s.id })), { done: "Add these" }); if (!ids?.length) return undefined;
+  const { added } = await wait(t, "Adding them…", cap(t, "elsewhere", { ids })), bad = added.filter((a) => !a.ok), good = added.filter((a) => a.ok);
+  if (good.length) said(t, `Added ${good.map((a) => a.name).join(", ")}.`); if (bad.length) warn(t, `Didn't start: ${bad.map((a) => a.name).join(", ")}.`);
+  return undefined;
+}
+
+// ---------- skills ----------
+export async function skillsPage(t) {
+  const { skills } = await caps(t), mine = skills.filter((k) => !k.builtin), row = (k) => link(k.name.replace(/-/g, " "), `${where(k.modes)}${k.builtin ? " · Orbit's own" : ""}`, (x) => page(x, (y) => skillPage(y, k.name)), { help: k.description.slice(0, 300), also: k.description });
+  return { title: "Skills", text: "Step-by-step know-how Orbit follows for certain jobs.", search: true, rows: [
+    link("New skill", "teach Orbit how you like something done", async (x) => {
+      const name = await ask(x, "Its name", { ghost: "weekly-report" }); if (!name) return; const description = await ask(x, "When should Orbit use it?", { ghost: "When I ask for my weekly report" }); if (!description) return;
+      const instructions = await longText(x, "What should Orbit do?"); if (!instructions) return; await cap(x, "skill/create", { name, description, instructions }); said(x, "Skill saved.");
+    }),
+    link("Import a skill", "a folder, a .zip or a .skill file", async (x) => {
+      x.print(x.c.dim("Only import skills from people you trust: a skill can tell Orbit to run programs."));
+      const w = await x.box.pick({ title: "What is it?", items: [{ label: "A folder", note: "with a SKILL.md inside" }, { label: "A .zip or .skill file", file: true }] }); if (!w) return;
+      const path = await pickPath(x, w.file ? "Which file?" : "Which folder?", { only: w.file ? /\.(zip|skill)$/i : null }); if (!path) return;
+      const { added } = await cap(x, "skill/import", w.file ? { archive: readFileSync(path).toString("base64") } : { path }); said(x, `Imported ${added.join(", ")}.`);
+    }),
+    ...mine.map(row), ...skills.filter((k) => k.builtin).map(row),
+  ] };
+}
+async function skillPage(t, name) {
+  const k = (await caps(t)).skills.find((x) => x.name === name); if (!k) return { title: name, rows: [], none: "It was deleted." };
+  return { title: k.name.replace(/-/g, " "), text: k.description, rows: [...modeRows(k.modes, (x, modes) => cap(x, "skill/modes", { name, modes })), ...(k.builtin ? [] : [link("Delete it", "", async (x) => { if (!await yes(x, `Delete the skill ${flat(name)} and its folder?`, { yes: "Delete" })) return undefined; await cap(x, "skill/remove", { name }); said(x, "Skill deleted."); return "back"; })])] };
+}
+
+// ---------- repositories ----------
+export async function reposPage(t) {
+  const d = await t.orbit.get("/api/repos");
+  return { title: "Repositories", text: `Link GitHub, GitLab and other code hosts so Orbit can clone, pull and push. Tokens stay on this computer${process.platform === "darwin" ? ", in your Keychain" : ""}.`, rows: [
+    link("Clone a repository", "", (x) => cloneRepo(x)), link("Link an account", "GitHub, GitLab, Bitbucket, your own server…", (x) => linkHost(x)),
+    ...d.connections.map((c) => link(c.name || c.login, c.label, async (x) => {
+      const w = await x.box.pick({ title: `${flat(c.login || c.name)} on ${flat(c.label)}`, items: [{ label: "Its repositories", list: true }, { label: "Unlink", note: "Orbit forgets the token; what you cloned stays", out: true }] });
+      if (w?.list) await cloneRepo(x, "", c.id); if (w?.out && await yes(x, `Unlink ${flat(c.label)}?`, { yes: "Unlink", note: "pushing will ask for a password until you link it again" })) { await x.orbit.post("/api/repos/remove", { id: c.id }); said(x, `${c.label} unlinked.`); }
+    })),
+  ] };
+}
+async function linkHost(t) {
+  const { hosts } = await t.orbit.get("/api/repos"), h = (await t.box.pick({ title: "Which host?", search: true, items: hosts.map((x) => ({ label: flat(x.label), note: x.self ? "a server of your own" : x.signIn ? "sign in, or a token" : "a token", x })) }))?.x; if (!h) return false;
+  if (h.signIn) {
+    const w = await t.box.pick({ title: `Link ${flat(h.label)}`, items: [{ label: `Continue with ${flat(h.label)}`, note: "in your browser, nothing to paste", go: true }, { label: "Paste a token" }] }); if (!w) return false;
+    if (w.go) {
+      const f = await t.orbit.post("/api/repos/signin/start", { host: h.id }); t.print(`Enter this code on ${flat(h.label)}: ${t.c.bold(flat(f.userCode))}`);
+      const r = await inBrowser(t, f.url, async () => { const a = await soft(t.orbit.post("/api/repos/signin/poll", { flow: f.flow })); return a && a.state !== "pending" ? a : null; }, { every: Math.max(1500, (f.interval ?? 5) * 1000) }); if (!r) return false;
+      if (r.state === "done") { said(t, `Linked ${r.connection.label} as ${r.connection.login}.`); return true; }
+      warn(t, r.state === "denied" ? "The sign-in was cancelled on the site." : r.state === "expired" ? "The code ran out. Try again." : r.error || "The sign-in didn't finish."); return false;
+    }
+  }
+  const input = { host: h.id };
+  for (const [need, key, title, ghost] of [[h.self, "base", "Its address", "https://git.example.com"], [h.needsOrg, "org", "Organization: the name after dev.azure.com/", "contoso"], [h.needsEmail, "email", "Atlassian account email", "you@example.com"], [h.needsUser, "user", "Username", "you"]]) if (need && !(input[key] = await ask(t, title, { ghost }))) return false;
+  if (h.tokenHelp) t.print(t.c.dim(flat(h.tokenHelp))); if (h.tokenUrl) t.print(t.c.dim(`Make one at ${h.tokenUrl.replace("{base}", input.base ? `${/^https?:/.test(input.base) ? "" : "https://"}${input.base.replace(/\/+$/, "")}` : "").replace("{org}", enc(input.org ?? ""))}`));
+  const r = await until(t, h.needsUser ? "Token or password" : "Token", (token) => t.orbit.post("/api/repos/token", { ...input, token }), { hidden: true }); if (!r) return false;
+  said(t, `Linked ${r.connection.label} as ${r.connection.login}.`); return true;
+}
+// orbit repos, /repos: an address to clone, or a pick from the linked accounts. True once it's here.
+export async function cloneRepo(t, address = "", id = null) {
+  let url = address, connection = id;
+  if (!url) {
+    const { connections } = await t.orbit.get("/api/repos");
+    const lists = await wait(t, "Reading your repositories…", Promise.all(connections.filter((c) => !id || c.id === id).map((c) => t.orbit.post("/api/repos/list", { id: c.id }).then((r) => r.repos.map((x) => ({ ...x, c })), (error) => { warn(t, `${flat(c.label)}: ${error.message}`); return []; }))));
+    const x = await t.box.pick({ title: "Which repository?", search: true, items: [{ label: "Paste its address", type: true }, ...lists.flat().map((r) => ({ label: flat(r.fullName), note: [r.private ? "private" : "", flat(r.description)].filter(Boolean).join(" · "), r }))] }); if (!x) return false;
+    if (x.type) { url = await ask(t, "Its address", { ghost: "https://github.com/owner/name" }); if (!url) return false; } else { url = x.r.cloneUrl; connection = x.r.c.id; }
+  }
+  const name = url.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "repository";
+  const at = await ask(t, "Where should it go?", { start: short(join(homedir(), "Documents", "Repositories", name)) }); if (!at) return false;
+  const { job, dest } = await t.orbit.post("/api/repos/clone", { url, dest: at.replace(/^~(?=[\\/]|$)/, homedir()), connection });
+  const r = await watch(t, `Cloning ${flat(name)}…`, async () => { const s = await soft(t.orbit.get(`/api/repos/clone?id=${enc(job)}`)); if (s?.state === "running" && s.phase) t.box.retitle(`Cloning ${flat(name)}: ${flat(s.phase)} ${s.progress ?? 0}%`); return s && s.state !== "running" ? s : null; }, { minutes: 60, every: 700 });
+  if (!r) { t.print(`It carries on by itself, into ${short(dest)}.`); return false; }
+  if (r.state !== "done") { warn(t, r.error || "It couldn't be cloned."); return false; }
+  await t.orbit.post("/api/projects", { path: r.dest ?? dest, kind: "engineering", pinned: false }); said(t, `Cloned into ${short(r.dest ?? dest)}. Open it: cd "${short(r.dest ?? dest).replace(/^~/, "$HOME")}" && orbit`); return true;
+}
+
+// ---------- jobs ----------
+export const JOB = { scheduled: "on", paused: "paused", running: "running now", waiting_for_limit: "waiting for a usage limit", waiting_for_approval: "needs you", done: "done", failed: "failed" };
+export const jobNote = (j) => [JOB[j.status] ?? j.status, j.trigger ? j.when : j.schedule ? j.schedule.text : "once", j.nextRun && j.enabled ? `next ${when(j.nextRun)}` : "", j.on ? `on ${j.on.name}` : ""].filter(Boolean).join(" · ");
+export async function jobsPage(t) {
+  const [{ jobs, computers }, ch] = await Promise.all([t.orbit.get("/api/jobs"), t.orbit.get("/api/channels").catch(() => null)]);
+  return { title: "Jobs", text: "Work Orbit does on its own: once in the background, on a schedule, or when something happens. Each run is a chat you can read.", rows: [
+    link("New job", "like: every Monday at 9:00", (x) => newJob(x)),
+    ...jobs.map((j) => link(j.name, jobNote(j), (x) => page(x, (y) => jobPage(y, j.id, computers)), { help: j.problem || j.prompt.slice(0, 300) })),
+    ...(ch?.telegram ? [link("Telegram", ch.telegram.connected ? `@${ch.telegram.bot}, ${count(ch.telegram.chats.length, "chat")} paired` : "talk to Orbit from Telegram", (x) => page(x, telegramPage), { also: "phone bot" })] : []),
+  ] };
+}
+async function jobPage(t, id, computers = []) {
+  const j = (await t.orbit.get("/api/jobs")).jobs.find((x) => x.id === id); if (!j) return { title: "Job", rows: [], none: "It was deleted." };
+  const can = j.cwd ? computers.filter((c) => c.alwaysOn || c.id === (j.cwdOn ?? j.homeId)) : computers, home = computers.find((c) => c.id === j.homeId);
+  return { title: j.name, text: `${jobNote(j)}. ${j.prompt.slice(0, 400)}${j.problem ? ` Problem: ${j.problem}` : ""}`, rows: [
+    ...(["running", "waiting_for_approval"].includes(j.status) ? [] : [link("Run now", "", async (x) => { const r = await x.orbit.post("/api/jobs/run", { id }); said(x, r?.there ? "Started on the computer it belongs to." : "Started. It runs in the background."); })]),
+    ...(j.threadId ? [link("Read the last run", j.runs?.[0]?.at ? ago(j.runs[0].at) : "", async (x) => { if (x.openChat) { await x.openChat(`local:${j.threadId}`); return "done"; } x.print(`orbit --resume ${j.threadId}`); return undefined; })] : []),
+    ...(j.schedule || j.trigger ? [onOff("Turned on", j.enabled, (x, enabled) => x.orbit.post("/api/jobs/update", { id, enabled }))] : []),
+    ...(can.length > 1 && j.schedule ? [link("Computer that runs it", home ? (home.here ? "this computer" : home.name) : "", async (x) => { const c = await x.box.pick({ title: "Which computer runs it?", items: can.map((y) => ({ label: y.here ? "This computer" : flat(y.name), note: y.alwaysOn ? "always on" : "", y })) }); if (c) await x.orbit.post("/api/jobs/update", { id, home: c.y.id }); })] : []),
+    link("Delete it", "", async (x) => { if (!await yes(x, "Delete this job?", { yes: "Delete", note: "chats from earlier runs stay" })) return undefined; await x.orbit.post("/api/jobs/remove", { id }); said(x, "Deleted."); return "back"; }),
+  ] };
+}
+const STARTS = [["now", "Now, once", "in the background"], ["time", "At a time, or again and again", "every Monday at 9:00"], ["file", "A file appears in a folder"], ["email", "An email arrives"], ["slack", "A Slack message is posted"], ["pull_request", "A pull request is opened"], ["review", "My review is asked for on a pull request"]];
+export async function newJob(t, prompt = "") {
+  const { computers = [], events = {} } = await t.orbit.get("/api/jobs");
+  prompt ||= await longText(t, "What should it do?"); if (!prompt) return false;
+  const start = (await t.box.pick({ title: "When should it start?", items: STARTS.map(([id, label, note]) => ({ label, note, id })) }))?.id; if (!start) return false;
+  const opt = (title, ghost) => ask(t, `${title}, or just Enter`, { ghost, empty: true });
+  let trigger = null, schedule = null;
+  if (start === "time") { schedule = await ask(t, "When?", { ghost: "every Monday at 9:00, weekdays at 8:30, every 2 hours" }); if (!schedule) return false; }
+  if (start === "file") { const folder = await pickPath(t, "Which folder should it watch?"); if (!folder) return false; const match = await opt("Only files named", "*.pdf"); if (match === null) return false; trigger = { type: "file", folder, match: match || null }; }
+  if (start === "email") {
+    const apps = [["gmail", "Gmail"], ["outlook", "Outlook"]].filter(([id]) => events[id]); if (!apps.length) { t.print("Gmail or Outlook isn't connected yet. Connect one: /tools"); return false; }
+    const app = apps.length > 1 ? (await t.box.pick({ title: "Which mail?", items: apps.map(([id, label]) => ({ label, id })) }))?.id : apps[0][0]; if (!app) return false;
+    const from = await opt("Only from", "billing@example.com"); if (from === null) return false; const match = await opt("Only with these words", "invoice"); if (match === null) return false; trigger = { type: "email", app, from: from || null, match: match || null };
+  }
+  if (start === "slack") {
+    if (!events.slack) { t.print("Slack isn't connected yet. Connect it: /tools"); return false; }
+    const channel = await ask(t, "Which channel?", { ghost: "#support" }); if (!channel) return false; const from = await opt("Only from", "a person's name"); if (from === null) return false; const match = await opt("Only with these words", "urgent"); if (match === null) return false; trigger = { type: "slack", channel, from: from || null, match: match || null };
+  }
+  if (start === "pull_request" || start === "review") { const folder = await pickPath(t, "Which repository?"); if (!folder) return false; trigger = { type: "pull_request", folder, what: start === "review" ? "review" : "opened" }; }
+  const place = await t.box.pick({ title: "Where does it work?", items: [{ label: "Like a chat", note: "no folder" }, { label: "In a folder", note: "like Code", folder: true }] }); if (!place) return false;
+  const cwd = place.folder ? await pickPath(t, "Which folder should it work in?") : null; if (place.folder && !cwd) return false;
+  const { models } = await t.orbit.models(), m = await t.box.pick({ title: "Which model?", search: true, items: [{ label: "The same as new chats", usual: true }, ...models.map((x) => ({ label: refOf(x), m: x }))] }); if (!m) return false;
+  const model = m.m ? (m.m.provider === "lmstudio" ? m.m.id : `${m.m.provider}:${m.m.id}`) : null;
+  const can = trigger ? [] : cwd ? computers.filter((c) => c.here || c.alwaysOn) : computers; let home = null;
+  if (can.length > 1) { const c = await t.box.pick({ title: "Which computer runs it?", items: can.map((y) => ({ label: y.here ? "This computer" : flat(y.name), note: y.alwaysOn ? "always on" : "", y })) }); if (!c) return false; home = c.y.id; }
+  const name = await opt("A name for it", "Weekly notes summary"); if (name === null) return false;
+  const send = (s) => t.orbit.post("/api/jobs", { prompt, trigger, schedule: s, name: name || null, cwd, model, home });
+  const job = await send(schedule).catch(async (error) => { if (!schedule || error.status !== 400) throw error; warn(t, error.message); return until(t, "When?", send, { start: schedule }); }); if (!job) return false;
+  said(t, job.trigger ? `Saved. It runs ${job.when}.` : job.schedule ? `Saved. Next run ${when(job.nextRun)}.` : "Started. It runs in the background."); return true;
+}
+async function telegramPage(t) {
+  const { telegram: g } = await t.orbit.get("/api/channels");
+  if (!g.connected) return { title: "Telegram", text: "In Telegram, message @BotFather, send /newbot, and paste the token it gives you here.", rows: [link("Paste the bot's token", "", async (x) => { if (await until(x, "The bot's token", (token) => x.orbit.post("/api/channels/telegram", { token }), { hidden: true })) said(x, "Connected. Now pair your chat with the code."); })] };
+  return { title: `Telegram: @${g.bot}`, text: `Orbit answers only chats you pair, and asks there before risky actions. To pair one, open https://t.me/${g.bot} and send this code. It works once: ${g.pairCode}`, rows: [
+    line("Code to pair a chat", g.pairCode), ...g.chats.map((c) => link(c.name, "paired", async (x) => { if (await yes(x, `Unpair ${flat(c.name)}?`, { yes: "Unpair" })) await x.orbit.post("/api/channels/unpair", { chatId: Number(c.id) }); })),
+    link("Disconnect", "", async (x) => { if (await yes(x, "Disconnect Telegram?", { yes: "Disconnect", note: "Orbit forgets its token" })) await x.orbit.post("/api/channels/telegram/disconnect"); }),
+  ] };
+}
+
+// ---------- from Claude Code and Codex ----------
+const WHEN = { SessionStart: "when a chat starts", UserPromptSubmit: "when you send a message", PreToolUse: "before a step", PermissionRequest: "before Orbit asks you", PostToolUse: "after a step", PostToolUseFailure: "after a step failed", Notification: "when Orbit needs you", SubagentStart: "when a helper starts", SubagentStop: "when a helper is done", Stop: "when the answer is done", PreCompact: "before a long chat is shortened" };
+async function setupPage(t) {
+  const d = await t.orbit.get("/api/setup"), at = (x) => (x.project ? `only in ${nameOf(x.project)}` : "in every project"), save = (key) => (x, on) => x.orbit.post("/api/setup", { keys: [key], on });
+  return { title: "From Claude Code and Codex", text: "Your instructions, commands and skills from there already work in Code. Here you choose the rest.", rows: [
+    link("Old chats", "copy them here, to read and continue", oldChats), link("Tool servers", "", bringTools),
+    ...d.hooks.map((h) => (h.why ? line(h.command, `hook, not used: ${h.why}`) : onOff(h.command, h.on, save(h.key), { note: `${h.on ? "on" : "off"} · runs ${WHEN[h.event] ?? h.event}${h.matcher && h.matcher !== "*" ? ` (${h.matcher})` : ""}, ${at(h)}`, also: "hook" }))),
+    ...d.rules.map((r) => (r.does === "allow" ? onOff(r.text, r.on, save(r.key), { note: `${r.on ? "on" : "off"} · allows without asking, ${at(r)}`, also: "rule" }) : line(r.text, `${r.does === "deny" ? "forbidden" : "asks you first"}, always on · ${at(r)}`))),
+    ...d.agents.map((a) => line(`@${a.name}`, `sub-agent, ${at(a)} · ${flat(a.description)}`)),
+  ] };
+}
+async function oldChats(t) {
+  const { chats } = await wait(t, "Looking for your chats…", t.orbit.get("/api/setup/chats")), free = chats.filter((c) => c.there && !c.here);
+  if (!free.length) return void t.print(chats.length ? "The chats Orbit can bring over are all here already." : "Orbit found no Claude Code or Codex chats on this computer.");
+  const folders = [...new Set(free.map((c) => c.folder))], f = folders.length > 1 ? await t.box.pick({ title: "From which project?", search: true, items: [{ label: "All of them", all: true, note: count(free.length, "chat") }, ...folders.map((x) => ({ label: nameOf(x) || "No folder", note: count(free.filter((c) => c.folder === x).length, "chat"), x }))] }) : { all: true }; if (!f) return undefined;
+  const some = f.all ? free : free.filter((c) => c.folder === f.x), all = await t.box.pick({ title: `${count(some.length, "chat")}. Which ones?`, items: [{ label: "Choose", pick: true }, { label: some.length > 200 ? "The newest 200" : "All of them" }] }); if (!all) return undefined;
+  const ids = all.pick ? await several(t, "Which chats?", some.map((c) => ({ label: c.title, note: `${nameOf(c.folder)} · ${flat(c.from)} · ${day(c.at)}`, id: c.id })), { done: "Bring these over", most: 200 }) : some.slice(0, 200).map((c) => c.id); if (!ids?.length) return undefined;
+  const { brought, failed } = await wait(t, "Bringing them over…", t.orbit.post("/api/setup/chats", { ids })); if (brought.length) said(t, `Brought over ${count(brought.length, "chat")}. Find them with /chats.`); if (failed.length) warn(t, `${count(failed.length, "chat")} couldn't be read: ${failed[0]?.why ?? ""}`); return undefined;
+}
+
+// ---------- terminal and editors ----------
+async function editorsPage(t) {
+  const s = await t.orbit.get("/api/terminal-setup"), set = (input) => (x, on) => x.orbit.post("/api/terminal-setup", { ...input, on });
+  const setup = (id) => JSON.stringify({ agent_servers: { Orbit: { ...(id === "zed" ? { type: "custom" } : {}), command: s.command.file, args: ["acp"] } } }, null, 2);
+  return { title: "Terminal and editors", text: "Orbit's extension is a chat beside your code. It knows the file you have open and what you selected.", rows: [
+    onOff("The orbit command", Boolean(s.command), async (x, on) => { if (!on && !await yes(x, "Take the orbit command away?", { yes: "Take it away", note: "you are using it now; Orbit's window can put it back" })) return; await set({ command: true })(x, on); }, { note: s.command?.hiddenBy ? `another program called orbit comes first: ${s.command.hiddenBy}` : s.command ? "on" : "off" }),
+    ...s.editors.map((e) => onOff(e.name, e.on, set({ editor: e.id }), { also: "editor extension" })), ...(s.editors.length ? [] : [line("No editor found", "it works in VS Code, Cursor, Windsurf and others like them")]),
+    ...(s.command ? [["zed", "Zed", "In Zed, open its settings file and paste this in."], ["jetbrains", "JetBrains", "In AI Chat, choose Add Custom Agent from the menu at the top right, and paste this in the file that opens."]].map(([id, name, how]) => link(name, "copy its setup", async (x) => { x.print(setup(id)); x.print(await copyText(setup(id), { env: x.env, output: x.box.output }) ? `Copied. ${how}` : how); })) : []),
+  ] };
+}
+
+export const TOOL_PAGES = [
+  ["tools", "Tools", "web search, Gmail, Slack, a database…", toolsPage],
+  ["skills", "Skills", "know-how for certain jobs", skillsPage],
+  ["repos", "Repositories", "GitHub, GitLab, cloning", reposPage],
+  ["jobs", "Jobs", "work on a schedule or when something happens, Telegram", jobsPage],
+  ["setup", "From Claude Code and Codex", "hooks, rules, old chats", setupPage],
+  ["editors", "Terminal and editors", "the orbit command, VS Code, Zed", editorsPage],
+];
