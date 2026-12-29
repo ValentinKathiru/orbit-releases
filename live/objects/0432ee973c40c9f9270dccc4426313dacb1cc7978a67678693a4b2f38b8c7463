@@ -1,0 +1,208 @@
+// Finds the Orbit that runs on this computer and talks to it. Used by the terminal command (orbit.mjs) and by the
+// editor extension (../editor), which carries a copy. No dependencies, and nothing of Orbit's own is imported, so it
+// works from wherever it is copied to.
+//
+// Orbit writes where it is to ~/.orbit/cli/orbit.json each time it starts (../terminal-setup.mjs). The key to it is in
+// its data folder and only this user can read it.
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
+import { request } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const problem = (message, code = "failed") => Object.assign(new Error(message), { code });
+
+// What a script can tell apart by the exit code; the names are those of problem().
+export const EXIT = { ok: 0, failed: 1, usage: 2, refused: 3, "no-orbit": 4, "sign-in": 5, stopped: 130 };
+
+export const cliFolder = (env = process.env) => join(env.ORBIT_HOME || join(homedir(), ".orbit"), "cli");
+const place = (env) => join(cliFolder(env), "orbit.json");
+export const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+const tokenIn = (dataDir) => { try { return readFileSync(join(dataDir, "server-token"), "utf8").trim(); } catch { return ""; } };
+
+// { url, token, running, app, headless, exec }: ORBIT_URL and ORBIT_TOKEN when they are set, else what Orbit wrote. `running` is false
+// when the Orbit that wrote it has ended: its port may be another program's by now, so nothing is sent there.
+export function whereIsOrbit(env = process.env) {
+  let written = null;
+  try { written = JSON.parse(readFileSync(place(env), "utf8")); } catch { /* never set up here */ }
+  if (env.ORBIT_URL) return { url: env.ORBIT_URL.replace(/\/+$/, ""), token: env.ORBIT_TOKEN || tokenIn(env.ORBIT_DATA_DIR || written?.dataDir || ""), running: true, app: null };
+  if (env.ORBIT_DATA_DIR && env.ORBIT_DATA_DIR !== written?.dataDir) return { url: `http://127.0.0.1:${env.ORBIT_PORT || 4587}`, token: tokenIn(env.ORBIT_DATA_DIR), running: true, app: null };
+  if (!written) return null;
+  return { url: written.url, token: tokenIn(written.dataDir), running: alive(written.pid), app: written.app ?? null, headless: written.headless === true, exec: written.userData ? written.exec : null };
+}
+
+// Opens the Orbit app, in front only when asked. Returns false when there is no app to open.
+export function openApp(app, { front = false } = {}) {
+  if (!app?.path || !existsSync(app.path)) return false;
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const [command, args] = process.platform === "darwin" && app.path.endsWith(".app") ? ["/usr/bin/open", [...(front ? [] : ["-g"]), app.path]] : [app.path, []];
+  spawn(command, args, { env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+  return true;
+}
+
+// Starts Orbit with no window (start.mjs next to orbit.json; the app's own program runs it as Node). An Orbit from before
+// this is opened as an app instead. False when there is nothing to start, else { failed } once it is known that it didn't.
+export function startOrbit(at, env = process.env) {
+  const starter = join(cliFolder(env), "start.mjs");
+  if (!at?.exec || !existsSync(at.exec) || !existsSync(starter)) return openApp(at?.app) && { failed: false };
+  let out = "ignore"; try { out = openSync(join(cliFolder(env), "start.log"), "w", 0o600); } catch { /* it starts without */ }
+  const how = { failed: false }, p = spawn(at.exec, [starter], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, cwd: homedir(), detached: true, stdio: ["ignore", out, out], windowsHide: true });
+  if (typeof out === "number") closeSync(out);
+  p.on("error", () => { how.failed = true; }); p.on("exit", (code) => { how.failed = code !== 0; }); p.unref();
+  return how;
+}
+
+// Opens a web page in the person's browser. False when this computer can't.
+export function openPage(url, env = process.env) {
+  if (!/^https:\/\//.test(url)) return Promise.resolve(false);
+  const [command, args] = env.ORBIT_BROWSER ? [env.ORBIT_BROWSER, [url]] : process.platform === "darwin" ? ["/usr/bin/open", [url]] : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]] : ["xdg-open", [url]];
+  return new Promise((r) => { const p = spawn(command, args, { env, detached: true, stdio: "ignore" }); p.on("error", () => r(false)); p.on("spawn", () => { p.unref(); r(true); }); });
+}
+
+export class Orbit {
+  constructor({ url, token }, env = process.env) { this.url = url; this.token = token; this.env = env; }
+
+  // The Orbit on this computer, started first when it isn't running. `say` is told what is going on. `terminal`: a person's
+  // terminal, which an Orbit without a window stays there for.
+  static async connect({ start = true, say = () => {}, wait = 120_000, env = process.env, terminal = false } = {}) {
+    const at = whereIsOrbit(env);
+    if (!at) throw problem("Orbit isn't set up for the terminal on this computer. Open Orbit, then Settings > Tools > Terminal and editors.", "no-orbit");
+    const orbit = new Orbit(at, env); orbit.terminal = terminal;
+    if (await orbit.#works()) return orbit;
+    if (env.ORBIT_URL) throw problem(`Orbit doesn't answer at ${at.url}${at.token ? "" : ", and there is no key for it (ORBIT_TOKEN)"}.`, "no-orbit");
+    if (!start) throw problem("Orbit isn't running.", "no-orbit");
+    return orbit.again({ say, wait });
+  }
+  async #works() {
+    const at = whereIsOrbit(this.env);
+    if (!at?.running || !at.token) return false;
+    this.url = at.url; this.token = at.token;
+    try { const r = await this.#once("GET", "/api/about", { timeout: 5000 }); r.resume(); if (r.statusCode === 401) return false; if (r.statusCode >= 400) throw problem(`Orbit answered ${r.statusCode}.`); return true; }
+    catch (error) { if (error.code === "unreachable") return false; throw error; }
+  }
+  // Goes on with the Orbit that is there now: the app was opened, closed or updated, and its Orbit is another one. With
+  // `start` one is started when none comes by itself. Everything that asks meanwhile waits for the same one.
+  again({ start = true, say = () => {}, wait = 120_000 } = {}) {
+    if (start) this.wanted = true; // also when someone waited already without starting one
+    this.coming ??= (async () => {
+      let how = null, told = false;
+      for (const end = Date.now() + wait; Date.now() < end; await sleep(200)) {
+        if (await this.#works()) return this;
+        if (!this.wanted) continue;
+        how ??= startOrbit(whereIsOrbit(this.env), this.env);
+        if (!how) throw problem(!whereIsOrbit(this.env)?.app ? "Orbit isn't running. Open it and try again." : "The Orbit app isn't where it was on this computer. Open it once from where it is now, or get it from orbitharness.ai.", "no-orbit");
+        if (how.failed && !await this.#works()) throw problem("Orbit didn't start. To see why: orbit doctor", "no-orbit");
+        if (!told) { told = true; say("Starting Orbit…"); }
+      }
+      throw problem(this.wanted ? "Orbit didn't start in time. Try again, or see why: orbit doctor" : "Orbit isn't running.", "no-orbit");
+    })().finally(() => { this.coming = null; this.wanted = false; });
+    return this.coming;
+  }
+
+  // The app's window in front, on a folder or a chat ({ folder } or { chat }). When Orbit runs without the app, the app's own
+  // Orbit takes over first. False when there is no app here.
+  async showApp(what = {}) {
+    const at = whereIsOrbit(this.env);
+    if (!at?.headless) await this.post("/api/window/show", what);
+    if (!openApp(at?.app, { front: true })) return false;
+    if (!at.headless) return true;
+    for (const end = Date.now() + 60_000; whereIsOrbit(this.env)?.headless && Date.now() < end;) await sleep(300);
+    await this.again({ start: false, wait: 30_000 }); await this.post("/api/window/show", what);
+    return true;
+  }
+
+  // Orbit gets a new key each time it starts, and may be at another address then.
+  #lookAgain() {
+    const at = whereIsOrbit(this.env), changed = at?.running && at.token && (at.token !== this.token || at.url !== this.url);
+    if (changed) { this.url = at.url; this.token = at.token; }
+    return changed;
+  }
+  async #send(method, path, options) {
+    try {
+      const r = await this.#once(method, path, options);
+      if (r.statusCode !== 401 || !this.#lookAgain()) return r;
+      r.resume();
+    } catch (error) {
+      if (error.code !== "unreachable" || !error.refused) throw error;
+      if (!this.#lookAgain()) { if (!this.terminal || this.env.ORBIT_URL) throw error; await this.again(); } // it never got there, so asking again is safe
+    }
+    return this.#once(method, path, options);
+  }
+  #once(method, path, { body, timeout, signal, accept } = {}) {
+    return new Promise((done, fail) => {
+      const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+      const headers = { "x-orbit-token": this.token, "user-agent": "orbit-cli", ...(this.terminal ? { "x-orbit-terminal": String(process.pid) } : {}), ...(accept ? { accept } : {}), ...(data ? { "content-type": "application/json", "content-length": data.length } : {}) };
+      const r = request(`${this.url}${path}`, { method, headers, signal }, done);
+      r.on("error", (error) => fail(error.code === "ABORT_ERR" ? error : Object.assign(problem("Orbit doesn't answer. It may have been closed.", "unreachable"), { cause: error, refused: error.code === "ECONNREFUSED" })));
+      if (timeout) r.setTimeout(timeout, () => r.destroy(new Error("timeout")));
+      r.end(data);
+    });
+  }
+  async #json(method, path, options) {
+    const r = await this.#send(method, path, options);
+    let text = ""; r.setEncoding("utf8");
+    try { for await (const piece of r) text += piece; } catch (error) { throw Object.assign(problem("Orbit doesn't answer. It may have been closed.", "unreachable"), { cause: error }); }
+    let value = null; try { value = JSON.parse(text); } catch { /* not JSON: said below */ }
+    if (r.statusCode >= 400 || value === null) throw Object.assign(problem(value?.error ?? `Orbit answered ${r.statusCode} to ${path}`), { status: r.statusCode, errorCode: value?.errorCode ?? null });
+    return value;
+  }
+  get(path, options) { return this.#json("GET", path, options); }
+  post(path, body = {}) { return this.#json("POST", path, { body }); }
+
+  // A chat's events from number `since` on, until `signal` ends it. Yields { event } and, once connected, { open: true }.
+  async *events(id, since, signal) {
+    // Not sent on to an Orbit that took this one's place: its events are numbered anew (Chat, #comeBack).
+    const r = await this.#once("GET", `/api/live/stream?id=${encodeURIComponent(id)}&since=${since}`, { signal, accept: "text/event-stream" });
+    if (r.statusCode !== 200) { r.resume(); throw Object.assign(problem("That chat isn't open in Orbit any more."), { status: r.statusCode }); }
+    yield { open: true };
+    r.setEncoding("utf8");
+    let kept = "";
+    for await (const piece of r) {
+      kept += piece;
+      for (let end; (end = kept.indexOf("\n\n")) >= 0; kept = kept.slice(end + 2)) {
+        const line = kept.slice(0, end).split("\n").find((l) => l.startsWith("data:"));
+        if (line) yield { event: JSON.parse(line.slice(5)) };
+      }
+    }
+  }
+
+  // ---------- what both the terminal and editors ask for ----------
+
+  // Whether Orbit can be used yet, or what the person has to do first.
+  async ready() {
+    const link = await this.get("/api/link").catch(() => null);
+    if (link?.configured && link.required && !link.signedIn) throw problem("Sign in to Orbit first: orbit login", "sign-in");
+  }
+  async models() {
+    const { models, defaultModel, localDefault } = await this.get("/api/models"), seen = new Set();
+    const list = models.filter((m) => m.runs !== false && !seen.has(refOf(m)) && seen.add(refOf(m)));
+    // usual: what work in a project starts with. chats: the same for an ordinary chat, by Orbit's own name.
+    return { models: list, usual: defaultModel, chats: localDefault ?? null };
+  }
+  // What the next chats start with, here and in Orbit's window.
+  useModel(m, plain) { return this.post("/api/prefs", { models: plain ? { chat: m.provider === "lmstudio" ? m.id : `${m.provider}:${m.id}` } : { code: `${m.provider}/${m.id}` } }); }
+  // Every chat a person started, regular and Code, newest first; with `cwd`, only the ones that work in that folder.
+  // `place`: the project it is in, by its name in Orbit ("" for a chat in none).
+  async chats(cwd = null) {
+    const { threads, projects = [], generalWorkspace } = await this.get("/api/overview");
+    const place = (t) => t.chatProject || (t.kind !== "code" || !t.project || t.project === generalWorkspace ? "" : projects.find((p) => p.path === t.project)?.name ?? t.project.split(/[\\/]/).findLast(Boolean) ?? "");
+    return threads.filter((t) => t.engine === "local" && !t.origin && !t.archived && t.file && (!cwd || t.kind === "code" && (samePath(t.project, cwd) || samePath(t.cwd, cwd))))
+      .sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0)).map((t) => ({ ...t, place: place(t) }));
+  }
+}
+
+// What a new chat's folder is called in Orbit, and which chats go with it (../editor-place.mjs).
+export const placeFor = (orbit, folder) => orbit.get(`/api/editor/folder?path=${encodeURIComponent(folder)}`);
+
+export const refOf = (m) => (m.provider === "lmstudio" ? m.id : `${m.provider}/${m.id}`);
+export const samePath = (a, b) => { const n = (p) => { const s = String(p ?? "").replace(/[\\/]+$/, "").replaceAll("\\", "/"); return process.platform === "linux" ? s : s.toLowerCase(); }; return n(a) === n(b); };
+
+// The model a person means by a few letters of its name: the whole name wins, else the newest that has all the words.
+export function findModel(models, said) {
+  const want = String(said).trim().toLowerCase(), exact = models.find((m) => [refOf(m), `${m.provider}:${m.id}`, m.id].some((n) => n.toLowerCase() === want));
+  if (exact) return exact;
+  const words = want.split(/[\s/:]+/).filter(Boolean);
+  return models.filter((m) => words.length && words.every((w) => refOf(m).toLowerCase().includes(w))).sort((a, b) => (Number(b.released) || 0) - (Number(a.released) || 0))[0] ?? null;
+}
