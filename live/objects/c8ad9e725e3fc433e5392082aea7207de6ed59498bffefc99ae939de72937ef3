@@ -1,0 +1,28 @@
+// How long Claude's provider should keep a chat: 5 minutes, or an hour at a higher price. An hour is worth it only for a
+// person who comes back after more than 5 minutes and within the hour, so Orbit counts how often that happens here.
+// Kept: two numbers in pauses.json on this computer. No text, no times, no chat.
+import { readFileSync, writeFileSync } from "node:fs";
+
+// Prices in shares of the input price, alike for every Claude model: saved for 5 minutes, saved for an hour, read (the
+// dearest models' share).
+const SHORT = 1.25, HOUR = 2, READ = 0.1;
+export const QUICK_MS = 4.5 * 60_000; // the provider counts 5 minutes from the start of the last call; some are lost on the way
+export const HOUR_MS = 57 * 60_000;
+// Every return within the hour saves writing the chat again. So the hour pays from this many returns per sitting.
+export const PAYS_FROM = (HOUR - SHORT) / (SHORT - READ);
+
+export class Pauses {
+  constructor({ file = null } = {}) {
+    this.file = file; this.returns = 0; this.sittings = 0;
+    try { const was = JSON.parse(readFileSync(file, "utf8")); for (const k of ["returns", "sittings"]) if (was[k] >= 0) this[k] = Number(was[k]); } catch { /* the first time */ }
+  }
+  // A person wrote in a chat, `gap` ms after its last call (null: its first message). A sitting ends with a gap of an hour.
+  note(gap) {
+    if (gap !== null && gap < QUICK_MS) return;
+    if (gap === null || gap >= HOUR_MS) this.sittings += 1; else this.returns += 1;
+    if (this.sittings > 60) { this.returns /= 2; this.sittings /= 2; } // habits change: old sittings count for less
+    try { if (this.file) writeFileSync(this.file, JSON.stringify({ returns: this.returns, sittings: this.sittings })); } catch { /* counted again next time */ }
+  }
+  // Until there is enough to go by, one return in two sittings is assumed, with the weight of four sittings.
+  hourPays() { return (this.returns + 2) / (this.sittings + 4) > PAYS_FROM; }
+}
