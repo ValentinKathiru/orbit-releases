@@ -1,0 +1,131 @@
+// The accounts Orbit works with, all from the terminal: signing in to Orbit itself, and the model accounts (a ChatGPT plan,
+// OpenRouter, Hugging Face, API keys, endpoints of one's own, Ollama). The same steps as in Orbit's window (public/js/connect.js,
+// public/js/auth.js), through the same Orbit, so what is connected here is connected there. Keys and passwords are typed hidden,
+// go to the Orbit on this computer and are never printed or kept with what was sent before.
+import { clean } from "./chat.mjs";
+import { inBrowser, yes } from "./menu.mjs";
+
+const SIGN_INS = { chatgpt: ["ChatGPT", "with your ChatGPT plan"], openrouter: ["OpenRouter", "one account for Claude, Gemini and more"], huggingface: ["Hugging Face", "open models"] };
+const WAYS = { google: "Google", github: "GitHub", passkey: "Passkey" };
+const mailOk = (text) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
+
+// What an account is, in a few words, for a list.
+export const accountNote = (p) => (p.signedOut ? "signed out" : [`${p.models} model${p.models === 1 ? "" : "s"}`, p.kind === "chatgpt" ? "your ChatGPT plan" : p.kind === "ollama" ? "on this computer" : p.via === "signin" ? "signed in" : p.kind === "custom" ? p.baseUrl : "API key"].filter(Boolean).join(" · "));
+
+// ---------- model accounts ----------
+
+// Signs in to ChatGPT, OpenRouter or Hugging Face. True once it worked.
+export async function signIn(t, which) {
+  const { url, state } = await t.orbit.post(`/api/providers/${which}/start`);
+  const r = await inBrowser(t, url, async () => { const a = await t.orbit.post(`/api/providers/${which}/poll`, { state }).catch((error) => { if (error.status >= 400 && error.status < 500) throw error; return null; }); return a?.done ? a : null; });
+  if (!r) return false;
+  if (!r.ok) { t.print(t.c.yellow(clean(r.reason || "The sign-in did not finish."))); return false; }
+  t.print(`${t.c.green("✓")} Signed in to ${SIGN_INS[which][0]}.`);
+  return true;
+}
+const goesTo = (t, legal) => { if (legal) t.print(t.c.dim(`Your messages, and files the AI reads, go to ${legal.company}. Terms: ${legal.terms}  Privacy: ${legal.privacy}`)); };
+
+async function withKey(t, preset, legal) {
+  goesTo(t, legal);
+  if (preset.keyUrl) t.print(t.c.dim(`Get a key at ${preset.keyUrl}`));
+  if (preset.id === "anthropic") { // the same words as explainPlan in public/js/connect.js
+    t.print("Have a Claude subscription? Anthropic doesn't let other apps sign in with a Claude plan. Use an API key instead.");
+    t.print(t.c.yellow("Proxy tools can get you banned. Some people use tools like CLIProxyAPI, claude-relay-service and sub2api to turn a plan into a local server and API key. Anthropic's terms don't allow it. Many accounts don't get suspended for it, but yours could be. Do this only at your own risk. Orbit doesn't recommend it and isn't responsible if you choose to."));
+    t.print(t.c.dim("Anthropic's rules: https://code.claude.com/docs/en/legal-and-compliance"));
+  }
+  for (;;) {
+    const key = (await t.box.ask({ title: `Paste your ${preset.short} key`, hidden: true }))?.trim(); if (!key) return false;
+    try { const { provider } = await t.orbit.post("/api/providers/add", { kind: preset.id, key }); t.print(`${t.c.green("✓")} ${clean(provider?.label ?? preset.short)} connected.`); return true; }
+    catch (error) { t.print(t.c.yellow(clean(error.message))); }
+  }
+}
+async function endpoint(t) {
+  t.print("Any server that speaks the OpenAI API, like a local model server or a company gateway.");
+  t.print(t.c.yellow("Use at your own risk. Orbit doesn't provide or support proxy tools. Some providers' terms don't allow using a subscription through a proxy and may suspend accounts that do. Only connect services you're allowed to use."));
+  if (!await yes(t, "Go on?", { yes: "I understand" })) return false;
+  const baseUrl = (await t.box.ask({ title: "Its address", ghost: "http://localhost:8080/v1" }))?.trim(); if (!baseUrl) return false;
+  const key = await t.box.ask({ title: "Its key, or just Enter if it has none", hidden: true, empty: true }); if (key === null) return false;
+  const label = await t.box.ask({ title: "A name for it, or just Enter", empty: true }); if (label === null) return false;
+  const { provider } = await t.orbit.post("/api/providers/add", { kind: "custom", baseUrl, key: key.trim(), label: label.trim() });
+  t.print(`${t.c.green("✓")} ${clean(provider?.label ?? "It")} connected, with ${provider?.models ?? 0} models.`); return true;
+}
+
+// Everything there is to connect. `want`: a name typed after the command. True when something was connected.
+export async function connect(t, want = "") {
+  const s = await t.orbit.get("/api/providers"), short = (x) => String(x).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const items = [
+    ...Object.entries(SIGN_INS).filter(([id]) => s.signIns?.[id]).map(([id, [label, note]]) => ({ label, note: `sign in, ${note}`, id, go: async () => { goesTo(t, s.legal?.[id]); return signIn(t, id); } })),
+    ...s.presets.filter((p) => p.id !== "ollama").map((p) => ({ label: SIGN_INS[p.id] && s.signIns?.[p.id] ? `${p.short} key` : p.short, note: "API key", id: p.id, go: () => withKey(t, p, s.legal?.[p.id]) })),
+    { label: "Ollama", note: "models already on this computer", id: "ollama", go: async () => { await t.orbit.post("/api/providers/add", { kind: "ollama" }); t.print(`${t.c.green("✓")} Ollama connected.`); return true; } },
+    { label: "Another endpoint", note: "a server of your own or your company's", id: "custom", go: () => endpoint(t) },
+  ];
+  const named = want && items.find((x) => short(x.id) === short(want) || short(x.label) === short(want));
+  const x = named || await t.box.pick({ title: want ? `Nothing here is called "${want}". Connect what?` : "Connect what?", search: true, items });
+  return x ? x.go() : false;
+}
+
+// /accounts: what is connected, and what can be done with it. True when something changed.
+export async function modelAccounts(t, want = "") {
+  if (want) return connect(t, want);
+  const { providers } = await t.orbit.get("/api/providers");
+  const x = await t.box.pick({ title: "Model accounts", items: [...providers.map((p) => ({ label: clean(p.label), note: clean(accountNote(p)), p })), { label: "Connect another…", more: true }, { label: "Your Orbit account", note: "who is signed in to Orbit", own: true }] });
+  if (!x) return false;
+  if (x.more) return connect(t);
+  if (x.own) return ownAccount(t);
+  const { p } = x, again = Boolean(SIGN_INS[p.kind]) && p.via === "signin";
+  const what = await t.box.pick({ title: `${clean(p.label)} (${clean(accountNote(p))})`, items: [...(again ? [{ label: p.signedOut ? "Sign in" : "Sign in again", to: "in" }] : []), { label: "Disconnect", note: "Orbit forgets its key", to: "out" }] });
+  if (what?.to === "in") return signIn(t, p.kind);
+  if (what?.to !== "out" || !await yes(t, `Disconnect ${clean(p.label)}?`, { yes: "Disconnect", note: "you can connect it again any time" })) return false;
+  await t.orbit.post("/api/providers/remove", { slug: p.slug }); t.print(`${clean(p.label)} is disconnected.`); return true;
+}
+
+// ---------- Orbit's own account ----------
+
+async function ownAccount(t) {
+  const link = await t.orbit.get("/api/link");
+  if (!link.configured) { t.print("This Orbit works without an account."); return false; }
+  if (!link.signedIn) return signInToOrbit(t);
+  const x = await t.box.pick({ title: `Signed in to Orbit as ${clean(link.email)}`, items: [{ label: "Stay signed in" }, { label: "Sign out", note: "your chats and files stay on this computer", out: true }] });
+  if (!x?.out || !await yes(t, "Sign out of Orbit on this computer?", { yes: "Sign out", note: "in its window and your editor too" })) return false;
+  await t.orbit.post("/api/link/signout"); t.print("Signed out of Orbit."); return true;
+}
+
+// Signs in to Orbit itself. True once this computer is in.
+export async function signInToOrbit(t) {
+  const { orbit, box, print, c } = t, warn = (error) => print(c.yellow(clean(error.message)));
+  const methods = await orbit.get("/api/link/methods").catch(() => ({}));
+  const until = async (title, send, o = {}) => { for (;;) { const text = (await box.ask({ title, ...o }))?.trim(); if (!text) return null; try { return await send(text); } catch (error) { warn(error); } } };
+  for (;;) {
+    const x = await box.pick({ title: "Sign in to Orbit, or make an account", items: [{ label: "Email", note: "Orbit sends you a code", to: "email" }, ...Object.entries(WAYS).filter(([k]) => methods[k]).map(([k, label]) => ({ label, note: "in your browser", kind: k })), { label: "Email and password", to: "password" }, ...(methods.company ? [{ label: "Company account", note: "in your browser", kind: "company" }] : [])] });
+    if (!x) return false;
+    try {
+      let email = null, s = null;
+      if (x.to || x.kind === "company") email = await until("Your email address", async (text) => { if (!mailOk(text)) throw new Error("Enter your full email address, like name@example.com."); if (x.to === "email") await orbit.post("/api/link/signin", { email: text, purpose: "signin" }); return text; });
+      if ((x.to || x.kind === "company") && !email) continue;
+      if (x.to === "email") { print(c.dim(`Orbit sent a code to ${clean(email)}.`)); s = await until("The code from the email", (code) => orbit.post("/api/link/verify", { email, code })); }
+      else if (x.to === "password") s = await until("Your password", (password) => orbit.post("/api/link/password", { email, password }), { hidden: true });
+      else {
+        const r = await orbit.post("/api/link/browser", { kind: x.kind, ...(email ? { email } : {}) });
+        s = await inBrowser(t, r.url, async () => { const a = await orbit.post("/api/link/browser/poll", { id: r.id }).catch((error) => { if (error.status >= 400 && error.status < 500 && error.status !== 429) throw error; return null; }); return a && !a.pending ? a : null; });
+      }
+      if (s?.mfa) { const { ticket } = s; s = await until("The code from your authenticator app, or a backup code", (code) => orbit.post("/api/link/mfa", { ticket, code })); }
+      if (!s) continue;
+      break;
+    } catch (error) { warn(error); }
+  }
+  const { code } = await orbit.get("/api/link/recovery-code").catch(() => ({}));
+  if (code) {
+    print(`\n${c.bold("Your recovery code")}\n\n  ${clean(code)}\n\nIf you ever lose every computer you use Orbit on, this code is the only way back into your synced settings. Orbit can't see it or reset it. Keep it somewhere safe, like a password manager.`);
+    if (await box.pick({ title: "Did you save it?", items: [{ label: "Yes, I saved it", ok: true }, { label: "Later", note: "Orbit shows it again" }] }).then((p) => p?.ok)) await orbit.post("/api/link/recovery-code/seen");
+  }
+  let link = await orbit.get("/api/link");
+  if (link.device?.status === "pending") {
+    print(`So your settings can sync to this computer, approve it on one you already use (type /devices in orbit there, or open Settings > You > Devices). It has to show this code: ${c.bold(clean(link.device.code))}`);
+    let left = false; const asked = box.pick({ title: "Waiting for your other computer…", items: [{ label: "Use my recovery code instead", code: true }, { label: "Later", note: "go on without syncing for now" }] }).then((p) => { left = true; return p; });
+    while (!left) { await Promise.race([asked, new Promise((r) => setTimeout(r, 4000))]); if (left) break; link = await orbit.post("/api/link/refresh").catch(() => link); if (link.device?.status === "trusted") { box.closeList(); break; } }
+    if (link.device?.status !== "trusted" && (await asked)?.code) await until("Your recovery code", (text) => orbit.post("/api/link/recover", { code: text }));
+  }
+  link = await orbit.get("/api/link");
+  print(`${c.green("✓")} Signed in to Orbit${link.email ? ` as ${clean(link.email)}` : ""}.`);
+  return Boolean(link.signedIn);
+}
