@@ -1,0 +1,61 @@
+// Chats that work side by side: one on its own copy of the project (engine/chat-copies.mjs), whose changes are put into the
+// project from the Changes tab, and one that leads others (engine/lead-chat.mjs), with the line that shows how they are doing.
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+
+const chatIdOf = (t) => (t?.file?.startsWith("local:") ? t.file.slice(6) : t?.engine === "local" ? t.liveId : null);
+const hrefOf = (row) => (row.liveId ? `#/l/${row.liveId}` : `#/t/${encodeURIComponent(row.file)}`);
+const idOf = (row) => chatIdOf({ ...row, engine: row.engine ?? "local" });
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// ---------- the top of a chat ----------
+function copyPills(row) {
+  const lead = row?.leadId && S.data.threads.find((x) => idOf(x) === row.leadId);
+  return `${row?.copyOf ? `<span class="pill" title="This chat works on its own copy of the project, on the branch ${esc(row.copyOf.branch)}. Apply its changes from the Changes tab.">${icon("copy", 12)}On a copy</span>` : ""}
+    ${lead ? `<a class="pill" href="${esc(hrefOf(lead))}" title="The chat that started this one">${icon("agents", 12)}<span class="ellipsis lead-name">For ${esc(lead.title)}</span></a>` : ""}`;
+}
+
+// ---------- the line above the message box of a chat that leads others ----------
+const STATE = {
+  asks: { tone: "warn", word: "needs you", mark: icon("alert", 13) }, working: { tone: "", word: "working", mark: '<span class="spin"></span>' },
+  failed: { tone: "bad", word: "stopped with an error", mark: icon("x", 13) }, rest: { tone: "", word: "done", mark: icon("check", 13) },
+};
+const stateOf = (row) => (row.pendingApprovals || row.approvals || row.asking ? "asks" : ["working", "starting", "running"].includes(row.status) ? "working" : row.lastStatus === "error" ? "failed" : "rest");
+function paintLedBar() {
+  const box = $("#led-bar"), id = chatIdOf(S.thread);
+  if (!box) return;
+  let led = id ? S.data.threads.filter((x) => x.leadId === id && !x.archived) : [];
+  // A main chat starts chats for months: what is over stays in sight only for the last few.
+  if (S.data.threads.some((x) => x.main && idOf(x) === id)) { const over = led.filter((x) => stateOf(x) === "rest").sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0)).slice(3); led = led.filter((x) => !over.includes(x)); }
+  const html = led.length ? `<nav class="led-bar" aria-label="Chats this one leads">${led.sort((a, b) => String(a.createdAt ?? a.startedAt ?? "").localeCompare(String(b.createdAt ?? b.startedAt ?? ""))).map((row) => {
+    const s = STATE[stateOf(row)];
+    return `<a href="${esc(hrefOf(row))}" class="led ${s.tone}" title="${esc(row.title)}: ${s.word}">${s.mark}<span class="ellipsis">${esc(row.title)}</span><span class="led-word">${s.word}</span></a>`;
+  }).join("")}</nav>` : "";
+  if (box._html !== html) box.innerHTML = box._html = html;
+}
+
+// ---------- the Changes tab of a chat on a copy ----------
+function copyHtml(git) {
+  const c = git?.copy;
+  if (!c) return "";
+  const where = `<b>${esc(c.project)}</b>`;
+  if (!git.status.length) return `<div class="copy-part">${icon("check", 15)}<span>${where} has everything this chat changed.</span></div>`;
+  if (c.conflicts.length) return `<div class="copy-part warn">${icon("alert", 15)}<span>${where} changed in the same places: ${esc(c.conflicts.slice(0, 3).join(", "))}${c.conflicts.length > 3 ? ` and ${c.conflicts.length - 3} more` : ""}. This chat can work both together first.</span><button class="btn sm primary" type="button" data-copy-do="catch-up">Bring it up to date</button></div>`;
+  if (!c.waiting) return `<div class="copy-part">${icon("check", 15)}<span>${where} already has these changes.</span></div>`;
+  return `<div class="copy-part">${icon("copy", 15)}<span>${plural(git.status.length, "changed file")} on this chat's own copy. ${where} doesn't have ${git.status.length === 1 ? "it" : "them"} yet.</span><button class="btn sm primary" type="button" data-copy-do="apply">Apply to project</button></div>`;
+}
+function wireCopy(root, t, reload) {
+  const button = $("[data-copy-do]", root);
+  if (!button) return;
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const r = await api(`/api/copies/${button.dataset.copyDo}`, { chat: chatIdOf(t) });
+      if (button.dataset.copyDo === "apply") toast(`Put ${plural(r.files.length, "changed file")} into the project. Nothing is committed there yet.`);
+      reload();
+    } catch (error) { fail(error); reload(); }
+  };
+}
+
+export { chatIdOf, copyHtml, copyPills, paintLedBar, wireCopy };

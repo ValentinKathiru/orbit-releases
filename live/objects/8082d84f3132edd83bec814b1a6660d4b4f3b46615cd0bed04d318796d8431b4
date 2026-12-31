@@ -1,0 +1,93 @@
+// A lead chat (docs/parallel-chats.md): a Code chat that may start other Code chats, follow them and bring their work
+// together. The chats it starts are ordinary ones, in the list and open to the person at any time. The model asks through
+// one tool; local-sessions.mjs lends the chats, this file holds the rules.
+//
+// - Only a chat the person started as a lead has the tool, so no other chat pays for its definition.
+// - A chat it starts uses the lead's model, thinking and permissions, and can't start chats itself.
+// - When one of them stops, the lead hears about it once, and works on by itself. Not after the person stopped the lead:
+//   then the news waits for their next message.
+export const MAX_AT_ONCE = 6, MAX_CHATS = 20;
+export const MAX_WAKES = 40; // turns the lead starts by itself between two messages of the person
+const LAST_SAID = 6000, READ = 20_000;
+
+const clip = (text, n) => (text.length > n ? `${text.slice(0, n)}\n… (${text.length - n} more characters; action read shows more)` : text);
+export const line = (v, max) => { const t = String(v ?? "").replace(/\s+/g, " ").trim(); return t.length > max ? `${t.slice(0, max - 1)}…` : t; };
+const few = (list, n = 12) => (list.length > n ? `${list.slice(0, n).join(", ")} and ${list.length - n} more` : list.join(", "));
+
+export const CHATS_TOOL = { type: "function", function: { name: "chats",
+  description: `You lead other chats: each works on its part at the same time as the others, with the same tools and model as you, and the person can open any of them. Use them for parts that don't depend on each other's results; do small or closely connected work yourself. Up to ${MAX_AT_ONCE} work at once.
+start: begins one with a task. It knows nothing of this conversation, so say what to do, where, what matters and how to check it. In a Git project it works on its own copy, made from the last commit. Returns at once: when it stops you get its answer as a message, so end your turn when you have nothing else to do instead of asking again and again.
+list: what each is doing. read: one's last answer. send: a message to one (more work, a correction, an answer). stop: ends what it is doing. apply: puts the changes of one that works on a copy into your folder, uncommitted; look at them and run the tests before you say the work is done.`,
+  parameters: { type: "object", properties: {
+    action: { type: "string", enum: ["start", "list", "read", "send", "stop", "apply"] },
+    chat: { type: "string", description: "The chat's id, for read, send, stop and apply." },
+    title: { type: "string", description: "start: a few words that name its part." },
+    message: { type: "string", description: "start: the whole task. send: what to tell it." },
+    in_folder: { type: "boolean", description: "start: work in your own folder instead of a copy. Only for work that changes no files, or when nothing else changes them meanwhile." } },
+  required: ["action"] } } };
+
+export const DOING = { working: "working", waiting: "waits for the person", limit: "waits for a usage limit to reset", done: "finished", aborted: "was stopped", error: "ended with an error", refused: "ended because the model declined", idle: "not working" };
+export const describe = (c) => `- ${c.id} "${c.title}": ${DOING[c.state] ?? c.state}${c.copy ? `, on its own copy (branch ${c.copy.branch})` : ", in your folder"}`;
+
+// api: { manual, planning, list() -> [{ id, title, state, copy }], start({ title, message, copy }) -> { id, copy, left, why },
+//   said(id) -> text, send(id, text) -> { queued }, stop(id), pending(id) -> { files, conflicts, clean }, apply(id) -> { files },
+//   projectNow(id) -> { commit }, confirm({ title, message }) -> true, false or a reason to end the turn,
+//   max: chats in all, wary(action, chat) -> why this step is asked about also where the lead isn't asked, or null }
+// Returns { text, isError } or what confirm said when that ends the turn.
+export async function leadCall(input, api) {
+  const a = input ?? {}, no = (text) => ({ text, isError: true }), ok = (text) => ({ text, isError: false });
+  const all = api.list(), of = all.find((c) => c.id === String(a.chat ?? "").trim());
+  const wary = of ? api.wary?.(a.action, of) ?? null : null;
+  const asks = async (card) => { const said = api.manual || wary ? await api.confirm(wary ? { ...card, reason: wary } : card) : true; return said === true ? null : said === false ? no("The user declined this action. Do not retry it; ask what they want instead.") : said; };
+  if (api.planning && !["list", "read"].includes(a.action)) return no("Not done: the person wants a plan first. Put this step in the plan.");
+  if (a.action === "list") return ok(all.length ? all.map(describe).join("\n") : "You haven't started any chats.");
+  if (a.action === "start") {
+    const message = String(a.message ?? "").trim(), title = line(a.title || message, 60);
+    if (!message) return no("start needs the task in message.");
+    if (all.length >= (api.max ?? MAX_CHATS)) return no(`This chat has started ${MAX_CHATS} chats, which is the most. Send more work to one of them, or do it yourself.`);
+    if (all.filter((c) => c.mine !== false && ["working", "waiting"].includes(c.state)).length >= MAX_AT_ONCE) return no(`${MAX_AT_ONCE} chats are at work, which is the most at once. Wait for one to finish.`);
+    const not = await asks({ title: "Start another chat?", message: `${title}\n\n${message.slice(0, 2000)}` });
+    if (not) return not;
+    const c = await api.start({ title, message, copy: a.in_folder !== true });
+    const where = c.copy ? `It works on its own copy (branch ${c.copy.branch})${c.left ? `, without the ${c.left} changed file${c.left === 1 ? "" : "s"} in your folder that ${c.left === 1 ? "isn't" : "aren't"} committed` : ""}.` : `It works in your folder${c.why ? `, because ${c.why}` : ""}.`;
+    return ok(`Started chat ${c.id} "${title}". ${where} You get a message when it stops.`);
+  }
+  if (!["read", "send", "stop", "apply"].includes(a.action)) return no("Say which action: start, list, read, send, stop or apply.");
+  if (!of) return no(`There is no such chat of yours. ${all.length > 40 ? "list and find show them." : all.length ? `Yours:\n${all.map(describe).join("\n")}` : "You haven't started any."}`);
+  if (a.action === "read") {
+    const open = of.copy && of.state !== "working" ? await api.pending(of.id).catch(() => null) : null;
+    return ok(`${describe(of).slice(2)}${open?.files.length ? `\nNot in your folder yet: ${few(open.files)}` : ""}\n\n${clip(api.said(of.id), READ) || "(it hasn't said anything yet)"}`);
+  }
+  if (a.action === "send") {
+    const message = String(a.message ?? "").trim();
+    if (!message) return no("send needs a message.");
+    if (of.plans) return no("That chat shows the person a plan and waits for them to approve it. They answer it there.");
+    if (of.state === "limit") return no("That chat waits for a usage limit to reset and goes on by itself then.");
+    const not = await asks({ title: `Send a message to “${of.title}”?`, message: message.slice(0, 2000) });
+    if (not) return not;
+    const r = await api.send(of.id, message);
+    return ok(r.queued ? "Sent. It reads it at its next step." : "Sent. You get a message when it stops.");
+  }
+  if (a.action === "stop") {
+    if (of.state !== "working" && of.state !== "waiting") return ok("It isn't working.");
+    if (wary) { const not = await asks({ title: `Stop “${of.title}”?`, message: "It is still working." }); if (not) return not; }
+    await api.stop(of.id);
+    return ok("Stopped.");
+  }
+  if (!of.copy) return ok("It worked in your folder, so its changes are there already.");
+  if (["working", "waiting"].includes(of.state)) return no("It is still working. Its changes can be applied when it has stopped.");
+  const plan = await api.pending(of.id);
+  if (!plan.clean) {
+    const { commit } = await api.projectNow(of.id);
+    return no(`Not applied, and nothing changed: your folder changed in the same places (${few(plan.conflicts)}). Send that chat this: commit your work, run \`git merge ${commit}\` (the project as it is now), resolve the conflicts so that both sides' intent is kept, run the tests, and commit. Then apply again.`);
+  }
+  if (!plan.files.length) return ok("Your folder already has everything it changed.");
+  const not = await asks({ title: `Put the changes from “${of.title}” into the project?`, message: plan.files.slice(0, 40).join("\n") });
+  if (not) return not;
+  const { files } = await api.apply(of.id);
+  return ok(`Applied to your folder, uncommitted: ${few(files, 40)}`);
+}
+
+// What the lead hears when chats of its stopped: one line for the person, and the rest for the model.
+export const newsLine = (news) => (news.length === 1 ? `“${news[0].title}” ${DOING[news[0].status] ?? "stopped"}.` : `${news.length} chats stopped: ${news.map((n) => `“${n.title}” ${DOING[n.status] ?? "stopped"}`).join(", ")}.`);
+export const newsNote = (news, max = LAST_SAID) => news.map((n) => `[Orbit: your chat ${n.chat} "${n.title}" ${DOING[n.status] ?? "stopped"}${n.status === "aborted" ? " by the person" : ""}. The last it said:]\n${clip(n.text || "(nothing)", max)}`).join("\n\n");

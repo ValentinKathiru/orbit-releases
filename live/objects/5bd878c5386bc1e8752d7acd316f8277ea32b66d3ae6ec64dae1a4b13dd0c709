@@ -1,0 +1,58 @@
+// The main chat of a project (engine/main-chat.mjs, docs/main-chat.md): its row in the side bar, its card on the project's
+// page, the page that opens it, and its notes.
+import { $, api, esc, fail, pageStays, toast } from "./util.js";
+import { modal } from "./overlays.js";
+import { icon } from "./icons.js";
+import { S, refresh, threadHref, threadStatus } from "./state.js";
+
+const opened = new Set(); // begun a moment ago: not in the list yet
+const idOf = (t) => (t?.file ?? t?.sessionFile ?? "").replace(/^local:/, "") || t?.liveId || t?.id;
+// where: { path } of a Code project, or { chatProject }.
+const mainOf = ({ path, chatProject }) => S.data.threads.filter((t) => t.main && !t.archived && (chatProject ? t.kind !== "code" && t.chatProject === chatProject : t.kind === "code" && t.project === path))
+  .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))[0] ?? null;
+const isMain = (t) => Boolean(t) && (opened.has(idOf(t)) || S.data.threads.some((x) => x.main && idOf(x) === idOf(t)));
+const mainHref = (where) => { const row = mainOf(where); return row ? threadHref(row) : where.chatProject ? `#/main/chat/${encodeURIComponent(where.chatProject)}` : `#/main/code/${encodeURIComponent(where.path)}`; };
+// How the chats it started are doing, in a few words.
+function mainNews(row) {
+  if (!row) return "";
+  const led = S.data.threads.filter((t) => t.leadId === idOf(row) && !t.archived), n = (s) => led.filter((t) => threadStatus(t) === s).length;
+  return [threadStatus(row) === "attention" ? "waits for you" : threadStatus(row) === "working" && !n("working") && !n("attention") ? "working" : "", n("attention") ? `${n("attention")} need${n("attention") === 1 ? "s" : ""} you` : "", n("working") ? `${n("working")} at work` : ""].filter(Boolean).join(", ");
+}
+const WHAT = "Say what you want for the whole project. It hands the work to other chats, follows them and tells you how it went.";
+
+function mainRow(where, route) {
+  const row = mainOf(where), href = mainHref(where), news = mainNews(row), on = route === href || Boolean(row && S.thread && idOf(S.thread) === idOf(row));
+  return `<div class="trow main-row ${on ? "active" : ""}" data-href="${esc(href)}" ${row?.file ? `data-ctx-thread="${esc(row.file)}"` : ""} tabindex="0" role="link" title="${esc(WHAT)}">${icon("agents", 14)}<span class="tt">Main chat</span>${news ? `<span class="when">${esc(news)}</span>` : ""}</div>`;
+}
+function mainCard(where) {
+  const row = mainOf(where), news = mainNews(row);
+  return `<a class="main-card" href="${esc(mainHref(where))}"><span class="main-card-i">${icon("agents", 18)}</span><span class="main-card-t"><b>Main chat</b><span>${esc(row && row.preview ? row.preview : WHAT)}</span></span>${news ? `<span class="pill">${esc(news)}</span>` : ""}</a>`;
+}
+
+// #/main/...: opens it, and begins it the first time.
+function MainView({ where }) {
+  $("#topbar").innerHTML = '<div class="crumbs"><span class="title">Main chat</span></div>';
+  $("#view").innerHTML = '<div class="empty" role="status"><span class="spin"></span>Opening the main chat…</div>';
+  const here = pageStays();
+  (async () => {
+    try {
+      const s = await api("/api/main-chat", where.chatProject ? { chatProject: where.chatProject } : { cwd: where.path });
+      opened.add(s.id); await refresh();
+      if (here()) location.replace(`#/l/${s.id}`);
+    } catch (error) { if (here()) $("#view").innerHTML = `<div class="empty">${esc(error.message)}</div>`; }
+  })();
+  return {};
+}
+
+// What it wrote down to remember. The person can put it right.
+async function notesDialog(t) {
+  const chat = idOf(t);
+  try {
+    const { notes } = await api(`/api/main-chat/notes?chat=${encodeURIComponent(chat)}`);
+    const m = modal({ title: "Notes about this project", wide: true, confirm: "Save",
+      body: `<p class="muted" style="margin:0 0 10px">The main chat keeps these for later, and the chats it starts read them. Change what isn’t right.</p><textarea id="main-notes" rows="14" style="width:100%" aria-label="Notes" placeholder="Nothing noted yet.">${esc(notes)}</textarea>`,
+      onConfirm: async () => { await api("/api/main-chat/notes", { chat, notes: $("#main-notes", m.el).value }); toast("Saved"); } });
+  } catch (error) { fail(error); }
+}
+
+export { MainView, WHAT, isMain, mainCard, mainOf, mainRow, notesDialog };
