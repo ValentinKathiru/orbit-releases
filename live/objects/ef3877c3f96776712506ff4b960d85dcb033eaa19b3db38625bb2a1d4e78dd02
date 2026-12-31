@@ -1,0 +1,57 @@
+// A chat looking up its own earlier messages (docs/chat-memory.md). Once the older part of a conversation was summarized, the
+// model has only the summary, while the chat still holds every word the person sees. This tool finds them again: in the chat
+// itself, on this computer, without a model. It is offered only from the first summary on, since until then the model has it all.
+import { withoutNotes } from "../public/js/attachment-text.js";
+import { rankTexts, snippetOf } from "../chat-memory.mjs";
+
+export const OWN_PAST = "search_this_chat";
+export const OWN_PAST_TOOL = { type: "function", function: { name: OWN_PAST,
+  description: "Look up what was really said and done earlier in this conversation, before the summary: every message and tool result is still saved. Use it when the summary doesn't say, or when the exact words, numbers, names or reasons matter, before you ask the person to repeat something or say that you don't know. Give query to find messages, then message to read around one of them in full.",
+  parameters: { type: "object", properties: {
+    query: { type: "string", description: "Distinctive words: names, topics, file names. Try other words when nothing fits." },
+    message: { type: "integer", description: "The number of a message that was found: returns it and what came just before and after." },
+    limit: { type: "integer", description: "Most results (default 8)" } } } } };
+// Below each summary, for the model. Left out when that summary is summarized again.
+export const OWN_PAST_HINT = `(Every earlier message is still saved. ${OWN_PAST} finds the exact words.)`;
+
+const STEP_READ = 6000, AROUND_CHARS = 12_000;
+const textIn = (m) => (m.parts ?? []).filter((p) => p.kind === "text").map((p) => p.text).join("\n").trim();
+const day = (at) => (at ? new Date(at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "");
+const WHO = { user: "the person", orbit: "Orbit, by itself", main: "the project's main chat", assistant: "you", step: "a step of yours" };
+
+// The chat as the person sees it, as [{ n, who, at, text }]: n is the place in it. What is being answered now is left out,
+// since the model has it, and so are earlier look-ups, which would only find themselves.
+export function ownPast(display) {
+  const list = display ?? [], now = list.findLastIndex((m) => m.role === "user"), out = [], calls = new Map();
+  for (const [n, m] of list.slice(0, Math.max(now, 0)).entries()) {
+    if (m.role === "user") { const text = withoutNotes(textIn(m)); if (text) out.push({ n, who: m.fromMain ? "main" : m.byOrbit ? "orbit" : "user", at: m.timestamp, text }); }
+    else if (m.role === "assistant") {
+      const text = textIn(m); if (text) out.push({ n, who: "assistant", at: m.timestamp, text });
+      for (const p of m.parts ?? []) if (p.kind === "tool") calls.set(p.id, p);
+    } else if (m.role === "toolResult" && m.toolName !== OWN_PAST) {
+      const input = calls.get(m.toolCallId)?.input;
+      out.push({ n, who: "step", at: m.timestamp, text: `${m.toolName} ${input ? JSON.stringify(input).slice(0, 1500) : ""}\n${String(m.text ?? "").slice(0, STEP_READ)}` });
+    }
+  }
+  return out;
+}
+
+export function searchOwnPast(display, { query, message, limit } = {}) {
+  const past = ownPast(display);
+  if (message !== undefined && message !== null && message !== "") {
+    const at = past.findIndex((p) => p.n === Number(message));
+    if (at < 0) return { text: "There is no such message. Use a number that a search returned.", isError: true };
+    // The message itself in full first, then its neighbors, the nearest first, while there is room.
+    const full = (p, room) => `#${p.n} (${day(p.at)}, ${WHO[p.who]}):\n${p.text.length > room ? `${p.text.slice(0, room)}\n… (${p.text.length - room} more characters)` : p.text}`;
+    const got = new Map([[at, full(past[at], AROUND_CHARS)]]);
+    let left = AROUND_CHARS - got.get(at).length;
+    for (const i of [at - 1, at + 1, at + 2, at - 2, at + 3]) if (past[i] && left > 300) { got.set(i, full(past[i], Math.min(left, 3000))); left -= got.get(i).length; }
+    return { text: [...got].sort((a, b) => a[0] - b[0]).map(([, t]) => t).join("\n\n"), isError: false };
+  }
+  if (!String(query ?? "").trim()) return { text: "Give query, or the number of a message.", isError: true };
+  // What was said counts more than what a command printed.
+  const { hits, terms } = rankTexts(past, query, { forms: true, weigh: (p) => (p.who === "step" ? 0.5 : 1) });
+  if (!hits.length) return { text: "Nothing earlier in this chat has these words. Try other ones.", isError: false };
+  const rows = hits.slice(0, Math.min(Math.max(Number(limit) || 8, 1), 20));
+  return { text: rows.map((p) => `#${p.n} (${day(p.at)}, ${WHO[p.who]}): ${snippetOf(p.text, terms, p.who === "step" ? 300 : 500)}`).join("\n\n"), isError: false };
+}
