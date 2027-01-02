@@ -1,0 +1,73 @@
+// An always-on computer: a machine of the person's own (a small rented server, an old PC) that runs Orbit without a
+// window, so chats and jobs go on while every other computer is off (docs/link.md, "An always-on computer").
+//
+// To Orbit Link it is one more linked computer: it takes chats over, runs jobs and answers the phone like any other, and
+// it gets the account's AI accounts, code hosts and tools like any other (link/account-sync.mjs). This file is how the
+// others know which computer it is, and whether it has an AI account to work with.
+//
+// Messages (live):
+//   always.who   {}                          "are you one?", on connecting
+//   always.hello { v, build, have, refused } an always-on computer says what it has: names only
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+
+const KEY = /^(ai|code):[^\0\r\n]{1,400}$/;
+const LIMIT = 100;
+const text = (v, n) => (typeof v === "string" ? v.slice(0, n) : "");
+
+// The name and address Git puts on commits, for everything this user does. One set on the machine itself stays.
+const gitConfig = (...args) => { try { return execFileSync("git", ["config", "--global", ...args], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim(); } catch { return ""; } };
+export const gitName = {
+  get: () => { const name = gitConfig("user.name"), email = gitConfig("user.email"); return name && email ? { name, email } : null; },
+  set: ({ name, email }) => {
+    const ok = (v) => v && !/[\r\n\0]/.test(v) && !v.startsWith("-");
+    if (!ok(name) || !ok(email) || gitConfig("user.email")) return;
+    gitConfig("user.name", name); gitConfig("user.email", email);
+  },
+};
+
+export class AlwaysOn {
+  // box: this computer is an always-on one. accounts() -> { have: { key: label }, refused: { key: why } }: its AI accounts
+  // and code hosts, and the ones it couldn't take.
+  constructor({ relay, accounts, dir, box = false, build = null, now = () => Date.now() }) {
+    Object.assign(this, { relay, accounts, box, build, now });
+    this.file = join(dir, "always-on.json");
+    this.state = { ...readJsonFile(this.file) };
+    this.state.computers ??= {}; // computers[id] = { at, build, have, refused }
+    relay.on("status", (st) => { if (st?.connected) { this.met = this.#online(); this.#meet(); } });
+    relay.on("presence", () => {
+      const on = this.#online(), fresh = on.some((id) => !this.met?.includes(id));
+      this.met = on;
+      if (fresh) this.#meet();
+    });
+    relay.on("message", (m) => {
+      if (m.kind === "always.who") { if (this.box) this.hello([m.from]); }
+      else if (m.kind === "always.hello" && !this.box) this.#heard(m);
+    });
+  }
+
+  #online() { try { return this.relay.presence().filter((p) => p.online).map((p) => p.id); } catch { return []; } }
+  #send(kind, data, to = "all") { try { this.relay.send(kind, data, { to, live: true }).catch(() => {}); } catch { /* not linked */ } }
+  #meet() { if (this.box) this.hello(); else this.#send("always.who", {}); }
+  // Whether a job in a folder may be given to that computer (link/job-places.mjs).
+  is(id) { return Boolean(this.state.computers[id]) && this.#mine().some((p) => p.id === id); }
+  // The person's other computers. The relay may still list one that was just taken off the account; it has no name then.
+  #mine() { try { return this.relay.presence().filter((p) => p.name); } catch { return []; } }
+
+  // Said on meeting, and when its accounts changed.
+  hello(to = "all") { if (this.box) this.#send("always.hello", { v: 2, build: this.build, ...this.accounts() }, to); }
+  #heard(m) {
+    const d = m.data ?? {}, names = (x) => Object.fromEntries(Object.entries(x && typeof x === "object" ? x : {}).filter(([k, v]) => KEY.test(k) && typeof v === "string").slice(0, LIMIT).map(([k, v]) => [k, v.slice(0, 200)]));
+    if (!this.#mine().some((p) => p.id === m.from)) return; // a phone, or nobody we know
+    this.state.computers[m.from] = { at: this.now(), build: text(d.build, 60) || null, have: { ...names(d.own), ...names(d.have) }, refused: names(d.refused) };
+    writeFileSafe(this.file, JSON.stringify(this.state), { mode: 0o600 });
+  }
+
+  status() {
+    return { here: this.box, computers: this.#mine().filter((p) => this.state.computers[p.id]).map((p) => {
+      const { build, have = {}, refused = {} } = this.state.computers[p.id];
+      return { id: p.id, name: p.name ?? "Always-on computer", online: Boolean(p.online), build, have, refused };
+    }) };
+  }
+}

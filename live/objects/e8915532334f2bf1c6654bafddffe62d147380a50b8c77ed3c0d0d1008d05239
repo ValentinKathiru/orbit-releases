@@ -1,0 +1,256 @@
+// The You group of the settings, in the terminal: the account, Orbit Plus, devices, how one signs in, and teams
+// (public/js/account-settings.js, always-on.js, disk-space.js, team-settings.js in the window). What only a browser can do
+// (paying, passkeys, Google and GitHub) opens there and is waited for here.
+import { connect, signInToOrbit } from "./accounts.mjs";
+import { openTool, toolSignIn } from "./settings-tools.mjs";
+import { problem } from "./client.mjs";
+import { ask, browse, count, day, enc, flat, inBrowser, line, link, longText, oneOf, onOff, page, said, size, soft, until, wait, warn, yes } from "./menu.mjs";
+
+const get = (t, path) => t.orbit.get(`/api/link${path}`), post = (t, path, input) => t.orbit.post(`/api/link${path}`, input);
+const signedIn = async (t) => { const s = await get(t, ""); if (!s.configured) throw problem("This Orbit works without an account.", "failed"); if (!s.signedIn) throw problem("Sign in to Orbit first: orbit login", "sign-in"); return s; };
+const polled = (t, id) => async () => { const p = await soft(post(t, "/browser/poll", { id })); return p?.done || p && !("done" in p) && !p.pending ? p : null; };
+const price = (p, n = 1) => { try { return new Intl.NumberFormat("en-US", { style: "currency", currency: p.currency, minimumFractionDigits: p.amount * n % 100 ? 2 : 0 }).format(p.amount * n / 100); } catch { return ""; } };
+// Something that has to be typed out before it happens.
+async function typed(t, title, word, send) { return until(t, `${title} Type ${word} to go on`, (text) => send(text)); }
+
+// ---------- account ----------
+async function accountPage(t) {
+  const s = await get(t, ""), prefs = await t.orbit.get("/api/prefs"), me = prefs.profile ?? {};
+  const profile = (patch) => t.orbit.post("/api/prefs", { profile: { ...me, ...patch } });
+  const about = [
+    link("What Orbit calls you", me.name || "not set", async (x) => { const name = await ask(x, "Your name", { start: me.name ?? "", empty: true }); if (name === null) return; await profile({ name }); if (s.signedIn) await post(x, "/name", { name }).catch(() => {}); }),
+    link("About you", me.about || "nothing yet", async (x) => { const text = await longText(x, "What should Orbit know about you?", me.about ?? ""); if (text !== null) await profile({ about: text }); }),
+  ];
+  if (!s.configured) return { title: "Account", rows: [line("Your Orbit account", "off in this build"), ...about] };
+  if (!s.signedIn) return { title: "Account", rows: [link("Sign in to Orbit", "for your other computers and your phone", async (x) => { await signInToOrbit(x); }), ...about] };
+  const waits = s.device?.status === "pending";
+  return { title: "Account", rows: [
+    line("Signed in as", s.email), ...about,
+    ...(waits ? [link("Approve this computer with your recovery code", `or on another computer of yours; this one shows ${s.device.code}`, async (x) => { if (await until(x, "Your recovery code", (code) => post(x, "/recover", { code }))) said(x, "This computer is approved."); })] : [
+      link("Sync now", "your settings on all your computers", async (x) => { await wait(x, "Syncing…", post(x, "/refresh").then(() => post(x, "/sync"))); said(x, "Synced."); }),
+      link("Your recovery code", "the way back into your synced settings", async (x) => { const { code } = await get(x, "/recovery-code"); if (!code) return x.print("This computer doesn't have it. Orbit can't see it either."); if (!await yes(x, "Show it here?", { yes: "Show it", note: "anyone who sees it can read your synced settings" })) return undefined; x.print(`\n  ${flat(code)}\n\nKeep it somewhere safe, like a password manager.`); return undefined; }),
+    ]),
+    link("Sign out", "your chats and files stay on this computer", async (x) => { if (!await yes(x, "Sign out of Orbit on this computer?", { yes: "Sign out", note: "in its window and your editor too" })) return undefined; await post(x, "/signout"); x.print("Signed out of Orbit."); return "back"; }),
+  ] };
+}
+
+// ---------- Orbit Plus ----------
+async function plusPage(t) {
+  await signedIn(t); const b = await get(t, "/billing"), sub = b.billing, p = (i) => b.prices?.find((x) => x.interval === i);
+  const portal = async (x, card) => { const r = await post(x, "/billing/portal"); await browse(x, card ? r.card ?? r.url : r.url); };
+  if (b.plan === "plus" && sub && b.sources?.includes("subscription")) {
+    const other = sub.interval === "year" ? "month" : "year", often = { year: "yearly", month: "monthly" };
+    return { title: "Orbit Plus", rows: [
+      line("You have Orbit Plus", sub.paymentIssue ? `the last payment didn't go through. Update your card by ${day(sub.graceUntil)}` : sub.cancelAt ? `ends on ${day(sub.cancelAt)}` : sub.renews ? `renews ${often[sub.interval]} on ${day(sub.renews)}` : "active"),
+      ...(sub.paymentIssue ? [link("Update your card", "in your browser", (x) => portal(x, true))] : []),
+      ...(!sub.paymentIssue && !sub.cancelAt && p(other) ? [link(`Pay ${often[other]} instead`, `${price(p(other))} a ${other}`, async (x) => { if (await yes(x, `Switch to ${often[other]} billing, ${price(p(other))} a ${other}?`, { yes: "Switch" })) { await post(x, "/billing/switch", { interval: other }); said(x, "Billing switched."); } })] : []),
+      link("Card, invoices, cancel", "in your browser", (x) => portal(x)),
+    ] };
+  }
+  if (b.plan === "plus") return { title: "Orbit Plus", rows: [line("You have Orbit Plus", b.sources?.includes("seat") ? "through your team" : "it's included with this account")] };
+  const what = "Carry on any chat from any of your computers, use one computer's models from another, open their dev servers, and drive them from your phone.";
+  if (!b.available) return { title: "Orbit Plus", text: what, rows: [line("Orbit Plus is coming soon")] };
+  const buy = async (x, interval) => {
+    const r = await post(x, "/billing/checkout", { interval }); x.print(x.c.dim("Paddle.com sells Orbit Plus for us and handles payment and tax. Cancel any time."));
+    if (await inBrowser(x, r.url, async () => ((await soft(get(x, "/billing")))?.plan === "plus" ? true : null), { minutes: 30, every: 4000 })) said(x, "You have Orbit Plus. Thank you!");
+  };
+  return { title: "Orbit Plus", text: `${what} You pay in your browser.`, rows: [p("month") ? link(`${price(p("month"))} a month`, "", (x) => buy(x, "month")) : null, p("year") ? link(`${price(p("year"))} a year`, `${price({ ...p("year"), amount: Math.round(p("year").amount / 12) })} a month`, (x) => buy(x, "year")) : null] };
+}
+
+// ---------- devices ----------
+const seen = (d) => (d.me ? "this one" : d.status === "pending" ? "waits for your approval" : d.online ? "online" : "off");
+async function devicesPage(t) {
+  const s = await signedIn(t), m = (await t.orbit.get("/api/memory")).settings, [on, tun] = await Promise.all([get(t, "/always-on").catch(() => null), get(t, "/tunnels").catch(() => ({ tunnels: [] }))]);
+  const sw = (label, key, def, help) => onOff(label, def ? m[key] !== false : m[key] === true, (x, v) => x.orbit.post("/api/memory/settings", { [key]: v }), { help });
+  return { title: "Devices", rows: [
+    ...s.devices.toSorted((a, b) => (b.status === "pending") - (a.status === "pending")).map((d) => link(d.name || "A device", `${seen(d)}${d.kind === "viewer" ? " · phone or browser" : ""}`, (x) => page(x, (y) => devicePage(y, d.id)))),
+    ...(s.plan !== "plus" && s.devices.some((d) => d.kind === "viewer") ? [link("Use your phone with this computer", s.phoneComputer?.device === s.device?.id ? "it does" : "one computer on the free plan", async (x) => { if (s.phoneComputer?.device !== s.device?.id && await yes(x, "Let your phone reach this computer?", { yes: "Yes", note: "you can switch again in 4 days" })) await post(x, "/phone-computer"); })] : []),
+    ...(tun.tunnels ?? []).map((u) => link(`Port ${u.port} of ${flat(u.name ?? s.devices.find((d) => d.id === u.device)?.name ?? "another computer")}`, u.taken ? "another program uses this port here" : `open at ${u.url}${u.kept ? ", stays open" : ""}`, async (x) => { if (await yes(x, "Close it?", { yes: "Close" })) await post(x, "/tunnels/close", { device: u.device, port: u.port }); })),
+    ...((on?.computers ?? []).map((c) => link(`${flat(c.name)}, always on`, c.online ? "on" : "off right now", (x) => page(x, (y) => alwaysOnPage(y, c.id))))),
+    ...(s.plan === "plus" ? [link("The same on all my computers", "accounts, tools, memory, projects", (x) => page(x, syncPage))] : []),
+    link("Space on this computer", "chats and copies kept here", (x) => page(x, (y) => diskPage(y, null))),
+    sw("Connect directly", "directLink", true, "Your computers talk to each other directly when they are on the same network, instead of over Orbit's servers. Both ways are end-to-end encrypted."),
+    ...(process.platform === "darwin" ? [sw("Let the Mac ask about your network", "directAsk", false, "macOS asks once whether Orbit may find devices on your network. Direct connections need that.")] : []),
+    sw("Let my other computers open ports here", "sharePorts", true, "So you can see a dev server that runs here from another computer of yours."),
+    sw("Let my other computers use the terminal here", "shareTerminal", false, "Only computers you approved."),
+  ] };
+}
+async function devicePage(t, id) {
+  const s = await signedIn(t), d = s.devices.find((x) => x.id === id); if (!d) return { title: "Device", rows: [], none: "It was removed." };
+  const name = d.name || "this device";
+  return { title: `${flat(name)}, ${seen(d)}`, rows: [
+    ...(d.status === "pending" ? [link("Approve it", `only if its screen shows ${d.code}`, async (x) => { if (await yes(x, `Does ${flat(name)} show ${d.code}?`, { yes: "Yes, approve it", no: "No" })) { await post(x, "/approve", { device: id }); said(x, `${name} approved.`); } })] : []),
+    link("Rename it", "", async (x) => { const n = await ask(x, "Its name", { start: d.name ?? "" }); if (n) await post(x, "/rename", { device: id, name: n }); }),
+    ...(d.status === "trusted" && !d.me && d.kind !== "viewer" ? [
+      link("Open a port of it here", "like a dev server that runs there", async (x) => { const port = await until(x, "Which port?", (text) => { const n = Number(text); if (!(n > 0 && n < 65536)) throw new Error("A port is a number, like 3000."); return n; }, { ghost: "3000" }); if (!port) return; const keep = await yes(x, "Open it again by itself after a restart?", { yes: "Yes", note: "for something other programs use at this address, like a model proxy" }), r = await post(x, "/tunnels", { device: id, port, keep }); said(x, `Open here: ${r.url}`); }),
+      link("Space on it", "", (x) => page(x, (y) => diskPage(y, id))),
+    ] : []),
+    link(d.me ? "Take this computer out of your account" : "Remove it", "it stops syncing", async (x) => { if (!await yes(x, `Remove ${flat(name)}?`, { yes: "Remove", note: d.me ? "this computer is signed out" : "it is signed out; its own files stay there" })) return undefined; await post(x, "/remove", { device: id }); said(x, `${name} removed.`); return "back"; }),
+  ] };
+}
+async function alwaysOnPage(t, id) {
+  const c = (await get(t, "/always-on")).computers.find((x) => x.id === id); if (!c) return { title: "Always on", rows: [], none: "It isn't there any more." };
+  return { title: `What ${flat(c.name)} can use`, text: "It gets your AI accounts and code hosts by itself, like all your computers.", none: "It has no AI account yet. Connect one on this computer, and it gets it too.",
+    rows: [...Object.values(c.have).map((label) => line(flat(label), "it has this")), ...Object.entries(c.refused).map(([key, why]) => line(flat(key.slice(key.indexOf(":") + 1)), flat(why)))] };
+}
+// What another computer has and this one needs the person for (link/account-sync.mjs, todo).
+async function finishOne(t, x) {
+  if (x.how === "account") return connect(t);
+  if (x.how === "preset") return openTool(t, x.label);
+  if (x.how === "command") {
+    if (!await yes(t, `Run this here? ${flat(x.runs)}`, { yes: "Add it", note: "the program has to be on this computer too" })) return;
+    const r = await wait(t, "Starting it…", post(t, "/accounts/finish", { keys: x.keys, runs: x.runs })); return r.check?.ok ? said(t, `${flat(x.label)} is ready.`) : warn(t, `It was added but didn't start: ${flat(r.check?.error ?? "")}`);
+  }
+  if (x.how === "through") { await wait(t, "Connecting…", post(t, "/accounts/finish", { keys: x.keys })); return said(t, `${flat(x.label)} works here now.`); }
+  return toolSignIn(t, (await post(t, "/accounts/finish", { keys: x.keys })).signIn, x.label);
+}
+// What syncs beyond chats and settings (link/account-sync.mjs).
+async function syncPage(t) {
+  const s = await get(t, "/accounts"), on = new Set(s.kinds.filter((k) => k.on && !k.barred).map((k) => k.id));
+  const google = s.todo.filter((x) => x.how === "google"), todo = [...(google.length ? [{ how: "google", keys: google.map((x) => x.key), label: google.map((x) => x.label).join(", ") }] : []), ...s.todo.filter((x) => x.how !== "google").map((x) => ({ ...x, keys: [x.key] }))];
+  return { title: "The same on all my computers", text: "These sync by themselves, encrypted so that only your approved computers can read them. Switching one account or tool off removes it from your other computers.", rows: [
+    ...todo.map((x) => link(`Finish connecting ${flat(x.label)}`, { google: "one sign-in with Google", signin: "sign in again", command: `a program from ${flat(x.from ?? "")}`, preset: "set it up here", account: "connect it here", through: `use it through ${flat(x.from ?? "")}` }[x.how], (y) => finishOne(y, x))),
+    ...s.kinds.map((k) => (k.barred ? line(k.label, `${flat(s.barred)} keeps keys from going to other computers`) : onOff(k.label, k.on, (x, v) => post(x, "/accounts", { kind: k.id, on: v }), { help: "Off leaves this computer out. Nothing is removed." }))),
+    ...s.items.filter((i) => on.has(i.kind)).map((i) => (i.can ? onOff(flat(i.label), i.on, (x, v) => post(x, "/accounts", { key: i.key, on: v }), { help: i.on ? "" : "Only on this computer." }) : line(flat(i.label), flat(i.why ?? "")))),
+  ] };
+}
+async function diskPage(t, device) {
+  const v = await get(t, `/disk${device ? `?device=${enc(device)}` : ""}`), act = (x, what, value = null) => post(x, "/disk", { device, what, value }), name = (gb) => (gb ? `${gb} GB` : "no limit"), copies = (n) => count(n, "copy", "copies");
+  return { title: `Space: ${size(v.used)} used by Orbit's copies`, text: v.kept ? `Includes ${size(v.kept)} of earlier versions of your files, kept for 30 days.` : "", rows: [
+    oneOf("Limit", v.limit, v.limits.map((gb) => [gb, name(gb)]), (x, gb) => act(x, "limit", gb), { help: "Copies you haven't used for a day or more go first." }),
+    ...v.projects.filter((p) => p.copies || p.away).map((p) => link(p.name, [p.copies ? `${copies(p.copies)}, ${size(p.bytes)}` : "", p.away ? `${copies(p.away)} put away` : ""].filter(Boolean).join(" · "), async (x) => {
+      const w = await x.box.pick({ title: flat(p.name), items: [...(p.copies ? [{ label: "Free up space", note: "puts Orbit's copies away; your changes are kept, your own folder isn't touched", free: true }] : []), ...(p.away ? [{ label: "Bring the copies back" }] : [])] }); if (!w) return;
+      const r = await act(x, w.free ? "free" : "back", p.id); if (!w.free) said(x, `${copies(r.back)} back in place.`); else if (r.count) said(x, `Freed ${size(r.freed)}.`); else x.print(`Nothing to free: ${flat(r.left?.[0] ?? "no copies left")}`);
+    })),
+  ] };
+}
+
+// ---------- how one signs in ----------
+const showCodes = (t, codes) => { t.print(`\nYour backup codes. Each works once, if you lose your authenticator app:\n\n${codes.map((x) => `  ${flat(x)}`).join("\n")}\n\nKeep them somewhere safe, like a password manager.`); };
+async function signInPage(t) {
+  const s = await signedIn(t); if (s.device?.status !== "trusted") return { title: "Sign-in", rows: [link("Approve this computer first", "", (x) => page(x, accountPage))] };
+  const sec = await get(t, "/security"), P = { google: "Google", github: "GitHub" };
+  return { title: "Sign-in", text: `How you sign in to Orbit as ${flat(sec.email)}.`, rows: [
+    link("Password", sec.password ? "set" : "none, you sign in with a code by email", async (x) => {
+      const current = sec.password ? await ask(x, "Your password now", { hidden: true }) : null; if (sec.password && !current) return;
+      const password = await ask(x, "New password", { hidden: true }); if (!password) return; const again = await ask(x, "The same again", { hidden: true }); if (again === null) return; if (again !== password) return void warn(x, "The two aren't the same. Nothing was changed.");
+      const others = await x.box.pick({ title: "Sign out everywhere else?", items: [{ label: "No" }, { label: "Yes", note: "every other device has to sign in again", on: true }] }); if (!others) return;
+      await post(x, "/security/password", { current, password, signOutOthers: Boolean(others.on) }); said(x, "Your password is set.");
+    }),
+    link("Two-step sign-in", sec.totp ? `on, ${count(sec.backupLeft ?? 0, "backup code")} left` : "off", async (x) => {
+      if (sec.totp) {
+        const w = await x.box.pick({ title: "Two-step sign-in is on", items: [{ label: "New backup codes", note: "the old ones stop working", to: "backup" }, { label: "Turn it off", to: "off" }] }); if (!w) return;
+        const r = await until(x, "The code from your authenticator app", (code) => post(x, w.to === "off" ? "/2fa/disable" : "/2fa/backup", { code })); if (!r) return; if (w.to === "off") said(x, "Two-step sign-in is off."); else showCodes(x, r.backupCodes); return;
+      }
+      const a = await post(x, "/2fa/setup"); x.print(`In your authenticator app, add an account by hand with this key:\n\n  ${x.c.bold(flat(a.secret))}\n\nOr open this link on the device that has the app:\n${flat(a.uri)}`);
+      const r = await until(x, "The code it shows now", (code) => post(x, "/2fa/enable", { code })); if (r) { said(x, "Two-step sign-in is on."); showCodes(x, r.backupCodes); }
+    }),
+    link("Add a passkey", "in your browser", async (x) => { const r = await post(x, "/passkey/add", { name: "" }); if (await inBrowser(x, r.url, polled(x, r.id))) said(x, "Passkey added."); }),
+    ...sec.passkeys.map((k) => link(k.name || "Passkey", `passkey, added ${day(k.created)}${k.lastUsed ? `, last used ${day(k.lastUsed)}` : ""}`, async (x) => { if (await yes(x, `Remove the passkey ${flat(k.name)}?`, { yes: "Remove" })) await post(x, "/passkey/remove", { id: k.id }); })),
+    ...Object.entries(P).map(([id, name]) => link(name, sec.linked?.[id] ? "linked" : "not linked", async (x) => {
+      if (sec.linked?.[id]) { if (await yes(x, `Unlink ${name}?`, { yes: "Unlink", note: "you can't sign in with it then" })) await post(x, "/unlink", { provider: id }); return; }
+      const r = await post(x, "/oauth/link", { provider: id }), p = await inBrowser(x, r.url, polled(x, r.id)); if (!p) return; if (p.conflict) return void await merge(x, p, name, sec.email); said(x, `${name} linked.`);
+    })),
+    ...(sec.merges ?? []).map((m) => link(`Undo the merge with ${flat(m.email)}`, `until ${day(m.until)}`, async (x) => { if (await yes(x, `Make ${flat(m.email)} its own account again?`, { yes: "Undo the merge" })) { await post(x, "/merge/undo", { id: m.id }); said(x, `${m.email} is its own account again.`); } })),
+    link("Delete your account", "for good", async (x) => {
+      x.print("This removes your account from Orbit's server right away: every device, passkey, the two-step setup and all synced settings. It can't be undone. Chats and files on your computers are not touched.");
+      const done = await typed(x, "Delete your Orbit account?", flat(sec.email), async (confirm) => { if (confirm.toLowerCase() !== String(sec.email).toLowerCase()) throw new Error("That isn't your email address. Nothing was deleted."); const code = sec.totp ? await ask(x, "The code from your authenticator app") : ""; if (code === null) return null; await post(x, "/delete", { confirm, code }); return true; });
+      if (!done) return undefined; x.print("Your Orbit account was deleted."); return "done";
+    }),
+  ] };
+}
+async function merge(t, p, name, email) {
+  const c = p.conflict;
+  t.print(`This ${name} account already signs in to another Orbit account, ${flat(c.email)}. Merged into ${flat(email)}, its ways to sign in${c.plan && c.plan !== "free" ? ", plan" : ""} and ${count(c.devices ?? 0, "device")} move here, and that account is closed. Its synced settings stay on its computers. You can undo it for 30 days.`);
+  if (!await yes(t, "Merge the two?", { yes: "Merge into this account" })) return;
+  await post(t, "/merge/code", { id: p.mergeId }); t.print(`Orbit sent a code to ${flat(c.email)}.`);
+  const r = await until(t, `The code sent to ${flat(c.email)}`, async (emailCode) => { const code = c.mfa ? await ask(t, `Two-step code of ${flat(c.email)}`) : ""; return code === null ? null : post(t, "/merge", { id: p.mergeId, emailCode, code }); }); if (r) said(t, `Merged ${r.merged?.email ?? "the other account"} into this one.`);
+}
+
+// ---------- teams ----------
+const ROLE = { owner: "Owner", admin: "Admin", billing: "Payments", member: "Member" };
+const RULES = [["twoFactor", "Ask for two-step sign-in", "A seat pauses until its person has an authenticator app or a passkey."], ["companySignIn", "Ask for company sign-in", "Everyone confirms with your company every 30 days, or their seat pauses."], ["noEnvSync", "Keep .env files off sync", "People with a seat can't sync .env and other secrets files between their computers."], ["joinRequests", "Let colleagues ask to join", "Anyone with an email in your domains can ask. You decide."], ["autoJoin", "Let new colleagues straight in", "Whoever first signs in with your company joins without waiting for you."], ["autoSeat", "Give them a seat too", "While the team has seats left."]];
+const DID = { created: "made the team", renamed: "renamed the team", invited: "invited someone", "invite.removed": "took back an invite", declined: "Someone declined an invite", joined: "joined", approved: "let someone in", "request.refused": "refused a request", "member.changed": "changed", removed: "removed someone", left: "left",
+  "owner.changed": "handed the team to", policies: "changed the rules", "domain.verified": "proved a domain", "domain.removed": "removed a domain", "domain.lapsed": "stopped counting a domain whose DNS record was gone", "sso.set": "set up company sign-in", "sso.switched": "switched company sign-in", "sso.removed": "removed company sign-in", "sso.linked": "confirmed with company sign-in", "sso.reset": "reset the company sign-in of",
+  "checkout.started": "started a checkout", "seats.changed": "changed the paid seats", "gift.set": "changed the seats Orbit gives" };
+const act = (t, action, input) => post(t, "/team", { action, ...input });
+async function teamPage(t) {
+  await signedIn(t); const all = await get(t, "/teams");
+  return { title: "Team", none: "You're not in a team. When your company invites you, the invite shows up here.", rows: [
+    ...all.invites.map((i) => link(`${flat(i.team)} invited you`, `${ROLE[i.role] ?? ""}${i.seat ? ", with an Orbit Plus seat" : ""}, until ${day(i.expires)}`, async (x) => { const w = await x.box.pick({ title: `Join ${flat(i.team)}?`, items: [{ label: "Join", ok: true }, { label: "Decline" }] }); if (w) { await act(x, "invite/answer", { invite: i.id, accept: Boolean(w.ok) }); x.print(w.ok ? "You're in the team." : "Invite declined."); } })),
+    ...all.teams.map((m) => link(m.name, `${ROLE[m.role] ?? ""}${m.status === "active" ? "" : ", paused"}`, (x) => page(x, (y) => oneTeam(y, m.id)))),
+    ...all.joinable.map((j) => link(j.name, j.asked ? "you asked to join; Enter takes it back" : "your company is on Orbit; Enter asks to join", (x) => act(x, "request", { team: j.id, cancel: Boolean(j.asked) }))),
+    ...(all.canCreate ? [link("Make a team", "", async (x) => { const name = await ask(x, "Company or team name"); if (name) { await act(x, "create", { name }); said(x, "Team made."); } })] : []),
+  ] };
+}
+async function oneTeam(t, id) {
+  const mine = (await get(t, "/teams")).teams.find((x) => x.id === id); if (!mine) return { title: "Team", rows: [], none: "You aren't in it any more." };
+  const m = mine.status === "active" ? await get(t, `/team?team=${enc(id)}`) : { ...mine, can: [] }, people = m.can.includes("people"), owner = m.can.includes("own"), run = (x, action, input = {}) => act(x, action, { team: id, ...input });
+  const free = Math.max(0, (m.seats?.total ?? 0) - (m.seats?.used ?? 0)), b = m.billing, sub = b?.subscription, live = sub && sub.status !== "canceled", proven = m.domains?.some((d) => d.verified);
+  const rules = people ? RULES.filter(([k]) => k === "twoFactor" || k === "noEnvSync" || k === "joinRequests" && proven || m.sso?.on && (k === "companySignIn" || k === "autoJoin" || k === "autoSeat" && m.policies.autoJoin)) : [];
+  return { title: m.name, text: `You are its ${(ROLE[m.role] ?? "member").toLowerCase()}, as ${flat(m.email)}. Nobody in the team can see another person's chats, files or keys.`, rows: [
+    ...(m.companySignIn ? [link("Confirm with company sign-in", m.companySignIn.linked ? "again, in your browser" : "in your browser", async (x) => { const r = await post(x, "/team/signin", { team: id }); if (await inBrowser(x, r.url, polled(x, r.id))) said(x, "Confirmed with your company."); })] : []),
+    ...(people ? m.requests.map((r) => link(`${flat(r.email)} asks to join`, `since ${day(r.at)}`, async (x) => { const w = await x.box.pick({ title: `Let ${flat(r.email)} in?`, items: [{ label: "Let in", ok: true }, { label: "Refuse" }] }); if (w) await run(x, "request/answer", { request: r.id, accept: Boolean(w.ok), ...(w.ok ? { seat: free > 0 } : {}) }); })) : []),
+    ...(people ? [link("Invite people", m.seats?.total ? `${m.seats.used} of ${count(m.seats.total, "seat")} used` : "no seats yet", async (x) => {
+      const emails = await ask(x, "Their email addresses", { ghost: "ann@client.com, bob@client.com" }); if (!emails) return;
+      const role = owner ? await pickRole(x, "As what?", "member") : "member"; if (!role) return; const seat = free ? await x.box.pick({ title: `Give each an Orbit Plus seat? ${free} free`, items: [{ label: "Yes", on: true }, { label: "No" }] }) : {}; if (!seat) return;
+      if (!await yes(x, `Send invites to ${flat(emails)}?`, { yes: "Send" })) return;
+      const r = await run(x, "invite", { emails, role, seat: Boolean(seat.on) }); x.print(r.unsent?.length ? `Invited, but no email reached ${r.unsent.join(", ")}. Tell them to open Orbit's settings, then Team.` : r.invited?.length ? `${count(r.invited.length, "invite")} sent.` : "They're already in the team.");
+    })] : []),
+    ...(people ? m.members.map((p) => link(p.name || p.email, [p.me ? "you" : "", p.role !== "member" ? ROLE[p.role] : "", p.status !== "active" ? "paused" : p.seat ? (p.counts ? "seat" : "seat paused") : "no seat", p.lastActive ? `active ${day(p.lastActive)}` : "not active yet"].filter(Boolean).join(" · "), (x) => person(x, m, p, run, owner, people))) : []),
+    ...(people ? m.invites.map((i) => link(i.email, `invited, until ${day(i.expires)}`, async (x) => { if (await yes(x, `Take back the invite to ${flat(i.email)}?`, { yes: "Take it back" })) await run(x, "invite/remove", { invite: i.id }); })) : []),
+    ...(b ? [
+      line("Paid seats", live ? `${count(sub.seats, "seat")}${sub.graceUntil ? `, the last payment didn't go through: update the card by ${day(sub.graceUntil)}` : sub.cancelAt ? `, ends on ${day(sub.cancelAt)}` : sub.renews ? `, renews on ${day(sub.renews)}` : ""}` : b.given ? `${count(b.given, "seat")} from Orbit` : "none"),
+      ...(live && b.portal ? [link("Card and invoices", "in your browser", async (x) => { const r = await run(x, "billing/portal"); if (r.url) await browse(x, r.url); })] : []),
+      ...(live && !sub.cancelAt && !sub.graceUntil ? [link("Change seats", "", async (x) => { const n = await seats(x, sub.seats), p = b.prices.find((y) => y.interval === sub.interval); if (n && await yes(x, `Pay for ${count(n, "seat")}${p ? `, ${price(p, n)} a ${sub.interval} before tax` : ""}?`, { yes: "Change", note: "from now on; the difference is charged or credited" })) { await run(x, "billing/seats", { seats: n }); said(x, "Seats changed."); } })] : []),
+      ...(!live && b.available ? [link("Buy seats", "in your browser", async (x) => {
+        const n = await seats(x, Math.max(1, m.members?.length ?? 1)); if (!n) return; const p = b.prices.length > 1 ? (await x.box.pick({ title: "Billing", items: b.prices.map((y) => ({ label: y.interval === "year" ? "Yearly" : "Monthly", note: `${price(y)} a seat, ${price(y, n)} a ${y.interval} before tax`, y })) }))?.y : b.prices[0]; if (!p) return;
+        const invoicesTo = await ask(x, "Send invoices to, or just Enter", { ghost: m.email, empty: true }); if (invoicesTo === null) return; const r = await run(x, "billing/checkout", { seats: n, interval: p.interval, invoicesTo });
+        if (await inBrowser(x, r.url, async () => ((await soft(get(x, `/team?team=${enc(id)}`)))?.billing?.subscription?.status === "active" ? true : null), { minutes: 30, every: 4000 })) said(x, `${count(n, "seat")} added. Thanks!`);
+      })] : []),
+    ] : []),
+    ...rules.map(([k, label, help]) => onOff(label, Boolean(m.policies[k]), (x, on) => run(x, "policies", { [k]: on }), { help })),
+    ...(people ? [
+      ...m.domains.map((d) => link(d.domain, d.failing ? "its DNS record is missing" : d.verified ? "proven yours" : "waits for its DNS record", async (x) => {
+        if (!d.verified || d.failing) x.print(`Add this TXT record where you manage the domain, then check:\n  Name   ${flat(d.record)}\n  Value  ${flat(d.value)}`);
+        const w = await x.box.pick({ title: flat(d.domain), items: [...(!d.verified || d.failing ? [{ label: "Check it now", check: true }] : []), { label: "Remove", out: true }] });
+        if (w?.check) { await run(x, "domain", { domain: d.domain }); said(x, "The domain is yours."); } if (w?.out && await yes(x, `Remove ${flat(d.domain)}?`, { yes: "Remove", note: "company sign-in stops working for it" })) await run(x, "domain", { domain: d.domain, remove: true });
+      })),
+      link("Add an email domain", "the part after the @", async (x) => { const domain = await ask(x, "Domain", { ghost: "client.com" }); if (domain) await run(x, "domain", { domain }); }),
+      link("Company sign-in", m.sso ? `${m.sso.on ? "on" : "off"}, ${m.sso.issuer}` : proven ? "Google Workspace, Microsoft Entra, Okta" : "prove one of your domains first", async (x) => {
+        const w = m.sso ? await x.box.pick({ title: "Company sign-in", items: [{ label: m.sso.on ? "Turn off" : "Turn on", to: "on" }, { label: "Change it", to: "set" }, { label: "Remove", to: "out" }] }) : { to: "set" }; if (!w) return;
+        if (w.to === "on") return void await run(x, "sso", { on: !m.sso.on }); if (w.to === "out") { if (await yes(x, "Remove company sign-in?", { yes: "Remove", note: "people then sign in with a code by email" })) await run(x, "sso", { remove: true }); return; }
+        if (!proven) return void x.print("Prove one of your email domains first.");
+        x.print(`In your provider, make a new web app that uses OpenID Connect${m.ssoRedirect ? `, with this address to come back to: ${flat(m.ssoRedirect)}` : ""}. Then give Orbit what it shows you.`);
+        const issuer = await ask(x, "Issuer address", { start: m.sso?.issuer ?? "", ghost: "https://accounts.google.com" }); if (!issuer) return; const clientId = await ask(x, "Client id", { start: m.sso?.clientId ?? "" }); if (!clientId) return; const clientSecret = await ask(x, "Client secret", { hidden: true, empty: Boolean(m.sso) }); if (clientSecret === null) return;
+        await run(x, "sso", { issuer, clientId, clientSecret }); said(x, "Company sign-in is on.");
+      }),
+      link("What happened", "in this team", async (x) => { const { entries } = await get(x, `/team?team=${enc(id)}&part=activity`); x.print(entries.length ? entries.slice(0, 40).map((e) => `${x.c.dim(day(e.at))}  ${flat(e.action.startsWith("billing.") ? "The subscription changed" : e.action === "declined" ? DID.declined : `${e.by} ${DID[e.action] ?? e.action}${e.person && e.person !== e.by ? ` ${e.person}` : ""}`)}`).join("\n") : "Nothing yet."); }),
+    ] : []),
+    ...(owner ? [
+      link("Rename the team", "", async (x) => { const name = await ask(x, "Its name", { start: m.name }); if (name) await run(x, "rename", { name }); }),
+      link("Delete the team", "", async (x) => { x.print("Everyone loses their seat at once, and a running subscription is cancelled now. People keep their own accounts, chats and files."); if (!await typed(x, "Delete this team?", flat(m.name), (confirm) => run(x, "delete", { confirm }))) return undefined; said(x, "Team deleted."); return "back"; }),
+    ] : [link("Leave the team", "", async (x) => { if (!await yes(x, `Leave ${flat(m.name)}?`, { yes: "Leave", note: "your seat ends at once; your chats and files stay yours" })) return undefined; await run(x, "leave"); return "back"; })]),
+  ] };
+}
+const pickRole = async (t, title, now) => (await t.box.pick({ title, on: ["member", "admin", "billing"].indexOf(now), items: [["member", "uses Orbit"], ["admin", "invites people and sets the rules"], ["billing", "handles the payments"]].map(([r, note]) => ({ label: ROLE[r], note, r })) }))?.r;
+const seats = async (t, now) => until(t, "How many seats?", (text) => { const n = Number(text); if (!(Number.isInteger(n) && n > 0 && n <= 1000)) throw new Error("A number from 1 to 1000."); return n; }, { start: String(now) });
+async function person(t, m, p, run, owner, people) {
+  const name = flat(p.name || p.email), to = (input) => () => run(t, "member", { member: p.id, ...input });
+  const w = await t.box.pick({ title: name, items: [
+    ...(p.status === "active" ? [{ label: p.seat ? "Take the seat away" : "Give a seat", go: to({ seat: !p.seat }) }] : []),
+    ...(owner && p.role !== "owner" ? [{ label: "Change role", go: async () => { const role = await pickRole(t, `Role of ${name}`, p.role); if (role) await run(t, "member", { member: p.id, role }); } }] : []),
+    ...(p.companySignIn ? [{ label: "Reset company sign-in", go: to({ resetSignIn: true }) }] : []),
+    ...(owner && p.role !== "owner" && p.status === "active" ? [{ label: "Make owner", go: async () => { t.print(`${name} becomes the owner, with the payments and everything else. You stay as an admin.`); await typed(t, `Hand the team to ${name}?`, flat(m.name), (confirm) => run(t, "owner", { member: p.id, confirm })); } }] : []),
+    ...(people && !p.me && p.role !== "owner" ? [{ label: p.status === "active" ? "Pause" : "Turn back on", go: to({ suspended: p.status === "active" }) }, { label: "Remove", go: async () => { if (await yes(t, `Remove ${name}?`, { yes: "Remove", note: "their own account, chats and files stay theirs" })) await run(t, "member/remove", { member: p.id }); } }] : []),
+  ] });
+  await w?.go();
+}
+
+export const ACCOUNT_PAGES = [
+  ["account", "Account", "your name, sync, signing out", accountPage],
+  ["plus", "Orbit Plus", "your plan and payments", plusPage, true],
+  ["devices", "Devices", "computers, phones, ports, space", devicesPage, true],
+  ["signin", "Sign-in", "password, passkeys, two-step sign-in", signInPage, true],
+  ["team", "Team", "people, seats, rules", teamPage, true],
+];

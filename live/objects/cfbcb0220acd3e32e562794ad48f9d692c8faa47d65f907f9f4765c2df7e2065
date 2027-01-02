@@ -1,0 +1,40 @@
+// Settings > You > Devices: what is the same on all of the person's computers beyond chats and settings, with a switch to keep
+// one of them on this computer (link/account-sync.mjs, docs/link.md "The same accounts, tools and projects everywhere").
+import { $, $$, api, esc, fail } from "./util.js";
+import { finishHtml, wireFinish } from "./finish.js";
+import { icon } from "./icons.js";
+
+const ICONS = { ai: "cpu", code: "code", tool: "tool", skill: "file", memory: "brain", project: "folder", chat: "message" };
+const row = (ico, title, sub, input) => `<div class="acct-dev"><span class="acct-dev-ico">${icon(ico, 16)}</span><div class="grow"><b>${title}</b>${sub ? `<span>${sub}</span>` : ""}</div>${input}</div>`;
+const box = (data, label, on, off = false) => `<input type="checkbox" class="switch" ${data} aria-label="${label}" ${on ? "checked" : ""} ${off ? "disabled" : ""}>`;
+
+const accountSyncCard = () => '<div id="acct-sync"></div>';
+async function paintAccountSync(el, card) {
+  if (!el) return;
+  let s = null;
+  try { s = await api("/api/link/accounts"); } catch { /* the rest of the page still works */ }
+  if (!el.isConnected) return;
+  if (!s?.on || !s.computers) { el.innerHTML = ""; return; }
+  const open = $("details", el)?.open;
+  const kinds = s.kinds.map((k) => row(ICONS[k.id] ?? "file", esc(k.label), k.barred ? `${esc(s.barred)} keeps keys from going to other computers.` : k.on ? "" : "Not synced with this computer.", box(`data-kind="${esc(k.id)}"`, `Sync ${esc(k.label)}`, k.on && !k.barred, k.barred))).join("");
+  const on = new Set(s.kinds.filter((k) => k.on && !k.barred).map((k) => k.id)), items = s.items.filter((i) => on.has(i.kind));
+  const each = items.map((i) => row(ICONS[i.kind] ?? "file", esc(i.label), esc(i.why ?? (i.on ? "" : "Only on this computer.")), box(`data-key="${esc(i.key)}"`, `Sync ${esc(i.label)}`, i.on, !i.can))).join("");
+  el.innerHTML = card("The same on all your computers", "These sync by themselves, encrypted so that only your approved computers can read them.",
+    `${s.todo.length ? `<div id="acct-finish"><p class="s-hint">Finish connecting this computer: your other ones have these, and each needs you once here.</p>${finishHtml(s.todo)}</div>` : ""}<div class="acct-devs">${kinds}</div>${each ? `<details class="acct-sync-each" ${open ? "open" : ""}><summary>Keep one of them on this computer</summary><div class="acct-devs">${each}</div></details>` : ""}`,
+    '<span class="s-hint grow">Switching one account or tool off removes it from your other computers. If you ever lose a computer, replace the keys it had.</span>');
+  if (s.todo.length) wireFinish($("#acct-finish", el), s.todo, () => paintAccountSync(el, card));
+  $$(".switch", el).forEach((input) => { input.onchange = async () => {
+    input.disabled = true;
+    try { await api("/api/link/accounts", { ...(input.dataset.kind ? { kind: input.dataset.kind } : { key: input.dataset.key }), on: input.checked }); } catch (error) { fail(error); }
+    await paintAccountSync(el, card);
+  }; });
+}
+// Whether removing this here removes it from the person's other computers too.
+async function onOthersToo(key) {
+  try {
+    const s = await api("/api/link/accounts");
+    return Boolean(s.on && s.computers && s.kinds.some((k) => k.id === key.split(":")[0] && k.on && !k.barred) && s.items.some((i) => i.key === key && i.on));
+  } catch { return false; }
+}
+
+export { accountSyncCard, onOthersToo, paintAccountSync };

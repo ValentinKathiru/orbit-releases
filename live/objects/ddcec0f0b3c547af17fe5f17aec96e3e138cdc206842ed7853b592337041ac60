@@ -1,0 +1,179 @@
+// What link/account-sync.mjs keeps the same on every computer of the account, one part for each kind: how to list what is
+// here, how to take something another computer has, and how to drop it. What can't work on another computer says why.
+//
+// Everything that comes in is checked by the code that owns it (Providers.put, Repos.put, Capabilities.put), because what
+// arrives ends up in files Orbit acts on. Above all nothing that arrives may become a command that runs here.
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { readMemory, writeMemory } from "../chat-memory.mjs";
+import { sumOf } from "./account-sync.mjs";
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const stampOf = (...files) => files.map((f) => { try { const s = statSync(f); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return "-"; } }).join("|");
+
+// ---------- AI accounts ----------
+// An account at an address on the computer itself (Ollama, a proxy of one's own) goes along too, but another computer only
+// takes it when something answers there at the same address, with the same key.
+// ports: KeptPorts. Where nothing answers, the person can use the other computer's through Orbit (offered, accept).
+export function aiPart({ providers, chatgpt = null, hf = null, ports = null }) {
+  const portOf = (url) => { try { const u = new URL(url); return /^(localhost|127\.0\.0\.1)$/.test(u.hostname) ? Number(u.port || (u.protocol === "https:" ? 443 : 80)) : null; } catch { return null; } };
+  return {
+    label: "AI accounts", secret: true,
+    sign: () => stampOf(providers.modelsPath, providers.metaPath),
+    list: () => providers.portable().map(({ slug, label, kind, via, ok, why }) => {
+      const row = { id: slug, label, ok, why, ...(ok ? {} : { offer: { account: true } }) };
+      if (!ok) return row;
+      if (kind === "chatgpt") { const signIn = chatgpt?.share(); return signIn ? { ...row, value: { slug, signIn }, sum: sumOf([signIn.refresh, signIn.access]) } : { ...row, ok: false, dead: true }; }
+      const account = providers.take(slug), renew = kind === "huggingface" && via === "signin" ? hf?.share() ?? null : null;
+      if (!account) return { ...row, ok: false, dead: true };
+      const { entry, key, meta } = account;
+      const port = ports ? portOf(entry.baseUrl) : null;
+      return { ...row, ...(port ? { offer: { port } } : {}), value: { ...account, ...(renew ? { renew } : {}) }, sum: sumOf([slug, key, entry.baseUrl, meta, renew?.refresh ?? null]) }; // its list of models each computer reads for itself
+    }),
+    put: async (slug, value) => {
+      if (value?.slug !== slug) throw fail(400, "That isn't the account it says.");
+      if (value.signIn) { if (!chatgpt) throw fail(400, "ChatGPT isn't available here."); return chatgpt.takeShared(value.signIn); }
+      await providers.putAnywhere(value);
+      if (value.renew) hf?.takeShared(value.renew);
+    },
+    offers: (offer) => (offer.port ? ports?.own(offer.port) === true : true),
+    offered: (slug, offer) => (offer?.port ? (Number.isInteger(offer.port) && ports?.own(offer.port) === false ? { how: "through", port: offer.port } : null) : providers.list().some((p) => p.slug === slug) ? null : { how: "account" }),
+    accept: (slug, offer, device) => ports.keep({ device, port: offer.port }),
+    drop: (slug) => {
+      if (slug === "my-chatgpt") chatgpt?.letGo();
+      if (slug === "my-huggingface") hf?.signOut();
+      if (providers.list().some((p) => p.slug === slug)) providers.remove(slug);
+    },
+  };
+}
+
+// ---------- code hosts ----------
+// git: { get(), set() }, the name and address commits are made with; a computer that has none of its own takes them.
+export function codePart({ repos, git = null }) {
+  const byKey = (key) => repos.portable().find((r) => r.key === key);
+  return {
+    label: "Code hosts", secret: true,
+    sign: () => stampOf(repos.metaPath),
+    list: () => { const commits = git?.get() ?? null; return repos.portable().map(({ id, key, label, ok }) => { const link = ok ? repos.take(id) : null;
+      return link ? { id: key, label, ok: true, value: { ...link, ...(commits ? { git: commits } : {}) }, sum: sumOf([key, link.token, link.refresh ?? null]) } : { id: key, label, ok: false, dead: true }; }); },
+    put: (key, value) => {
+      if (repos.keyOf(value?.conn) !== key) throw fail(400, "That isn't the link it says.");
+      repos.put(value);
+      const { name, email } = value.git ?? {};
+      if (git && typeof name === "string" && typeof email === "string") git.set({ name: name.slice(0, 200), email: email.slice(0, 200) });
+    },
+    drop: (key) => { const r = byKey(key); if (r) repos.remove(r.id); },
+  };
+}
+
+// ---------- connected tools and skills ----------
+export const toolPart = ({ capabilities }) => ({
+  label: "Connected tools", secret: true,
+  sign: () => stampOf(capabilities.writePath, capabilities.stateFile),
+  signedOut: () => capabilities.signedOut(), offered: (name, offer) => capabilities.offered(name, offer), accept: (name, offer) => capabilities.addOffered(name, offer), signIn: (names, google) => (google ? capabilities.signInTogether(names) : capabilities.signInAgain(names[0])),
+  list: () => capabilities.portable(), put: (name, value) => capabilities.put(name, value), drop: (name) => capabilities.letGo(name),
+});
+export const skillPart = ({ capabilities }) => ({
+  label: "Your skills",
+  sign: () => `${stampOf(capabilities.stateFile)} ${capabilities.skillStamp()}`,
+  list: () => capabilities.portableSkills(), put: (name, value) => capabilities.putSkill(name, value), drop: (name) => { if (capabilities.hasOwnSkill(name)) capabilities.deleteSkill(name); },
+});
+
+// ---------- memory ----------
+// Orbit's memory is a file the `memory` tool server reads and writes too, whole. Each fact is a thing of its own here, so
+// what two computers learned apart is joined. Ids sort things before the facts about them, and those before relations.
+const MEM = { e: "1e", o: "2o", r: "3r" };
+const text = (v, n = 20_000) => { if (typeof v !== "string" || !v || v.length > n) throw fail(400, "That isn't something to remember."); return v; };
+export function memoryPart({ file, settleMs = 1500 }) {
+  let graph = null, dropped = new Set(), fresh = new Map(), dirty = false;
+  const things = (g) => [
+    ...g.entities.map((e) => ({ id: `${MEM.e}${sumOf(e.name)}`, value: { name: String(e.name), type: String(e.entityType) } })),
+    ...g.entities.flatMap((e) => [...new Set(e.observations.map(String))].map((t) => ({ id: `${MEM.o}${sumOf([e.name, t])}`, value: { name: String(e.name), text: t } }))),
+    ...g.relations.map((r) => { const v = { from: String(r.from), to: String(r.to), type: String(r.relationType) }; return { id: `${MEM.r}${sumOf(v)}`, value: v }; }),
+  ];
+  const into = (g, id, v) => {
+    const at = (name) => g.entities.find((e) => e.name === name);
+    const need = (name, type = "thing") => at(name) ?? (g.entities.push({ name, entityType: type, observations: [] }), g.entities.at(-1));
+    if (id.startsWith(MEM.e)) need(text(v?.name, 500)).entityType = text(v.type, 200);
+    else if (id.startsWith(MEM.o)) { const e = need(text(v?.name, 500)); if (!e.observations.includes(text(v.text))) e.observations.push(v.text); }
+    else if (id.startsWith(MEM.r)) { const r = { from: text(v?.from, 500), to: text(v.to, 500), relationType: text(v.type, 200) }; if (!g.relations.some((x) => x.from === r.from && x.to === r.to && x.relationType === r.relationType)) g.relations.push(r); }
+    else throw fail(400, "That isn't something to remember.");
+  };
+  const read = () => {
+    // One line that can't be read would look like a fact the person removed.
+    for (const line of readFileSync(file, "utf8").split(/\r?\n/)) if (line.trim()) JSON.parse(line);
+    return readMemory(file);
+  };
+  // The tool server may have read the file just before something was added here, and written it back without.
+  const again = () => {
+    if (!fresh.size) return;
+    try {
+      const g = read(), have = new Set(things(g).map((t) => t.id)), lost = [...fresh].filter(([id]) => !have.has(id));
+      for (const [id, v] of lost) into(g, id, v);
+      if (lost.length) writeMemory(g, file);
+      fresh.clear();
+    } catch { /* looked at again after the next change */ }
+  };
+  return {
+    label: "What Orbit remembers about you", infers: true,
+    sign: () => stampOf(file),
+    list: () => { if (!existsSync(file)) return null; const list = things(graph ?? read()), have = new Set(list.map((t) => t.id)); for (const [id, value] of fresh) if (!have.has(id)) list.push({ id, value }); return list.map((t) => ({ ...t, label: "", ok: true })); },
+    begin: () => { graph = null; dropped = new Set(); dirty = false; },
+    put: (id, value) => { graph ??= existsSync(file) ? read() : { entities: [], relations: [] }; into(graph, id, value); fresh.set(id, value); dirty = true; },
+    drop: (id) => {
+      graph ??= existsSync(file) ? read() : { entities: [], relations: [] }; fresh.delete(id); dirty = true;
+      const t = things(graph).find((x) => x.id === id);
+      if (!t) return;
+      if (id.startsWith(MEM.e)) dropped.add(t.value.name); // once nothing is known about it any more
+      else if (id.startsWith(MEM.o)) { const e = graph.entities.find((x) => x.name === t.value.name); e.observations = e.observations.filter((o) => o !== t.value.text); }
+      else graph.relations = graph.relations.filter((r) => !(r.from === t.value.from && r.to === t.value.to && r.relationType === t.value.type));
+    },
+    end: () => {
+      if (!dirty) { graph = null; return; }
+      graph.entities = graph.entities.filter((e) => !dropped.has(e.name) || e.observations.length);
+      try { writeMemory(graph, file); } finally { graph = null; dirty = false; }
+      clearTimeout(again.timer); again.timer = setTimeout(again, settleMs); again.timer.unref?.();
+    },
+  };
+}
+
+// ---------- which chats are pinned, named or archived ----------
+// load(), save(state): Orbit's lists (server.mjs). here(id): it stays on this computer, or is encrypted.
+export function chatPart({ file, load, save, here }) {
+  const row = (t) => ({ ...(t?.pinned ? { pinned: true } : {}), ...(t?.archived ? { archived: true } : {}), ...(typeof t?.name === "string" && t.name ? { name: t.name.slice(0, 200) } : {}) });
+  const set = (id, value) => {
+    if (!/^[\w-]{1,80}$/.test(id)) throw fail(400, "That isn't a chat.");
+    const state = load(), key = `local:${id}`, { pinned, archived, name, ...rest } = state.threads[key] ?? {}, next = { ...rest, ...row(value) };
+    if (Object.keys(next).length) state.threads[key] = next; else delete state.threads[key];
+    save(state);
+  };
+  return {
+    label: "Pinned, named and archived chats", infers: true,
+    sign: () => stampOf(file),
+    list: () => (existsSync(file) ? Object.entries(load().threads).filter(([key]) => /^local:[\w-]{1,80}$/.test(key)).map(([key, t]) => ({ id: key.slice(6), value: row(t) })).filter(({ value }) => Object.keys(value).length).map((c) => ({ ...c, label: "", ok: !here(c.id) })) : null),
+    put: set, drop: (id) => set(id, {}),
+  };
+}
+
+// ---------- projects ----------
+// Which projects there are. Their files travel by folder sync (link/folders.mjs), which takes them wherever the folder is.
+// stays(path): kept on this computer. hidden(name): an encrypted one; not even its name leaves.
+export function projectPart({ projects, folders, stays, hidden, rename, remove }) {
+  const told = new Set();
+  const find = (id) => projects.listProjects().find((p) => p.name.toLowerCase() === id);
+  const share = (path) => { if (!folders.on || told.has(path)) return; told.add(path); folders.changed(path).catch(() => told.delete(path)); };
+  return {
+    label: "Projects", quiet: true,
+    list: () => projects.listProjects().filter((p) => !hidden(p.name)).map((p) => { const ok = !stays(p.path); if (ok) share(p.path); return { id: p.name.toLowerCase(), label: p.name, ok, why: ok ? null : "It stays on this computer.", value: { name: p.name }, sum: sumOf(p.name) }; }),
+    put: async (id, value, { from }) => {
+      const name = text(value?.name, 80);
+      if (name.toLowerCase() !== id || projects.cleanName(name) !== name) throw fail(400, "That isn't a project's name.");
+      if (hidden(name)) throw fail(409, "There is an encrypted project with that name here.");
+      const old = find(id) ?? (from ? find(from) : null);
+      if (old && old.name !== name) { if (stays(old.path) || hidden(old.name)) throw fail(409, "The project with that name stays on this computer."); await rename(old.name, name); }
+      else if (!old) mkdirSync(join(projects.PROJECTS, name), { recursive: true });
+      share(join(projects.PROJECTS, name));
+    },
+    drop: async (id) => { const p = find(id); if (p && !stays(p.path)) await remove(p.name); told.delete(p?.path); },
+  };
+}

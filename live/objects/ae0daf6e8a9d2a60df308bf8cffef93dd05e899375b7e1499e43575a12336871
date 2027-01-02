@@ -1,0 +1,448 @@
+// Everything on one Orbit account, the same on each of its computers (Orbit Plus; docs/link.md, "The same accounts, tools
+// and projects everywhere"). Chats, settings, folders and jobs have their own sync; this is the rest: AI accounts, code
+// hosts, connected tools, skills, memory, projects, and which chats are pinned, named or archived.
+//
+// It syncs by itself. The person can keep one thing on one computer, or leave a computer out of a whole kind.
+//
+// Rules:
+//   - Secrets go to approved computers only, never to a phone: every message is sealed once more, to the one computer it is
+//     for, and signed by the one that sends it. What arrives is checked like anything from outside (link/account-parts.mjs).
+//   - Something a computer got by itself is never replaced by another computer's different one. Only a version that came
+//     from the same one replaces it: each version names the ones before it (`past`).
+//   - Which of two versions is newer goes by the relay's clock (hlc.mjs).
+//   - Only a removal that happened is a removal. A list that can't be read, or is gone, removes nothing anywhere: it is
+//     filled again from the other computers.
+//   - A computer that is signed out or taken off the account forgets the secrets it was given. One that is lost still had
+//     them, so those have to be replaced at the provider.
+//   - A team that keeps secrets off sync (docs/teams.md) is obeyed: none leave or arrive here.
+//   - Sign-ins that are renewed are renewed by one computer at a time (turn), which tells the others before the next one may.
+//
+// Messages:
+//   acct.hello { sums }            on meeting: a fingerprint of each kind (live)
+//   acct.have  { have, back }      the versions of the kinds that differ (live). back: the answer to one
+//   acct.items { box, sig }        things for one computer (stored); in the box, compressed: { to, items }
+//   acct.offers { box, sig }       what stays on the sender, whole, each time it changes (stored); in the box: { to, offers }
+//
+// What can't go along by itself (a Google sign-in, a program the person set up) the other computers ask about: one click or
+// one sign-in there finishes it (todo, finish). Nothing in an offer is used before the person said yes to it.
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { readJsonFile, writeFileSafe } from "../safe-files.mjs";
+import { canonical, unb64 } from "./crypto.mjs";
+import { Clock } from "./hlc.mjs";
+
+const TICK_MS = 15_000;
+const HELLO_MS = 3600_000;      // what couldn't be taken is asked for again this often
+const BATCH = 200_000;          // characters of things in one message, before compression
+const ONE = 1_500_000;          // one thing bigger than this stays where it is
+const OPENED = 8 * 1024 * 1024; // a message that unpacks to more isn't ours
+const PAST = 20;
+const PURPOSE = "account-sync";
+const STAMP = /^[0-9a-z]{9}\.[0-9a-z]{4}\.[\w-]{1,80}$/;
+const KEY = /^([a-z]{2,10}):([^\0\r\n]{1,500})$/;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+export const sumOf = (x) => createHash("sha256").update(canonical(x)).digest("base64url").slice(0, 22);
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms).unref?.(); });
+const signed = (to, box) => Buffer.from(`orbit account-sync\0${to}\0${box}`);
+
+export class AccountSync {
+  // parts: { kind: part } (link/account-parts.mjs). A part has
+  //   label, secret (keys are in it), infers (gone from the list means removed)
+  //   sign()        cheap: changes when the list may have
+  //   list()        [{ id, label, ok, why, value, sum?, dead? }], or null when it can't be read right now. ok false: stays here, and why
+  //   begin(), end()   around several put and drop, for a part that writes one file
+  //                 offer: with ok false, what the person can set up on another computer with a yes there
+  //   offered(id, offer)   what to ask for it here ({ how, ... }), or null: here already, or nothing that can be used
+  //   offers(offer)   whether it can be offered right now
+  //   accept(id, offer, device), signedOut(), signIn(names, google)   finishing one; what is here without its sign-in; signing in
+  //   put(id, value, { from }), drop(id)   may return promises. They never ask for a turn. drop never signs out at the service: others still use it
+  // link: LinkClient (id, sealTo, openSealed, signAs, signedBy, refresh, status). barred(): the team that keeps secrets off sync.
+  constructor({ relay, link, parts, dir, barred = () => null, log = () => {}, now = () => Date.now(), tickMs = TICK_MS, settleMs = 300 }) {
+    this.gave = readJsonFile(join(dir, "always-on.json")).given ?? {}; // handed to an always-on computer before 2027-01-02, one by one
+    Object.assign(this, { relay, link, parts, barred, log, now, settleMs });
+    this.file = join(dir, "account-sync.json");
+    // items[key] = { v: stamp, h: what it is, l: what it is as this computer saved it, past: [h], given: from, gone, kept: device }
+    // off[kind]: this computer leaves that kind out. started[kind]: it was looked at before.
+    this.state = { account: null, items: {}, off: {}, started: {}, offers: {}, skip: {}, ...readJsonFile(this.file) };
+    this.refused = {};  // key -> why it couldn't be taken here
+    this.stays = {};    // key -> { label, why }: can't leave this computer
+    this.shares = {};   // key -> { label, offer }: goes along, and needs something that runs here too (a proxy)
+    this.labels = {};
+    this.signs = {};
+    this.work = Promise.resolve();
+    this.applying = null;
+    this.again = new Set();
+    this.clock = new Clock(link.id, () => this.#time());
+    for (const r of Object.values(this.state.items)) this.clock.observe(r.v);
+    relay.on("status", (st) => { if (st?.connected) { this.met = new Set(); this.#meet(); } });
+    relay.on("presence", () => this.#meet());
+    relay.on("message", (m) => { if (m.kind?.startsWith("acct.")) return this.#queue(() => this.#receive(m)); });
+    if (tickMs) { this.timer = setInterval(() => this.check(), tickMs); this.timer.unref?.(); }
+  }
+
+  #time() { return this.relay.time?.() ?? this.now(); }
+  #save() { writeFileSafe(this.file, JSON.stringify(this.state), { mode: 0o600 }); }
+  // One thing at a time. The promise fails when the work did, so the relay brings the message again.
+  #queue(fn) { const p = this.work.then(fn); this.work = p.catch((error) => this.log(`account sync: ${error.message}`)); return p; }
+  #access() { try { return this.relay.accessOf?.() ?? null; } catch { return null; } }
+  #others() { const a = this.#access(); if (!a) return []; const v = new Set(a.viewers ?? []); return Object.keys(a.names ?? {}).filter((id) => id !== a.device && !v.has(id)); }
+  #online() { if (!this.relay.connected) return []; const ids = new Set(this.#others()); return this.relay.presence().filter((p) => p.online && ids.has(p.id)).map((p) => p.id); }
+  #name(id) { return this.#access()?.names?.[id] ?? "another computer"; }
+  #on(kind) { const p = this.parts[kind]; return Boolean(p) && !this.state.off[kind] && !(p.secret && this.barred()); }
+  #kinds() { return Object.keys(this.parts).filter((k) => this.#on(k)); }
+  #of(key) { const m = KEY.exec(String(key)); return m && Object.hasOwn(this.parts, m[1]) ? { kind: m[1], id: m[2], part: this.parts[m[1]] } : null; }
+  get on() { return Boolean(this.#access()); }
+
+  // Another Orbit account on this computer starts anew: what the last one had isn't the new one's to spread as "removed".
+  #account() {
+    const account = this.#access()?.account ?? null;
+    if (!account || this.state.account === account) return;
+    if (this.state.account) Object.assign(this.state, { items: this.#keptHere(), started: {}, offers: {}, skip: {}, offering: null });
+    this.state.account = account; this.signs = {};
+    this.#save();
+  }
+
+  #keptHere() { return Object.fromEntries(Object.entries(this.state.items).filter(([, r]) => r.kept === this.link.id)); }
+
+  // ---------- what this computer has ----------
+  // A version from before anyone counted: how old it is isn't known, so it never beats one with a time.
+  #first() { return `000000000.0000.${this.link.id}`; }
+  // Notes what was added, changed or removed here since the last look. Returns the keys of it.
+  #look(kinds = this.#kinds()) {
+    const changed = [];
+    for (const kind of kinds) {
+      const part = this.parts[kind], sign = part.sign?.();
+      if (sign !== undefined && this.signs[kind] === sign) continue;
+      let list;
+      try { list = part.list(); } catch (error) { this.log(`account sync: ${kind}: ${error.message}`); continue; }
+      if (!list) { // gone or unreadable: nothing was removed, and the others have it still
+        for (const key of Object.keys(this.state.items)) if (key.startsWith(`${kind}:`) && !this.state.items[key].gone) { delete this.state.items[key]; this.ask = true; }
+        delete this.state.started[kind];
+        continue;
+      }
+      this.signs[kind] = sign;
+      const here = new Set();
+      for (const it of list) {
+        const key = `${kind}:${it.id}`, r = this.state.items[key];
+        here.add(key); this.labels[key] = it.label;
+        if (it.dead) continue; // its sign-in has ended, or can't be read right now: nothing to tell, and a new one may come
+        if (!it.ok) { this.stays[key] = { label: it.label, why: it.why, ...(it.offer ? { offer: it.offer } : {}) }; continue; }
+        delete this.stays[key];
+        if (it.offer) this.shares[key] = { label: it.label, offer: it.offer }; else delete this.shares[key];
+        if (r?.kept && r.kept !== this.link.id) continue; // kept on another computer, and this one has its own
+        const l = it.sum ?? sumOf(it.value);
+        if (r && !r.gone && r.l === l) continue;
+        this.state.items[key] = { v: r || this.state.started[kind] ? this.clock.tick(r?.v) : this.#first(), h: l, l, past: r?.h ? [r.h, ...(r.past ?? []).filter((h) => h !== r.h)].slice(0, PAST) : [], ...(r?.given && !r.gone ? { given: r.given } : !r && this.gave[key] ? { given: this.gave[key].from } : {}), ...(r?.kept ? { kept: r.kept } : {}), ...(r?.from && !r.gone ? { from: r.from } : {}) };
+        changed.push(key);
+      }
+      if (part.infers) for (const [key, r] of Object.entries(this.state.items)) if (key.startsWith(`${kind}:`) && !r.gone && !r.kept && !here.has(key)) { this.#gone(key, r); changed.push(key); }
+      for (const key of Object.keys(this.stays)) if (key.startsWith(`${kind}:`) && !here.has(key)) delete this.stays[key];
+      this.state.started[kind] = true;
+    }
+    if (changed.length) this.#save();
+    return changed;
+  }
+  #gone(key, r) { this.state.items[key] = { v: this.clock.tick(r.v), h: r.h, past: r.past ?? [], gone: true }; }
+
+  // Called when the person removed something here (Providers, Repos, Capabilities, projects).
+  removed(kind, id) {
+    const key = `${kind}:${id}`, r = this.state.items[key];
+    delete this.stays[key]; delete this.refused[key];
+    if (this.applying === key || !r || r.gone) return;
+    if (r.kept && r.kept !== this.link.id) return; // its own; the other computer keeps the other one
+    if (!this.#on(kind)) { delete this.state.items[key]; return this.#save(); }
+    this.#gone(key, r); this.#save();
+    this.#tell([key]);
+  }
+  // A project got another name: the same one, not a new one and a removed one.
+  renamed(kind, id, to) {
+    if (this.applying || !this.#on(kind)) return;
+    if (id === to) return this.changed(kind); // only its capitals
+    this.signs[kind] = null;
+    const changed = this.#look([kind]), key = `${kind}:${to}`;
+    if (this.state.items[key]) this.state.items[key].from = id;
+    const old = this.state.items[`${kind}:${id}`];
+    if (old && !old.gone) this.#gone(`${kind}:${id}`, old);
+    this.#save();
+    this.#tell([...new Set([...changed, key]), `${kind}:${id}`]);
+  }
+
+  // ---------- sending ----------
+  #item(key, values) {
+    const r = this.state.items[key], { kind, id, part } = this.#of(key) ?? {};
+    if (!r || !part || !this.#on(kind)) return null;
+    const base = { k: key, v: r.v, h: r.h, past: r.past ?? [] };
+    if (r.gone) return { ...base, gone: true };
+    if (r.kept) return { ...base, kept: r.kept };
+    if (!values.has(kind)) { let list = null; try { list = part.list(); } catch { /* not now */ } values.set(kind, new Map((list ?? []).map((i) => [i.id, i]))); }
+    const it = values.get(kind).get(id);
+    if (!it?.ok || (it.sum ?? sumOf(it.value)) !== r.l) return null; // changed this moment: the next look sends it
+    return { ...base, value: it.value, label: it.label, ...(r.from ? { from: r.from } : {}) };
+  }
+  // Sends things to some computers, or all. Settles when they are on their way (or safely in the outbox).
+  async #tell(keys, to = this.#others()) {
+    if (!to.length || !keys.length || !this.#access()) return;
+    const values = new Map(), batches = [[]];
+    let size = 0;
+    for (const key of [...keys].sort()) {
+      const item = this.#item(key, values), n = item ? JSON.stringify(item).length : 0;
+      if (!item) continue;
+      if (n > ONE) { this.stays[key] = { label: item.label ?? key, why: "It's too big to sync." }; continue; }
+      if (size + n > BATCH && batches.at(-1).length) { batches.push([]); size = 0; }
+      batches.at(-1).push(item); size += n;
+    }
+    if (!batches[0].length) return;
+    await Promise.all(to.map(async (id) => { for (const items of batches) if (!await this.#sealed("acct.items", id, { items })) return; }));
+  }
+  // To one computer, for its eyes only.
+  async #sealed(kind, id, what) {
+    const packed = deflateRawSync(Buffer.from(JSON.stringify({ to: id, ...what })));
+    let box;
+    try { box = this.link.sealTo(id, packed, PURPOSE); }
+    catch { // approved a moment ago: this computer may not have heard
+      try { await this.link.refresh(); box = this.link.sealTo(id, packed, PURPOSE); } catch (error) { this.log(`account sync: not sent to ${this.#name(id)}: ${error.message}`); return false; }
+    }
+    await this.#send(kind, { box, sig: this.link.signAs(signed(id, box)).toString("base64url") }, { to: [id] });
+    return true;
+  }
+  #offers() {
+    return Object.entries({ ...this.stays, ...this.shares }).filter(([key, s]) => s.offer && !this.state.items[key]?.gone && !this.state.items[key]?.kept && (this.parts[this.#of(key)?.kind]?.offers?.(s.offer) ?? true) && this.#on(this.#of(key)?.kind)).slice(0, 100).map(([k, { label, offer }]) => ({ k, label, offer })).filter((o) => JSON.stringify(o).length < 50_000);
+  }
+  async #offer(to = this.#others(), always = false) {
+    const offers = this.#offers(), sum = offers.length ? sumOf(offers) : null;
+    if (!to.length || (!always && sum === (this.state.offering ?? null)) || (always && !sum)) return;
+    if (!always) { this.state.offering = sum; this.#save(); }
+    for (const id of to) await this.#sealed("acct.offers", id, { offers });
+  }
+  #send(kind, data, opts) { try { return this.relay.send(kind, data, opts).catch(() => null); } catch { return Promise.resolve(null); } }
+
+  // ---------- meeting ----------
+  #versions(kind) { return Object.fromEntries(Object.entries(this.state.items).filter(([key]) => key.startsWith(`${kind}:`)).map(([key, r]) => [key.slice(kind.length + 1), r.v])); }
+  #meet() {
+    const online = this.#online(), fresh = online.filter((id) => !this.met?.has(id));
+    this.met = new Set(online);
+    if (fresh.length) this.#queue(async () => { await this.#lookAndTell(); this.#hello(fresh); await this.#offer(fresh, true); }).catch(() => {});
+  }
+  #hello(to) { this.saidHello = this.now(); return this.#send("acct.hello", { sums: Object.fromEntries(this.#kinds().map((k) => [k, sumOf(this.#versions(k))])) }, { to, live: true }); }
+
+  async #receive(m) {
+    if (!this.#others().includes(m.from)) return; // the person's computers only, not a phone
+    this.#account();
+    const d = m.data ?? {};
+    if (m.kind === "acct.hello") {
+      const sums = d.sums && typeof d.sums === "object" ? d.sums : {};
+      const differ = this.#kinds().filter((k) => Object.hasOwn(sums, k) && sums[k] !== sumOf(this.#versions(k)));
+      if (differ.length) await this.#send("acct.have", { have: Object.fromEntries(differ.map((k) => [k, this.#versions(k)])) }, { to: [m.from], live: true });
+    } else if (m.kind === "acct.have") {
+      const have = d.have && typeof d.have === "object" ? d.have : {}, kinds = this.#kinds().filter((k) => have[k] && typeof have[k] === "object");
+      await this.#tell(kinds.flatMap((k) => Object.entries(this.#versions(k)).filter(([id, v]) => !(Object.hasOwn(have[k], id) && have[k][id] >= v)).map(([id]) => `${k}:${id}`)), [m.from]);
+      if (!d.back) await this.#send("acct.have", { have: Object.fromEntries(kinds.map((k) => [k, this.#versions(k)])), back: true }, { to: [m.from], live: true });
+    } else if (m.kind === "acct.items") await this.#take(m.from, d);
+    else if (m.kind === "acct.offers") this.#offered(m.from, d);
+  }
+
+  // ---------- taking ----------
+  #open(from, { box, sig }) {
+    if (typeof box !== "string" || !this.link.signedBy(from, signed(this.link.id, box), unb64(sig))) { this.log("account sync: a message without a good signature, not taken"); return null; }
+    try { const d = JSON.parse(inflateRawSync(this.link.openSealed(box, PURPOSE), { maxOutputLength: OPENED }).toString("utf8")); return d.to === this.link.id ? d : null; } catch { return null; } // for another computer, or damaged
+  }
+  #offered(from, data) {
+    const d = this.#open(from, data);
+    if (!Array.isArray(d?.offers)) return;
+    const list = d.offers.slice(0, 100).filter((o) => this.#of(o?.k) && typeof o.label === "string" && o.offer && typeof o.offer === "object").map(({ k, label, offer }) => ({ k, label: label.slice(0, 200), offer }));
+    if (list.length) this.state.offers[from] = list; else delete this.state.offers[from];
+    this.#save();
+  }
+  async #take(from, data) {
+    const d = this.#open(from, data);
+    if (!Array.isArray(d?.items)) return;
+    await this.#lookAndTell(); // what changed here meanwhile is a version of its own
+    this.again = new Set();
+    const parts = Object.values(this.parts);
+    for (const p of parts) p.begin?.();
+    try { for (const item of d.items) await this.#one(from, item); } finally { for (const p of parts) p.end?.(); }
+    this.#save();
+    this.onTaken?.();
+    if (this.again.size) await this.#tell([...this.again]);
+  }
+  async #one(from, item) {
+    const { kind, id, part } = this.#of(item?.k) ?? {}, key = item?.k;
+    if (!part || !this.#on(kind) || !STAMP.test(String(item.v)) || typeof item.h !== "string" || this.clock.ahead(item.v)) return;
+    this.clock.observe(item.v);
+    const r = this.state.items[key], past = (Array.isArray(item.past) ? item.past : []).filter((h) => typeof h === "string" && h.length < 40).slice(0, PAST);
+    if (r && r.v >= item.v) return;
+    if (r?.kept && r.kept !== this.link.id && part.list()?.some((x) => x.id === id)) return; // this computer got its own meanwhile
+    const has = Boolean(this.stays[key]) || Boolean(r && !r.gone);
+    // The one here and the one that came have a version in common, so the newer replaces the older.
+    const mine = r ? [r.h, ...(r.past ?? [])] : [], related = mine.some((h) => h === item.h || past.includes(h));
+    const keptElsewhere = typeof item.kept === "string" && item.kept !== this.link.id;
+    if (has && (this.stays[key] || !related)) { // this computer's own
+      if (item.gone && r && !r.kept) { r.v = this.clock.tick(item.v); this.again.add(key); } // the others removed a different one, so they get this one
+      return;
+    }
+    const next = { v: item.v, h: item.h, past: [...new Set([...past, ...mine])].filter((h) => h !== item.h).slice(0, PAST) };
+    try {
+      this.applying = key;
+      if (item.gone || keptElsewhere) {
+        if (has && !r.kept) await part.drop(id);
+        this.state.items[key] = { ...next, ...(item.gone ? { gone: true } : { kept: item.kept }) };
+        delete this.refused[key];
+      } else if (r && !r.gone && !r.kept && r.h === item.h) this.state.items[key] = { ...r, ...next }; // the same already
+      else {
+        await part.put(id, item.value, { from: typeof item.from === "string" ? item.from : null });
+        const it = part.infers ? { ok: true, sum: sumOf(item.value) } : part.list()?.find((x) => x.id === id);
+        if (!it?.ok) throw new Error(it?.why ?? "It couldn't be saved here.");
+        this.state.items[key] = { ...next, l: it.sum ?? sumOf(it.value), given: from, ...(typeof item.from === "string" ? { from: item.from } : {}) };
+        this.labels[key] = it.label;
+        delete this.refused[key];
+      }
+    } catch (error) { // not noted as here, so it is offered again at the next meeting
+      this.refused[key] = { label: String(item.label ?? id).slice(0, 200), why: String(error.message).slice(0, 300) };
+      this.log(`account sync: one (${kind}) wasn't taken: ${error.message}`);
+    } finally { this.applying = null; }
+  }
+
+  // ---------- now and then ----------
+  async #lookAndTell() {
+    if (!this.#access()) return;
+    this.#account();
+    await this.#tell(this.#look());
+    await this.#offer();
+    if (this.ask) { this.ask = false; await this.#hello(this.#online()); }
+  }
+  // Something may have changed here.
+  changed(kind = null) { if (kind) this.signs[kind] = null; clearTimeout(this.soon); this.soon = setTimeout(() => this.check(), 200); this.soon.unref?.(); }
+  check() {
+    return this.#queue(async () => {
+      if (!this.link.status().signedIn) return this.#forget();
+      if (!this.#access()) return;
+      await this.#lookAndTell();
+      if (Object.keys(this.refused).length && this.now() - (this.saidHello ?? 0) > HELLO_MS) this.#hello(this.#online());
+    }).catch(() => {});
+  }
+  // Removed from the account, or signed out: no secret it was given stays.
+  async #forget() {
+    if (!this.state.account) return;
+    for (const [key, r] of Object.entries(this.state.items)) {
+      const { id, part } = this.#of(key) ?? {};
+      if (!part?.secret || !r.given || r.gone) continue;
+      try { this.applying = key; await part.drop(id); } catch (error) { this.log(`account sync: ${error.message}`); } finally { this.applying = null; }
+    }
+    Object.assign(this.state, { account: null, items: this.#keptHere(), started: {}, offers: {}, skip: {}, offering: null });
+    this.signs = {};
+    this.#save();
+  }
+
+  // Renews a sign-in that other computers have too. Many services take a renewal key once and give a new one, so only one
+  // computer may do it at a time, and the others get the new one before the next may. fn looks again at what is saved first:
+  // another computer may have renewed it meanwhile.
+  async turn(kind, id, fn) {
+    const r = this.state.items[`${kind}:${id}`];
+    if (!this.#on(kind) || !r || r.gone || r.kept || !this.#others().length || !this.#access()) return fn();
+    const name = `sign-in:${kind}:${id}`;
+    let held = false, waited = !this.relay.connected;
+    for (let i = 0; i < 20 && !this.relay.connected && this.relay.running; i += 1) await wait(this.settleMs); // just woke up: what the others sent comes first
+    for (let i = 0; i < 30; i += 1) {
+      const lease = await this.relay.acquire(name).catch(() => null);
+      if (!lease || lease.held) { held = Boolean(lease); break; } // the relay is out of reach: better alone than not at all
+      waited = true;
+      await wait(this.settleMs * 2);
+    }
+    if (waited) { await wait(this.settleMs); await this.work; }
+    try { return await fn(); }
+    finally {
+      if (held) { this.signs[kind] = null; await this.#queue(() => this.#lookAndTell()).catch(() => {}); await this.relay.release(name).catch(() => {}); }
+      else this.changed(kind);
+    }
+  }
+
+  // ---------- what only the person can finish here ----------
+  // What the other computers have and this one lacks: [{ key, kind, label, how, from, skipped, ... }]. how: "google" (one
+  // sign-in for all of those), "signin", "command" (runs: what would run), "preset" (from Orbit's list), "account",
+  // "through" (an address on the computer itself, where nothing answers here: used through the other one).
+  todo() {
+    if (!this.on) return [];
+    const out = [], others = new Set(this.#others());
+    for (const kind of this.#kinds()) for (const s of this.parts[kind].signedOut?.() ?? []) {
+      const key = `${kind}:${s.name}`, r = this.state.items[key];
+      if (r?.given && !r.gone && !r.kept) out.push({ key, kind, label: s.label, how: s.how, from: this.#name(r.given) });
+    }
+    for (const [from, list] of Object.entries(this.state.offers)) if (others.has(from)) for (const o of list) {
+      const { kind, id, part } = this.#of(o.k) ?? {};
+      if (!part?.offered || !this.#on(kind) || (!o.offer.port && (this.stays[o.k] || (this.state.items[o.k] && !this.state.items[o.k].gone))) || out.some((x) => x.key === o.k)) continue;
+      const ask = part.offered(id, o.offer);
+      if (ask) out.push({ key: o.k, kind, label: o.label, from: this.#name(from), ...ask });
+    }
+    return out.map((x) => ({ ...x, skipped: Boolean(this.state.skip[x.key]) }));
+  }
+  // The person said yes. Returns { signIn: { url, state } } when the browser has to open a page, or { check } of what was added.
+  // runs: what the person was shown. It may have changed since, and nothing else may start.
+  async finish(keys, runs = null) {
+    const list = this.todo().filter((x) => keys.includes(x.key)), [first] = list;
+    if (!first || list.length !== keys.length) throw fail(409, "That has changed meanwhile. Look at the list again.");
+    const { kind, id, part } = this.#of(first.key);
+    if (first.how === "google" || first.how === "signin") {
+      if (list.some((x) => x.how !== first.how || x.kind !== kind) || (first.how === "signin" && list.length > 1)) throw fail(400, "Those can't be signed in to together.");
+      return part.signIn(list.map((x) => this.#of(x.key).id), first.how === "google");
+    }
+    if (first.how === "through" && list.length === 1) {
+      const [from, offers] = Object.entries(this.state.offers).find(([d, l]) => this.#others().includes(d) && l.some((x) => x.k === first.key && x.offer.port === first.port)) ?? [];
+      const out = await part.accept(id, offers.find((x) => x.k === first.key).offer, from);
+      this.#hello(this.#online()); // what couldn't be taken, because nothing answered here
+      return out;
+    }
+    if (first.how !== "command" || list.length > 1) throw fail(400, "That has to be set up on this computer.");
+    const o = Object.values(this.state.offers).flat().find((x) => x.k === first.key && part.offered(id, x.offer)?.runs === runs);
+    if (!o) throw fail(409, "That has changed meanwhile. Look at it again.");
+    const out = await part.accept(id, o.offer);
+    this.changed(kind);
+    return out;
+  }
+  // Not on this computer: it isn't asked about again. It stays in Settings.
+  skip(keys, on = true) {
+    const known = new Set(this.todo().map((x) => x.key));
+    for (const key of keys) if (on && known.has(key)) this.state.skip[key] = true; else delete this.state.skip[key];
+    this.#save();
+    return this.status();
+  }
+
+  // ---------- what the person sees and does ----------
+  status() {
+    const others = this.#others(), items = [];
+    for (const [kind, part] of Object.entries(this.parts)) {
+      if (part.infers || part.quiet) continue; // memory and chats are switched as a whole, a project in its own menu
+      const keys = new Set([...Object.keys(this.state.items), ...Object.keys(this.stays), ...Object.keys(this.refused)].filter((k) => k.startsWith(`${kind}:`)));
+      for (const key of keys) {
+        const r = this.state.items[key], stay = this.stays[key], no = this.refused[key];
+        if (r?.gone && !no) continue;
+        const elsewhere = Boolean(r?.kept && r.kept !== this.link.id);
+        items.push({ key, kind, given: Boolean(r?.given), label: stay?.label ?? no?.label ?? this.labels[key] ?? key.slice(kind.length + 1), can: !stay && !no && !elsewhere, on: !stay && !no && !r?.kept,
+          why: stay?.why ?? (no ? `Not on this computer: ${no.why}` : elsewhere ? `Kept on ${this.#name(r.kept)}.` : null) });
+      }
+    }
+    return { on: this.on, computers: others.length, barred: this.barred(), kinds: Object.entries(this.parts).map(([id, p]) => ({ id, label: p.label, came: Object.entries(this.state.items).filter(([key, r]) => key.startsWith(`${id}:`) && r.given && !r.gone).length, on: !this.state.off[id], barred: Boolean(p.secret && this.barred()) })), items, todo: this.todo(), from: [...new Set(Object.values(this.state.items).map((r) => r.given).filter(Boolean))].map((id) => this.#name(id)) };
+  }
+  // Keeps one thing on this computer (the others forget theirs), or syncs it again.
+  async keep(key, here) {
+    const r = this.state.items[key];
+    if (!r || r.gone || this.stays[key] || (r.kept && r.kept !== this.link.id)) throw fail(404, "That isn't on this computer.");
+    r.v = this.clock.tick(r.v);
+    if (here) { r.kept = this.link.id; delete r.given; } else delete r.kept;
+    this.#save();
+    await this.#tell([key]);
+    return this.status();
+  }
+  // Leaves this computer out of a kind, or takes part again. Nothing is removed anywhere.
+  async setKind(kind, on) {
+    if (!this.parts[kind]) throw fail(404, "There is no such thing to sync.");
+    if (on) delete this.state.off[kind]; else this.state.off[kind] = true;
+    // What happened meanwhile wasn't told to anyone. Both sides compare from the start, and nothing counts as removed.
+    for (const key of Object.keys(this.state.items)) if (key.startsWith(`${kind}:`) && !this.state.items[key].kept) { if (this.state.items[key].gone) delete this.state.items[key]; }
+    if (on) { const list = this.parts[kind].list() ?? [], here = new Set(list.map((i) => `${kind}:${i.id}`)); for (const key of Object.keys(this.state.items)) if (key.startsWith(`${kind}:`) && !here.has(key)) delete this.state.items[key]; }
+    this.signs[kind] = null;
+    this.#save();
+    if (on) { await this.check(); this.#hello(this.#online()); }
+    return this.status();
+  }
+}

@@ -1,0 +1,42 @@
+// Settings > You > Devices: a computer that stays on, so work goes on while the others are off (link/always-on.mjs,
+// docs/link.md "An always-on computer").
+import { $, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+
+const COMMAND = "curl -fsSL https://orbitharness.ai/always-on/install.sh | sudo sh";
+const TITLE = "Keep working when your computers are off";
+
+const line = (ico, title, sub, actions = "") => `<div class="acct-dev"><span class="acct-dev-ico">${icon(ico, 16)}</span><div class="grow"><b>${title}</b><span>${sub}</span></div>${actions}</div>`;
+
+function howTo(email) {
+  const mm = modal({ title: "Set up an always-on computer", confirm: "Done", onConfirm: () => {}, body: `<ol>
+    <li>Get a Linux machine with 2 GB of memory or more: a small rented server, or an old PC or Raspberry Pi at home. Ubuntu or Debian is easiest.</li>
+    <li>Open a terminal on it and paste this:<div class="always-cmd"><code>${esc(COMMAND)}</code><button class="btn sm" id="always-copy">${icon("copy", 14)}Copy</button></div></li>
+    <li>Sign in there with ${esc(email)} when it asks.</li>
+    <li>Approve it here, after checking that both show the same code.</li></ol>
+    <p class="muted">It gets your AI accounts, code hosts and tools by itself, like all your computers.</p>
+    <p class="muted">Have a Mac or a Windows PC you can leave on? Then you don't need this: install Orbit on it and sign in.</p>` });
+  $("#always-copy", mm.el).onclick = () => navigator.clipboard.writeText(COMMAND).then(() => toast("Copied"), () => fail(new Error("Couldn't copy it. Select the text instead.")));
+}
+
+function computerCard(card, c) {
+  const ai = Object.keys(c.have).some((key) => key.startsWith("ai:"));
+  const about = ai ? "It takes over your chats and jobs while your other computers are off." : "<b>It can't work yet: it has no AI account.</b> Connect one on this computer, and it gets it too.";
+  return card(TITLE, "", `<div class="acct-devs">${line("cloud", esc(c.name), `${c.online ? "On" : "Off right now"}. ${about}`)}</div>`);
+}
+
+const alwaysOnCard = () => '<div id="acct-always"></div>';
+async function paintAlwaysOn(box, card, email) {
+  if (!box) return;
+  let s = null;
+  try { s = await api("/api/link/always-on"); } catch { /* the rest of the page still works */ }
+  if (!box.isConnected) return;
+  if (!s || s.here) { box.innerHTML = ""; return; }
+  box.innerHTML = s.computers.length ? s.computers.map((c) => computerCard(card, c)).join("")
+    : card(TITLE, "", line("cloud", "Add a computer that stays on", "A small rented server or an old PC takes over your chats and runs your jobs while your other computers are off. Your phone reaches it too.", '<button class="btn sm" data-set-up>Set up</button>'));
+  const button = $("[data-set-up]", box);
+  if (button) button.onclick = () => howTo(email);
+}
+
+export { alwaysOnCard, paintAlwaysOn };

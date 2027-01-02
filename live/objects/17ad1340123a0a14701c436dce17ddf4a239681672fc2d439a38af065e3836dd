@@ -1,0 +1,80 @@
+// "Finish connecting": what the person's other computers have and this one needs them for, like Google's sign-in or a tool
+// that runs a program (link/account-sync.mjs, todo). Asked once for each thing, at the top of the window; the same list is in
+// Settings > You > Devices, and part of setting up a new computer (connect.js).
+import { $, $$, api, esc, fail, store, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { modal } from "./overlays.js";
+import { showOwnNotice } from "./notices.js";
+
+const EVERY = 60_000;
+const ask = () => api("/api/link/accounts");
+const names = (list) => (list.length < 3 ? list.join(" and ") : `${list.slice(0, -1).join(", ")} and ${list.at(-1)}`);
+// Google's apps are one row: one sign-in does all of them.
+function rowsOf(todo) {
+  const google = todo.filter((x) => x.how === "google");
+  return [...(google.length ? [{ how: "google", keys: google.map((x) => x.key), label: google.length > 1 ? "Google" : google[0].label, sub: google.length > 1 ? `One sign-in for ${names(google.map((x) => x.label))}.` : "Google asks for a sign-in on each computer.", skipped: google.every((x) => x.skipped) }] : []),
+    ...todo.filter((x) => x.how !== "google").map((x) => ({ ...x, env: x.keys, keys: [x.key], sub: { signin: "It needs a new sign-in.", command: `A program you set up on ${x.from}.`, preset: `You use it on ${x.from}.`, account: `Connected on ${x.from}.`, through: `It runs on ${x.from}. Use it from here too, through Orbit.` }[x.how] }))];
+}
+const VERB = { google: "Sign in", signin: "Sign in", command: "Add", preset: "Set up", account: "Connect", through: "Use it" };
+const finishHtml = (todo, { later = true } = {}) => `<div class="acct-devs acct-finish">${rowsOf(todo).map((r, i) => `<div class="acct-dev"><span class="acct-dev-ico">${icon(r.how === "account" || r.how === "through" ? "cpu" : r.how === "command" ? "terminal" : "tool", 16)}</span><div class="grow"><b>${esc(r.label)}</b><span>${esc(r.sub)}</span></div>${later && !r.skipped ? `<button class="btn sm ghost" data-not="${i}">Not here</button>` : ""}<button class="btn sm primary" data-finish="${i}">${VERB[r.how]}</button></div>`).join("")}</div>`;
+
+// done(): something changed, so the list is read again. leave(): the page under it is needed.
+function wireFinish(root, todo, done, leave = () => {}) {
+  const rows = rowsOf(todo);
+  $$("[data-not]", root).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await api("/api/link/accounts", { skip: rows[b.dataset.not].keys }); } catch (error) { fail(error); } done(); }));
+  $$("[data-finish]", root).forEach((b) => (b.onclick = async () => {
+    const r = rows[b.dataset.finish];
+    if (r.how === "account") { leave(); location.hash = "#/settings/models/add"; return; }
+    if (r.how === "preset") { const { setUpTool } = await import("./tools-settings.js"); return setUpTool(r.preset, done).catch(fail); }
+    if (r.how === "command") return addCommand(r, done);
+    if (r.how === "through") { b.disabled = true; try { await api("/api/link/accounts/finish", { keys: r.keys }); toast(`${r.label} works here now`); } catch (error) { fail(error); } return done(); }
+    b.disabled = true; b.innerHTML = '<span class="spin sm"></span>Finish in your browser';
+    try { await signIn(r, b); } catch (error) { fail(error); }
+    done();
+  }));
+}
+async function signIn(r, button) {
+  const { signIn: { url, state } } = await api("/api/link/accounts/finish", { keys: r.keys });
+  window.open(url, "_blank");
+  for (const until = Date.now() + 10 * 60_000; Date.now() < until && button.isConnected;) {
+    await new Promise((ok) => setTimeout(ok, 1500));
+    const p = await api(`/api/capabilities/server/signin?state=${encodeURIComponent(state)}`).catch(() => ({ done: false }));
+    if (!p.done) continue;
+    if (!p.ok) throw new Error(p.error ?? "Sign-in didn't finish.");
+    return toast(p.problem ? `You're signed in, but it didn't start: ${p.problem}` : p.left?.length ? "Signed in. Some apps didn't get all their permissions, so they are still on the list." : `${r.label} is connected`, p.problem ? "error" : "");
+  }
+}
+// It runs on this computer as the person, so they see exactly what would run first.
+function addCommand(r, done) {
+  modal({ title: `Add ${r.label}?`, confirm: "Add", body: `<p style="margin:0 0 10px">You set this up on ${esc(r.from)}. On this computer Orbit would run:</p><pre class="acct-runs">${esc(r.runs)}</pre>${r.env?.length ? `<p class="muted" style="margin:10px 0 0">Its settings come along: ${esc(r.env.join(", "))}.</p>` : ""}<p class="muted" style="margin:10px 0 0">The program has to be on this computer too.</p>`,
+    onConfirm: async () => { const out = await api("/api/link/accounts/finish", { keys: r.keys, runs: r.runs }); toast(out.check?.ok ? `${r.label} is ready` : `${r.label} was added but didn't start: ${out.check?.error ?? ""}`, out.check?.ok ? "" : "error"); done(); } });
+}
+
+async function openFinish() {
+  const m = modal({ title: "Finish connecting this computer", wide: true, body: '<p class="muted" style="margin:0 0 8px">Your other computers have these. Each needs you once here.</p><div id="finish-list"></div>' });
+  const paint = async () => {
+    const { todo } = await ask().catch(() => ({ todo: [] })), left = (todo ?? []).filter((x) => !x.skipped), box = $("#finish-list", m.el);
+    if (!box) return;
+    if (!left.length) return m.close();
+    box.innerHTML = finishHtml(left); wireFinish(box, left, paint, m.close);
+  };
+  await paint();
+}
+
+// Once for each new thing: closing the notice is an answer.
+async function checkFinish() {
+  if (document.hidden || $(".ob-overlay") || $(".acct-gate")) return;
+  let s; try { s = await ask(); } catch { return; }
+  const said = new Set(store.get("finishSaid") ?? []), left = (s.todo ?? []).filter((x) => !x.skipped), fresh = left.filter((x) => !said.has(x.key)), close = () => store.set("finishSaid", left.map((x) => x.key));
+  if (!fresh.length) {
+    // Said once where Orbit was already in use when this came.
+    if (!s.on || !s.computers || store.get("syncSaid")) return showOwnNotice(null);
+    const seen = () => store.set("syncSaid", true);
+    return showOwnNotice({ text: "Your accounts, tools, memory and projects are now the same on all your computers.", button: "See what syncs", run: () => { seen(); location.hash = "#/settings/devices"; }, close: seen });
+  }
+  const rows = rowsOf(left), what = rows.length === 1 ? (rows[0].how === "google" ? names(left.map((x) => x.label)) : rows[0].label) : `${left.length} things`;
+  showOwnNotice({ text: `${what} from your other computers ${left.length > 1 ? "need" : "needs"} you once on this one.`, button: "Finish connecting", run: () => { close(); openFinish().catch(fail); }, close });
+}
+function startFinish() { setTimeout(checkFinish, 4000); setInterval(checkFinish, EVERY); }
+
+export { finishHtml, openFinish, startFinish, wireFinish };
