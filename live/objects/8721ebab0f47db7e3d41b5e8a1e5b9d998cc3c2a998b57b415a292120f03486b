@@ -1,0 +1,98 @@
+// A person's own panels: small pages in a sealed frame (panel-page.mjs), as a page of their own (#/panel/<id>) or a tab
+// beside a chat. The frame can only send the messages below, and each is checked here and again by the server.
+import { $, api, emptyState, esc } from "./util.js";
+import { icon } from "./icons.js";
+import { topbar } from "./router.js";
+import { S } from "./state.js";
+import { askOrbit, change, loadMine, mine } from "./customize.js";
+import { showMenu } from "./menus.js";
+
+const TOKENS = ["bg", "panel", "panel-2", "panel-3", "line", "line-strong", "fg", "fg-2", "fg-3", "fg-4", "accent", "accent-fg", "accent-soft", "accent-line", "ok", "ok-soft", "warn", "warn-soft", "bad", "bad-soft", "code-bg"];
+// The colors and letters of this moment, for the panel to fit in.
+function themeNow() {
+  const css = getComputedStyle(document.documentElement), at = (k) => css.getPropertyValue(`--${k}`).trim(), body = getComputedStyle(document.body);
+  return { dark: css.colorScheme.includes("dark"), font: body.fontFamily, size: Math.max(12, Math.min(24, parseFloat(at("answer-size")) - 1 || 14)), vars: Object.fromEntries(TOKENS.map((k) => [k, at(k)])) };
+}
+const frames = new Map(); // frame -> the panel in it
+const OPENING = "pi.panelOpening"; // set while a panel opens, so one that froze the window isn't opened again by itself
+const note = (v) => { try { if (v) sessionStorage.setItem(OPENING, v); else sessionStorage.removeItem(OPENING); return sessionStorage.getItem(OPENING); } catch { return null; } };
+const opening = () => { try { return sessionStorage.getItem(OPENING); } catch { return null; } };
+
+function mountPanel(box, id) {
+  const p = mine.values[`panel.${id}`];
+  for (const f of frames.keys()) if (!f.isConnected) frames.delete(f);
+  if (!p) { box.innerHTML = emptyState("stack", "This panel isn’t there any more", "It was removed, or changes are off."); return; }
+  if (p.left) { box.innerHTML = emptyState("alert", "This panel is off", "It tried to go to a web address. Ask a chat to write it again, or remove it."); return; }
+  if (opening() === id) {
+    box.innerHTML = emptyState("alert", "This panel stopped Orbit last time", "Ask a chat to fix it, or open it again.", '<button class="btn sm primary" data-again>Open it</button>');
+    $("[data-again]", box).onclick = () => { note(null); mountPanel(box, id); };
+    return;
+  }
+  note(id);
+  const f = document.createElement("iframe");
+  f.className = "own-panel"; f.setAttribute("aria-label", p.name); f.setAttribute("sandbox", "allow-scripts"); 
+  // Under this computer's other local name, so the browser gives it a process of its own (server.mjs). If that name doesn't
+  // answer here, under this one.
+  const at = `/panel/${encodeURIComponent(id)}/${p.v}`, other = { "127.0.0.1": "localhost", localhost: "127.0.0.1" }[location.hostname];
+  f.src = other ? `${location.protocol}//${other}:${location.port}${at}` : at;
+  if (other) setTimeout(() => { if (f.isConnected && !frames.get(f)?.ready) f.src = at; }, 4000);
+  f.onload = () => { f.contentWindow?.postMessage({ theme: themeNow() }, "*"); setTimeout(() => { if (opening() === id) note(null); }, 1500); };
+  box.replaceChildren(f);
+  frames.set(f, { id, reads: p.reads, asked: 0, since: 0 });
+}
+const answers = {
+  ready: (f, panel) => { panel.ready = true; f.contentWindow?.postMessage({ theme: themeNow() }, "*"); },
+  get: async (_f, panel, name) => (await api(`/api/customize/read?id=${encodeURIComponent(panel.id)}&name=${encodeURIComponent(name)}`)).value,
+  load: async (_f, panel) => (await api(`/api/customize/data?id=${encodeURIComponent(panel.id)}`)).value,
+  save: async (_f, panel, value) => { await api("/api/customize/data", { id: panel.id, value }); return true; },
+  // Words for a message go into the box for the person to read and send. A panel never sends them.
+  ask: (_f, _panel, text) => {
+    const words = String(text ?? "").slice(0, 4000), fill = () => { S.view?.composer?.setText(words); S.view?.composer?.focus(); };
+    if (S.view?.composer) fill(); else { location.hash = "#/"; setTimeout(fill, 80); }
+    return true;
+  },
+  open: (_f, panel, screen) => { const hash = mine.screens?.[screen]; if (!hash) throw new Error(`There is no screen called ${String(screen).slice(0, 40)}.`); if (navigator.userActivation?.isActive === false) throw new Error("A panel opens screens only after a click."); location.hash = hash; return true; },
+  // Said by the relay around the panel: its frame went to another address, which a panel must not.
+  left: async (f, panel) => { const box = f.parentElement; f.remove(); frames.delete(f); note(null); await api("/api/customize/left", { id: panel.id }); await loadMine(); mountPanel(box, panel.id); },
+  trouble: (f, panel, text) => { const box = f.parentElement; if (!box || $(".panel-trouble", box)) return; box.insertAdjacentHTML("beforeend", `<div class="panel-trouble" role="status">${icon("alert", 14)}<span>This panel has a mistake: ${esc(String(text).slice(0, 200))}</span><button class="btn sm" data-fix>Ask Orbit to fix it</button></div>`); $("[data-fix]", box).onclick = () => answers.ask(f, panel, `My panel "${mine.values[`panel.${panel.id}`]?.name}" (panel.${panel.id}) has a mistake: ${String(text).slice(0, 300)}\nPlease fix it.`); },
+};
+addEventListener("message", async (e) => {
+  const m = e.data; if (!m || m.orbitPanel !== 1) return;
+  const f = [...frames.keys()].find((x) => x.contentWindow === e.source), panel = f && frames.get(f);
+  if (!panel || !f.isConnected || !Object.hasOwn(answers, m.what)) return;
+  const reply = (r) => f.contentWindow?.postMessage({ reply: m.id, ...r }, "*");
+  const now = Date.now(); if (now - panel.since > 10_000) Object.assign(panel, { since: now, asked: 0 });
+  if ((panel.asked += 1) > 60) { reply({ error: "Too many requests. Ask less often." }); return; }
+  try { reply({ value: await answers[m.what](f, panel, m.value) ?? null }); } catch (error) { reply({ error: error.message }); }
+});
+// A new theme or size reaches the panels that are open.
+const tellTheme = () => { for (const f of frames.keys()) if (f.isConnected) f.contentWindow?.postMessage({ theme: themeNow() }, "*"); };
+new MutationObserver(() => setTimeout(tellTheme, 50)).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-own"] });
+addEventListener("orbit:mine-changed", () => setTimeout(tellTheme, 50));
+
+const menuOf = (id, e) => { const r = e.currentTarget.getBoundingClientRect(), p = mine.values[`panel.${id}`]; if (!p) return; showMenu(r.left, r.bottom + 4, [
+  { icon: "edit", label: "Change it with Orbit", run: () => askOrbit(`Change my panel "${p.name}" (panel.${id}): `) },
+  { icon: "sidebar", label: p.where === "side" ? "Show as a page" : "Show beside chats", run: async () => { const { at: _, v: __, ...full } = await api(`/api/customize/panel?id=${encodeURIComponent(id)}`); await change({ [`panel.${id}`]: { ...full, where: p.where === "side" ? "page" : "side" } }); } },
+  { icon: "trash", label: "Remove", run: async () => { await change({ [`panel.${id}`]: null }); if (location.hash === `#/panel/${id}`) location.hash = "#/"; } },
+]); };
+function PanelView(r) {
+  const paint = () => {
+    const p = mine.values[`panel.${r.id}`], key = `${p?.v}:${mine.off}`;
+    topbar(`<div class="crumbs"><span class="title">${esc(p?.name ?? "Panel")}</span></div><span class="spacer"></span>${p ? `<button class="icon-btn" id="panel-more" title="More" aria-label="More">${icon("more", 16)}</button>` : ""}`);
+    if (p) $("#panel-more").onclick = (e) => menuOf(r.id, e);
+    if (paint.key === key) return;
+    paint.key = key;
+    $("#view").innerHTML = '<div class="panel-page"></div>';
+    if (mine.rev) mountPanel($(".panel-page"), r.id); // else when the choices have come
+  };
+  const again = () => { if (S.route?.name === "panel" && S.route.id === r.id) paint(); };
+  addEventListener("orbit:mine-changed", again); paint();
+  return { update() {}, unmount() { removeEventListener("orbit:mine-changed", again); } };
+}
+function paintPanelTab(body, id) {
+  const showing = `panel.${id}:${mine.values[`panel.${id}`]?.v}`;
+  if (body.dataset.showing === showing && $("iframe.own-panel", body)) return;
+  body.dataset.showing = showing; mountPanel(body, id);
+}
+
+export { PanelView, paintPanelTab };

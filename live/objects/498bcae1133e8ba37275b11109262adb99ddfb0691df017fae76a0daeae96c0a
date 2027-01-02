@@ -1,0 +1,145 @@
+// Settings > Look, the part about a person's own Orbit: colors, letters, spacing, what goes where, buttons, panels, and
+// taking changes back. Everything here can also be asked for in a chat (engine/orbit-app.mjs).
+import { $, $$, agoText, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { card, goRow, head, row } from "./settings-parts.js";
+import { modal } from "./overlays.js";
+import { SHORTCUT, askOrbit, change, mine, reset, setOff, shown, undo } from "./customize.js";
+import { BOTTOM, FONTS, HOME, ICONS, NAMES, PAGES, SECTIONS, TABS, movedTo, ordered, ownOf } from "./customize-parts.js";
+import { colorsOfPicture, ownTheme } from "./own-theme.js";
+
+const select = (id, label, options, now) => `<select id="${id}" aria-label="${label}">${options.map(([v, name]) => `<option value="${v}" ${String(now ?? "") === String(v) ? "selected" : ""}>${name}</option>`).join("")}</select>`;
+const SIZES = [[12, "Tiny"], [13, "Smaller"], [14, "Small"], ["", "Normal"], [17, "Large"], [19, "Larger"], [22, "Huge"]];
+
+const ownLookHtml = () => {
+  const v = mine.values, sizes = v.text_size && !SIZES.some(([n]) => n === v.text_size) ? [...SIZES, [v.text_size, `${v.text_size}`]] : SIZES;
+  return card("", "", row("Your own colors", "Pick two or three, or take them from a picture. Orbit works out the rest and keeps everything readable.", `<button class="btn sm" id="own-colors">${v.colors ? `<span class="own-dot" style="background:${esc(v.colors.accent)}"></span>${esc(v.colors.name || "Edit")}` : "Make"}</button>`, { ico: "palette" })
+    + row("Font", "", select("own-font", "Font", [["", "Orbit's"], ...Object.entries(FONTS).map(([id, [name]]) => [id, name])], v.font), { ico: "type" })
+    + row("Text size", "For answers, your messages and the lists. To make everything bigger, zoom the window.", select("own-size", "Text size", sizes, v.text_size), { ico: "eye" })
+    + row("Spacing", "", select("own-spacing", "Spacing", [["compact", "Compact"], ["", "Normal"], ["roomy", "Roomy"]], v.spacing), { ico: "list" })
+    + row("Chat width", "", select("own-width", "Chat width", [["", "Normal"], ["wide", "Wide"], ["full", "Full"]], v.chat_width), { ico: "wrap" }))
+  + card("", "", goRow("Arrange", "#/settings/arrange", { ico: "sliders" }) + goRow("Buttons and panels", "#/settings/buttons", { ico: "stack" }) + goRow("Recent changes", "#/settings/changes", { ico: "undo" }))
+  + `<p class="s-hint own-ask">${icon("message", 14)}<span>Or just ask in a chat: “make Orbit look like a forest”.</span></p>`;
+};
+function wireOwnLook(root) {
+  const set = (id, key) => { const el = $(`#${id}`, root); el.onchange = () => change({ [key]: el.value === "" ? null : el.value }, { say: false }).catch((e) => { fail(e); el.value = mine.values[key] ?? ""; }); };
+  set("own-font", "font"); set("own-size", "text_size"); set("own-spacing", "spacing"); set("own-width", "chat_width");
+  $("#own-colors", root).onclick = colorsDialog;
+}
+
+// ---------- colors ----------
+function colorsDialog() {
+  const css = getComputedStyle(document.documentElement), at = (k) => css.getPropertyValue(`--${k}`).trim();
+  const c = { background: at("bg"), accent: at("accent"), ...(mine.values.colors ?? {}) };
+  const box = (id, name) => `<label class="own-color"><input type="color" data-c="${id}" value="${esc(c[id] ?? at("sidebar"))}" ${id === "sidebar" && !c.sidebar ? "disabled" : ""}><span>${name}</span></label>`;
+  const m = modal({ title: "Your own colors", confirm: "Use these", also: mine.values.colors ? { label: "Remove", run: () => change({ colors: null }) } : undefined,
+    body: `<div class="own-colors"><div class="own-pick">${box("background", "Page")}${box("accent", "Accent")}${box("sidebar", "Sidebar")}</div>
+      <label class="own-check"><input type="checkbox" class="switch" id="own-side" ${c.sidebar ? "checked" : ""}> Sidebar in its own color</label>
+      <div class="own-row"><label class="btn sm" id="own-pic">${icon("image", 14)}From a picture<input type="file" accept="image/*" hidden></label><input id="own-name" maxlength="30" placeholder="Name (optional)" value="${esc(c.name ?? "")}" aria-label="Name"></div>
+      <div class="own-sample" aria-hidden="true"></div><p class="s-hint" id="own-fixed"></p></div>`,
+    onConfirm: async () => { await change({ colors: read() }); } });
+  const read = () => ({ ...Object.fromEntries($$("[data-c]", m.el).filter((x) => !x.disabled).map((x) => [x.dataset.c, x.value])), name: $("#own-name", m.el).value });
+  const paint = () => {
+    const want = read(), t = ownTheme(want); if (!t) return;
+    const s = t.side?.vars ?? t.vars, v = t.vars;
+    $(".own-sample", m.el).innerHTML = `<div style="background:${v.sidebar};color:${s["fg-2"]}"><b style="color:${s.fg}">Chats</b><i style="background:${t.side ? s["panel-3"] : v.panel}">Trip to Rome</i><i>Weekly report</i></div>
+      <div style="background:${v.bg};color:${v.fg}"><p>What the answers look like. <a style="color:${v.accent}">A link</a>, and <span style="color:${v["fg-3"]}">quiet text</span>.</p><span style="background:${v.accent};color:${v["accent-fg"]}">Button</span></div>`;
+    $("#own-fixed", m.el).textContent = v.bg !== want.background || v.accent !== want.accent ? "Moved a little, so that you can read everything." : "";
+  };
+  m.el.addEventListener("input", paint);
+  $("#own-side", m.el).onchange = (e) => { $('[data-c="sidebar"]', m.el).disabled = !e.target.checked; paint(); };
+  $("#own-pic input", m.el).onchange = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const bmp = await createImageBitmap(file), k = Math.min(1, 96 / Math.max(bmp.width, bmp.height)), cv = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * k)), Math.max(1, Math.round(bmp.height * k))), g = cv.getContext("2d");
+      g.drawImage(bmp, 0, 0, cv.width, cv.height); const got = colorsOfPicture(g.getImageData(0, 0, cv.width, cv.height).data);
+      if (!got) throw new Error("There are no colors in that picture.");
+      for (const k2 of ["background", "accent"]) $(`[data-c="${k2}"]`, m.el).value = got[k2];
+      paint();
+    } catch (error) { toast(error.name === "InvalidStateError" ? "That picture can't be opened." : error.message, "", { plain: true }); }
+  };
+  paint();
+}
+
+// ---------- what goes where ----------
+const arrangeHtml = () => head("Arrange", "You can also drag these where they are, right-click them, and pull the edges of the sidebar and the side panel. Something hidden shows again while it needs you.") + '<div id="own-arrange"></div>';
+function wireArrange(root) {
+  const box = $("#own-arrange", root);
+  const paint = () => {
+    const v = shown(), hidden = new Set([...(v.hidden ?? []), ...(v.bottom_hidden ?? [])]), nameOf = (id) => NAMES[id] ?? v[id]?.label ?? v[id]?.name ?? id;
+    const list = (title, key, ids) => card(title, "", ids.map((id, i) => `<div class="sc-row"><span class="sc-name"><b>${esc(nameOf(id))}</b></span>${key ? `<span class="sc-move">${[-1, 1].map((d) => `<button class="icon-btn" data-key="${key}" data-id="${esc(id)}" data-to="${i + d}" data-move="${d}" aria-label="Move ${esc(nameOf(id))} ${d < 0 ? "up" : "down"}" title="Move ${d < 0 ? "up" : "down"}" ${ids[i + d] === undefined ? "disabled" : ""}>${icon("chevron", 14)}</button>`).join("")}</span>` : ""}${NAMES[id] ? `<input type="checkbox" class="switch" data-show="${id}" aria-label="Show ${esc(nameOf(id))}" ${hidden.has(id) ? "" : "checked"}>` : '<span class="own-gap"></span>'}</div>`).join(""));
+    const own = (kind, where) => ownOf(v, kind).filter((k) => v[k].where === where);
+    const home = ordered(own("button", "home"), v.home);
+    box.innerHTML = list("Sections", "sections", ordered(SECTIONS, v.sections)) + list("Sidebar", "pages", ordered([...PAGES, ...own("button", "sidebar"), ...own("panel", "page")], v.pages))
+      + list("Side panel", "tabs", ordered([...TABS.filter((t) => t !== "simulator" || S.data.simulators), ...own("panel", "side")], v.tabs))
+      + card("", "", row("Side panel", "", select("own-panel-side", "Side panel", [["", "Right"], ["left", "Left"]], v.panel_side), { ico: "sidebar" }))
+      + list("Home", null, HOME) + (home.length > 1 ? list("Your buttons", "home", home) : "") + list("Bottom of the sidebar", null, BOTTOM);
+    $("#own-panel-side", box).onchange = (e) => change({ panel_side: e.target.value || null }, { say: false }).catch(fail);
+  };
+  const again = (find) => { paint(); $(find, box)?.focus({ preventScroll: true }); };
+  box.onclick = (e) => {
+    const b = e.target.closest("[data-to]"); if (!b) return;
+    const { key, id, to } = b.dataset, all = $$(`[data-key="${key}"][data-to]`, box).map((x) => x.dataset.id).filter((x, i, l) => l.indexOf(x) === i), from = all.indexOf(id);
+    change({ [key]: movedTo(all, id, all[Number(to)], Number(to) > from) }, { say: false }).then(() => again(`[data-id="${CSS.escape(id)}"][data-to]:not([disabled])`)).catch(fail);
+  };
+  box.addEventListener("change", (e) => { const id = e.target.dataset.show; if (id) change({ [e.target.checked ? "show" : "hide"]: id }, { say: false }).then(() => again(`[data-show="${id}"]`)).catch((error) => { paint(); fail(error); }); });
+  paint(); onMine(box, paint);
+}
+// Drawn again when the choices change, for as long as this page is open.
+function onMine(box, paint) { const f = () => { if (!box.isConnected) { removeEventListener("orbit:mine-changed", f); return; } if (!box.contains(document.activeElement)) paint(); }; addEventListener("orbit:mine-changed", f); }
+
+// ---------- buttons and panels ----------
+const buttonsHtml = () => head("Buttons and panels", ["A button starts a chat with your words, or opens a page.", "A panel is a small page Orbit makes for you. It runs in a sealed frame: it can't load websites or open files, and it reads only what you allowed."]) + '<div id="own-buttons"></div>';
+function wireButtons(root) {
+  const box = $("#own-buttons", root);
+  const paint = () => {
+    const v = mine.values, where = (x) => ({ home: x.section === "code" ? "Code home" : "Home", sidebar: "Sidebar", side: "Beside chats", page: "Sidebar" })[x.where];
+    const rows = (kind, none) => ownOf(v, kind).map((id) => row(esc(v[id].label ?? v[id].name), "", `<button class="btn sm" data-edit="${esc(id)}">${kind === "button" ? "Edit" : "Open"}</button><button class="icon-btn" data-remove="${esc(id)}" title="Remove" aria-label="Remove ${esc(v[id].label ?? v[id].name)}">${icon("trash", 15)}</button>`, { ico: v[id].icon, now: where(v[id]) })).join("") || `<p class="muted">${none}</p>`;
+    box.innerHTML = card("Buttons", "", rows("button", "None yet."), '<button class="btn sm primary" id="own-add">New button</button>')
+      + card("Panels", "", rows("panel", "None yet."), `<button class="btn sm primary" id="own-panel">Ask Orbit for one</button>`);
+    $("#own-add", box).onclick = () => buttonDialog();
+    $("#own-panel", box).onclick = () => askOrbit("Make me a panel in Orbit that ");
+    $$("[data-remove]", box).forEach((b) => (b.onclick = () => change({ [b.dataset.remove]: null }).then(paint).catch(fail)));
+    $$("[data-edit]", box).forEach((b) => (b.onclick = () => { const id = b.dataset.edit; if (id.startsWith("button.")) buttonDialog(id); else if (v[id].where === "page") location.hash = `#/panel/${id.slice(6)}`; else toast("It is a tab beside your chats.", ""); }));
+  };
+  paint(); onMine(box, paint);
+}
+const idFor = (label) => { const base = label.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "button"; let id = `button.${base}`, n = 2; while (mine.values[id]) id = `button.${base}-${n++}`; return id; };
+function buttonDialog(id = null) {
+  const b = id ? mine.values[id] : { icon: "star", where: "home", section: "chat", say: "" }; if (!b) return;
+  const m = modal({ title: id ? "Edit button" : "New button", confirm: "Save",
+    body: `<label class="field"><span>Name</span><input id="ob-label" maxlength="30" value="${esc(b.label ?? "")}"></label>
+      <label class="field"><span>It</span><select id="ob-does"><option value="say">starts a chat with these words</option><option value="open" ${b.open ? "selected" : ""}>opens a page</option></select></label>
+      <label class="field" id="ob-say-f"><textarea id="ob-say" rows="4" maxlength="1500" aria-label="Words">${esc(b.say ?? "")}</textarea></label>
+      <label class="own-check" id="ob-send-f"><input type="checkbox" class="switch" id="ob-send" ${b.send ? "checked" : ""}> Send right away</label>
+      <label class="field hidden" id="ob-open-f"><select id="ob-open" aria-label="Page">${Object.keys(mine.screens).map((s) => `<option value="${s}" ${b.open === s ? "selected" : ""}>${esc(s[0].toUpperCase() + s.slice(1).replace(/-/g, " "))}</option>`).join("")}</select></label>
+      <label class="field"><span>Where</span><select id="ob-where">${[["home:chat", "Home"], ["home:code", "Code home"], ["sidebar:chat", "Sidebar"]].map(([v, n]) => `<option value="${v}" ${v === `${b.where}:${b.where === "sidebar" ? "chat" : b.section}` ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      <div class="own-icons" role="group" aria-label="Icon">${ICONS.map((i) => `<button type="button" data-ico="${i}" aria-label="${i}" aria-pressed="${i === b.icon}">${icon(i, 17)}</button>`).join("")}</div>`,
+    onConfirm: async () => {
+      const [where, section] = $("#ob-where", m.el).value.split(":"), open = $("#ob-does", m.el).value === "open", label = $("#ob-label", m.el).value.trim();
+      if (!label) throw new Error("Give the button a name.");
+      if (!open && !$("#ob-say", m.el).value.trim()) throw new Error("Write the words it starts a chat with.");
+      await change({ [id ?? idFor(label)]: { label, icon: $('[data-ico][aria-pressed="true"]', m.el)?.dataset.ico, where, section, ...(open ? { open: $("#ob-open", m.el).value } : { say: $("#ob-say", m.el).value, send: $("#ob-send", m.el).checked }) } });
+    } });
+  const does = () => { const open = $("#ob-does", m.el).value === "open"; $("#ob-say-f", m.el).classList.toggle("hidden", open); $("#ob-send-f", m.el).classList.toggle("hidden", open); $("#ob-open-f", m.el).classList.toggle("hidden", !open); };
+  $("#ob-does", m.el).onchange = does; does();
+  $$("[data-ico]", m.el).forEach((x) => (x.onclick = () => $$("[data-ico]", m.el).forEach((y) => y.setAttribute("aria-pressed", String(y === x)))));
+}
+
+// ---------- taking changes back ----------
+const changesHtml = () => head("Recent changes", `${esc(SHORTCUT)} shows Orbit without your changes, whenever you need it.`) + '<div id="own-changes"></div>';
+function wireChanges(root) {
+  const box = $("#own-changes", root);
+  const paint = () => {
+    const many = Object.keys(mine.values).some((k) => k !== "theme" || mine.values.theme !== "arc");
+    box.innerHTML = card("", "", mine.history.map((h) => row(`<span class="${h.undone ? "own-undone" : ""}">${esc(h.title)}</span>`, "", `<button class="btn sm" data-h="${h.id}" data-redo="${h.undone}">${h.undone ? "Redo" : "Undo"}</button>`, { now: `${agoText(h.at)}${h.by === "chat" ? ", from a chat" : ""}` })).join("") || '<p class="muted">Nothing changed yet.</p>')
+      + card("", "", row("Show without my changes", "They stay saved.", `<input type="checkbox" class="switch" id="own-off" aria-label="Show without my changes" ${mine.off ? "checked" : ""}>`, { ico: "eyeOff" }) + row("Back to normal", "Takes back all of it: look, layout, buttons and panels. You can undo that too.", `<button class="btn sm" id="own-reset" ${many ? "" : "disabled"}>Reset</button>`, { ico: "undo" }));
+    $$("[data-h]", box).forEach((b) => (b.onclick = () => undo(b.dataset.h, b.dataset.redo === "true").then(paint).catch(fail)));
+    $("#own-off", box).onchange = (e) => setOff(e.target.checked).then(paint).catch(fail);
+    $("#own-reset", box).onclick = () => reset().then(paint).catch(fail);
+  };
+  paint(); onMine(box, paint);
+}
+
+export { arrangeHtml, buttonDialog, buttonsHtml, changesHtml, ownLookHtml, wireArrange, wireButtons, wireChanges, wireOwnLook };

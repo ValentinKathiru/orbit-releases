@@ -1,0 +1,118 @@
+// A person's own colors: from two or three chosen ones (page, accent, sidebar) to every color a theme needs, each moved
+// just far enough to stay readable (the same 4.5 to 1 that test/unit/theme-contrast.test.mjs asks of Orbit's own themes).
+// Plain numbers in, plain "#rrggbb" out: used by the window, the server and the terminal.
+
+const HEX = /^#[0-9a-f]{6}$/;
+// "#abc", "ABCDEF" and "#AABBCC" all mean a color; anything else is null.
+function hexOf(value) {
+  const v = String(value ?? "").trim().toLowerCase().replace(/^#?/, "#");
+  if (HEX.test(v)) return v;
+  return /^#[0-9a-f]{3}$/.test(v) ? `#${[...v.slice(1)].map((c) => c + c).join("")}` : null;
+}
+const linear = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+const gamma = (v) => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);
+const channels = (hex) => [1, 3, 5].map((i) => linear(parseInt(hex.slice(i, i + 2), 16) / 255));
+const luminance = (hex) => { const [r, g, b] = channels(hex); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+function contrast(a, b) { const [x, y] = [luminance(a), luminance(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); }
+
+// OKLCH: lightness (0 to 1), colorfulness, hue. Steps in it look even, which hex steps don't.
+function toLch(hex) {
+  const [r, g, b] = channels(hex);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b), m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b), s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, bb = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, Math.hypot(a, bb), Math.atan2(bb, a)];
+}
+// The color itself, or the most colorful one of that lightness a screen can show.
+function fromLch(L, C, H) {
+  const l = Math.min(1, Math.max(0, L));
+  for (let c = Math.max(0, C); ; c = c > 0.004 ? c * 0.9 : 0) {
+    const a = c * Math.cos(H), b = c * Math.sin(H);
+    const x = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3, y = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3, z = (l - 0.0894841775 * a - 1.291485548 * b) ** 3;
+    const rgb = [4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z, -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z, -0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z];
+    if (c === 0 || rgb.every((v) => v >= -0.0005 && v <= 1.0005)) return `#${rgb.map((v) => Math.round(255 * gamma(Math.min(1, Math.max(0, v)))).toString(16).padStart(2, "0")).join("")}`;
+  }
+}
+// The same color, lighter or darker until it can be read on all of these.
+function readable(hex, papers, dark, least = 4.55) {
+  let [l, c, h] = toLch(hex), out = hex;
+  for (let i = 0; i < 120 && papers.some((p) => contrast(out, p) < least); i += 1) { l += dark ? 0.01 : -0.01; out = fromLch(l, c, h); }
+  return out;
+}
+
+// One full set of colors around a page color. side: this set is for a sidebar whose tone is its own.
+function palette(page, accentSeed) {
+  const [l0, c0, h] = toLch(page), dark = luminance(page) < 0.18;
+  // A page in the middle of the scale leaves no room for quiet text in either direction, so it moves to the nearer end.
+  const L = dark ? Math.min(l0, 0.33) : Math.max(l0, 0.9), C = Math.min(c0, dark ? 0.075 : 0.05), bg = L === l0 && C === c0 ? page : fromLch(L, C, h);
+  const paper = (d, k = 1) => fromLch(Math.min(0.998, L + d), C * k, h);
+  const ink = (l, c = 0.014) => fromLch(l, Math.min(C || 0.002, c), h);
+  const lift = dark ? [0.035, 0.06, 0.1] : [Math.min(0.03, 0.998 - L), -0.02, -0.045];
+  const [panel, panel2, panel3] = [paper(lift[0], dark ? 1 : 0.4), paper(lift[1]), paper(lift[2])];
+  const papers = [bg, panel, panel2], all = [...papers, panel3];
+  const on = (hex, list = papers) => readable(hex, list, dark);
+  const fg = on(ink(dark ? 0.95 : 0.24)), fg2 = on(ink(dark ? 0.84 : 0.4)), fg3 = on(ink(dark ? 0.74 : 0.5), all), fg4 = on(ink(dark ? 0.63 : 0.56));
+  const accent = readable(accentSeed, papers, dark, 3.1), [al, ac, ah] = toLch(accent);
+  // What is written on the accent: white or near black, whichever reads. Between the two neither does, and the accent moves.
+  const black = fromLch(0.2, Math.min(ac, 0.04), ah), accentFg = contrast("#ffffff", accent) >= 4.5 ? "#ffffff" : contrast(black, accent) >= 4.5 || dark ? black : "#ffffff";
+  const accentOk = contrast(accentFg, accent) >= 4.5 ? accent : readable(accent, [accentFg], accentFg === black);
+  const soft = (hex, amount) => { const [, c, hh] = toLch(hex); return fromLch(L + (dark ? 0.09 : -0.035), Math.min(c, amount), hh); };
+  const tint = (l, c, hue) => on(fromLch(l, c, (hue * Math.PI) / 180), all);
+  const [ok, warn, bad] = dark ? [tint(0.76, 0.14, 155), tint(0.8, 0.13, 75), tint(0.72, 0.15, 24)] : [tint(0.5, 0.13, 155), tint(0.52, 0.11, 70), tint(0.53, 0.19, 25)];
+  const okSoft = soft(ok, dark ? 0.035 : 0.03), warnSoft = soft(warn, dark ? 0.04 : 0.035), badSoft = soft(bad, dark ? 0.045 : 0.03);
+  const hl = (hue, c = 0.13) => on(fromLch(dark ? 0.8 : 0.5, c, (hue * Math.PI) / 180), all);
+  return { dark, vars: {
+    bg, panel, "panel-2": panel2, "panel-3": panel3, sidebar: paper(dark ? -0.025 : -0.025),
+    line: paper(dark ? 0.085 : -0.06), "line-strong": paper(dark ? 0.15 : -0.12),
+    fg, "fg-2": fg2, "fg-3": fg3, "fg-4": fg4,
+    accent: accentOk, "accent-fg": accentFg, "accent-soft": fromLch(L + (dark ? 0.1 : -0.04), Math.min(ac, dark ? 0.06 : 0.035), ah), "accent-line": fromLch(L + (dark ? 0.24 : -0.14), Math.min(ac, 0.1), ah),
+    ok, "ok-soft": okSoft, warn: readable(warn, [warnSoft], dark), "warn-soft": warnSoft, bad, "bad-soft": badSoft, "bad-fg": dark ? "#2a0a0c" : "#ffffff",
+    "code-bg": paper(dark ? 0.015 : -0.012), "diff-add": okSoft, "diff-add-fg": readable(ok, [okSoft], dark), "diff-del": badSoft, "diff-del-fg": readable(bad, [badSoft], dark),
+    "hl-kw": hl(300), "hl-str": hl(150), "hl-num": hl(50), "hl-com": fg4, "hl-fn": hl(255), "hl-type": hl(80, 0.11), "hl-attr": hl(205, 0.09),
+  } };
+}
+
+// colors: { background, accent, sidebar? }. Returns { dark, vars, side } (side: a full set for a sidebar with a color of
+// its own, else null), or null when a color isn't one.
+function ownTheme(colors) {
+  const background = hexOf(colors?.background), accent = hexOf(colors?.accent), sidebar = colors?.sidebar ? hexOf(colors.sidebar) : null;
+  if (!background || !accent || (colors?.sidebar && !sidebar)) return null;
+  const page = palette(background, accent);
+  for (const ink of ["fg-3", "fg-4"]) page.vars[ink] = readable(page.vars[ink], [page.vars.sidebar, page.vars.bg, page.vars.panel, page.vars["panel-2"]], page.dark);
+  if (!sidebar) return { ...page, side: null };
+  const own = palette(sidebar, accent), v = own.vars, veil = own.dark ? "255,255,255" : "0,0,0";
+  return { ...page, vars: { ...page.vars, sidebar: v.bg }, side: { dark: own.dark, vars: { ...v, sidebar: v.bg, "side-fg": v["fg-2"], "side-fg-2": v["fg-3"], "side-fg-3": v["fg-4"],
+    "side-hover": `rgba(${veil},.07)`, "side-active": `rgba(${veil},.12)`, "side-active-fg": v.fg, "side-line": `rgba(${veil},.09)`, "side-btn": `rgba(${veil},.06)`, "side-btn-line": `rgba(${veil},.16)` } } };
+}
+// The style sheet for it. It sits on top of the plain Dark or Light theme, which an Orbit that doesn't know own colors shows.
+function ownThemeCss(theme) {
+  if (!theme) return "";
+  const block = (sel, vars) => `${sel}{${Object.entries(vars).map(([k, v]) => `--${k}:${v}`).join(";")}}`;
+  const mark = (dark) => `content:url("/brand/${dark ? "mark" : "mark-light"}.svg")`;
+  return [block(":root[data-own][data-theme]", theme.vars),
+    ...(theme.side ? [block(":root[data-own][data-theme] .sidebar", theme.side.vars), `:root[data-own][data-theme] .sidebar{color:var(--fg);color-scheme:${theme.side.dark ? "dark" : "light"}}`, `:root[data-own][data-theme] .sidebar img.mark{${mark(theme.side.dark)}}`] : [])].join("\n");
+}
+
+// The page, accent and sidebar colors a picture suggests. pixels: RGBA bytes, like a canvas gives them.
+function colorsOfPicture(pixels) {
+  const bins = new Map();
+  let total = 0, lightSum = 0;
+  for (let i = 0; i + 3 < pixels.length; i += 4) {
+    if (pixels[i + 3] < 128) continue;
+    const hex = `#${[0, 1, 2].map((k) => pixels[i + k].toString(16).padStart(2, "0")).join("")}`, [l, c, h] = toLch(hex);
+    total += 1; lightSum += l;
+    const key = c < 0.03 ? `g${Math.round(l * 8)}` : `${Math.round(l * 6)}:${Math.round((h + Math.PI) / (Math.PI / 9))}`;
+    const b = bins.get(key) ?? { n: 0, l: 0, a: 0, b: 0 };
+    b.n += 1; b.l += l; b.a += c * Math.cos(h); b.b += c * Math.sin(h);
+    bins.set(key, b);
+  }
+  if (!total) return null;
+  const list = [...bins.values()].map((b) => { const a = b.a / b.n, bb = b.b / b.n; return { share: b.n / total, l: b.l / b.n, c: Math.hypot(a, bb), h: Math.atan2(bb, a) }; }).filter((b) => b.share > 0.004);
+  if (!list.length) return null;
+  const dark = lightSum / total < 0.6;
+  const main = [...list].sort((a, b) => b.share * (1 + 4 * Math.min(b.c, 0.15)) * (dark === b.l < 0.6 ? 2 : 1) - a.share * (1 + 4 * Math.min(a.c, 0.15)) * (dark === a.l < 0.6 ? 2 : 1))[0];
+  const loud = [...list].sort((a, b) => b.c * b.share ** 0.25 - a.c * a.share ** 0.25)[0];
+  return { background: dark ? fromLch(0.2, Math.min(main.c, 0.035), main.h) : fromLch(0.965, Math.min(main.c, 0.02), main.h),
+    accent: loud.c > 0.03 ? fromLch(dark ? Math.max(loud.l, 0.72) : Math.min(loud.l, 0.52), Math.max(loud.c, 0.09), loud.h) : dark ? "#9db4ff" : "#3a5bd9" };
+}
+
+export { colorsOfPicture, contrast, hexOf, luminance, ownTheme, ownThemeCss };

@@ -1,0 +1,85 @@
+// The sealed page a person's own panel runs in (docs/customize.md). A panel is a small page a model wrote, so it is
+// treated as a stranger's: it reaches nothing but what the person allowed on the card, and only through Orbit's window.
+//
+//   Orbit's window  <->  outer page (this file's relay)  <->  inner page (the panel)
+//
+// - The outer page comes with a policy that allows no address at all: no requests, pictures, fonts, frames or forms. The
+//   inner one is written into it (srcdoc), so it has the same policy and can't be led anywhere else.
+// - Scripts run only when their hash is in that policy. There are two: the relay, and one that begins with BOOT and
+//   holds all of the panel's own code. BOOT takes away WebRTC, the one way out such a policy doesn't close, and
+//   because nothing runs without it, no page a panel makes inside itself gets it back.
+// - The policy also leaves two ways to open a bare connection: <link rel=preconnect>, and a click on a link. Nothing is
+//   sent, but the name looked up could carry something. So a panel has no <a>, <link> or frames at all: the page comes
+//   without them, and BOOT closes every way to make one (a new one becomes a <span>).
+// - One way can't be closed from here: code that sends its own frame to an address (location = ...). The policy stops the
+//   page, but Chromium connects to the host first, so a name that gets looked up could carry a little of what the panel
+//   read. So code that names location isn't taken, and a frame that leaves anyway is noticed by the relay and that page
+//   never opens again (customize.mjs, panelLeft). It gets one go, and only with what its card said it may read.
+// - Both frames are sandboxed without an origin: no cookies, no storage, no way to Orbit's page.
+// test/unit/panel-page.test.mjs holds the text, and test/e2e/customize.mjs tries to get out in a real browser.
+import { createHash } from "node:crypto";
+import { Script } from "node:vm";
+
+const hashOf = (code) => `'sha256-${createHash("sha256").update(code).digest("base64")}'`;
+const attr = (html) => html.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
+const RELAY = `var loads=0;document.querySelector("iframe").addEventListener("load",function(){if(loads++)parent.postMessage({orbitPanel:1,id:0,what:"left"},"*")});
+addEventListener("message",function(e){var f=document.querySelector("iframe").contentWindow;if(e.source===parent)f.postMessage(e.data,"*");else if(e.source===f)parent.postMessage(e.data,"*")});`;
+// What a panel can ask for. Orbit's window checks every call again, and the server what may be read.
+const NO_TAGS = "a|area|link|base|meta|iframe|frame|frameset|object|embed|portal|fencedframe";
+const TAG = `<(\\/?)(?:[^\\s<>\\/:]+:)?(?:${NO_TAGS})(?=[\\s\\/>])`;
+const withoutLinks = (html) => html.replace(new RegExp(TAG, "gi"), "<$1span");
+// Natives are taken before the panel's code runs, and what they lean on is frozen, so it can't put its own in between.
+const LOCK = `(function(){var D=Document.prototype,call=Reflect.apply,no=/^(?:.*:)?(?:${NO_TAGS})$/i,tag=new RegExp(${JSON.stringify(TAG)},"gi");
+Object.freeze(String.prototype);Object.freeze(RegExp.prototype);
+function clean(t){t=""+t;tag.lastIndex=0;return t.replace(tag,"<$1span")}function put(o,k,v){if(o)Object.defineProperty(o,k,{value:v,writable:false,configurable:false})}
+var make=D.createElement,makeNS=D.createElementNS,HTML="http://www.w3.org/1999/xhtml";
+put(D,"createElement",function createElement(n){n=""+n;return call(make,this,[no.test(n)?"span":n])});
+put(D,"createElementNS",function createElementNS(s,n){n=""+n;return no.test(n)?call(makeNS,this,[HTML,"span"]):call(makeNS,this,[s,n])});
+put(DOMImplementation.prototype,"createDocument",undefined);if(globalThis.CustomElementRegistry)put(CustomElementRegistry.prototype,"define",undefined);
+["write","writeln","execCommand"].forEach(function(k){put(D,k,undefined)});["DOMParser","XSLTProcessor","customElements","Worker","SharedWorker"].forEach(function(k){put(globalThis,k,undefined)});
+[Element.prototype,ShadowRoot.prototype,D,Document].forEach(function(o){Object.getOwnPropertyNames(o).forEach(function(k){if(/html|stream/i.test(k)&&!/^(innerHTML|outerHTML|insertAdjacentHTML)$/.test(k))try{put(o,k,undefined)}catch(e){}})});
+if(globalThis.trustedTypes)trustedTypes.createPolicy("default",{createHTML:clean});else{
+[[Element.prototype,"innerHTML"],[Element.prototype,"outerHTML"],[ShadowRoot.prototype,"innerHTML"]].forEach(function(x){var d=Object.getOwnPropertyDescriptor(x[0],x[1]);if(d)Object.defineProperty(x[0],x[1],{get:d.get,set:function(v){call(d.set,this,[clean(v)])},configurable:false})});
+var add=Element.prototype.insertAdjacentHTML,part=Range.prototype.createContextualFragment;put(Element.prototype,"insertAdjacentHTML",function(w,t){return call(add,this,[w,clean(t)])});put(Range.prototype,"createContextualFragment",function(t){return call(part,this,[clean(t)])})}
+})();
+`;
+const BOOT = `${LOCK}delete globalThis.RTCPeerConnection;delete globalThis.webkitRTCPeerConnection;delete globalThis.RTCDataChannel;
+globalThis.orbit=(function(){var n=0,wait={},post=parent.postMessage.bind(parent),out=parent;
+function call(what,value){return new Promise(function(ok,no){var id=++n;wait[id]=[ok,no];post({orbitPanel:1,id:id,what:what,value:value},"*")})}
+addEventListener("message",function(e){if(e.source!==out||!e.data)return;var d=e.data;
+if(d.theme){var s=document.documentElement.style;for(var k in d.theme.vars)s.setProperty("--"+k,d.theme.vars[k]);s.colorScheme=d.theme.dark?"dark":"light";s.fontFamily=d.theme.font;s.fontSize=d.theme.size+"px";document.documentElement.classList.add("ready")}
+if(d.reply&&wait[d.reply]){var w=wait[d.reply];delete wait[d.reply];d.error?w[1](new Error(d.error)):w[0](d.value)}});
+addEventListener("error",function(e){call("trouble",String(e.message||"").slice(0,300)).catch(function(){})});
+addEventListener("unhandledrejection",function(e){call("trouble",String(e.reason&&e.reason.message||e.reason||"").slice(0,300)).catch(function(){})});
+addEventListener("DOMContentLoaded",function(){call("ready").catch(function(){})});
+return Object.freeze({get:function(name){return call("get",String(name))},load:function(){return call("load")},save:function(v){return call("save",v)},ask:function(t){return call("ask",String(t))},open:function(s){return call("open",String(s))}})})();
+`;
+// The look a panel starts from, so that a plain one already fits the theme. Its own styles come after and win.
+const BASE = `*{box-sizing:border-box}html{background:var(--bg);color:var(--fg);accent-color:var(--accent);visibility:hidden}html.ready{visibility:visible}body{margin:0;padding:20px;line-height:1.55}h1,h2,h3{line-height:1.25;margin:0 0 .6em;font-weight:650}h1{font-size:1.45em}h2{font-size:1.2em}h3{font-size:1.05em}p{margin:0 0 .8em}
+a{color:var(--accent)}button,input,select,textarea{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line-strong);border-radius:8px;padding:6px 10px}button{cursor:pointer}button:hover{background:var(--panel-3)}:focus-visible{outline:2px solid var(--accent);outline-offset:1px}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}th{color:var(--fg-3);font-weight:600}`;
+
+const SCRIPTS = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
+// The panel's own code, and the page without it.
+function parts(html) { const code = [...html.matchAll(SCRIPTS)].map((m) => m[1]).join("\n;\n"); return { code, body: withoutLinks(html.replace(SCRIPTS, "")) }; }
+// Why its code can't run, or null. Code that is whole by itself also can't close the function BOOT puts it in and have
+// something run before BOOT does.
+export function codeTrouble(html) {
+  const { code } = parts(String(html));
+  if (/\blocation\s*(?:\.|\[|\?\.|=(?!=))|\.\s*(?:location|navigation)\b|\bnavigation\s*(?:\.|\[|\?\.)/.test(code)) return "A panel can't go to another address. Use orbit.open for Orbit's own screens, and another word than location for things of its own.";
+  try { new Script(code, { filename: "panel" }); return null; } catch (error) { return `The script has a mistake: ${error.message}`; }
+}
+
+export function panelPage(html) {
+  const { code, body } = parts(html);
+  const inside = codeTrouble(html) ? "" : code, script = `${BOOT}(function(){\n${inside}\n}).call(globalThis);`;
+  const inner = `<!doctype html><html><head><meta charset="utf-8"><style>${BASE}</style></head><body>${body}<script>${script}</script></body></html>`;
+  return {
+    html: `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:transparent}iframe{display:block;border:0;width:100%;height:100%}</style></head><body><iframe sandbox="allow-scripts" srcdoc="${attr(inner)}"></iframe><script>${RELAY}</script></body></html>`,
+    headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-dns-prefetch-control": "off",
+      "permissions-policy": "camera=(), microphone=(), geolocation=(), display-capture=(), clipboard-read=(), clipboard-write=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), payment=(), identity-credentials-get=(), publickey-credentials-get=()",
+      "content-security-policy": `sandbox allow-scripts; default-src 'none'; script-src ${hashOf(RELAY)} ${hashOf(script)}; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types default; frame-ancestors http://127.0.0.1:* http://localhost:*`,
+    },
+  };
+}

@@ -1,0 +1,188 @@
+// What a chat can do in Orbit for the person, beyond setting up a job, a project or a skill (orbit-app.mjs): start and
+// manage chats, change jobs and projects, make agents, change everyday settings. Used through orbit_app's action do, one
+// step or many: a whole workflow is one card and one yes.
+//
+// Rules, as in orbit-app.mjs:
+// - The card shows all of every step: every word a new chat, job or agent is given.
+// - Everything is checked before the card, so that a yes isn't followed by "that chat doesn't exist".
+// - Not here, whatever the model asks for: deleting, sharing, sign-ins, tokens, payments, permissions, privacy and safety.
+// Names of the steps are written in saved skills, so they never change.
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, resolve } from "node:path";
+
+export const MAX_STEPS = 12;
+export const MAX_CARD = 12_000; // characters; the card scrolls
+const MAX_TEXT = 1500, MAX_AGENT = 4000;
+
+const text = (v) => String(v ?? "").trim();
+const oneLine = (v, max = 120) => text(v).replace(/\s+/g, " ").slice(0, max);
+const same = (a, b) => text(a).toLowerCase() === text(b).toLowerCase();
+const stop = (message) => { throw Object.assign(new Error(message), { told: true }); };
+const folderOf = (v) => { const p = text(v).replace(/^~(?=[\\/]|$)/, () => homedir()); return p && isAbsolute(p) ? resolve(p) : null; };
+const isFolder = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const full = (v, what, max = MAX_TEXT) => { const t = text(v); return t.length > max ? stop(`Keep ${what} under ${max} characters, so the person can read all of it on the card.`) : t; };
+const agentName = (v) => oneLine(v, 60).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+
+// The one a few words mean: its id or whole name first, then a part of the name when only one has it.
+export function pick(list, wanted, { what, name = (x) => x.title ?? x.name, more = "" }) {
+  const w = oneLine(wanted, 200).toLowerCase();
+  if (!w) return stop(`Say which ${what}.`);
+  const exact = list.filter((x) => x.id === text(wanted)), named = list.filter((x) => same(name(x), w)), part = list.filter((x) => text(name(x)).toLowerCase().includes(w));
+  const hits = [exact, named, part].find((l) => l.length) ?? [];
+  if (hits.length === 1) return hits[0];
+  const show = (hits.length ? hits : list).slice(0, 12).map((x) => `- ${x.id ? `${x.id} ` : ""}"${name(x)}"`).join("\n");
+  return stop(`${hits.length ? `Several ${what}s fit "${w}". Use the id:` : `There is no ${what} "${w}".${list.length ? " There are:" : " There are none yet."}`}${show ? `\n${show}` : ""}${more}`);
+}
+
+const chatOf = (v, app, ctx) => (["this", "this chat", "current"].includes(text(v).toLowerCase()) ? app.chats(ctx).find((c) => c.id === ctx.chat) ?? { id: ctx.chat, title: "this chat", kind: ctx.kind } : pick(app.chats(ctx), v, { what: "chat", more: "\nAction list with what: chats shows them." }));
+// Where a chat goes: a Chat project by name (also one an earlier step makes), or a folder of Code.
+function placeOf(step, app, ctx) {
+  const wanted = oneLine(step.project, 200);
+  if (text(step.folder)) { const f = folderOf(step.folder); return f && isFolder(f) ? { folder: f, label: `Folder: ${f}` } : stop("That folder doesn't exist on this computer. Give its full path."); }
+  if (!wanted) return null;
+  const coming = ctx.made.projects.find((p) => same(p, wanted));
+  if (coming) return { project: coming, label: `Project: ${coming}` };
+  const p = pick(app.projects(ctx), wanted, { what: "project" });
+  return p.kind === "chat" ? { project: p.name, label: `Project: ${p.name}` } : { folder: p.path, label: `Project: ${p.name} (${p.path})` };
+}
+const agentsIn = (words, app, ctx) => {
+  const wrong = [...text(words).matchAll(/(?:^|\s)@agent-([a-z0-9][a-z0-9-]*)/gi)].map((m) => m[1].toLowerCase()).find((n) => !ctx.made.agents.includes(n) && !app.agents(ctx).some((a) => same(a.name, n)));
+  if (wrong) stop(`There is no agent called ${wrong}. Make it in an earlier step with make_agent.`);
+};
+
+// name of the step -> [what it takes, for the guide, and plan(step, app, ctx) -> { title, lines, run }].
+export const STEPS = {
+  start_chat: ["message (the whole task: the new chat sees nothing of this one), title; optional project (a name) or folder (Code), lead: true (a Code chat that starts and follows others), main: true (the project's main chat)", (step, app, ctx) => {
+    const message = full(step.message, "message"), at = placeOf(step, app, ctx), title = oneLine(step.title, 80) || oneLine(message, 60);
+    if (!message) stop("start_chat needs message, the whole task for the new chat.");
+    if ((step.lead === true || step.main === true) && !at) stop("A lead or main chat belongs to a project: give project or folder.");
+    if (step.lead === true && !at.folder) stop("Only a Code chat can lead others: give folder, or use main: true for a Chat project.");
+    agentsIn(message, app, ctx);
+    return { title: step.main === true ? "Give this to the project's main chat?" : "Start this chat?", lines: [step.main !== true && `Name: ${title}`, at?.label, step.lead === true && "It may start other chats and follow them.", `Message:\n${message}`],
+      run: async () => { const c = await app.startChat({ title, message, project: at?.project, folder: at?.folder, lead: step.lead === true, main: step.main === true }, ctx); return { text: `Started chat ${c.id} "${c.title ?? title}". It works by itself now; you don't hear when it ends.`, cards: [c.card] }; } };
+  }],
+  message_chat: ["chat (id or title), message: sends it there, as the person", (step, app, ctx) => {
+    const c = chatOf(step.chat, app, ctx), message = full(step.message, "message");
+    if (c.id === ctx.chat) stop("That is this chat. Just go on here.");
+    if (!message) stop("message_chat needs message.");
+    if (c.asks) stop("That chat waits for the person's answer. They give it there.");
+    return { title: "Send this to another chat?", lines: [`Chat: ${c.title}`, `Message:\n${message}`], run: async () => { await app.messageChat(c.id, message, ctx); return { text: `Sent to "${c.title}".`, cards: [app.chatCard(c)] }; } };
+  }],
+  stop_chat: ["chat: ends what it is doing now", (step, app, ctx) => {
+    const c = chatOf(step.chat, app, ctx);
+    if (c.id === ctx.chat) stop("That is this chat: just end your answer.");
+    if (c.state === "idle") stop("That chat isn't doing anything.");
+    return { title: "Stop this chat?", lines: [`Chat: ${c.title}`], run: async () => { await app.stopChat(c.id); return { text: `Stopped "${c.title}".` }; } };
+  }],
+  rename_chat: ["chat (id, title, or this), name", (step, app, ctx) => {
+    const c = chatOf(step.chat, app, ctx), name = oneLine(step.name, 120);
+    if (!name) stop("rename_chat needs name.");
+    return { title: "Rename this chat?", lines: [`From: ${c.title}`, `To: ${name}`], run: async () => { await app.changeChat(c.id, { name }); return { text: `Renamed to "${name}".` }; } };
+  }],
+  pin_chat: ["chat; on: false unpins", (step, app, ctx) => { const c = chatOf(step.chat, app, ctx), on = step.on !== false; return { title: on ? "Pin this chat?" : "Unpin this chat?", lines: [`Chat: ${c.title}`], run: async () => { await app.changeChat(c.id, { pinned: on }); return { text: `${on ? "Pinned" : "Unpinned"} "${c.title}".` }; } }; }],
+  archive_chat: ["chats (a list of ids or titles) or chat; on: false brings them back", (step, app, ctx) => {
+    const wanted = Array.isArray(step.chats) ? step.chats : [step.chat], on = step.on !== false;
+    if (wanted.length > 50) stop("Archive up to 50 chats at once.");
+    const list = [...new Map(wanted.map((w) => { const c = chatOf(w, app, ctx); return [c.id, c]; })).values()];
+    return { title: `${on ? "Archive" : "Bring back"} ${list.length === 1 ? "this chat" : `these ${list.length} chats`}?`, lines: list.map((c) => `- ${c.title}`), run: async () => { for (const c of list) await app.changeChat(c.id, { archived: on }); return { text: `${on ? "Archived" : "Brought back"} ${list.length} chat${list.length === 1 ? "" : "s"}.` }; } };
+  }],
+  move_chat: ["chat, project (a name) or folder; neither: out of its project", (step, app, ctx) => {
+    const c = chatOf(step.chat, app, ctx), at = placeOf(step, app, ctx);
+    if (c.id === ctx.chat) stop("This chat can't move while it works. The person can drag it onto the project.");
+    if (c.state === "working") stop("That chat is at work. Move it when it has finished.");
+    if (at && Boolean(at.folder) !== (c.kind === "code")) stop(c.kind === "code" ? "A Code chat moves to a folder in Code, not to a Chat project." : "A chat moves to a Chat project, not to a folder in Code.");
+    return { title: "Move this chat?", lines: [`Chat: ${c.title}`, at?.label ?? "Out of its project"], run: async () => { await app.moveChat(c.id, { kind: c.kind, project: at?.project ?? null, folder: at?.folder ?? null }); return { text: `Moved "${c.title}".` }; } };
+  }],
+  change_job: ["job (id or name) and what changes: name, prompt, schedule", (step, app, ctx) => {
+    const j = pick(app.jobList(), step.job, { what: "job" }), patch = {};
+    if (step.name !== undefined) patch.name = oneLine(step.name) || stop("A job needs a name.");
+    if (step.prompt !== undefined) { patch.prompt = full(step.prompt, "prompt") || stop("Say in prompt what the job should do."); agentsIn(patch.prompt, app, ctx); }
+    if (step.schedule !== undefined) { if (j.trigger) stop("This job starts when something happens, not at a time."); patch.schedule = text(step.schedule) || stop("Give a schedule like \"every monday at 9:00\", or use pause_job."); app.checkSchedule(patch.schedule); }
+    if (!Object.keys(patch).length) stop("Say what changes: name, prompt or schedule.");
+    return { title: "Change this job?", lines: [`Job: ${j.name}`, patch.name && `New name: ${patch.name}`, patch.schedule && `When: ${patch.schedule}`, patch.prompt && `What it does:\n${patch.prompt}`], run: async () => { await app.changeJob(j.id, patch); return { text: `The job "${patch.name ?? j.name}" is changed.`, cards: [ctx.screen("jobs")] }; } };
+  }],
+  pause_job: ["job; on: false starts its schedule again", (step, app, ctx) => { const j = pick(app.jobList(), step.job, { what: "job" }), on = step.on !== false; return { title: on ? "Pause this job?" : "Switch this job on again?", lines: [`Job: ${j.name}`], run: async () => { await app.changeJob(j.id, { enabled: !on }); return { text: `${on ? "Paused" : "Switched on"} "${j.name}".`, cards: [ctx.screen("jobs")] }; } }; }],
+  run_job: ["job: once, now", (step, app, ctx) => { const j = pick(app.jobList(), step.job, { what: "job" }); return { title: "Run this job now?", lines: [`Job: ${j.name}`, `What it does:\n${j.prompt}`], run: async () => { await app.runJob(j.id); return { text: `"${j.name}" is running in the background.`, cards: [ctx.screen("jobs")] }; } }; }],
+  change_project: ["project (its name) and name (a new one) or instructions (all of them: they replace the old ones; Chat projects only)", (step, app, ctx) => {
+    const p = pick(app.projects(ctx), step.project, { what: "project" }), name = oneLine(step.name, 80), instructions = step.instructions === undefined ? undefined : full(step.instructions, "instructions");
+    if (!name && instructions === undefined) stop("Say what changes: name or instructions.");
+    if (instructions !== undefined && p.kind !== "chat") stop("A Code project's instructions are in its folder: change AGENTS.md there.");
+    return { title: "Change this project?", lines: [`Project: ${p.name}`, name && `New name: ${name}`, instructions !== undefined && `Instructions, in place of the old ones:\n${instructions || "(none)"}`],
+      run: async () => { await app.changeProject(p, { name: name || undefined, instructions }); return { text: `The project "${name || p.name}" is changed.`, cards: [ctx.screen(p.kind === "chat" ? "chat-projects" : "code")] }; } };
+  }],
+  make_agent: ["name (small letters and dashes), about (one line: when to use it), instructions (its role and how it works), looks_only: true (reads and reports, changes nothing). The same name again replaces it. Chats and jobs use it by themselves, or for sure when their message says @agent-<name>", (step, app, ctx) => {
+    const name = agentName(step.name), about = oneLine(step.about, 300), instructions = full(step.instructions, "instructions", MAX_AGENT);
+    if (!name || !about || !instructions) stop("make_agent needs name, about and instructions.");
+    const known = app.agents(ctx).find((a) => same(a.name, name));
+    if (known && !known.own) stop(`There is already an agent called ${name}, from ${known.by}. Use another name.`);
+    ctx.made.agents.push(name);
+    return { title: known ? "Change this agent?" : "Make this agent?", lines: [`Name: ${name}`, `When to use it: ${about}`, step.looks_only === true && "It only reads and reports.", `Instructions:\n${instructions}`],
+      run: async () => { app.makeAgent({ name, about, instructions, looksOnly: step.looks_only === true }); return { text: `The agent ${name} is ${known ? "changed" : "ready"}. Chats and jobs started from now on can use it (@agent-${name}).`, cards: [ctx.screen("my-agents")] }; } };
+  }],
+  set: ["setting and value. Action list with what: settings shows them and how they are now", (step, app) => {
+    const all = app.settings(), s = all.find((x) => x.id === text(step.setting));
+    if (!s) stop(`That can't be changed from a chat. These can: ${all.map((x) => x.id).join(", ")}. For anything else, offer the screen.`);
+    const value = s.read(step.value);
+    return { title: "Change this setting?", lines: [`${s.label}: ${s.say(value)}`, `Now: ${s.say(s.value)}`], run: async () => { await s.set(value); return { text: `${s.label}: ${s.say(value)}.` }; } };
+  }],
+};
+// Steps that orbit-app.mjs has as actions of their own; in a workflow they are steps like the others.
+export const OLD_STEPS = ["add_job", "add_project", "clone", "add_skill"];
+
+// What there is, for the model to find the right one. Returns text, or null for a word it doesn't know.
+export const LISTS = ["chats", "projects", "jobs", "agents", "settings", "look"];
+const day = (at) => (at ? new Date(at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
+export function listOf(what, match, app, ctx) {
+  const words = text(match).toLowerCase(), few = (rows, show, max = 40) => { const fit = rows.filter((r) => !words || show(r).toLowerCase().includes(words)); return fit.length ? `${fit.slice(0, max).map(show).join("\n")}${fit.length > max ? `\n(${fit.length - max} more: use match)` : ""}` : `None${words ? " that fit" : " yet"}.`; };
+  if (what === "chats") return few(app.chats(ctx), (c) => `- ${c.id} "${c.title}": ${c.kind === "code" ? "Code" : "Chat"}${c.project ? `, project ${c.project}` : ""}, ${c.asks ? "waits for the person" : c.state}${c.pinned ? ", pinned" : ""}${c.archived ? ", archived" : ""}${c.id === ctx.chat ? ", this chat" : ""}, last used ${day(c.at)}`);
+  if (what === "projects") return few(app.projects(ctx), (p) => `- "${p.name}": ${p.kind === "chat" ? "Chat project" : `Code, ${p.path}`}`);
+  if (what === "jobs") return few(app.jobList(), (j) => `- ${j.id} "${j.name}": ${j.when}${j.enabled ? "" : ", paused"}${j.nextRun ? `, next ${day(j.nextRun)}` : ""}. Does: ${oneLine(j.prompt, 200)}`);
+  if (what === "agents") return few(app.agents(ctx), (a) => `- ${a.name}: ${oneLine(a.about, 200)} (${a.own ? "made in Orbit" : a.by})`);
+  if (what === "settings") return few(app.settings(), (s) => `- ${s.id}: ${s.label}. Now: ${s.say(s.value)}. Takes: ${s.takes}`);
+  return null;
+}
+
+// Steps, checked: returns { confirm: { title, message }, run }, or throws with what is wrong in which step.
+//   old: plans one of OLD_STEPS -> { confirm, run } or { result }. ctx: { chat, cwd, kind, private, here, screen(id) -> card }.
+export async function planSteps(steps, app, ctx, old) {
+  if (!Array.isArray(steps) || !steps.length) stop(`do needs steps: a list like [{"do":"start_chat","message":"..."}]. Steps: ${[...Object.keys(STEPS), ...OLD_STEPS].join(", ")}. guide with topic doing says what each takes.`);
+  if (steps.length > MAX_STEPS) stop(`Up to ${MAX_STEPS} steps at once.`);
+  ctx.made = { projects: [], agents: [] };
+  const plans = [];
+  for (const [i, step] of steps.entries()) {
+    const verb = text(step?.do), at = steps.length > 1 ? `Step ${i + 1} (${verb || "?"}): ` : "";
+    try {
+      if (OLD_STEPS.includes(verb)) {
+        const { result, confirm, run } = await old({ ...step, action: verb });
+        if (result) stop(result.text);
+        if (verb === "add_job") agentsIn(step.prompt, app, ctx);
+        if (verb === "add_project" && step.kind === "chat") ctx.made.projects.push(oneLine(step.name, 80));
+        plans.push({ verb, title: confirm.title, message: confirm.message, run });
+      } else {
+        if (!Object.hasOwn(STEPS, verb)) stop(`There is no step "${oneLine(verb, 40)}". There are: ${[...Object.keys(STEPS), ...OLD_STEPS].join(", ")}. For deleting, sharing, sign-ins, payments and permissions, offer the screen.`);
+        const p = STEPS[verb][1](step, app, ctx);
+        plans.push({ verb, title: p.title, message: p.lines.filter(Boolean).join("\n"), run: p.run });
+      }
+    } catch (error) { throw Object.assign(new Error(`${at}${error.message}`), { told: true }); }
+  }
+  const one = plans.length === 1, message = one ? plans[0].message : plans.map((p, i) => `${i + 1}. ${p.title.replace(/\?$/, "")}\n${p.message}`).join("\n\n");
+  if (message.length > MAX_CARD) stop("That is too much for one card. Make the texts shorter, or do it in two parts.");
+  return { confirm: { title: one ? plans[0].title : `Set up all ${plans.length} of these?`, message },
+    run: async () => {
+      const done = [], cards = new Map();
+      for (const [i, p] of plans.entries()) {
+        try { const r = await p.run(); if (r.isError) throw new Error(r.text); done.push(r.text); for (const c of r.cards ?? []) if (c) cards.set(c.hash ?? c.id, c); }
+        catch (error) { // what came before stays: each step is whole by itself, and the person is told where it ended
+          return { text: `${done.length ? `Done:\n${done.join("\n")}\n` : ""}Step ${i + 1} (${p.verb}) failed: ${error.message}${i + 1 < plans.length ? `\nNot done: ${plans.slice(i + 1).map((x) => x.verb).join(", ")}.` : ""} Tell the person what is done and what isn't.`, isError: true, cards: [...cards.values()] };
+        }
+      }
+      return { text: done.join("\n"), isError: false, cards: [...cards.values()].slice(-3) };
+    } };
+}
+export const doingGuide = () => `Action do takes steps, a list: each has do (its name) and its fields. The person sees one card with all steps and says yes once, so put a whole workflow in one call. Later steps can use projects and agents that earlier ones make. Write every message, prompt and instruction completely: a new chat, job or agent sees nothing of this conversation.
+${Object.entries(STEPS).map(([id, [takes]]) => `- ${id}: ${takes}.`).join("\n")}
+- add_job, add_project, clone, add_skill: the same fields as the actions of that name.
+Example, "every morning have one agent check my email and another prepare my meetings": make_agent email-checker, make_agent meeting-prep, add_job with schedule "every weekday at 8:00" and a prompt that gives one part to @agent-email-checker and the other to @agent-meeting-prep at the same time and puts both into one short report.
+Action list with what (${LISTS.join(", ")}) shows what there is, and match narrows it. Use ids from there when names are alike.
+Deleting, sharing, sign-ins, tokens, payments, permissions, privacy and safety are never steps: offer the screen.`;

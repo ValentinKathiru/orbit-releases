@@ -1,0 +1,237 @@
+// A person's own Orbit in the window: shows their look and layout, lets them move, size and hide things by hand, and gets
+// Orbit back by itself when a change left it unusable. The choices are the server's (customize.mjs); what there is to
+// choose is in customize-parts.js.
+import { $, $$, IS_MAC, api, esc, fail, toast } from "./util.js";
+import { icon } from "./icons.js";
+import { S } from "./state.js";
+import { showMenu } from "./menus.js";
+import { startChat, startFromComposer } from "./composer.js";
+import { setSidebarChoice } from "./sidebar-choice.js";
+import { applyTheme, currentTheme } from "./themes.js";
+import { lookCss } from "./look.js";
+import { NAMES, PAGES, SECTIONS, movedTo, ordered, ownOf } from "./customize-parts.js";
+
+const mine = { rev: null, off: false, values: {}, screens: {}, history: [] };
+const root = document.documentElement;
+const plain = /[?&]plain\b/.test(location.search);
+const keep = (key, value) => { try { if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch { /* storage unavailable */ } };
+// What is shown now: nothing of it while the changes are off.
+const shown = () => (mine.off || plain ? {} : mine.values);
+
+// ---------- showing ----------
+function paintLook(v) {
+  const css = lookCss(v);
+  let style = $("#mine-look");
+  if (!style) { style = document.createElement("style"); style.id = "mine-look"; }
+  if (style.textContent !== css) style.textContent = css;
+  if (document.head.lastElementChild !== style) document.head.append(style); // after Orbit's own sheets
+  root.toggleAttribute("data-own", Boolean(v.colors));
+  return css;
+}
+const pageItem = (id, v) => {
+  const own = v[id];
+  const b = document.createElement("button");
+  b.className = "nav-btn"; b.dataset.mine = id;
+  if (id.startsWith("panel.")) b.dataset.route = `#/panel/${id.slice(6)}`;
+  b.innerHTML = `<span class="ico">${icon(own.icon, 18)}</span><span class="grow">${esc(own.label ?? own.name)}</span>`;
+  return b;
+};
+// Every item of the list on the left that a person can move: Orbit's own pages, their buttons and their panels.
+const pagesIn = (v) => ordered([...PAGES, ...ownOf(v, "button").filter((k) => v[k].where === "sidebar"), ...ownOf(v, "panel").filter((k) => v[k].where === "page")], v.pages);
+function paintSidebar(v) {
+  const nav = $("#side-pages"), ids = pagesIn(v), key = JSON.stringify(ids.map((id) => [id, v[id]?.label ?? v[id]?.name, v[id]?.icon]));
+  if (nav.dataset.key !== key) {
+    nav.dataset.key = key;
+    $$("[data-mine]", nav).forEach((b) => b.remove());
+    for (const id of ids) nav.append($(`[data-page="${id}"]`, nav) ?? pageItem(id, v));
+    nav.classList.toggle("has-own", ids.some((id) => v[id]));
+    $$("[data-route]", nav).forEach((b) => b.classList.toggle("active", location.hash === b.dataset.route));
+  }
+  const tabs = $("#section-switch"), order = ordered(SECTIONS, v.sections);
+  if ($$("[data-section]", tabs).map((b) => b.dataset.section).join() !== order.join()) for (const s of order) tabs.append($(`[data-section="${s}"]`, tabs));
+}
+function apply({ first = false } = {}) {
+  const v = shown(), css = paintLook(v);
+  paintSidebar(v);
+  keep("pi.mine", mine.off || !css ? null : JSON.stringify({ css, own: Boolean(v.colors) }));
+  if (mine.values.theme && mine.values.theme !== currentTheme() && !new URLSearchParams(location.search).get("theme")) applyTheme(mine.values.theme, { save: false });
+  if (S.sidebar) { const off = [...(v.bottom_hidden ?? []), ...S.sidebar.off.filter((x) => x === "admin")]; if ([...off].sort().join() !== [...S.sidebar.off].sort().join()) setSidebarChoice({ ...S.sidebar, off }); }
+  offBar();
+  dispatchEvent(new CustomEvent("orbit:mine-changed", { detail: { first } }));
+}
+// An answer of the server's: the new choices, shown and looked at.
+function take(state, { first = false } = {}) {
+  const other = JSON.stringify([state.values, state.off]) !== JSON.stringify([mine.values, mine.off]);
+  Object.assign(mine, { rev: state.rev, off: state.off, values: state.values, screens: state.screens, history: state.history });
+  if (!other && !first) { dispatchEvent(new CustomEvent("orbit:mine-changed", { detail: {} })); return state; }
+  apply({ first });
+  // The home page draws the person's buttons, so it is drawn again, unless words are waiting in its message box.
+  if (!first && ["chatHome", "home"].includes(S.route?.name)) paintHome();
+  requestAnimationFrame(() => setTimeout(() => checkHealth(first), 60));
+  return state;
+}
+let loading = null;
+const loadMine = (opts) => (loading ??= api("/api/customize").then((s) => take(s, opts)).finally(() => { loading = null; }));
+addEventListener("orbit:mine-look", () => loadMine().catch(() => {})); // a chat has just used orbit_app
+addEventListener("orbit:mine", (e) => { if (mine.rev && e.detail !== mine.rev) loadMine().catch(() => {}); });
+
+// ---------- changing ----------
+// One after another, so quick moves can't land out of order.
+let line = Promise.resolve();
+function send(path, input) { const next = line.then(() => api(path, input)).then(take); line = next.catch(() => {}); return next; }
+async function change(set, { what = null, say = true } = {}) {
+  const r = await send("/api/customize", { set, what });
+  if (say && r.id) toast(r.title, "ok", { action: { label: "Undo", run: () => undo(r.id) } });
+  return r;
+}
+const undo = (id, redo = false) => send("/api/customize/undo", { id, redo });
+const reset = async () => { const r = await send("/api/customize/reset", {}); toast(r.id ? "Orbit looks as it comes." : r.title, "ok", r.id ? { action: { label: "Undo", run: () => undo(r.id) } } : {}); return r; };
+const setOff = (off) => send("/api/customize/off", { off });
+
+function offBar() {
+  const on = (mine.off || plain) && Object.keys(mine.values).some((k) => k !== "theme");
+  if (!on) { $("#mine-bar")?.remove(); return; }
+  if ($("#mine-bar")) return;
+  const bar = document.createElement("div");
+  bar.id = "mine-bar"; bar.className = "update-bar"; bar.setAttribute("role", "status");
+  bar.innerHTML = `${icon("palette", 15)}<span>Your changes are off.</span><button class="btn sm primary" data-on>Turn on</button><a class="btn sm" href="#/settings/appearance">See them</a>`;
+  document.body.append(bar);
+  $("[data-on]", bar).onclick = () => { keep("pi.mineTries", null); if (plain) { setOff(false).then(() => { location.href = location.pathname + location.hash; }).catch(fail); return; } setOff(false).catch(fail); };
+}
+
+// ---------- getting Orbit back ----------
+// What a person needs to put things right has to be there: Settings, and room for a page.
+function healthy() {
+  if (innerWidth < 320 || innerHeight < 240 || document.hidden) return true; // too small to judge, or not drawn
+  const view = $("#view").getBoundingClientRect(), gear = $("#btn-settings").getBoundingClientRect();
+  if (view.width < Math.min(260, innerWidth * 0.5) || view.height < 120) return false;
+  if (innerWidth <= 760) return $("#btn-menu").getBoundingClientRect().width > 10;
+  const middle = document.elementFromPoint(gear.x + gear.width / 2, gear.y + gear.height / 2);
+  return gear.width > 16 && gear.bottom <= innerHeight + 2 && (!middle || Boolean(middle.closest("#btn-settings, .ctxmenu, .modal-back, .modal, #mine-bar, .update-bar, .ag-world, .ob-world, .toasts, .overlay")) || !middle.closest("#sidebar"));
+}
+function checkHealth(first) {
+  if (plain || mine.off) return;
+  if (healthy()) { keep("pi.mineTries", null); return; }
+  const last = mine.history.find((h) => !h.undone);
+  if (!first && last) undo(last.id).then(() => toast(`Taken back, because Orbit couldn't be used with it: ${last.title}`, "", { ms: 12_000 })).catch(() => setOff(true));
+  else setOff(true).catch(() => {});
+}
+// Cmd or Ctrl+Alt+0, and "Open without my changes" in the app's menu: Orbit as it comes, until they are turned on again.
+document.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === "Digit0") { e.preventDefault(); setOff(!mine.off).catch(fail); } });
+
+// ---------- own buttons ----------
+function press(id) {
+  const b = mine.values[id];
+  if (!b) return;
+  if (b.open) { location.hash = b.hash; return; }
+  const home = b.section === "code" ? "#/code" : "#/", at = b.section === "code" ? "home" : "chatHome";
+  if (b.section === "code" && S.draft.engine === "hermes") S.draft.engine = "pi";
+  if (b.send) { S.draft.chatProject = null; (b.section === "code" ? startFromComposer : startChat)({ text: b.say, images: [] }).catch(fail); return; }
+  const fill = () => { S.view?.composer?.setText(b.say); S.view?.composer?.focus(); };
+  if (S.route?.name === at) fill(); else { location.hash = home; setTimeout(fill, 80); }
+}
+document.addEventListener("click", (e) => { const b = e.target.closest("[data-mine^='button.']"); if (b) press(b.dataset.mine); });
+// Words for the person to go on with, in the message box of a new chat.
+function askOrbit(text) { const fill = () => { S.view?.composer?.setText(text); S.view?.composer?.focus(); }; if (S.route?.name === "chatHome") fill(); else { location.hash = "#/"; setTimeout(fill, 80); } }
+// The person's buttons on a home page, before Orbit's suggestions.
+function homeButtons(section) {
+  const v = shown(), ids = ordered(ownOf(v, "button").filter((k) => v[k].where === "home" && v[k].section === section), v.home);
+  return ids.map((id) => `<button class="chat-chip own" data-mine="${esc(id)}" title="${esc(v[id].say ?? "")}">${icon(v[id].icon, 15)}${esc(v[id].label)}</button>`).join("");
+}
+function paintHome() {
+  for (const [box, section] of [["#chat-chips", "chat"], ["#code-chips", "code"]]) { const el = $(box); if (!el) continue; $$("[data-mine]", el).forEach((b) => b.remove()); el.insertAdjacentHTML("afterbegin", homeButtons(section)); }
+}
+// The side panel's tabs, [[id, label]...]: the person's panels added, in their order, without what they hid.
+const TAB = { session: "about" };
+function arrangeTabs(tabs) {
+  const v = shown(), name = ([id]) => TAB[id] ?? id, all = [...tabs, ...ownOf(v, "panel").filter((k) => v[k].where === "side").map((k) => [k, v[k].name])];
+  const order = ordered(all.map(name), v.tabs), hidden = new Set(v.hidden ?? []);
+  const list = order.map((n) => all.find((t) => name(t) === n)), left = list.filter((t) => !hidden.has(name(t)) || t[0] === S.thread?.tabPicked);
+  return left.length ? left : list;
+}
+
+// ---------- moving and hiding by hand ----------
+// The lists whose items can be moved: where, which items, what an item is called, and the choice their order is kept in.
+const LISTS = [
+  { box: "#section-switch", item: "[data-section]", id: (b) => b.dataset.section, key: "sections", all: () => ordered(SECTIONS, shown().sections), row: false },
+  { box: "#side-pages", item: ".nav-btn", id: (b) => b.dataset.mine ?? b.dataset.page, key: "pages", all: () => pagesIn(shown()), row: false },
+  { box: ".insp-tabs", item: "[data-it]", id: (b) => TAB[b.dataset.it] ?? b.dataset.it, key: "tabs", all: () => { const now = $$(".insp-tabs [data-it]").map((b) => TAB[b.dataset.it] ?? b.dataset.it); return ordered([...new Set([...now, ...(shown().tabs ?? [])])], shown().tabs?.length ? shown().tabs : now); }, row: true },
+  { box: ".chat-chips", item: "[data-mine]", id: (b) => b.dataset.mine, key: "home", all: () => ordered(ownOf(shown(), "button").filter((k) => shown()[k].where === "home"), shown().home), row: true },
+];
+const inList = (el) => { for (const l of LISTS) { const b = el.closest?.(l.item), box = b?.closest(l.box); if (box) return { l, b, box, id: l.id(b) }; } return null; };
+let drag = null;
+document.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || e.pointerType === "touch") return;
+  const at = inList(e.target); if (at) drag = { ...at, x: e.clientX, y: e.clientY, on: false, over: null };
+});
+const unmark = () => $$(".mine-before,.mine-after").forEach((x) => x.classList.remove("mine-before", "mine-after"));
+document.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  if (!drag.on) { if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 7) return; drag.on = true; drag.b.classList.add("mine-lifted"); document.body.classList.add("mine-moving"); getSelection()?.removeAllRanges(); }
+  e.preventDefault(); unmark(); drag.over = null;
+  const t = document.elementFromPoint(e.clientX, e.clientY)?.closest(drag.l.item);
+  if (!t || t === drag.b || t.closest(drag.l.box) !== drag.box) return;
+  const r = t.getBoundingClientRect(), after = drag.l.row ? e.clientX > r.x + r.width / 2 : e.clientY > r.y + r.height / 2;
+  t.classList.add(after ? "mine-after" : "mine-before"); drag.over = { id: drag.l.id(t), after };
+});
+function drop(cancelled) {
+  const d = drag; drag = null; if (!d?.on) return;
+  unmark(); d.b.classList.remove("mine-lifted"); document.body.classList.remove("mine-moving");
+  const swallow = (e) => { e.stopPropagation(); e.preventDefault(); }; // letting go isn't a click
+  addEventListener("click", swallow, { capture: true, once: true }); setTimeout(() => removeEventListener("click", swallow, true), 60);
+  if (!cancelled && d.over) change({ [d.l.key]: movedTo(d.l.all(), d.id, d.over.id, d.over.after) }, { what: d.l.key, say: false }).catch(fail);
+}
+document.addEventListener("pointerup", () => drop(false));
+document.addEventListener("pointercancel", () => drop(true));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drag?.on) { e.stopPropagation(); drop(true); } }, true);
+
+// Right-click on one of them: the same without dragging, and hiding.
+document.addEventListener("contextmenu", (e) => {
+  const at = inList(e.target); if (!at || e.defaultPrevented) return;
+  const { l, id } = at, all = l.all(), i = all.indexOf(id), own = id.startsWith("button.") || id.startsWith("panel.");
+  e.preventDefault(); e.stopPropagation();
+  const r = at.b.getBoundingClientRect(), to = (n) => () => change({ [l.key]: movedTo(all, id, all[n], n > i) }, { say: false });
+  showMenu(e.clientX || r.left, e.clientY || r.bottom, [
+    { icon: l.row ? "arrowLeft" : "up", label: l.row ? "Move left" : "Move up", disabled: i <= 0, run: to(i - 1) },
+    { icon: l.row ? "arrowRight" : "down", label: l.row ? "Move right" : "Move down", disabled: i < 0 || i >= all.length - 1, run: to(i + 1) },
+    "-",
+    ...(own ? [...(id.startsWith("button.") ? [{ icon: "edit", label: "Edit", run: async () => (await import("./customize-settings.js")).buttonDialog(id) }] : []), { icon: "trash", label: "Remove", run: () => change({ [id]: null }) }]
+      : [{ icon: "eyeOff", label: `Hide ${NAMES[id]}`, run: () => change({ hide: id }) }]),
+    { icon: "palette", label: "Change more", run: () => { location.hash = "#/settings/appearance"; } },
+  ]);
+}, true);
+
+// ---------- pulling the edges ----------
+const EDGES = {
+  "edge-side": { key: "sidebar_width", min: 240, max: 480, now: () => $("#sidebar").getBoundingClientRect().width, size: (x) => x },
+  "edge-panel": { key: "panel_width", min: 300, max: 900, now: () => $("#inspector").getBoundingClientRect().width, size: (x) => { const r = $("#inspector").getBoundingClientRect(); return shown().panel_side === "left" ? x - r.left : r.right - x; } },
+};
+function startEdges() {
+  for (const [id, edge] of Object.entries(EDGES)) {
+    const el = $(`#${id}`), fit = (n) => Math.round(Math.min(edge.max, Math.max(edge.min, n)));
+    let width = null;
+    const show = (n) => { width = fit(n); paintLook({ ...shown(), [edge.key]: width }); placeEdges(); };
+    const done = () => { if (width !== null) change({ [edge.key]: width }, { what: edge.key, say: false }).catch(fail); width = null; };
+    el.onpointerdown = (e) => { if (e.button) return; e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add("on"); document.body.classList.add("mine-pulling"); };
+    el.onpointermove = (e) => { if (el.hasPointerCapture(e.pointerId)) show(edge.size(e.clientX)); };
+    el.onpointerup = el.onpointercancel = () => { el.classList.remove("on"); document.body.classList.remove("mine-pulling"); done(); };
+    el.ondblclick = () => { width = null; change({ [edge.key]: null }, { say: false }).catch(fail); };
+    el.onkeydown = (e) => { const d = { ArrowLeft: -16, ArrowRight: 16 }[e.key]; if (!d) return; e.preventDefault(); show(edge.now() + (id === "edge-panel" && shown().panel_side !== "left" ? -d : d)); done(); };
+    el.title = "Drag to change the width. Double-click for normal.";
+  }
+  const seen = new ResizeObserver(placeEdges); seen.observe($("#inspector")); seen.observe($("#sidebar"));
+  new MutationObserver(placeEdges).observe($("#app"), { attributes: true, attributeFilter: ["class"] });
+  addEventListener("resize", placeEdges); placeEdges();
+}
+function placeEdges() {
+  const app = $("#app"), side = $("#sidebar").getBoundingClientRect(), panel = $("#inspector").getBoundingClientRect(), wide = innerWidth > 1100;
+  const at = (el, show, x) => { el.classList.toggle("hidden", !show); if (show) el.style.left = `${Math.round(x) - 4}px`; };
+  at($("#edge-side"), innerWidth > 760 && side.width > 0 && !app.classList.contains("list-off"), side.right);
+  at($("#edge-panel"), wide && panel.width > 0, panel.left < side.right + 4 ? panel.right : panel.left);
+}
+
+startEdges();
+if (!plain && Number((() => { try { return localStorage.getItem("pi.mineTries"); } catch { return 0; } })() || 0) >= 3) { keep("pi.mineTries", null); setOff(true).catch(() => {}); }
+const SHORTCUT = IS_MAC ? "⌘⌥0" : "Ctrl+Alt+0";
+
+export { SHORTCUT, arrangeTabs, askOrbit, change, homeButtons, loadMine, mine, reset, setOff, shown, undo };

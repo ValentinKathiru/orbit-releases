@@ -1,0 +1,37 @@
+// The themes: their names, the cards to choose one from (Settings > Look and the welcome), and switching.
+import { $$, api, esc } from "./util.js";
+import { icon } from "./icons.js";
+import { DEFAULT_THEME, THEMES } from "./theme-list.js";
+import { initMermaid, mermaidCache, rerenderRich } from "./markdown.js";
+
+function currentTheme() { try { return localStorage.getItem("pi.theme") || DEFAULT_THEME; } catch { return DEFAULT_THEME; } }
+function applyTheme(id, { save = true } = {}) {
+  if (save) api("/api/prefs", { theme: id }).catch(() => {});
+  if (id === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = id;
+  try { localStorage.setItem("pi.theme", id); } catch { /* storage unavailable */ }
+  if (window.mermaid) { initMermaid(); mermaidCache.clear(); rerenderRich(); }
+}
+
+// Dark ones or light ones, starting with the kind in use. "Match computer" is in both.
+const toneOf = (id) => THEMES.find((t) => t.id === id)?.tone ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+// With colors of one's own on, none of these is the one in use.
+const inUse = (id) => id === currentTheme() && !("own" in document.documentElement.dataset);
+const card = (t) => `<button class="theme-card" data-theme-id="${t.id}" aria-pressed="${inUse(t.id)}" title="${esc(t.note)}">
+  <span class="tc-preview ${t.tone ?? "dark both"}" style="--tc-side:${t.sw[0]};--tc-bg:${t.sw[1]};--tc-accent:${t.sw[2]}"><i></i><i></i><i></i></span><span class="tc-name">${esc(t.name)}${icon("check", 14)}</span></button>`;
+const themeCards = (active) => { const tone = toneOf(active); return `<div class="theme-pick"><span class="seg" role="group" aria-label="Kind of theme">${["dark", "light"].map((k) => `<button data-tone="${k}" class="${k === tone ? "on" : ""}" aria-pressed="${k === tone}">${k === "dark" ? "Dark" : "Light"}</button>`).join("")}</span>
+  ${["dark", "light"].map((k) => `<div class="themes ${k === tone ? "" : "hidden"}" data-themes="${k}" role="group" aria-label="Theme">${THEMES.filter((t) => !t.tone || t.tone === k).map((t) => card(t)).join("")}</div>`).join("")}</div>`; };
+function wireThemeCards(root) {
+  const tick = (chosen = null) => $$("[data-theme-id]", root).forEach((x) => x.setAttribute("aria-pressed", String(chosen ? x.dataset.themeId === chosen : inUse(x.dataset.themeId))));
+  $$("[data-tone]", root).forEach((b) => (b.onclick = () => {
+    $$("[data-tone]", root).forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); });
+    $$("[data-themes]", root).forEach((x) => x.classList.toggle("hidden", x.dataset.themes !== b.dataset.tone));
+  }));
+  $$("[data-theme-id]", root).forEach((b) => (b.onclick = () => {
+    applyTheme(b.dataset.themeId);
+    tick(b.dataset.themeId);
+  }));
+  const again = () => { if (!root.isConnected) removeEventListener("orbit:mine-changed", again); else tick(); };
+  addEventListener("orbit:mine-changed", again);
+}
+
+export { applyTheme, currentTheme, themeCards, wireThemeCards };

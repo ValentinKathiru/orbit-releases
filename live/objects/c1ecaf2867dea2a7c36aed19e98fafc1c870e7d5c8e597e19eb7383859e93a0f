@@ -1,0 +1,153 @@
+// What a person can change about their own Orbit, by hand (Settings > Look, dragging), from the terminal, or by asking in
+// a chat. This list is the whole of it: a name that isn't here can't be changed, whoever asks. docs/customize.md says why.
+//
+// Rules:
+// - The names are kept in people's saved choices, so they never change and never get another meaning. A new part of
+//   Orbit gets a new name; one that is taken out stays listed as retired.
+// - A saved choice this version doesn't know is ignored and kept (an older Orbit on another computer, a newer one here).
+// - Everything starts as Orbit's own (null). New parts show up in every layout: lists of an order only move what they name.
+// - Never here: approvals, warnings, sign-in, payments, permissions, admin, privacy and update notices, Settings, New
+//   chat, and the way back to normal.
+import { hexOf, ownTheme } from "./own-theme.js";
+
+const NAMES = { chat: "Chat", code: "Code", agents: "Agents", projects: "Projects", meetings: "Meetings", memory: "Memory",
+  preview: "Preview", changes: "Changes", browser: "Browser", simulator: "Simulator", about: "About this chat",
+  suggestions: "Suggestions", recent: "Recent chats", usage: "Usage", savings: "Savings", feedback: "Feedback" };
+const SECTIONS = ["chat", "code", "agents"], PAGES = ["projects", "meetings", "memory"], TABS = ["preview", "changes", "browser", "simulator", "about"];
+const HOME = ["suggestions", "recent"], BOTTOM = ["usage", "savings", "feedback"];
+const HIDEABLE = [...SECTIONS, ...PAGES, ...TABS, ...HOME];
+// Fonts that are on the computer already: nothing is downloaded.
+const FONTS = {
+  system: ["Computer's own", 'system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif'],
+  serif: ["Serif", '"Merriweather","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif'],
+  rounded: ["Rounded", 'ui-rounded,"SF Pro Rounded","Hiragino Maru Gothic ProN","Nunito","Varela Round","Segoe UI Variable Text",sans-serif'],
+  readable: ["Easy to read", 'Verdana,"Atkinson Hyperlegible","DejaVu Sans",Tahoma,sans-serif'],
+  mono: ["Typewriter", 'ui-monospace,SFMono-Regular,"SF Mono",Menlo,"Cascadia Code",Consolas,"DejaVu Sans Mono",monospace'],
+};
+const ICONS = ["star", "message", "edit", "file", "folder", "list", "search", "globe", "code", "terminal", "table", "image", "meeting", "clock", "mail", "phone", "bell", "bulb", "brain", "play", "pin", "branch", "briefcase", "cap", "home", "check", "music", "mic", "lab", "tool", "stack", "palette"];
+const READS = { chats: "Your chats: titles, times and which project, not what is in them", projects: "Names of your projects", usage: "How much of your plans is used",
+  savings: "What Orbit saved you", jobs: "Your jobs and when they run next", pulls: "Pull requests Orbit follows" };
+const MAX_HTML = 45_000;  // with its encryption it has to fit one synced setting (64 KB)
+const MAX_WORDS = 1500;   // what a card shows in full, on a phone too
+const MAX_BUTTONS = 24, MAX_PANELS = 12;
+
+const bad = (message) => { throw Object.assign(new Error(message), { status: 400 }); };
+const line = (v, max) => String(v ?? "").replace(/[\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+const oneOf = (list) => (v) => (list.includes(v) ? v : bad(`Use one of: ${list.join(", ")}.`));
+const between = (min, max) => (v) => { const n = Math.round(Number(v)); return v !== "" && Number.isFinite(n) && n >= min && n <= max ? n : bad(`Use a number from ${min} to ${max}.`); };
+const listOf = (ok, what) => (v) => { const l = Array.isArray(v) ? [...new Set(v.map(String))] : bad("Use a list."); const wrong = l.find((x) => !ok(x)); return wrong === undefined ? l.slice(0, 60) : bad(`"${line(wrong, 40)}" isn't there. Use: ${what}.`); };
+const OWN = /^(button|panel)\.[a-z0-9][a-z0-9-]{0,39}$/;
+const isOwn = (key) => OWN.test(key);
+
+// key: [label, check, what it takes]. check gives the value as it is kept, or says what is wrong.
+const PARTS = {
+  theme: ["Theme", null, "a theme's id"],
+  colors: ["Own colors", (v) => {
+    const out = { background: hexOf(v?.background), accent: hexOf(v?.accent), ...(v?.sidebar ? { sidebar: hexOf(v.sidebar) } : {}), ...(line(v?.name, 30) ? { name: line(v.name, 30) } : {}) };
+    return ownTheme(out) ? out : bad('Use colors like {"background":"#10202c","accent":"#ffb454"}; sidebar and name are optional.');
+  }, "{background, accent, sidebar?, name?} as #rrggbb. The other colors follow from these and are kept readable"],
+  font: ["Font", oneOf(Object.keys(FONTS)), Object.keys(FONTS).join(", ")],
+  text_size: ["Text size", between(12, 24), "12 to 24, normal is 15"],
+  spacing: ["Spacing", oneOf(["compact", "roomy"]), "compact, roomy"],
+  chat_width: ["Chat width", oneOf(["wide", "full"]), "wide, full"],
+  sidebar_width: ["Sidebar width", between(240, 480), "240 to 480, normal is 304"],
+  panel_width: ["Side panel width", between(300, 900), "300 to 900 pixels"],
+  panel_side: ["Side panel", oneOf(["left"]), "left"],
+  sections: ["Order of the sections", listOf((x) => SECTIONS.includes(x), SECTIONS.join(", ")), `order of ${SECTIONS.join(", ")}`],
+  pages: ["Order of the sidebar", listOf((x) => PAGES.includes(x) || isOwn(x), `${PAGES.join(", ")} and your own buttons and panels`), `order of ${PAGES.join(", ")}, button.<id>, panel.<id>`],
+  tabs: ["Order of the side panel's tabs", listOf((x) => TABS.includes(x) || isOwn(x), `${TABS.join(", ")} and your own panels`), `order of ${TABS.join(", ")}, panel.<id>`],
+  home: ["Order of your home buttons", listOf(isOwn, "your own buttons"), "order of button.<id>"],
+  hidden: ["Hidden", (v) => {
+    const l = listOf((x) => HIDEABLE.includes(x), HIDEABLE.join(", "))(v);
+    if (["chat", "code"].every((x) => l.includes(x))) bad("Chat and Code can't both be hidden.");
+    if (["preview", "changes", "browser", "about"].every((x) => l.includes(x))) bad("One tab of the side panel has to stay.");
+    return l;
+  }, `list of ${HIDEABLE.join(", ")}`],
+  bottom_hidden: ["Hidden at the bottom", listOf((x) => BOTTOM.includes(x), BOTTOM.join(", ")), `list of ${BOTTOM.join(", ")}`],
+};
+const WORDS = { compact: "Compact", roomy: "Roomy", wide: "Wide", full: "Full width", left: "On the left" };
+
+const made = (v) => (Number.isFinite(v?.at) ? { at: v.at } : {}); // when, so that they keep their places
+function button(v, { screens }) {
+  const label = line(v?.label, 30), say = String(v?.say ?? "").trim(), open = line(v?.open, 60);
+  if (!label) bad("A button needs a label.");
+  if (Boolean(say) === Boolean(open)) bad("A button needs say (the words a new chat starts with) or open (a screen), one of the two.");
+  if (say.length > MAX_WORDS) bad(`Keep the words under ${MAX_WORDS} characters.`);
+  if (open && !Object.hasOwn(screens, open)) bad(`No such screen. Use one of: ${Object.keys(screens).join(", ")}.`);
+  return { label, icon: ICONS.includes(v.icon) ? v.icon : "star", where: v.where === "sidebar" ? "sidebar" : "home", section: v.section === "code" ? "code" : "chat", ...(open ? { open } : { say, send: v.send === true }), ...made(v) };
+}
+
+const bytes = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
+// What would not work in a panel's sealed frame (panel-page.mjs), said when it is made and not left to be found out.
+function panelTrouble(html) {
+  const tags = html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, (s) => s.match(/^<script\b[^>]*>/i)[0]).replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
+  if (/<[a-z][^>]*\son[a-z]+\s*=/i.test(tags)) return "Attributes like onclick= don't run in a panel. Use addEventListener in the script.";
+  if (/<script\b[^>]*\ssrc\s*=/i.test(tags) || /<link\b/i.test(tags)) return "A panel can't load scripts or styles from elsewhere. Put everything in the page itself.";
+  if (/<script\b[^>]*type\s*=\s*["']?module/i.test(tags)) return "Use a plain script, not a module.";
+  if (/<(iframe|object|embed|base|meta\s[^>]*http-equiv)\b/i.test(tags)) return "A panel can't hold other pages.";
+  if (/<a[\s>]/i.test(tags)) return "Links don't work in a panel. Use a button, with orbit.open for Orbit's own screens.";
+  if (/<(img|video|audio|source)\b[^>]*\ssrc\s*=\s*["']?\s*(https?:)?\/\//i.test(tags)) return "A panel has no internet, so pictures from a web address won't load. Draw them with SVG or use data: addresses.";
+  return null;
+}
+function panel(v) {
+  const name = line(v?.name, 30), html = String(v?.html ?? "").trim(), about = line(v?.about, 200);
+  if (!name) bad("A panel needs a name.");
+  if (!html) bad("A panel needs html, the whole of its page.");
+  const reads = [...new Set(Array.isArray(v.reads) ? v.reads.map(String) : [])], wrong = reads.find((r) => !Object.hasOwn(READS, r));
+  if (wrong !== undefined) bad(`A panel can't read "${line(wrong, 40)}". Use: ${Object.keys(READS).join(", ")}.`);
+  const trouble = panelTrouble(html);
+  if (trouble) bad(trouble);
+  const out = { name, icon: ICONS.includes(v.icon) ? v.icon : "stack", where: v.where === "side" ? "side" : "page", ...(about ? { about } : {}), reads, html, ...made(v) };
+  return bytes(out) > MAX_HTML ? bad(`That page is too big for a panel. Keep it under ${Math.floor(MAX_HTML / 1000)} KB.`) : out;
+}
+
+// The value as it is kept, null for Orbit's own, or an error that says what would be right.
+function checkPart(key, value, { screens = {}, themes = null } = {}) {
+  if (value === null || value === undefined || value === "" || value === "normal") return null;
+  if (key.startsWith("button.") && isOwn(key)) return button(value, { screens });
+  if (key.startsWith("panel.") && isOwn(key)) return panel(value);
+  if (!Object.hasOwn(PARTS, key)) return bad(isOwn(key.toLowerCase().replace(/[\s_]+/g, "-")) ? "Names of buttons and panels are small letters, numbers and dashes, like button.weekly-report." : `There is nothing called "${line(key, 40)}" to change. There is: ${Object.keys(PARTS).join(", ")}, button.<name>, panel.<name>.`);
+  if (key === "theme") return !themes || themes.includes(value) ? line(value, 40) : bad(`No such theme. Use one of: ${themes.join(", ")}.`);
+  const kept = PARTS[key][1](value);
+  return Array.isArray(kept) && !kept.length ? null : kept;
+}
+
+// hide and show name parts to add to or take off the hidden ones, so nobody has to send the whole list back.
+function expandPatch(patch, now) {
+  const { hide, show, ...rest } = patch ?? {};
+  const list = (v) => (v === undefined ? [] : Array.isArray(v) ? v.map(String) : [String(v)]);
+  const add = list(hide), take = list(show);
+  if (!add.length && !take.length) return rest;
+  const wrong = [...add, ...take].find((x) => !HIDEABLE.includes(x) && !BOTTOM.includes(x));
+  if (wrong !== undefined) bad(`"${line(wrong, 40)}" can't be hidden. These can: ${[...HIDEABLE, ...BOTTOM].join(", ")}.`);
+  for (const [key, ids] of [["hidden", HIDEABLE], ["bottom_hidden", BOTTOM]]) {
+    if (![...add, ...take].some((x) => ids.includes(x))) continue;
+    rest[key] = [...new Set([...(rest[key] ?? now[key] ?? []), ...add.filter((x) => ids.includes(x))])].filter((x) => !take.includes(x));
+  }
+  return rest;
+}
+
+// What was done, in a few words: "Text size: 17", "Hid Meetings", "New button: Weekly report".
+function sayChange(key, before, after, { themeName = (id) => id } = {}) {
+  const normal = after === null || after === undefined;
+  if (key.startsWith("button.") || key.startsWith("panel.")) {
+    const kind = key.startsWith("button.") ? "button" : "panel", of = after ?? before, name = of?.label ?? of?.name ?? key.split(".")[1];
+    return normal ? `Removed the ${kind} ${name}` : before ? `Changed the ${kind} ${name}` : `New ${kind}: ${name}`;
+  }
+  if (key === "hidden" || key === "bottom_hidden") {
+    const was = before ?? [], is = after ?? [], name = (l) => l.map((x) => NAMES[x] ?? x).join(", "), hid = is.filter((x) => !was.includes(x)), shown = was.filter((x) => !is.includes(x));
+    return [hid.length && `Hid ${name(hid)}`, shown.length && `Showed ${name(shown)}`].filter(Boolean).join(", ") || "Hidden parts";
+  }
+  const label = PARTS[key]?.[0] ?? key;
+  if (Array.isArray(after ?? before)) return label;
+  if (normal) return `${label}: normal`;
+  return `${label}: ${key === "theme" ? themeName(after) : key === "font" ? FONTS[after]?.[0] ?? after : key === "colors" ? after.name || after.accent : WORDS[after] ?? after}`;
+}
+
+// A list in the person's order: what they named first, then whatever they didn't (also what came with an update).
+function ordered(all, order) { const first = (order ?? []).filter((x) => all.includes(x)); return [...first, ...all.filter((x) => !first.includes(x))]; }
+// One item put before or after another, as the whole order.
+function movedTo(all, item, target, after) { const rest = all.filter((x) => x !== item), at = rest.indexOf(target); return at < 0 ? all : [...rest.slice(0, at + (after ? 1 : 0)), item, ...rest.slice(at + (after ? 1 : 0))]; }
+const ownOf = (values, kind) => Object.keys(values ?? {}).filter((k) => k.startsWith(`${kind}.`) && values[k]);
+
+export { BOTTOM, FONTS, HIDEABLE, HOME, ICONS, MAX_BUTTONS, MAX_PANELS, NAMES, PAGES, PARTS, READS, SECTIONS, TABS, WORDS, checkPart, expandPatch, isOwn, movedTo, ordered, ownOf, sayChange };

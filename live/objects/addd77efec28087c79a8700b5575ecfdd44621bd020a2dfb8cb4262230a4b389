@@ -1,0 +1,176 @@
+// A person's own Orbit: what they changed about its look and layout, their buttons and panels (docs/customize.md).
+// What can be changed, and the checks, are in public/js/customize-parts.js. This file keeps the choices:
+//
+//   customize.json          name -> value, one setting each, so they follow the person to other computers (link/settings.mjs).
+//                           "Orbit's own" is null and never a missing key: the sync reads many missing keys as a lost file.
+//   customize-history.json  this computer's list of changes, for Undo, and whether Orbit shows without them ("off")
+//   customize-data.json     what each panel saved for itself
+//   customize-left.json     panels that tried to go to another address, by their page: never opened again
+//
+// Nothing here is code or a style sheet that runs in Orbit's own page. A panel's html is only ever served by panel-page.mjs.
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { readJsonFile, writeFileSafe } from "./safe-files.mjs";
+import { BOTTOM, FONTS, HIDEABLE, MAX_BUTTONS, MAX_PANELS, NAMES, checkPart, expandPatch, isOwn, ownOf, sayChange } from "./public/js/customize-parts.js";
+import { codeTrouble } from "./panel-page.mjs";
+import { ownTheme } from "./public/js/own-theme.js";
+
+const HISTORY = 40, HISTORY_BYTES = 1_000_000;
+const SAME_DRAG_MS = 60_000;      // pulling an edge three times is one change
+const MAX_DATA = 30_000;          // characters one panel may keep
+const TITLE = 120;
+const hashOf = (html) => createHash("sha256").update(String(html)).digest("hex").slice(0, 32);
+const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const fail = (message, status = 400) => Object.assign(new Error(message), { status });
+
+// outside: choices that are kept elsewhere (the theme, what the bottom of the sidebar shows): name -> { get(), set(value) }.
+export class Customize {
+  constructor({ dir, screens = {}, themes = [], outside = {}, secret = randomUUID(), log = () => {}, now = () => Date.now() }) {
+    Object.assign(this, { screens, themes, outside, secret, log, now });
+    this.file = join(dir, "customize.json"); this.historyFile = join(dir, "customize-history.json"); this.dataFile = join(dir, "customize-data.json"); this.leftFile = join(dir, "customize-left.json");
+    this.seen = null; this.cached = {};
+  }
+
+  // Everything saved, also what this version doesn't know. Read again when the file changed (a sync writes it too).
+  #saved() {
+    let stamp = "none";
+    try { const s = statSync(this.file); stamp = `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { /* nothing changed yet */ }
+    if (stamp !== this.seen) { this.cached = stamp === "none" ? {} : readJsonFile(this.file); this.seen = stamp; }
+    return this.cached;
+  }
+  #log() { const h = readJsonFile(this.historyFile); return { off: h.off === true, list: Array.isArray(h.list) ? h.list : [] }; }
+  #writeLog(h) {
+    let list = h.list.slice(0, HISTORY);
+    while (list.length > 1 && JSON.stringify(list).length > HISTORY_BYTES) list = list.slice(0, -1);
+    writeFileSafe(this.historyFile, JSON.stringify({ off: h.off, list }));
+  }
+  #check(key, value) { return checkPart(key, value, { screens: this.screens, themes: this.themes.map((t) => t.id) }); }
+  #say(key, before, after) { return sayChange(key, before, after, { themeName: (id) => this.themes.find((t) => t.id === id)?.name ?? id }); }
+
+  // What holds now: only what this version knows and finds in order. The rest stays in the file.
+  values() {
+    const out = {};
+    for (const [key, raw] of Object.entries(this.#saved())) {
+      if (raw === null || Object.hasOwn(this.outside, key)) continue;
+      try { const v = this.#check(key, raw); if (v !== null) out[key] = v; } catch { /* from another version */ }
+    }
+    for (const [key, o] of Object.entries(this.outside)) { const v = o.get(); if (v !== null && v !== undefined) out[key] = v; }
+    return out;
+  }
+  // For the window: a panel's page is left out, since only its frame loads it.
+  state() {
+    const values = this.values(), { off, list } = this.#log();
+    for (const key of ownOf(values, "panel")) { const { html, ...rest } = values[key]; values[key] = { ...rest, v: this.panelKey(key.slice(6), html), ...(this.#left(html) ? { left: true } : {}) }; }
+    for (const key of ownOf(values, "button")) if (values[key].open) values[key] = { ...values[key], hash: this.screens[values[key].open].hash };
+    return { rev: this.rev(), off, values, screens: Object.fromEntries(Object.entries(this.screens).map(([id, x]) => [id, x.hash])), history: list.map(({ id, at, by, title, undone }) => ({ id, at, by, title, undone: Boolean(undone) })) };
+  }
+  choices() { return { themes: this.themes.map(({ id, name }) => [id, name]), fonts: Object.entries(FONTS).map(([id, [name]]) => [id, name]), hideable: [...HIDEABLE, ...BOTTOM].map((id) => [id, NAMES[id]]) }; }
+  // Changes whenever something else should be on screen.
+  rev() {
+    this.#saved();
+    const log = [this.historyFile, this.leftFile].map((f) => { try { const s = statSync(f); return `${s.mtimeMs}:${s.size}`; } catch { return ""; } });
+    return createHash("sha256").update(JSON.stringify([this.secret, this.seen, log, Object.values(this.outside).map((o) => o.get())])).digest("hex").slice(0, 12);
+  }
+
+  // What a change would do, checked and not done: { before, after, titles }. Throws with what is wrong, in words.
+  plan(patch) {
+    const now = this.values(), wanted = expandPatch(patch, now), before = {}, after = {};
+    if (!Object.keys(wanted).length) throw fail("Say what to change.");
+    for (const [key, raw] of Object.entries(wanted)) {
+      const value = this.#check(key, raw);
+      if (isOwn(key) && value === null && !now[key]) throw fail(`There is no ${key}. There is: ${[...ownOf(now, "button"), ...ownOf(now, "panel")].join(", ") || "none yet"}.`);
+      const trouble = key.startsWith("panel.") && value ? codeTrouble(value.html) : null;
+      if (trouble) throw fail(trouble);
+      after[key] = value;
+    }
+    // Own colors lie on the plain Dark or Light theme, which is what an Orbit that doesn't know them shows. Choosing
+    // another theme puts them away.
+    if (after.colors) after.theme = ownTheme(after.colors).dark ? "dark" : "light";
+    else if (after.theme && now.colors && after.colors === undefined) after.colors = null;
+    else if (after.colors === null && after.theme === undefined) after.theme = this.#themeBefore();
+    for (const key of Object.keys(after)) { before[key] = now[key] ?? null; if (isOwn(key) && after[key]) after[key].at = now[key]?.at ?? this.now(); if (same(before[key], after[key])) { delete before[key]; delete after[key]; } }
+    const all = { ...now, ...after };
+    for (const [kind, max] of [["button", MAX_BUTTONS], ["panel", MAX_PANELS]]) if (ownOf(all, kind).length > max && Object.keys(after).some((k) => k.startsWith(`${kind}.`) && after[k] && !now[k])) throw fail(`That would be more than ${max} ${kind}s. Remove one first.`);
+    const named = Object.keys(after).filter((k) => !(k === "theme" && "colors" in after && after.colors) && !(k === "colors" && !after.colors && "theme" in after));
+    return { before, after, titles: named.map((k) => this.#say(k, before[k], after[k])) };
+  }
+  // The theme from before the person's own colors.
+  #themeBefore() { return this.#log().list.find((e) => !e.undone && e.after.colors && e.before.theme && !e.before.colors)?.before.theme ?? "arc"; }
+
+  // by: "you" (by hand) or "chat". what: names a pull on an edge, so that the next one right after joins it.
+  change(patch, { by = "you", what = null } = {}) {
+    const { before, after, titles } = this.plan(patch);
+    if (!Object.keys(after).length) return { ...this.state(), id: null, title: "Nothing to change: it is like that already" };
+    const h = this.#log(), last = h.list[0], keys = Object.keys(after).sort().join();
+    this.#apply(after);
+    if (what && last?.what === what && !last.undone && this.now() - last.at < SAME_DRAG_MS && Object.keys(last.after).sort().join() === keys) {
+      Object.assign(last, { at: this.now(), after, title: titles.join(", ").slice(0, TITLE) });
+      if (same(last.before, after)) h.list.shift(); // pulled back to where it was
+      this.#writeLog({ ...h, off: false });
+      return { ...this.state(), id: last.id, title: last.title };
+    }
+    const entry = { id: randomUUID().slice(0, 8), at: this.now(), by, ...(what ? { what } : {}), title: titles.join(", ").slice(0, TITLE), before, after };
+    this.#writeLog({ off: false, list: [entry, ...h.list] });
+    return { ...this.state(), id: entry.id, title: entry.title };
+  }
+  #apply(values) {
+    const saved = { ...this.#saved() };
+    let kept = false;
+    for (const [key, value] of Object.entries(values)) { if (Object.hasOwn(this.outside, key)) this.outside[key].set(value); else { saved[key] = value; kept = true; } }
+    if (kept) { writeFileSafe(this.file, JSON.stringify(saved, null, 1) + "\n"); this.seen = null; }
+  }
+  // Takes one change back, or brings it again. Without an id: the last one. What was changed again since stays as it is.
+  undo(id = null, { redo = false } = {}) {
+    const h = this.#log(), entry = id ? h.list.find((e) => e.id === id) : h.list.find((e) => Boolean(e.undone) === redo);
+    if (!entry) throw fail("There is nothing to take back.", 404);
+    if (Boolean(entry.undone) !== redo) return { ...this.state(), id: entry.id, title: entry.title };
+    const from = redo ? entry.before : entry.after, to = redo ? entry.after : entry.before, now = this.values();
+    const still = Object.keys(to).filter((k) => same(now[k], from[k]));
+    if (!still.length) throw fail("This was changed again since, so there is nothing left of it to take back.", 409);
+    this.#apply(Object.fromEntries(still.map((k) => [k, to[k]])));
+    entry.undone = !redo;
+    this.#writeLog(h);
+    return { ...this.state(), id: entry.id, title: entry.title };
+  }
+  // Back to how Orbit comes, as one change that can be taken back too.
+  reset({ by = "you" } = {}) {
+    const now = this.values(), before = {}, after = {};
+    for (const key of Object.keys(now)) { const own = key === "theme" ? "arc" : null; if (!same(now[key], own)) { before[key] = now[key]; after[key] = own; } }
+    if (!Object.keys(after).length) return { ...this.state(), id: null, title: "Orbit already looks as it comes" };
+    this.#apply(after);
+    const entry = { id: randomUUID().slice(0, 8), at: this.now(), by, title: "Back to normal", before, after };
+    this.#writeLog({ off: false, list: [entry, ...this.#log().list] });
+    return { ...this.state(), id: entry.id, title: entry.title };
+  }
+  // Shows Orbit as it comes without changing what was chosen: the way out when something went wrong.
+  setOff(off) { this.#writeLog({ ...this.#log(), off: off === true }); return this.state(); }
+
+  panel(id) { const p = this.values()[`panel.${id}`]; if (!p) throw fail("That panel isn't there any more.", 404); return p; }
+  // Stands for this panel as it is now, and can't be guessed: its frame has no cookie to show, so this opens its page.
+  panelKey(id, html) { return createHmac("sha256", this.secret).update(JSON.stringify([id, html])).digest("hex").slice(0, 40); }
+  panelFor(id, key) {
+    const p = this.panel(id), own = Buffer.from(this.panelKey(id, p.html)), given = Buffer.from(String(key));
+    if (own.length !== given.length || !timingSafeEqual(own, given)) throw fail("This panel changed. Open it again.", 403);
+    if (this.#left(p.html)) throw fail("This panel tried to go to another address, so it is off.", 403);
+    return p;
+  }
+  // A panel's frame went somewhere else, which a page that keeps to itself never does. That page stays shut, under any
+  // name, until it is written differently.
+  #left(html) { return Object.hasOwn(readJsonFile(this.leftFile), hashOf(html)); }
+  panelLeft(id) {
+    const all = { ...readJsonFile(this.leftFile), [hashOf(this.panel(id).html)]: this.now() };
+    writeFileSafe(this.leftFile, JSON.stringify(Object.fromEntries(Object.entries(all).sort((a, b) => b[1] - a[1]).slice(0, 200))));
+    this.log(`panel ${id} tried to go to another address and was turned off`);
+    return this.state();
+  }
+  panelData(id) { this.panel(id); return readJsonFile(this.dataFile)[id] ?? null; }
+  savePanelData(id, value) {
+    this.panel(id);
+    if (JSON.stringify(value ?? null).length > MAX_DATA) throw fail(`A panel can keep up to ${MAX_DATA / 1000} KB.`, 413);
+    const known = new Set([...ownOf(this.values(), "panel"), ...this.#log().list.flatMap((e) => Object.keys(e.before))]);
+    const all = Object.fromEntries(Object.entries(readJsonFile(this.dataFile)).filter(([k]) => known.has(`panel.${k}`)));
+    writeFileSafe(this.dataFile, JSON.stringify({ ...all, [id]: value ?? null }));
+    return { ok: true };
+  }
+}
