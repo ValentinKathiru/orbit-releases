@@ -1,0 +1,241 @@
+// Scheduled jobs that go on without AI (docs/jobs.md). A job that only looks at a project and reports asks for the same
+// work every time, and every run pays for a model that works out the same steps again. After two good runs with AI, the
+// job's own model writes those steps down once as a script; Orbit tries it, and the person sees both results side by side
+// and chooses. Off unless ORBIT_JOB_SCRIPTS=1 or the setting jobScripts.
+//
+//   report   the script's output is the whole answer
+//   check    the script finds out whether there is anything new: if not, the run ends there; if so, AI does the run as
+//            usual and starts from what the script found
+//
+// A script can read the project and nothing else: the fence keeps it from changing files and it has no connection
+// (runLooking). Where the system can't hold a program to that, nothing is offered. When a script fails, AI does the run.
+import { createHash } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { withFence } from "../fence.mjs";
+import { sandboxKind, withNoNetwork } from "../net-guard.mjs";
+import { decide } from "../permissions.mjs";
+import { relayRecord } from "../relay.mjs";
+import { bashTool } from "./code-tools.mjs";
+
+const RUNS_FIRST = 2;     // good runs with AI before a script is written
+const TRIES = 2;          // times a script is asked for, for the same job
+const REPAIRS = 2;        // times it may be corrected
+const FAILS = 2;          // failures in a row before it is given up
+const SECONDS = 120;
+const MAX_OUTPUT = 7500;  // more is not a report, and long output is shortened (code-tools.mjs)
+
+const hash = (text) => createHash("sha256").update(String(text)).digest("hex").slice(0, 16);
+export const keyOf = (job) => hash(JSON.stringify([job.prompt, job.cwd, job.kind]));
+
+// ---------- which work a script can do ----------
+
+const LOOKING = new Set(["bash", "output", "read", "read_file", "grep", "find", "ls", "code_map", "code_search", "load_tools"]);
+const GIT_LOOKS = new Set(["log", "status", "diff", "show", "branch", "rev-list", "rev-parse", "shortlog", "blame", "ls-files", "ls-tree", "for-each-ref", "describe", "remote", "tag", "cat-file", "merge-base", "grep", "name-rev", "reflog", "show-ref", "symbolic-ref", "config", "diff-tree", "diff-index", "diff-files", "count-objects", "cherry", "whatchanged", "range-diff", "worktree", "stash", "check-ignore", "version"]);
+// Where a command can stand: at the start of a line, after ; & | ( ` { or an opening quote, after find's -exec, or after a word that starts
+// another one. So "not a git repository" in a message is not taken for a command.
+const STARTS = String.raw`(?:^|[;&|(\`{!"']|\s-(?:exec|execdir|ok)\s)\s*(?:(?:then|do|else|if|while|until|exec|command|env|time|nohup|sudo|xargs(?:\s+-\S+)*|[A-Za-z_]\w*=[^\s"']*)\s+)*`;
+const ONLINE = new RegExp(String.raw`${STARTS}((?:curl|wget|ssh|scp|sftp|rsync|gh|glab|az|aws|gcloud|kubectl|docker|podman|sendmail|mail|osascript|(?:npm|pnpm|yarn|pip3?|cargo|brew)\s+(?:i|ci|install|add|update|upgrade|outdated|audit|view|publish))(?=\s|$))`, "m");
+const GIT = new RegExp(String.raw`${STARTS}git(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*\s+([a-z][\w-]*)`, "gm");
+
+// Why a command does more than look at the project, or null.
+export function actsBeyond(command, cwd) {
+  const text = String(command ?? "");
+  const asks = decide("auto", { name: "bash", args: { command: text }, cwd, fenced: true });
+  if (asks.ask || asks.outside) return asks.reason ?? "it needs an OK";
+  const online = ONLINE.exec(text);
+  if (online) return `it goes online or changes something elsewhere (${online[1].trim()})`;
+  for (const [, sub] of text.matchAll(GIT)) if (!GIT_LOOKS.has(sub)) return `it changes the repository or goes online (git ${sub})`;
+  return null;
+}
+
+// Why no script is written for this run, or null. turn: LocalSessionManager.lastTurn.
+export function whyNot(job, turn) {
+  if (job.trigger || !job.schedule || job.schedule.at) return "it doesn't run on a schedule";
+  if (!job.cwd) return "it has no folder of its own";
+  if (!turn || turn.closed) return turn?.closed ?? "the run can't be read";
+  if (!turn.answer) return "the run has no answer";
+  if (!turn.steps.some((s) => s.tool !== "load_tools")) return "it looked at nothing";
+  for (const s of turn.steps) {
+    if (s.isError && s.output?.includes(`unknown tool: ${s.tool}`)) continue; // a name the model made up: nothing ran
+    if (!LOOKING.has(s.tool)) return `it uses ${s.tool}`;
+    const beyond = s.tool === "bash" ? actsBeyond(s.input?.command, job.cwd) : null;
+    if (beyond) return beyond;
+  }
+  return null;
+}
+
+// ---------- running one ----------
+
+// Runs a script that can only look: it may write in a folder of its own that goes afterwards, and has no connection.
+// null where this computer can't hold it to that.
+export async function runLooking({ fence, cwd, code, binDir = null, seconds = SECONDS, signal }) {
+  if (process.platform === "win32" || !sandboxKind()) return null;
+  const own = realpathSync(mkdtempSync(join(tmpdir(), "orbit-look-")));
+  try {
+    const hold = await fence.reading(cwd, own);
+    if (!hold) return null;
+    const env = { ...process.env, TMPDIR: own, GIT_OPTIONAL_LOCKS: "0" };
+    const r = await withFence(hold, () => withNoNetwork(() => bashTool(cwd, { command: code, timeout: seconds }, { env, binDir, logDir: own, signal })));
+    const text = r.text === "(no output)" ? "" : r.text.trim();
+    return { ok: !r.isError, text, long: text.length > MAX_OUTPUT };
+  } finally { rmSync(own, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
+// ---------- writing one ----------
+
+const WRITE_SYSTEM = `A recurring job was done by an AI assistant. Decide whether a bash script can do it from now on without AI, and write that script.
+
+Begin your reply with one line:
+KIND: report   the answer consists of facts a script can work out by itself every time (counts, lists, dates, sizes, pass or fail)
+KIND: check    the answer needs judgment or writing, but a script can print the facts it rests on, so that a run with nothing new needs no AI
+KIND: no       neither, or the job asks to change, send, fetch or install something
+
+After "report" or "check", give the script in one \`\`\`bash block, and nothing else.
+
+The script:
+- runs in the job's folder. It can only read: it can't change files outside $TMPDIR and has no network.
+- works everything out when it runs. Never write a result, a date or a name from the record below into it: the next run is on another day and the facts will differ.
+- handles the days the record doesn't show: nothing found, more found, other names. When there is nothing to report it says so in a sentence.
+- ends with an error (exit 1) when something it needs is missing, instead of printing a wrong or empty result. A search that finds nothing is not an error.
+- report: prints the finished answer for the person in short, readable Markdown, with the content and order of the assistant's answer.
+- check: prints only facts that decide whether there is something new (names, commit ids, counts, exact lines). No times of the run, no durations, nothing that differs when nothing changed.`;
+
+const CHECK_SYSTEM = "\n\nYou will be shown what your script printed. Compare it with the assistant's answer to the same request. If the person would learn the same facts from it (for \"check\": if every fact the answer rests on is in it), every fact is right, and it will also be right on other days, reply with the one word GOOD. Otherwise reply in the same form as before, with the whole corrected script, or KIND: no.";
+
+export function readReply(text) {
+  const t = String(text ?? ""), kind = /^\W*KIND:\W*(report|check|no)\b/im.exec(t)?.[1]?.toLowerCase() ?? null;
+  // To the last fence: a script that prints Markdown may have fences of its own.
+  const code = /```(?:bash|sh|shell)?[ \t]*\n([\s\S]*)\n[ \t]*```/.exec(t)?.[1]?.trim() ?? null;
+  return { kind, code: kind === "no" ? null : code, good: /^\W*GOOD\W*$/i.test(t.trim()) };
+}
+
+// What a trial shows without asking anyone: lines or days copied from the example instead of worked out.
+export function copiedFrom(code, output, now = new Date()) {
+  const day = [now.toISOString().slice(0, 10), new Date(now - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10)].find((d) => code.includes(d));
+  if (day) return `It has the date ${day} written into it.`;
+  const line = output.split("\n").map((l) => l.trim()).find((l) => l.length >= 12 && /\d/.test(l) && !l.endsWith(":") && code.includes(l));
+  return line ? `This line of the result is written into it instead of being worked out: ${line.slice(0, 160)}` : null;
+}
+
+const system = () => `${WRITE_SYSTEM}\n- This computer runs ${process.platform === "darwin" ? "macOS: BSD tools (date -v, stat -f, sed -E) and bash 3.2" : "Linux: GNU tools"}.${CHECK_SYSTEM}`;
+const jobText = (turn, before) => `${relayRecord({ request: turn.request, steps: turn.steps, answer: turn.answer }, { outputChars: 700, answerChars: 4000, budget: 12000 })}${before ? `\n\nTHE ANSWER OF AN EARLIER RUN, to see what stays and what changes:\n${before.slice(0, 2500)}` : ""}`;
+
+// { kind, code, output } or { no: why }. ask(messages) -> text; run(code) -> runLooking's result.
+export async function writeScript({ job, turn, before = null, ask, run, now = () => new Date() }) {
+  const messages = [{ role: "system", content: system() }, { role: "user", content: jobText(turn, before) }];
+  let kind = null, code = null, output = null, passed = false;
+  for (let round = 0; round <= REPAIRS + 1; round += 1) {
+    const text = await ask(messages), reply = readReply(text);
+    if (reply.good && passed) return { kind, code, output };
+    if (reply.kind === "no") return { no: "the model says a script can't do it" };
+    if (!reply.code || !reply.kind) return { no: "the model gave no script" };
+    if (round > REPAIRS) break;
+    ({ kind, code } = reply);
+    const { wrong, text: printed } = await tryOut({ job, kind, code, run, now });
+    passed = !wrong; output = printed;
+    messages.push({ role: "assistant", content: text }, { role: "user", content: wrong
+      ? `Orbit tried the script. ${wrong}${printed ? `\n\nIT PRINTED:\n${printed.slice(0, 3000)}` : ""}\n\nCorrect it: the whole reply again in the same form, or KIND: no.`
+      : `The script ran. IT PRINTED:\n${printed}\n\nGOOD, or the corrected script?` });
+  }
+  return { no: "the script didn't come out right" };
+}
+async function tryOut({ job, kind, code, run, now }) {
+  const beyond = actsBeyond(code, job.cwd);
+  if (beyond) return { wrong: `It wasn't run, because ${beyond}.`, text: "" };
+  const first = await run(code);
+  if (!first) throw new Error("scripts can't be held here");
+  if (!first.ok) return { wrong: "It failed.", text: first.text };
+  if (first.long) return { wrong: `It printed more than ${MAX_OUTPUT} characters.`, text: "" };
+  if (!first.text && kind === "report") return { wrong: "It printed nothing.", text: "" };
+  const copied = copiedFrom(code, first.text, now());
+  if (copied) return { wrong: copied, text: first.text };
+  // Twice, over a second apart: what differs by itself would look like news every time.
+  if (kind === "check") {
+    await new Promise((r) => setTimeout(r, 1100));
+    const second = await run(code);
+    if (second?.text !== first.text) return { wrong: "It printed something else a second later, though nothing had changed.", text: `${first.text}\n---\n${second?.text}` };
+  }
+  return { wrong: null, text: first.text };
+}
+
+// ---------- the jobs' side ----------
+
+// chats: LocalSessionManager (lastTurn, askOnce, showRun, note, lookOnly). On the job, on this computer only:
+//   job.learn   { key, runs, tries, costs, ms }                  runs with AI so far
+//   job.script  { key, kind, state: "offered" | "on" | "declined", code, sample, last, lastAt, fails, runs }
+export class JobScripts {
+  constructor({ chats, jobs, on = () => false, now = () => new Date(), log = () => {} }) { Object.assign(this, { chats, jobs, on, now, log }); this.writing = new Map(); }
+
+  // The script of the job as it is now: one written for other words or another folder doesn't count.
+  of(job) { return job.script && job.script.key === keyOf(job) ? job.script : null; }
+  active(job) { const s = this.on() ? this.of(job) : null; return s?.state === "on" ? s : null; }
+  view(job) { const s = this.on() ? this.of(job) : null; return s && s.state !== "declined" ? { kind: s.kind, on: s.state === "on" } : null; }
+
+  // A run with AI ended well.
+  async consider(job, threadId) {
+    if (!this.on() || this.writing.has(job.id)) return;
+    const key = keyOf(job), turn = this.chats.lastTurn(threadId), no = whyNot(job, turn);
+    if (no) { this.log(`job ${job.id}: no script, ${no}`); return; }
+    if (job.learn?.key !== key) job.learn = { key, runs: 0, tries: 0, costs: [], ms: [] };
+    const l = job.learn, before = l.answer ?? null;
+    l.runs += 1; l.costs = [...l.costs, turn.cost].slice(-5); l.ms = [...l.ms, turn.ms].slice(-5); l.answer = turn.answer.slice(0, 2500);
+    this.jobs.save();
+    if (this.of(job) || l.runs < RUNS_FIRST || l.tries >= TRIES) return;
+    const work = this.#write(job, key, turn, before, threadId).catch((e) => this.log(`job ${job.id}: no script written: ${e.message}`)).finally(() => this.writing.delete(job.id));
+    this.writing.set(job.id, work);
+    await work;
+  }
+  async #write(job, key, turn, before, threadId) {
+    const run = (code) => this.chats.lookOnly(job.cwd, code);
+    if (!(await run("true"))) return; // this computer can't hold a script to reading
+    const r = await writeScript({ job, turn, before, run, now: this.now, ask: (messages) => this.chats.askOnce(threadId, messages, 4000) });
+    if (!this.jobs.jobs.includes(job) || keyOf(job) !== key) return; // deleted or changed meanwhile
+    job.learn.tries += 1;
+    if (r.no) this.log(`job ${job.id}: no script, ${r.no}`);
+    else job.script = { key, kind: r.kind, state: "offered", code: r.code, sample: { answer: turn.answer, output: r.output, at: this.now().toISOString() }, last: hash(r.output), lastAt: this.now().toISOString(), fails: 0, runs: 0 };
+    this.jobs.save();
+  }
+
+  // A run of a job whose script is on. { done: true } when the chat holds the finished run; otherwise AI does it, with
+  // `extra` for the model, and `settle(ok)` is called when that run has ended.
+  async run(job, threadId) {
+    const s = this.active(job), started = Date.now();
+    if (!s) return null; // switched off a moment ago
+    const r = await this.chats.lookOnly(job.cwd, s.code).catch((e) => ({ ok: false, text: e.message }));
+    if (this.active(job) !== s) return null; // switched off or changed while it ran
+    if (!r?.ok || r.long || (!r.text && s.kind === "report")) {
+      s.fails += 1;
+      this.log(`job ${job.id}: its script failed: ${r?.text?.slice(-300) ?? "it can't be held to reading here"}`);
+      if (s.fails >= FAILS) { delete job.script; if (job.learn) job.learn.runs = 0; }
+      this.jobs.save();
+      return { note: s.fails >= FAILS ? "This job's script failed again, so AI does the job from now on." : "This job's script didn't work this time, so AI did this run." };
+    }
+    s.fails = 0;
+    const same = s.kind === "check" && hash(r.text) === s.last;
+    if (s.kind === "report" || same) {
+      const answer = same ? `Nothing new since ${new Date(s.lastAt).toLocaleString([], { weekday: "long", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}.` : r.text;
+      this.chats.showRun(threadId, { request: job.prompt, code: s.code, output: r.text, answer });
+      s.runs += 1; this.jobs.save();
+      return { done: true };
+    }
+    return { extra: `[Orbit gathered these facts for the request just now, with a script made from its earlier runs. Start from them and look further only where they aren't enough.]\n${r.text || "(nothing found)"}`,
+      // Only a run that told the person the news makes it old.
+      settle: (ok) => { if (ok && this.of(job) === s) { s.last = hash(r.text); s.lastAt = new Date(started).toISOString(); this.jobs.save(); } } };
+  }
+
+  detail(job) {
+    const s = this.on() ? this.of(job) : null;
+    if (!s) throw Object.assign(new Error("There is no script for this job any more."), { status: 404 });
+    const costs = (job.learn?.costs ?? []).filter((c) => typeof c === "number"), ms = job.learn?.ms ?? [], mean = (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+    return { id: job.id, kind: s.kind, on: s.state === "on", code: s.code, sample: s.sample, runs: s.runs, aiCost: mean(costs), aiMs: mean(ms) };
+  }
+  choose(job, choice) {
+    const s = this.on() ? this.of(job) : null, state = { on: "on", off: "offered", never: "declined" }[choice];
+    if (!s || !state) throw Object.assign(new Error("There is no script for this job any more."), { status: 404 });
+    Object.assign(s, { state, fails: 0 });
+    this.jobs.save();
+    return { ok: true };
+  }
+}
